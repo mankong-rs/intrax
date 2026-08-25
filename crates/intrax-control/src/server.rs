@@ -10,7 +10,9 @@ use intrax_core::{
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
-use intrax_io::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite};
+use intrax_io::transport::{
+  ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite,
+};
 use intrax_metrics::{CountingRead, CountingWrite, MetricsRegistry};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -102,7 +104,10 @@ impl ServerCore {
         return;
       }
     };
-    let tcounters = self.metrics.as_ref().and_then(|m| m.tunnel(&metrics_id(&key)));
+    let tcounters = self
+      .metrics
+      .as_ref()
+      .and_then(|m| m.tunnel(&metrics_id(&key)));
     if let Some(c) = &tcounters {
       c.flow_started();
     }
@@ -294,7 +299,10 @@ impl ServerCore {
         Err(_) => return,
       };
       let (dr, dw) = stream.split();
-      let tcounters = core.metrics.as_ref().and_then(|m| m.tunnel(&metrics_id(&key)));
+      let tcounters = core
+        .metrics
+        .as_ref()
+        .and_then(|m| m.tunnel(&metrics_id(&key)));
       let (dr, dw) = match &tcounters {
         Some(c) => (
           Box::new(CountingRead::new(dr, vec![c.bytes_in.clone()])) as Box<dyn DataRead>,

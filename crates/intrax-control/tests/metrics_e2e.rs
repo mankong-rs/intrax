@@ -1,12 +1,10 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
 use intrax_io::cert::{
-  generate_test_certs, client_tls_config, server_tls_config, ALPN_CONTROL, ALPN_DATA,
+  ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
 };
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
-use intrax_io::transport::{ControlAcceptor, DataAcceptor, Dialer};
 use intrax_metrics::MetricsRegistry;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,8 +16,9 @@ use intrax_control::server::Server;
 async fn tcp_tunnel_records_metrics() {
   let certs = generate_test_certs();
   let server_tls = server_tls_config(&certs).unwrap();
-  let (c_acc, d_acc, ctrl_addr) =
-    TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls).await.unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
 
   // 本地 echo 服务
   let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -48,7 +47,10 @@ async fn tcp_tunnel_records_metrics() {
     p
   };
 
-  let server_cfg = ServerConfig { token: "t".into(), ..ServerConfig::default() };
+  let server_cfg = ServerConfig {
+    token: "t".into(),
+    ..ServerConfig::default()
+  };
   tokio::spawn(
     Server::new(server_cfg)
       .with_metrics(registry.clone())
@@ -79,14 +81,14 @@ async fn tcp_tunnel_records_metrics() {
     data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
   })));
 
-// 经隧道打流量
+  // 经隧道打流量
   const PAYLOAD: &[u8] = b"metrics-e2e-payload";
   let mut done = false;
   for _ in 0..200 {
     if let Ok(mut s) = TcpStream::connect(("127.0.0.1", public_port)).await {
       s.write_all(PAYLOAD).await.unwrap();
       let mut buf = [0u8; 19];
-      if s.read_exact(&mut buf).await.is_ok() && &buf == PAYLOAD {
+      if s.read_exact(&mut buf).await.is_ok() && buf == PAYLOAD {
         done = true;
         break;
       }
@@ -104,8 +106,16 @@ async fn tcp_tunnel_records_metrics() {
   let t = &snap.tunnels[0];
   assert!(t.id.starts_with("tcp:"), "unexpected tunnel id {}", t.id);
   assert!(t.total_flows >= 1, "total_flows={}", t.total_flows);
-  assert!(t.bytes_out >= PAYLOAD.len() as u64, "bytes_out={}", t.bytes_out);
-  assert!(t.bytes_in >= PAYLOAD.len() as u64, "bytes_in={}", t.bytes_in);
+  assert!(
+    t.bytes_out >= PAYLOAD.len() as u64,
+    "bytes_out={}",
+    t.bytes_out
+  );
+  assert!(
+    t.bytes_in >= PAYLOAD.len() as u64,
+    "bytes_in={}",
+    t.bytes_in
+  );
 
   let text = intrax_metrics::prometheus::render(&registry);
   assert!(text.contains("intrax_tunnel_bytes"));

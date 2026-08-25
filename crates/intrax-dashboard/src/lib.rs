@@ -35,12 +35,18 @@ struct AppState {
 }
 
 fn now_ts() -> u64 {
-  SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
 pub async fn serve(port: u16, registry: Arc<MetricsRegistry>) -> std::io::Result<()> {
-  let state = AppState { registry, history: Arc::new(Mutex::new(VecDeque::new())) };
+  let state = AppState {
+    registry,
+    history: Arc::new(Mutex::new(VecDeque::new())),
+  };
 
   let hs = state.clone();
   tokio::spawn(async move {
@@ -93,7 +99,9 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Resp
     let mut socket = socket;
     loop {
       let snap = state.registry.snapshot();
-      let Ok(text) = serde_json::to_string(&snap) else { break };
+      let Ok(text) = serde_json::to_string(&snap) else {
+        break;
+      };
       if socket.send(Message::Text(text.into())).await.is_err() {
         break;
       }

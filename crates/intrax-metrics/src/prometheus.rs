@@ -7,7 +7,10 @@ pub fn render(registry: &MetricsRegistry) -> String {
   out.push_str("# TYPE intrax_uptime_seconds gauge\n");
   out.push_str(&format!("intrax_uptime_seconds {}\n", snap.uptime_secs));
   out.push_str("# TYPE intrax_total_active_flows gauge\n");
-  out.push_str(&format!("intrax_total_active_flows {}\n", snap.total_active_flows));
+  out.push_str(&format!(
+    "intrax_total_active_flows {}\n",
+    snap.total_active_flows
+  ));
   out.push_str("# TYPE intrax_total_bytes counter\n");
   out.push_str(&format!(
     "intrax_total_bytes{{direction=\"in\"}} {}\n",
@@ -64,7 +67,6 @@ pub fn render(registry: &MetricsRegistry) -> String {
 mod tests {
   use super::*;
   use std::sync::atomic::Ordering;
-  use std::sync::Arc;
 
   #[test]
   fn render_contains_series() {
