@@ -11,6 +11,8 @@ pub struct ServerConfig {
   pub ca_cert_path: String,
   pub token: String,
   pub dashboard_port: Option<u16>,
+  pub http_port: Option<u16>,
+  pub https_port: Option<u16>,
   pub max_clients: usize,
   pub max_connections_per_client: usize,
 }
@@ -25,6 +27,8 @@ impl Default for ServerConfig {
       ca_cert_path: String::new(),
       token: String::new(),
       dashboard_port: Some(7500),
+      http_port: None,
+      https_port: None,
       max_clients: 1000,
       max_connections_per_client: 10_000,
     }
@@ -57,6 +61,12 @@ impl ServerConfig {
       return Err(IntraxError::InvalidData("server: token required".into()));
     }
     if self.dashboard_port == Some(0) {
+      return Err(IntraxError::InvalidPort { port: 0 });
+    }
+    if self.http_port == Some(0) {
+      return Err(IntraxError::InvalidPort { port: 0 });
+    }
+    if self.https_port == Some(0) {
       return Err(IntraxError::InvalidPort { port: 0 });
     }
     Ok(())
@@ -155,6 +165,12 @@ mod tests {
   #[test]
   fn server_missing_cert_fails() {
     let c = ServerConfig::default();
+    assert!(c.validate().is_err());
+  }
+
+  #[test]
+  fn server_zero_http_port_fails() {
+    let c = ServerConfig { http_port: Some(0), ..server() };
     assert!(c.validate().is_err());
   }
 
