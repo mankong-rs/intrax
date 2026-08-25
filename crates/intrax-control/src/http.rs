@@ -37,8 +37,8 @@ pub async fn http_router(port: u16, core: ServerCore) {
           return;
         }
       };
-      let key = match core.route_for(&host).await {
-        Some(k) => k,
+      let (key, _terminate) = match core.route_for(&host).await {
+        Some(v) => v,
         None => {
           let _ = socket
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
@@ -46,7 +46,7 @@ pub async fn http_router(port: u16, core: ServerCore) {
           return;
         }
       };
-      let mut prefix = inject_forwarded(&head, &peer.ip().to_string());
+      let mut prefix = inject_forwarded(&head, &peer.ip().to_string(), "http");
       prefix.extend_from_slice(&rest);
       core.handle_flow(key, socket, prefix).await;
     });
@@ -58,7 +58,10 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 }
 
 /// 读取请求头直到 `\r\n\r\n`，返回 (头含结尾, over-read 余量)。
-async fn read_head(socket: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), IoError> {
+pub(crate) async fn read_head<R>(mut socket: R) -> Result<(Vec<u8>, Vec<u8>), IoError>
+where
+  R: tokio::io::AsyncRead + Unpin,
+{
   let mut buf: Vec<u8> = Vec::with_capacity(4096);
   let mut chunk = [0u8; 1024];
   loop {
@@ -95,13 +98,14 @@ fn parse_host(head: &[u8]) -> Option<&str> {
   None
 }
 
-fn inject_forwarded(head: &[u8], client_ip: &str) -> Vec<u8> {
+pub(crate) fn inject_forwarded(head: &[u8], client_ip: &str, proto: &str) -> Vec<u8> {
   let text = std::str::from_utf8(head).unwrap_or("");
   if let Some(pos) = text.find("\r\n\r\n") {
     let mut out = text[..pos].to_string();
     out.push_str("\r\n");
     out.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
     out.push_str(&format!("X-Real-IP: {client_ip}\r\n"));
+    out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
     out.push_str("\r\n");
     out.into_bytes()
   } else {
@@ -129,7 +133,7 @@ mod tests {
   #[test]
   fn inject_forwarded_adds_headers() {
     let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    let out = inject_forwarded(head, "1.2.3.4");
+    let out = inject_forwarded(head, "1.2.3.4", "http");
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("X-Forwarded-For: 1.2.3.4"));
     assert!(text.contains("X-Real-IP: 1.2.3.4"));

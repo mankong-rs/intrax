@@ -14,3 +14,4 @@ intrax-dashboard = { path = "../crates/intrax-dashboard" }
 intrax-io = { path = "../crates/intrax-io" }
 intrax-metrics = { path = "../crates/intrax-metrics" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros"] }
+tokio-rustls = "0.26"

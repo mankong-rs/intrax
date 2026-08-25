@@ -1,4 +1,4 @@
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::IoError;
@@ -23,12 +23,15 @@ pub async fn relay_with_prefix(
 }
 
 /// 使用已 split 的读/写半部转发（调用方可先行包装计数层）。
-pub async fn relay_halves(
+pub async fn relay_halves<S>(
   mut dr: Box<dyn DataRead>,
   mut dw: Box<dyn DataWrite>,
-  socket: TcpStream,
+  socket: S,
   prefix: Vec<u8>,
-) -> Result<(), IoError> {
+) -> Result<(), IoError>
+where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
   let (mut sr, mut sw) = tokio::io::split(socket);
   tokio::select! {
     r = stream_to_socket(&mut *dr, &mut sw) => r,
@@ -36,10 +39,13 @@ pub async fn relay_halves(
   }
 }
 
-async fn stream_to_socket(
+async fn stream_to_socket<W>(
   reader: &mut dyn DataRead,
-  socket: &mut tokio::io::WriteHalf<TcpStream>,
-) -> Result<(), IoError> {
+  socket: &mut W,
+) -> Result<(), IoError>
+where
+  W: AsyncWrite + Unpin,
+{
   let mut buf = vec![0u8; BUF_SIZE];
   loop {
     let n = reader.read(&mut buf).await?;
@@ -52,11 +58,14 @@ async fn stream_to_socket(
   Ok(())
 }
 
-async fn socket_to_stream_with_prefix(
-  socket: &mut tokio::io::ReadHalf<TcpStream>,
+async fn socket_to_stream_with_prefix<R>(
+  socket: &mut R,
   writer: &mut dyn DataWrite,
   prefix: Vec<u8>,
-) -> Result<(), IoError> {
+) -> Result<(), IoError>
+where
+  R: AsyncRead + Unpin,
+{
   if !prefix.is_empty() {
     writer.write(&prefix).await?;
   }

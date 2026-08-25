@@ -20,6 +20,11 @@ pub struct ServerToml {
   pub http_port: Option<u16>,
   #[serde(default)]
   pub https_port: Option<u16>,
+  /// HTTPS 终结模式证书（面向公网访客，不要求客户端证书）；缺省则与 tls_cert/tls_key 相同。
+  #[serde(default)]
+  pub https_cert_path: Option<String>,
+  #[serde(default)]
+  pub https_key_path: Option<String>,
   #[serde(default)]
   pub dashboard_port: Option<u16>,
 }
@@ -86,6 +91,8 @@ fn parse_transport(s: &str) -> Result<Transport, String> {
 pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), String> {
   let t: ServerToml = toml::from_str(input).map_err(|e| e.to_string())?;
   let transport = parse_transport(&t.transport)?;
+  let https_cert = t.https_cert_path.unwrap_or_else(|| t.tls_cert_path.clone());
+  let https_key = t.https_key_path.unwrap_or_else(|| t.tls_key_path.clone());
   let config = ServerConfig {
     bind: t.bind,
     control_port: t.control_port,
@@ -95,6 +102,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     token: t.token,
     http_port: t.http_port,
     https_port: t.https_port,
+    https_cert_path: https_cert,
+    https_key_path: https_key,
     dashboard_port: t.dashboard_port,
     ..ServerConfig::default()
   };

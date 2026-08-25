@@ -41,7 +41,7 @@ impl Client {
   }
 
   /// 永不放弃的运行循环：会话失败后指数退避重连（1s→2s→…→30s 封顶），握手成功即重置。
-  pub async fn run(&self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
+  pub async fn run(self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
     let mut backoff = Duration::from_secs(1);
     loop {
       match self.session(dialer.as_ref()).await {

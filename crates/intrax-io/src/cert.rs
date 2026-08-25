@@ -204,6 +204,21 @@ pub fn server_tls_config_from_pem(
   Ok(Arc::new(config))
 }
 
+/// 面向公网访客的服务端 TLS 配置（HTTPS 终结模式）：仅服务端认证，不校验客户端证书。
+pub fn server_tls_config_visitor_from_pem(
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<Arc<ServerConfig>, IoError> {
+  ensure_provider();
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let config = ServerConfig::builder()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| IoError::Tls(e.to_string()))?;
+  Ok(Arc::new(config))
+}
+
 pub fn quic_client_config_from_pem(
   ca_path: &Path,
   cert_path: &Path,

@@ -805,6 +805,7 @@ dependencies = [
  "intrax-io",
  "intrax-metrics",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

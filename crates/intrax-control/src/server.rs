@@ -16,6 +16,7 @@ use intrax_io::transport::{
 use intrax_metrics::{CountingRead, CountingWrite, MetricsRegistry};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio_rustls::TlsAcceptor;
 
 use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
@@ -36,7 +37,7 @@ fn metrics_id(key: &TunnelKey) -> String {
 }
 
 type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
-type Routes = Arc<RwLock<HashMap<String, TunnelKey>>>;
+type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
 type Clients = Arc<RwLock<HashMap<String, mpsc::UnboundedSender<Message>>>>;
 
 #[derive(Clone)]
@@ -50,12 +51,21 @@ pub struct ServerCore {
   routes: Routes,
   http_port: Option<u16>,
   https_port: Option<u16>,
+  https_cert_path: String,
+  https_key_path: String,
   metrics: Option<Arc<MetricsRegistry>>,
+  /// HTTPS 终结模式的 TLS 接受器（公网访客无客户端证书，独立于控制面配置）。
+  terminator: Option<Arc<TlsAcceptor>>,
 }
 
 impl ServerCore {
-  /// 按域名查 7 层路由。
-  pub async fn route_for(&self, host: &str) -> Option<TunnelKey> {
+  /// 取终结接受器的克隆快照供路由任务使用。
+  pub(crate) fn terminator(&self) -> Option<Arc<TlsAcceptor>> {
+    self.terminator.clone()
+  }
+
+  /// 按域名查 7 层路由，返回 (隧道键, 是否 TLS 终结)。
+  pub async fn route_for(&self, host: &str) -> Option<(TunnelKey, bool)> {
     self.routes.read().await.get(host).cloned()
   }
 
@@ -96,7 +106,10 @@ impl ServerCore {
   }
 
   /// 完整流生命周期：OpenFlow → 等待数据流 → 前缀转发 → FlowClosed。
-  pub async fn handle_flow(&self, key: TunnelKey, socket: TcpStream, prefix: Vec<u8>) {
+  pub async fn handle_flow<S>(&self, key: TunnelKey, socket: S, prefix: Vec<u8>)
+  where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+  {
     let (sid, outbound, rx) = match self.begin_flow(&key).await {
       Ok(v) => v,
       Err(e) => {
@@ -197,7 +210,11 @@ impl ServerCore {
                       }
                     }
                     TunnelSelector::Domain(d) => {
-                      self.routes.write().await.insert(d.to_ascii_lowercase(), key.clone());
+                      self
+                        .routes
+                        .write()
+                        .await
+                        .insert(d.to_ascii_lowercase(), (key.clone(), spec.tls_terminate));
                     }
                   }
                   if let Some(m) = &self.metrics {
@@ -333,7 +350,10 @@ impl Server {
         routes: Arc::new(RwLock::new(HashMap::new())),
         http_port: config.http_port,
         https_port: config.https_port,
+        https_cert_path: config.https_cert_path,
+        https_key_path: config.https_key_path,
         metrics: None,
+        terminator: None,
       },
     }
   }
@@ -342,6 +362,21 @@ impl Server {
   pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
     self.core.metrics = Some(metrics);
     self
+  }
+
+  /// 挂载 HTTPS 终结模式的 TLS 接受器（面向公网访客，不要求客户端证书）。
+  pub fn with_tls_terminator(mut self, acceptor: TlsAcceptor) -> Self {
+    self.core.terminator = Some(Arc::new(acceptor));
+    self
+  }
+
+  /// 返回 (https 端口, 终结证书路径, 终结私钥路径)，供二进制层构建访客 TLS 接受器。
+  pub fn https_termination_params(&self) -> (Option<u16>, String, String) {
+    (
+      self.core.https_port,
+      self.core.https_cert_path.clone(),
+      self.core.https_key_path.clone(),
+    )
   }
 
   pub async fn run(

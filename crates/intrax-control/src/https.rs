@@ -1,7 +1,12 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use intrax_io::error::IoError;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::http::{inject_forwarded, read_head};
 use crate::server::ServerCore;
 
 pub const MAX_HELLO_SIZE: usize = 16 * 1024;
@@ -15,7 +20,7 @@ pub async fn https_router(port: u16, core: ServerCore) {
     }
   };
   loop {
-    let (mut socket, _peer) = match listener.accept().await {
+    let (mut socket, peer) = match listener.accept().await {
       Ok(v) => {
         let _ = v.0.set_nodelay(true);
         v
@@ -29,12 +34,82 @@ pub async fn https_router(port: u16, core: ServerCore) {
         Err(_) => return,
       };
       let host = sni.to_ascii_lowercase();
-      let key = match core.route_for(&host).await {
-        Some(k) => k,
+      let (key, terminate) = match core.route_for(&host).await {
+        Some(v) => v,
         None => return, // 未知域直接断开，不泄露信息
       };
-      core.handle_flow(key, socket, buf).await;
+      if terminate {
+        // 终结模式：服务端持有证书，TLS 在此结束，之后按明文 HTTP 处理。
+        // 注意 read_sni 已消费 ClientHello，需用 ReplayStream 把缓冲字节回灌给接受器。
+        let Some(acceptor) = core.terminator() else { return };
+        let replay = ReplayStream::new(socket, buf);
+        let mut tls = match acceptor.accept(replay).await {
+          Ok(t) => t,
+          Err(e) => {
+            tracing::warn!("tls accept for {host} failed: {e}");
+            return;
+          }
+        };
+        let ip = peer.ip().to_string();
+        let (head, rest) = match read_head(&mut tls).await {
+          Ok(v) => v,
+          Err(_) => return,
+        };
+        let mut prefix = inject_forwarded(&head, &ip, "https");
+        prefix.extend_from_slice(&rest);
+        core.handle_flow(key, tls, prefix).await;
+      } else {
+        // 透传模式：整段 TLS 字节原样转发
+        core.handle_flow(key, socket, buf).await;
+      }
     });
+  }
+}
+
+/// 包装已消费过首段字节的 TCP 流：读端先回灌 `buf`（如已读的 ClientHello），再读原 socket；写端直通 socket。
+struct ReplayStream {
+  buf: Vec<u8>,
+  pos: usize,
+  inner: TcpStream,
+}
+
+impl ReplayStream {
+  fn new(inner: TcpStream, buf: Vec<u8>) -> Self {
+    Self { buf, pos: 0, inner }
+  }
+}
+
+impl AsyncRead for ReplayStream {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+  ) -> Poll<io::Result<()>> {
+    let me = self.get_mut();
+    if me.pos < me.buf.len() {
+      let n = std::cmp::min(buf.remaining(), me.buf.len() - me.pos);
+      buf.put_slice(&me.buf[me.pos..me.pos + n]);
+      me.pos += n;
+      Poll::Ready(Ok(()))
+    } else {
+      Pin::new(&mut me.inner).poll_read(cx, buf)
+    }
+  }
+}
+
+impl AsyncWrite for ReplayStream {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    data: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
+  }
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+  }
+  fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
   }
 }
 

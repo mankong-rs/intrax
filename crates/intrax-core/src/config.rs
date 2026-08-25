@@ -13,6 +13,9 @@ pub struct ServerConfig {
   pub dashboard_port: Option<u16>,
   pub http_port: Option<u16>,
   pub https_port: Option<u16>,
+  /// HTTPS 终结模式证书（面向公网访客，不要求客户端证书）；缺省等于 tls_cert/tls_key。
+  pub https_cert_path: String,
+  pub https_key_path: String,
   pub max_clients: usize,
   pub max_connections_per_client: usize,
 }
@@ -29,6 +32,8 @@ impl Default for ServerConfig {
       dashboard_port: Some(7500),
       http_port: None,
       https_port: None,
+      https_cert_path: String::new(),
+      https_key_path: String::new(),
       max_clients: 1000,
       max_connections_per_client: 10_000,
     }

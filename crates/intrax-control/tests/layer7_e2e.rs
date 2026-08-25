@@ -155,7 +155,7 @@ async fn http_unknown_host_returns_404() {
 
 #[tokio::test]
 async fn https_pass_through_tunnel() {
-  let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+  let _ = rustls::crypto::ring::default_provider().install_default();
   let certs = generate_test_certs();
   // 本地 TLS echo 服务（用 server 证书，不要求客户端证书）
   let local_addr: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
@@ -250,4 +250,114 @@ async fn https_pass_through_tunnel() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
   }
   assert!(done, "HTTPS pass-through failed");
+}
+
+#[tokio::test]
+async fn https_terminate_tunnel() {
+  let _ = rustls::crypto::ring::default_provider().install_default();
+  let certs = generate_test_certs();
+  let server_tls = server_tls_config(&certs).unwrap();
+  let (c, d, _addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+  let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
+  let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
+  let dialer = TcpDialer {
+    server_addr: _addr,
+    control_config: control_cfg,
+    data_config: data_cfg,
+  };
+
+  // 本地明文 HTTP echo 服务
+  let local_addr: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
+  tokio::spawn(echo_service(local_addr));
+
+  let https_port = free_port().await;
+  let server_cfg = ServerConfig {
+    token: "t".into(),
+    https_port: Some(https_port),
+    ..ServerConfig::default()
+  };
+  // 服务端持有证书，面向公网访客终止 TLS（不要求客户端证书）
+  let visitor_cfg = Arc::new(
+    rustls::ServerConfig::builder()
+      .with_no_client_auth()
+      .with_single_cert(vec![certs.server_cert.clone()], certs.server_key.clone_key())
+      .unwrap(),
+  );
+  let acceptor = tokio_rustls::TlsAcceptor::from(visitor_cfg);
+  tokio::spawn(
+    Server::new(server_cfg)
+      .with_tls_terminator(acceptor)
+      .run(Box::new(c), Box::new(d)),
+  );
+
+  let client_cfg = ClientConfig {
+    server_addr: "127.0.0.1".into(),
+    server_port: 0,
+    token: "t".into(),
+    client_cert_path: "c.pem".into(),
+    client_key_path: "k.pem".into(),
+    ca_cert_path: "ca.pem".into(),
+    transport: Transport::Tcp,
+    tunnels: vec![TunnelSpec {
+      tunnel_type: TunnelType::Https,
+      local_host: "127.0.0.1".into(),
+      local_port: local_addr.port(),
+      public_port: None,
+      domain: Some("localhost".into()),
+      tls_terminate: true,
+      extra: vec![],
+    }],
+  };
+  tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
+
+  // 外部 TLS 客户端：信任 CA，SNI=localhost，发送明文 HTTP
+  let mut roots = rustls::RootCertStore::empty();
+  roots.add(certs.ca_der.clone()).unwrap();
+  let ext_cfg = Arc::new(
+    rustls::ClientConfig::builder()
+      .with_root_certificates(roots)
+      .with_no_client_auth(),
+  );
+
+  let mut done = false;
+  for _ in 0..200 {
+    if let Ok(sock) = TcpStream::connect(("127.0.0.1", https_port)).await {
+      let connector = TlsConnector::from(ext_cfg.clone());
+      if let Ok(mut tls) = connector
+        .connect(ServerName::try_from("localhost").unwrap(), sock)
+        .await
+      {
+        tls
+          .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          .await
+          .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+          match tls.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+              got.extend_from_slice(&buf[..n]);
+              if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+              }
+            }
+          }
+        }
+        let text = String::from_utf8_lossy(&got);
+        // 终结后注入转发头，明文转发到本地服务
+        if text.contains("X-Forwarded-For: 127.0.0.1")
+          && text.contains("X-Forwarded-Proto: https")
+          && text.contains("Host: localhost")
+        {
+          done = true;
+          break;
+        }
+      }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  assert!(done, "HTTPS termination + header injection failed");
 }
