@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 intrax-core = { path = "../intrax-core" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 quinn = "0.11"
