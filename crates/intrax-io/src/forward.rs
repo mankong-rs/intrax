@@ -9,11 +9,20 @@ pub const BUF_SIZE: usize = 16 * 1024;
 /// 双向转发：DataStream ↔ TcpStream。任一端关闭即结束（另一侧被丢弃）。
 /// 无共享锁：split 出读/写半部分后两方向独立 pump，杜绝互锁。
 pub async fn relay(stream: Box<dyn DataStream>, socket: TcpStream) -> Result<(), IoError> {
+  relay_with_prefix(stream, socket, Vec::new()).await
+}
+
+/// 双向转发，socket→stream 方向先发送 `prefix`（用于路由决策已消费的首包字节）。
+pub async fn relay_with_prefix(
+  stream: Box<dyn DataStream>,
+  socket: TcpStream,
+  prefix: Vec<u8>,
+) -> Result<(), IoError> {
   let (mut dr, mut dw) = stream.split();
   let (mut sr, mut sw) = tokio::io::split(socket);
   tokio::select! {
     r = stream_to_socket(&mut *dr, &mut sw) => r,
-    r = socket_to_stream(&mut sr, &mut *dw) => r,
+    r = socket_to_stream_with_prefix(&mut sr, &mut *dw, prefix) => r,
   }
 }
 
@@ -33,10 +42,14 @@ async fn stream_to_socket(
   Ok(())
 }
 
-async fn socket_to_stream(
+async fn socket_to_stream_with_prefix(
   socket: &mut tokio::io::ReadHalf<TcpStream>,
   writer: &mut dyn DataWrite,
+  prefix: Vec<u8>,
 ) -> Result<(), IoError> {
+  if !prefix.is_empty() {
+    writer.write(&prefix).await?;
+  }
   let mut buf = vec![0u8; BUF_SIZE];
   loop {
     let n = socket.read(&mut buf).await?;
@@ -138,5 +151,25 @@ mod tests {
     let mut buf2 = [0u8; 4];
     b.read_exact(&mut buf2).await.unwrap();
     assert_eq!(&buf2, b"pong");
+  }
+
+  #[tokio::test]
+  async fn relay_with_prefix_sends_prefix_first() {
+    let (a, mut b) = duplex(64 * 1024);
+    let (ra, wa) = tokio::io::split(a);
+    let ds = DuplexDataStream { read: ra, write: wa };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut external = TcpStream::connect(addr).await.unwrap();
+    let (server_sock, _) = listener.accept().await.unwrap();
+
+    tokio::spawn(relay_with_prefix(Box::new(ds), server_sock, b"PREFIX".to_vec()));
+
+    // socket → stream 方向：external 写 BODY，b 端应读到 PREFIX 后跟 BODY
+    external.write_all(b"BODY").await.unwrap();
+    let mut buf = [0u8; 10];
+    b.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"PREFIXBODY");
   }
 }
