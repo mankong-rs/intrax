@@ -3,6 +3,7 @@ members = [
   "crates/intrax-core",
   "crates/intrax-io",
   "crates/intrax-control",
+  "crates/intrax-metrics",
   "server",
   "client",
 ]

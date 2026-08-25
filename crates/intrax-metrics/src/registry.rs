@@ -1,0 +1,182 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock as StdRwLock;
+use std::time::Instant;
+
+use serde::Serialize;
+
+#[derive(Debug, Default)]
+pub struct Counters {
+  pub active_flows: AtomicU64,
+  pub total_flows: AtomicU64,
+  pub bytes_in: AtomicU64,
+  pub bytes_out: AtomicU64,
+  pub errors: AtomicU64,
+}
+
+impl Counters {
+  pub fn flow_started(&self) {
+    self.active_flows.fetch_add(1, Ordering::Relaxed);
+    self.total_flows.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn flow_ended(&self, failed: bool) {
+    self.active_flows.fetch_sub(1, Ordering::Relaxed);
+    if failed {
+      self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+
+  fn load(&self) -> (u64, u64, u64, u64, u64) {
+    (
+      self.active_flows.load(Ordering::Relaxed),
+      self.total_flows.load(Ordering::Relaxed),
+      self.bytes_in.load(Ordering::Relaxed),
+      self.bytes_out.load(Ordering::Relaxed),
+      self.errors.load(Ordering::Relaxed),
+    )
+  }
+}
+
+#[derive(Serialize, Clone)]
+pub struct TunnelSnap {
+  pub id: String,
+  pub active_flows: u64,
+  pub total_flows: u64,
+  pub bytes_in: u64,
+  pub bytes_out: u64,
+  pub errors: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ClientSnap {
+  pub id: String,
+  pub active_flows: u64,
+  pub total_flows: u64,
+  pub bytes_in: u64,
+  pub bytes_out: u64,
+  pub errors: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Snapshot {
+  pub uptime_secs: u64,
+  pub total_active_flows: u64,
+  pub total_bytes_in: u64,
+  pub total_bytes_out: u64,
+  pub tunnels: Vec<TunnelSnap>,
+  pub clients: Vec<ClientSnap>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetricsRegistry {
+  started_at: Instant,
+  tunnels: Arc<StdRwLock<BTreeMap<String, Arc<Counters>>>>,
+  clients: Arc<StdRwLock<BTreeMap<String, Arc<Counters>>>>,
+}
+
+impl Default for MetricsRegistry {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl MetricsRegistry {
+  pub fn new() -> Self {
+    Self {
+      started_at: Instant::now(),
+      tunnels: Arc::new(StdRwLock::new(BTreeMap::new())),
+      clients: Arc::new(StdRwLock::new(BTreeMap::new())),
+    }
+  }
+
+  /// 注册隧道指标（重连重复注册保留累计值）。
+  pub fn register_tunnel(&self, id: impl Into<String>) {
+    self.tunnels.write().unwrap().entry(id.into()).or_default();
+  }
+
+  pub fn unregister_tunnel(&self, id: &str) {
+    self.tunnels.write().unwrap().remove(id);
+  }
+
+  pub fn tunnel(&self, id: &str) -> Option<Arc<Counters>> {
+    self.tunnels.read().unwrap().get(id).cloned()
+  }
+
+  pub fn register_client(&self, id: impl Into<String>) {
+    self.clients.write().unwrap().entry(id.into()).or_default();
+  }
+
+  pub fn unregister_client(&self, id: &str) {
+    self.clients.write().unwrap().remove(id);
+  }
+
+  pub fn client(&self, id: &str) -> Option<Arc<Counters>> {
+    self.clients.read().unwrap().get(id).cloned()
+  }
+
+  pub fn snapshot(&self) -> Snapshot {
+    let tunnels = self.tunnels.read().unwrap();
+    let clients = self.clients.read().unwrap();
+    let mut tsnaps = Vec::new();
+    let (mut ta, mut ti, mut to) = (0u64, 0u64, 0u64);
+    for (id, c) in tunnels.iter() {
+      let (a, tf, bi, bo, er) = c.load();
+      ta += a;
+      ti += bi;
+      to += bo;
+      tsnaps.push(TunnelSnap {
+        id: id.clone(),
+        active_flows: a,
+        total_flows: tf,
+        bytes_in: bi,
+        bytes_out: bo,
+        errors: er,
+      });
+    }
+    let mut csnaps = Vec::new();
+    for (id, c) in clients.iter() {
+      let (a, tf, bi, bo, er) = c.load();
+      csnaps.push(ClientSnap {
+        id: id.clone(),
+        active_flows: a,
+        total_flows: tf,
+        bytes_in: bi,
+        bytes_out: bo,
+        errors: er,
+      });
+    }
+    Snapshot {
+      uptime_secs: self.started_at.elapsed().as_secs(),
+      total_active_flows: ta,
+      total_bytes_in: ti,
+      total_bytes_out: to,
+      tunnels: tsnaps,
+      clients: csnaps,
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn register_and_snapshot() {
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    let c = reg.tunnel("tcp:2222").unwrap();
+    c.flow_started();
+    c.bytes_out.fetch_add(5, Ordering::Relaxed);
+
+    let snap = reg.snapshot();
+    assert_eq!(snap.tunnels.len(), 1);
+    assert_eq!(snap.total_active_flows, 1);
+    assert_eq!(snap.total_bytes_out, 5);
+
+    reg.unregister_tunnel("tcp:2222");
+    let snap = reg.snapshot();
+    assert!(snap.tunnels.is_empty());
+  }
+}

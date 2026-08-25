@@ -1,0 +1,84 @@
+use crate::registry::MetricsRegistry;
+
+/// 渲染 Prometheus 文本格式。
+pub fn render(registry: &MetricsRegistry) -> String {
+  let snap = registry.snapshot();
+  let mut out = String::with_capacity(2048);
+  out.push_str("# TYPE intrax_uptime_seconds gauge\n");
+  out.push_str(&format!("intrax_uptime_seconds {}\n", snap.uptime_secs));
+  out.push_str("# TYPE intrax_total_active_flows gauge\n");
+  out.push_str(&format!("intrax_total_active_flows {}\n", snap.total_active_flows));
+  out.push_str("# TYPE intrax_total_bytes counter\n");
+  out.push_str(&format!(
+    "intrax_total_bytes{{direction=\"in\"}} {}\n",
+    snap.total_bytes_in
+  ));
+  out.push_str(&format!(
+    "intrax_total_bytes{{direction=\"out\"}} {}\n",
+    snap.total_bytes_out
+  ));
+
+  out.push_str("# TYPE intrax_tunnel_active_flows gauge\n");
+  for t in &snap.tunnels {
+    out.push_str(&format!(
+      "intrax_tunnel_active_flows{{id=\"{}\"}} {}\n",
+      t.id, t.active_flows
+    ));
+  }
+  out.push_str("# TYPE intrax_tunnel_total_flows counter\n");
+  for t in &snap.tunnels {
+    out.push_str(&format!(
+      "intrax_tunnel_total_flows{{id=\"{}\"}} {}\n",
+      t.id, t.total_flows
+    ));
+  }
+  out.push_str("# TYPE intrax_tunnel_bytes counter\n");
+  for t in &snap.tunnels {
+    out.push_str(&format!(
+      "intrax_tunnel_bytes{{id=\"{}\",direction=\"in\"}} {}\n",
+      t.id, t.bytes_in
+    ));
+    out.push_str(&format!(
+      "intrax_tunnel_bytes{{id=\"{}\",direction=\"out\"}} {}\n",
+      t.id, t.bytes_out
+    ));
+  }
+  out.push_str("# TYPE intrax_tunnel_errors counter\n");
+  for t in &snap.tunnels {
+    out.push_str(&format!(
+      "intrax_tunnel_errors{{id=\"{}\"}} {}\n",
+      t.id, t.errors
+    ));
+  }
+  out.push_str("# TYPE intrax_client_active_flows gauge\n");
+  for c in &snap.clients {
+    out.push_str(&format!(
+      "intrax_client_active_flows{{id=\"{}\"}} {}\n",
+      c.id, c.active_flows
+    ));
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::atomic::Ordering;
+  use std::sync::Arc;
+
+  #[test]
+  fn render_contains_series() {
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    let c = reg.tunnel("tcp:2222").unwrap();
+    c.flow_started();
+    c.bytes_in.fetch_add(10, Ordering::Relaxed);
+    reg.register_client("session-1");
+
+    let text = render(&reg);
+    assert!(text.contains("intrax_tunnel_active_flows{id=\"tcp:2222\"} 1"));
+    assert!(text.contains("intrax_tunnel_bytes{id=\"tcp:2222\",direction=\"in\"} 10"));
+    assert!(text.contains("intrax_total_active_flows 1"));
+    assert!(text.contains("intrax_client_active_flows{id=\"session-1\"}"));
+  }
+}
