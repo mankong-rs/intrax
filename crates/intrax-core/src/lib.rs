@@ -3,6 +3,7 @@
 pub mod capability;
 pub mod error;
 pub mod frame;
+pub mod tags;
 pub mod tlv;
 pub mod version;
 pub mod wire;

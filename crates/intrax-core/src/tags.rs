@@ -1,0 +1,64 @@
+// 消息类型（核心 < 0x0100，扩展 >= 0x0100）
+pub const MTYPE_HELLO: u16 = 0x0001;
+pub const MTYPE_HELLO_RESPONSE: u16 = 0x0002;
+pub const MTYPE_OPEN_TUNNEL: u16 = 0x0003;
+pub const MTYPE_TUNNEL_OPENED: u16 = 0x0004;
+pub const MTYPE_TUNNEL_CLOSED: u16 = 0x0005;
+pub const MTYPE_OPEN_FLOW: u16 = 0x0006;
+pub const MTYPE_FLOW_CLOSED: u16 = 0x0007;
+pub const MTYPE_HEARTBEAT: u16 = 0x0008;
+pub const MTYPE_PING: u16 = 0x0009;
+pub const MTYPE_PONG: u16 = 0x000A;
+pub const MTYPE_ERROR: u16 = 0x000B;
+pub const MTYPE_EXT_BASE: u16 = 0x0100;
+
+// Hello
+pub const HELLO_VERSION: u16 = 1;
+pub const HELLO_TOKEN: u16 = 2;
+pub const HELLO_CAPABILITIES: u16 = 3;
+
+// HelloResponse
+pub const HR_NEGOTIATED_VERSION: u16 = 1;
+pub const HR_SESSION_ID: u16 = 2;
+pub const HR_ERR_CODE: u16 = 3;
+pub const HR_ERR_MSG: u16 = 4;
+
+// OpenTunnel
+pub const OT_SPEC: u16 = 1;
+
+// TunnelOpened
+pub const TO_KEY: u16 = 1;
+pub const TO_ERR_CODE: u16 = 2;
+pub const TO_ERR_MSG: u16 = 3;
+
+// TunnelClosed
+pub const TC_KEY: u16 = 1;
+
+// OpenFlow
+pub const OF_STREAM_ID: u16 = 1;
+pub const OF_KEY: u16 = 2;
+
+// FlowClosed
+pub const FC_STREAM_ID: u16 = 1;
+
+// Heartbeat / Ping / Pong
+pub const HB_SEQ: u16 = 1;
+pub const PING_SEQ: u16 = 1;
+pub const PONG_SEQ: u16 = 1;
+
+// Error
+pub const ERR_CODE: u16 = 1;
+pub const ERR_MSG: u16 = 2;
+
+// TunnelSpec 嵌套
+pub const SPEC_TYPE: u16 = 1;
+pub const SPEC_LOCAL_HOST: u16 = 2;
+pub const SPEC_LOCAL_PORT: u16 = 3;
+pub const SPEC_PUBLIC_PORT: u16 = 4;
+pub const SPEC_DOMAIN: u16 = 5;
+pub const SPEC_TLS_TERMINATE: u16 = 6;
+
+// TunnelKey 嵌套
+pub const KEY_TYPE: u16 = 1;
+pub const KEY_PORT: u16 = 2;
+pub const KEY_DOMAIN: u16 = 3;
