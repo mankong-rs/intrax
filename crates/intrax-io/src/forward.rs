@@ -18,7 +18,17 @@ pub async fn relay_with_prefix(
   socket: TcpStream,
   prefix: Vec<u8>,
 ) -> Result<(), IoError> {
-  let (mut dr, mut dw) = stream.split();
+  let (dr, dw) = stream.split();
+  relay_halves(dr, dw, socket, prefix).await
+}
+
+/// 使用已 split 的读/写半部转发（调用方可先行包装计数层）。
+pub async fn relay_halves(
+  mut dr: Box<dyn DataRead>,
+  mut dw: Box<dyn DataWrite>,
+  socket: TcpStream,
+  prefix: Vec<u8>,
+) -> Result<(), IoError> {
   let (mut sr, mut sw) = tokio::io::split(socket);
   tokio::select! {
     r = stream_to_socket(&mut *dr, &mut sw) => r,
