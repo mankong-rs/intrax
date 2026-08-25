@@ -9,14 +9,29 @@ use intrax_core::{
   IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType,
 };
 use intrax_io::error::IoError;
-use intrax_io::forward::relay_with_prefix;
-use intrax_io::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream};
+use intrax_io::forward::relay_halves;
+use intrax_io::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite};
+use intrax_metrics::{CountingRead, CountingWrite, MetricsRegistry};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
 use crate::udp::udp_tunnel_server;
+
+fn metrics_id(key: &TunnelKey) -> String {
+  let t = match key.tunnel_type {
+    TunnelType::Tcp => "tcp",
+    TunnelType::Udp => "udp",
+    TunnelType::Http => "http",
+    TunnelType::Https => "https",
+    TunnelType::Ext(v) => return format!("ext:{v}"),
+  };
+  match &key.selector {
+    TunnelSelector::Port(p) => format!("{t}:{p}"),
+    TunnelSelector::Domain(d) => format!("{t}:{d}"),
+  }
+}
 
 type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
 type Routes = Arc<RwLock<HashMap<String, TunnelKey>>>;
@@ -33,6 +48,7 @@ pub struct ServerCore {
   routes: Routes,
   http_port: Option<u16>,
   https_port: Option<u16>,
+  metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl ServerCore {
@@ -86,11 +102,31 @@ impl ServerCore {
         return;
       }
     };
+    let tcounters = self.metrics.as_ref().and_then(|m| m.tunnel(&metrics_id(&key)));
+    if let Some(c) = &tcounters {
+      c.flow_started();
+    }
     let stream = match rx.await {
       Ok(s) => s,
-      Err(_) => return,
+      Err(_) => {
+        if let Some(c) = &tcounters {
+          c.flow_ended(true);
+        }
+        return;
+      }
     };
-    let _ = relay_with_prefix(stream, socket, prefix).await;
+    let (dr, dw) = stream.split();
+    let (dr, dw) = match &tcounters {
+      Some(c) => (
+        Box::new(CountingRead::new(dr, vec![c.bytes_in.clone()])) as Box<dyn DataRead>,
+        Box::new(CountingWrite::new(dw, vec![c.bytes_out.clone()])) as Box<dyn DataWrite>,
+      ),
+      None => (dr, dw),
+    };
+    let res = relay_halves(dr, dw, socket, prefix).await;
+    if let Some(c) = &tcounters {
+      c.flow_ended(res.is_err());
+    }
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
 
@@ -135,6 +171,9 @@ impl ServerCore {
       .write()
       .await
       .insert(owner.clone(), outbound_tx.clone());
+    if let Some(m) = &self.metrics {
+      m.register_client(owner.clone());
+    }
 
     loop {
       tokio::select! {
@@ -156,6 +195,9 @@ impl ServerCore {
                       self.routes.write().await.insert(d.to_ascii_lowercase(), key.clone());
                     }
                   }
+                  if let Some(m) = &self.metrics {
+                    m.register_tunnel(metrics_id(&key));
+                  }
                   control.send(&Message::TunnelOpened(TunnelOpened { tunnel_key: Some(key), error: None })).await?;
                 }
                 Err(e) => {
@@ -171,6 +213,9 @@ impl ServerCore {
                 self.routes.write().await.remove(&d.to_ascii_lowercase());
               }
               self.registry.write().await.unregister(&tunnel_key);
+              if let Some(m) = &self.metrics {
+                m.unregister_tunnel(&metrics_id(&tunnel_key));
+              }
             }
             Message::Ping(Ping { seq }) => {
               control.send(&Message::Pong(Pong { seq })).await?;
@@ -193,6 +238,12 @@ impl ServerCore {
       if let TunnelSelector::Domain(d) = &key.selector {
         self.routes.write().await.remove(&d.to_ascii_lowercase());
       }
+      if let Some(m) = &self.metrics {
+        m.unregister_tunnel(&metrics_id(&key));
+      }
+    }
+    if let Some(m) = &self.metrics {
+      m.unregister_client(&owner);
     }
     Ok(())
   }
@@ -243,6 +294,14 @@ impl ServerCore {
         Err(_) => return,
       };
       let (dr, dw) = stream.split();
+      let tcounters = core.metrics.as_ref().and_then(|m| m.tunnel(&metrics_id(&key)));
+      let (dr, dw) = match &tcounters {
+        Some(c) => (
+          Box::new(CountingRead::new(dr, vec![c.bytes_in.clone()])) as Box<dyn DataRead>,
+          Box::new(CountingWrite::new(dw, vec![c.bytes_out.clone()])) as Box<dyn DataWrite>,
+        ),
+        None => (dr, dw),
+      };
       let _ = udp_tunnel_server(udp, dr, dw).await;
       let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
     });
@@ -266,8 +325,15 @@ impl Server {
         routes: Arc::new(RwLock::new(HashMap::new())),
         http_port: config.http_port,
         https_port: config.https_port,
+        metrics: None,
       },
     }
+  }
+
+  /// 挂载指标注册表（流生命周期与字节计数埋点）。
+  pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
+    self.core.metrics = Some(metrics);
+    self
   }
 
   pub async fn run(

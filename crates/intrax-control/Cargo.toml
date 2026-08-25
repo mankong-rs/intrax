@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 intrax-core = { path = "../intrax-core" }
 intrax-io = { path = "../intrax-io" }
+intrax-metrics = { path = "../intrax-metrics" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

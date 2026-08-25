@@ -8,11 +8,11 @@ use serde::Serialize;
 
 #[derive(Debug, Default)]
 pub struct Counters {
-  pub active_flows: AtomicU64,
-  pub total_flows: AtomicU64,
-  pub bytes_in: AtomicU64,
-  pub bytes_out: AtomicU64,
-  pub errors: AtomicU64,
+  pub active_flows: Arc<AtomicU64>,
+  pub total_flows: Arc<AtomicU64>,
+  pub bytes_in: Arc<AtomicU64>,
+  pub bytes_out: Arc<AtomicU64>,
+  pub errors: Arc<AtomicU64>,
 }
 
 impl Counters {

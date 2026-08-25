@@ -326,6 +326,7 @@ dependencies = [
  "async-trait",
  "intrax-core",
  "intrax-io",
+ "intrax-metrics",
  "rustls",
  "serde",
  "tokio",
@@ -355,6 +356,17 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "intrax-metrics"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "intrax-core",
+ "intrax-io",
+ "serde",
+ "tokio",
 ]
 
 [[package]]
