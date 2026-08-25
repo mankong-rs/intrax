@@ -24,6 +24,12 @@ impl From<IntraxError> for IoError {
   }
 }
 
+impl From<rustls::Error> for IoError {
+  fn from(e: rustls::Error) -> Self {
+    IoError::Tls(e.to_string())
+  }
+}
+
 impl fmt::Display for IoError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
