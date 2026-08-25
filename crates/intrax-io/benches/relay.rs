@@ -71,7 +71,7 @@ fn bench_relay_echo_1mib(c: &mut Criterion) {
   let rt = tokio::runtime::Runtime::new().unwrap();
 
   // 连接与任务只建立一次：避免高频迭代耗尽临时端口（macOS TIME_WAIT 限制）
-  let mut external = rt.block_on(async {
+  let external = rt.block_on(async {
     let (a, mut remote) = duplex(512 * 1024);
     let (ra, wa) = tokio::io::split(a);
     let ds = BenchDataStream {
@@ -81,7 +81,7 @@ fn bench_relay_echo_1mib(c: &mut Criterion) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut external = TcpStream::connect(addr).await.unwrap();
+    let external = TcpStream::connect(addr).await.unwrap();
     let (server_sock, _) = listener.accept().await.unwrap();
 
     tokio::spawn(relay(Box::new(ds), server_sock));
