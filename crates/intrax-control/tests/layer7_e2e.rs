@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
 use intrax_io::cert::{
-  generate_test_certs, client_tls_config, server_tls_config, ALPN_CONTROL, ALPN_DATA,
+  ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
 };
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
 use rustls::pki_types::ServerName;
@@ -41,7 +41,9 @@ async fn echo_service(addr: SocketAddr) {
 async fn spawn_tunnel(server_cfg: ServerConfig, client_cfg: ClientConfig) {
   let certs = generate_test_certs();
   let server_tls = server_tls_config(&certs).unwrap();
-  let (c, d, _addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls).await.unwrap();
+  let (c, d, _addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
   let dialer = TcpDialer {
@@ -87,7 +89,9 @@ async fn http_tunnel_routes_by_host() {
   let mut ok = false;
   for _ in 0..200 {
     if let Ok(mut s) = TcpStream::connect(("127.0.0.1", http_port)).await {
-      s.write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n").await.unwrap();
+      s.write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+        .await
+        .unwrap();
       let mut got = Vec::new();
       let mut buf = [0u8; 512];
       loop {
@@ -135,9 +139,11 @@ async fn http_unknown_host_returns_404() {
   let mut ok = false;
   for _ in 0..200 {
     if let Ok(mut s) = TcpStream::connect(("127.0.0.1", http_port)).await {
-      s.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.com\r\n\r\n").await.unwrap();
+      s.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.com\r\n\r\n")
+        .await
+        .unwrap();
       let mut buf = [0u8; 64];
-      let n = s.read(&mut buf).await.unwrap();
+      let _ = s.read(&mut buf).await.unwrap();
       assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 404"));
       ok = true;
       break;
@@ -156,7 +162,10 @@ async fn https_pass_through_tunnel() {
   let local_server_cfg = Arc::new(
     rustls::ServerConfig::builder()
       .with_no_client_auth()
-      .with_single_cert(vec![certs.server_cert.clone()], certs.server_key.clone_key())
+      .with_single_cert(
+        vec![certs.server_cert.clone()],
+        certs.server_key.clone_key(),
+      )
       .unwrap(),
   );
   tokio::spawn({

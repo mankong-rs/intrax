@@ -157,14 +157,21 @@ mod tests {
   async fn relay_with_prefix_sends_prefix_first() {
     let (a, mut b) = duplex(64 * 1024);
     let (ra, wa) = tokio::io::split(a);
-    let ds = DuplexDataStream { read: ra, write: wa };
+    let ds = DuplexDataStream {
+      read: ra,
+      write: wa,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut external = TcpStream::connect(addr).await.unwrap();
     let (server_sock, _) = listener.accept().await.unwrap();
 
-    tokio::spawn(relay_with_prefix(Box::new(ds), server_sock, b"PREFIX".to_vec()));
+    tokio::spawn(relay_with_prefix(
+      Box::new(ds),
+      server_sock,
+      b"PREFIX".to_vec(),
+    ));
 
     // socket → stream 方向：external 写 BODY，b 端应读到 PREFIX 后跟 BODY
     external.write_all(b"BODY").await.unwrap();

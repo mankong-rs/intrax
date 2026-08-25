@@ -83,10 +83,10 @@ fn parse_host(head: &[u8]) -> Option<&str> {
     if line.is_empty() {
       break;
     }
-    if let Some((k, v)) = line.split_once(':') {
-      if k.trim().eq_ignore_ascii_case("host") {
-        return Some(v.trim());
-      }
+    if let Some((k, v)) = line.split_once(':')
+      && k.trim().eq_ignore_ascii_case("host")
+    {
+      return Some(v.trim());
     }
   }
   None

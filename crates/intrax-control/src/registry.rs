@@ -222,11 +222,16 @@ mod tests {
   #[test]
   fn unregister_owner_removes_all() {
     let mut r = TunnelRegistry::new();
-    r.register(&spec(TunnelType::Tcp, Some(2222), None), "c1").unwrap();
-    r.register(&spec(TunnelType::Tcp, Some(2223), None), "c2").unwrap();
+    r.register(&spec(TunnelType::Tcp, Some(2222), None), "c1")
+      .unwrap();
+    r.register(&spec(TunnelType::Tcp, Some(2223), None), "c2")
+      .unwrap();
     let removed = r.unregister_owner("c1");
     assert_eq!(removed.len(), 1);
-    assert!(r.register(&spec(TunnelType::Tcp, Some(2222), None), "c3").is_ok());
+    assert!(
+      r.register(&spec(TunnelType::Tcp, Some(2222), None), "c3")
+        .is_ok()
+    );
     assert_eq!(
       r.register(&spec(TunnelType::Tcp, Some(2223), None), "c3"),
       Err(IntraxError::PortConflict { port: 2223 })

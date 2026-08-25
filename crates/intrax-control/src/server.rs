@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use intrax_core::msg::{
-  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed,
-  TunnelOpened,
+  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
 use intrax_core::{IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector};
 use intrax_io::error::IoError;
@@ -43,8 +42,14 @@ impl ServerCore {
   async fn begin_flow(
     &self,
     key: &TunnelKey,
-  ) -> Result<(u32, mpsc::UnboundedSender<Message>, oneshot::Receiver<Box<dyn DataStream>>), IoError>
-  {
+  ) -> Result<
+    (
+      u32,
+      mpsc::UnboundedSender<Message>,
+      oneshot::Receiver<Box<dyn DataStream>>,
+    ),
+    IoError,
+  > {
     let owner = self
       .registry
       .read()
@@ -122,7 +127,11 @@ impl ServerCore {
 
     let owner = format!("session-{session_id}");
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
-    self.clients.write().await.insert(owner.clone(), outbound_tx.clone());
+    self
+      .clients
+      .write()
+      .await
+      .insert(owner.clone(), outbound_tx.clone());
 
     loop {
       tokio::select! {
@@ -247,11 +256,15 @@ impl Server {
 
     if let Some(port) = self.core.http_port {
       let core = self.core.clone();
-      tokio::spawn(async move { crate::http::http_router(port, core).await; });
+      tokio::spawn(async move {
+        crate::http::http_router(port, core).await;
+      });
     }
     if let Some(port) = self.core.https_port {
       let core = self.core.clone();
-      tokio::spawn(async move { crate::https::https_router(port, core).await; });
+      tokio::spawn(async move {
+        crate::https::https_router(port, core).await;
+      });
     }
 
     loop {

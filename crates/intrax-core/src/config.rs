@@ -170,7 +170,10 @@ mod tests {
 
   #[test]
   fn server_zero_http_port_fails() {
-    let c = ServerConfig { http_port: Some(0), ..server() };
+    let c = ServerConfig {
+      http_port: Some(0),
+      ..server()
+    };
     assert!(c.validate().is_err());
   }
 

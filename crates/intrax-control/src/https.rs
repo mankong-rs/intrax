@@ -124,7 +124,9 @@ fn parse_sni(buf: &[u8]) -> Option<String> {
       if q + name_len > eend {
         return None;
       }
-      return std::str::from_utf8(&hs[q..q + name_len]).ok().map(|s| s.to_string());
+      return std::str::from_utf8(&hs[q..q + name_len])
+        .ok()
+        .map(|s| s.to_string());
     }
     p = eend;
   }
