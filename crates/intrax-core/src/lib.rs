@@ -1,8 +1,10 @@
 //! intrax-core：intrax 协议层（帧 / TLV / 消息 / 协商 / 配置），零 I/O 依赖。
 
 pub mod error;
+pub mod tlv;
 pub mod version;
 pub mod wire;
 
 pub use error::IntraxError;
+pub use tlv::Tlv;
 pub use version::ProtocolVersion;
