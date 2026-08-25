@@ -1,0 +1,163 @@
+use std::collections::{BTreeSet, HashMap};
+
+use intrax_core::{IntraxError, TunnelKey, TunnelSelector, TunnelSpec, TunnelType};
+
+pub const AUTO_PORT_START: u16 = 20000;
+pub const AUTO_PORT_END: u16 = 65535;
+
+#[derive(Debug, Clone)]
+pub struct TunnelState {
+  pub key: TunnelKey,
+  pub spec: TunnelSpec,
+  pub owner: String,
+  pub active_flows: u64,
+}
+
+pub struct TunnelRegistry {
+  tunnels: HashMap<TunnelKey, TunnelState>,
+  ports: BTreeSet<u16>,
+}
+
+impl TunnelRegistry {
+  pub fn new() -> Self {
+    Self { tunnels: HashMap::new(), ports: BTreeSet::new() }
+  }
+
+  pub fn register(&mut self, spec: &TunnelSpec, owner: &str) -> Result<TunnelKey, IntraxError> {
+    spec.validate()?;
+    match spec.tunnel_type {
+      TunnelType::Tcp | TunnelType::Udp => {
+        let port = match spec.public_port {
+          Some(p) => {
+            if p == 0 {
+              return Err(IntraxError::InvalidPort { port: p });
+            }
+            if self.ports.contains(&p) {
+              return Err(IntraxError::PortConflict { port: p });
+            }
+            p
+          }
+          None => self.alloc_port()?,
+        };
+        let key = TunnelKey { tunnel_type: spec.tunnel_type, selector: TunnelSelector::Port(port) };
+        self.ports.insert(port);
+        self.tunnels.insert(
+          key.clone(),
+          TunnelState { key: key.clone(), spec: spec.clone(), owner: owner.into(), active_flows: 0 },
+        );
+        Ok(key)
+      }
+      TunnelType::Http | TunnelType::Https => {
+        let domain = spec.domain.clone().ok_or(IntraxError::MissingDomain)?.to_ascii_lowercase();
+        let key = TunnelKey { tunnel_type: spec.tunnel_type, selector: TunnelSelector::Domain(domain.clone()) };
+        if self.tunnels.contains_key(&key) {
+          return Err(IntraxError::DomainConflict { domain });
+        }
+        self.tunnels.insert(
+          key.clone(),
+          TunnelState { key: key.clone(), spec: spec.clone(), owner: owner.into(), active_flows: 0 },
+        );
+        Ok(key)
+      }
+      TunnelType::Ext(_) => {
+        Err(IntraxError::InvalidData("extension tunnel types not supported".into()))
+      }
+    }
+  }
+
+  pub fn unregister(&mut self, key: &TunnelKey) -> Option<TunnelState> {
+    if let TunnelSelector::Port(p) = &key.selector {
+      self.ports.remove(p);
+    }
+    self.tunnels.remove(key)
+  }
+
+  pub fn get(&self, key: &TunnelKey) -> Option<&TunnelState> {
+    self.tunnels.get(key)
+  }
+
+  fn alloc_port(&mut self) -> Result<u16, IntraxError> {
+    for p in AUTO_PORT_START..=AUTO_PORT_END {
+      if !self.ports.contains(&p) {
+        return Ok(p);
+      }
+    }
+    Err(IntraxError::InvalidData("no free port".into()))
+  }
+}
+
+impl Default for TunnelRegistry {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn spec(t: TunnelType, public_port: Option<u16>, domain: Option<&str>) -> TunnelSpec {
+    TunnelSpec {
+      tunnel_type: t,
+      local_host: "127.0.0.1".into(),
+      local_port: 80,
+      public_port,
+      domain: domain.map(|s| s.into()),
+      tls_terminate: false,
+      extra: vec![],
+    }
+  }
+
+  #[test]
+  fn register_tcp_with_explicit_port() {
+    let mut r = TunnelRegistry::new();
+    let key = r.register(&spec(TunnelType::Tcp, Some(2222), None), "c1").unwrap();
+    assert_eq!(
+      key,
+      TunnelKey { tunnel_type: TunnelType::Tcp, selector: TunnelSelector::Port(2222) }
+    );
+    assert!(r.get(&key).is_some());
+  }
+
+  #[test]
+  fn register_tcp_port_conflict() {
+    let mut r = TunnelRegistry::new();
+    r.register(&spec(TunnelType::Tcp, Some(2222), None), "c1").unwrap();
+    assert_eq!(
+      r.register(&spec(TunnelType::Tcp, Some(2222), None), "c2"),
+      Err(IntraxError::PortConflict { port: 2222 })
+    );
+  }
+
+  #[test]
+  fn register_auto_assign_port() {
+    let mut r = TunnelRegistry::new();
+    let k1 = r.register(&spec(TunnelType::Tcp, None, None), "c1").unwrap();
+    let k2 = r.register(&spec(TunnelType::Udp, None, None), "c1").unwrap();
+    match (&k1.selector, &k2.selector) {
+      (TunnelSelector::Port(p1), TunnelSelector::Port(p2)) => {
+        assert!(AUTO_PORT_START <= *p1 && *p1 <= AUTO_PORT_END);
+        assert_ne!(p1, p2);
+      }
+      _ => panic!("expected ports"),
+    }
+  }
+
+  #[test]
+  fn unregister_frees_port() {
+    let mut r = TunnelRegistry::new();
+    let key = r.register(&spec(TunnelType::Tcp, Some(2222), None), "c1").unwrap();
+    r.unregister(&key);
+    assert!(r.register(&spec(TunnelType::Tcp, Some(2222), None), "c2").is_ok());
+  }
+
+  #[test]
+  fn register_http_domain_conflict_case_insensitive() {
+    let mut r = TunnelRegistry::new();
+    r.register(&spec(TunnelType::Http, None, Some("A.example.com")), "c1").unwrap();
+    assert_eq!(
+      r.register(&spec(TunnelType::Http, None, Some("a.example.com")), "c2"),
+      Err(IntraxError::DomainConflict { domain: "a.example.com".into() })
+    );
+  }
+}
