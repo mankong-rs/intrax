@@ -99,6 +99,23 @@ impl TunnelRegistry {
     self.tunnels.get(key)
   }
 
+  /// 移除某 owner 的全部隧道，返回被移除的键。
+  pub fn unregister_owner(&mut self, owner: &str) -> Vec<TunnelKey> {
+    let keys: Vec<TunnelKey> = self
+      .tunnels
+      .values()
+      .filter(|s| s.owner == owner)
+      .map(|s| s.key.clone())
+      .collect();
+    let mut removed = Vec::new();
+    for key in keys {
+      if let Some(s) = self.unregister(&key) {
+        removed.push(s.key);
+      }
+    }
+    removed
+  }
+
   fn alloc_port(&mut self) -> Result<u16, IntraxError> {
     for p in AUTO_PORT_START..=AUTO_PORT_END {
       if !self.ports.contains(&p) {
@@ -199,6 +216,20 @@ mod tests {
       Err(IntraxError::DomainConflict {
         domain: "a.example.com".into()
       })
+    );
+  }
+
+  #[test]
+  fn unregister_owner_removes_all() {
+    let mut r = TunnelRegistry::new();
+    r.register(&spec(TunnelType::Tcp, Some(2222), None), "c1").unwrap();
+    r.register(&spec(TunnelType::Tcp, Some(2223), None), "c2").unwrap();
+    let removed = r.unregister_owner("c1");
+    assert_eq!(removed.len(), 1);
+    assert!(r.register(&spec(TunnelType::Tcp, Some(2222), None), "c3").is_ok());
+    assert_eq!(
+      r.register(&spec(TunnelType::Tcp, Some(2223), None), "c3"),
+      Err(IntraxError::PortConflict { port: 2223 })
     );
   }
 }
