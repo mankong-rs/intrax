@@ -6,8 +6,8 @@ edition = "2024"
 [dependencies]
 intrax-core = { path = "../intrax-core" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-rustls = "0.23"
-tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 quinn = "0.11"
 rcgen = "0.13"
 rustls-pemfile = "2"

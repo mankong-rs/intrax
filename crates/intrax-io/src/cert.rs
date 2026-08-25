@@ -65,7 +65,7 @@ fn root_store(certs: &TestCerts) -> RootCertStore {
 
 fn ensure_provider() {
   if rustls::crypto::CryptoProvider::get_default().is_none() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
   }
 }
 
@@ -102,7 +102,7 @@ pub fn quic_client_config(certs: &TestCerts) -> Result<quinn::ClientConfig, IoEr
   use quinn::crypto::rustls::QuicClientConfig;
 
   ensure_provider();
-  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  let provider = rustls::crypto::ring::default_provider();
   let roots = root_store(certs);
   let mut inner = ClientConfig::builder_with_provider(provider.into())
     .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -122,7 +122,7 @@ pub fn quic_server_config(certs: &TestCerts) -> Result<quinn::ServerConfig, IoEr
   use quinn::crypto::rustls::QuicServerConfig;
 
   ensure_provider();
-  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  let provider = rustls::crypto::ring::default_provider();
   let roots = Arc::new(root_store(certs));
   let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
     .build()
@@ -212,7 +212,7 @@ pub fn quic_client_config_from_pem(
   use quinn::crypto::rustls::QuicClientConfig;
 
   ensure_provider();
-  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  let provider = rustls::crypto::ring::default_provider();
   let roots = root_store_from_path(ca_path)?;
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
@@ -235,7 +235,7 @@ pub fn quic_server_config_from_pem(
   use quinn::crypto::rustls::QuicServerConfig;
 
   ensure_provider();
-  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  let provider = rustls::crypto::ring::default_provider();
   let roots = Arc::new(root_store_from_path(ca_path)?);
   let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
     .build()
