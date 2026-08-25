@@ -20,6 +20,8 @@ pub struct ServerToml {
   pub http_port: Option<u16>,
   #[serde(default)]
   pub https_port: Option<u16>,
+  #[serde(default)]
+  pub dashboard_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -84,7 +86,7 @@ fn parse_transport(s: &str) -> Result<Transport, String> {
 pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), String> {
   let t: ServerToml = toml::from_str(input).map_err(|e| e.to_string())?;
   let transport = parse_transport(&t.transport)?;
-  let config = ServerConfig {
+    let config = ServerConfig {
     bind: t.bind,
     control_port: t.control_port,
     tls_cert_path: t.tls_cert_path,
@@ -93,6 +95,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     token: t.token,
     http_port: t.http_port,
     https_port: t.https_port,
+    dashboard_port: t.dashboard_port,
     ..ServerConfig::default()
   };
   config.validate().map_err(|e| e.to_string())?;
