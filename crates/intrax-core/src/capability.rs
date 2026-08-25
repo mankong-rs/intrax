@@ -11,10 +11,10 @@ pub const TAG_CAP_EXTENSIONS: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TunnelType {
-    Tcp = 1,
-    Udp = 2,
-    Http = 3,
-    Https = 4,
+    Tcp,
+    Udp,
+    Http,
+    Https,
     Ext(u16),
 }
 
