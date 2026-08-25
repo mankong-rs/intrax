@@ -5,6 +5,7 @@ pub mod error;
 pub mod frame;
 pub mod tags;
 pub mod tlv;
+pub mod tunnel;
 pub mod version;
 pub mod wire;
 
@@ -12,4 +13,5 @@ pub use capability::{Capabilities, Negotiation, Transport, TunnelType};
 pub use error::IntraxError;
 pub use frame::FrameHeader;
 pub use tlv::Tlv;
+pub use tunnel::{TunnelKey, TunnelSelector, TunnelSpec};
 pub use version::ProtocolVersion;
