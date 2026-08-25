@@ -15,7 +15,7 @@ use crate::cert::{ALPN_CONTROL, ALPN_DATA};
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
 use crate::tcp::handshake::read_data_open;
-use crate::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream, Dialer};
+use crate::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer};
 
 pub mod handshake;
 
@@ -36,6 +36,35 @@ pub struct TcpDataStream {
   write: WriteHalf,
 }
 
+struct TcpRead {
+  r: PrefixReader<ReadHalf>,
+}
+
+#[async_trait]
+impl DataRead for TcpRead {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    Ok(self.r.read(buf).await?)
+  }
+}
+
+struct TcpWrite {
+  w: WriteHalf,
+}
+
+#[async_trait]
+impl DataWrite for TcpWrite {
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    self.w.write_all(buf).await?;
+    self.w.flush().await?;
+    Ok(())
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    self.w.shutdown().await?;
+    Ok(())
+  }
+}
+
 #[async_trait]
 impl DataStream for TcpDataStream {
   async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
@@ -51,6 +80,10 @@ impl DataStream for TcpDataStream {
   async fn shutdown(&mut self) -> Result<(), IoError> {
     self.write.shutdown().await?;
     Ok(())
+  }
+
+  fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+    (Box::new(TcpRead { r: self.read }), Box::new(TcpWrite { w: self.write }))
   }
 }
 

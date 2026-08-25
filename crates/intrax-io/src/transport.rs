@@ -22,12 +22,26 @@ pub trait ControlChannel: Send {
   async fn close(&mut self) -> Result<(), IoError>;
 }
 
-/// 数据流：双向字节流，对应一条外部连接。
+/// 数据流读半部分。
+#[async_trait]
+pub trait DataRead: Send {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
+}
+
+/// 数据流写半部分。
+#[async_trait]
+pub trait DataWrite: Send {
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError>;
+  async fn shutdown(&mut self) -> Result<(), IoError>;
+}
+
+/// 数据流：双向字节流，对应一条外部连接。可拆分为独立的读/写半部分以便并发转发。
 #[async_trait]
 pub trait DataStream: Send {
   async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
   async fn write(&mut self, buf: &[u8]) -> Result<(), IoError>;
   async fn shutdown(&mut self) -> Result<(), IoError>;
+  fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>);
 }
 
 /// 客户端入口：建立控制连接。

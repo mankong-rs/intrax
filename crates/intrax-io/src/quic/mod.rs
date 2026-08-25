@@ -8,11 +8,46 @@ use tokio::sync::mpsc;
 
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
-use crate::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream, Dialer};
+use crate::transport::{
+  ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer,
+};
 
 pub struct QuicDataStream {
   read: PrefixReader<quinn::RecvStream>,
   send: quinn::SendStream,
+}
+
+struct QuicRead {
+  r: PrefixReader<quinn::RecvStream>,
+}
+
+#[async_trait]
+impl DataRead for QuicRead {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    Ok(self.r.read(buf).await?)
+  }
+}
+
+struct QuicWrite {
+  w: quinn::SendStream,
+}
+
+#[async_trait]
+impl DataWrite for QuicWrite {
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    self
+      .w
+      .write_all(buf)
+      .await
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    self.w.flush().await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(())
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    self.w.finish().map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(())
+  }
 }
 
 #[async_trait]
@@ -41,6 +76,10 @@ impl DataStream for QuicDataStream {
       .finish()
       .map_err(|e| IoError::Quic(format!("{e:?}")))?;
     Ok(())
+  }
+
+  fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+    (Box::new(QuicRead { r: self.read }), Box::new(QuicWrite { w: self.send }))
   }
 }
 
