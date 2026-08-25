@@ -219,6 +219,15 @@ pub fn server_tls_config_visitor_from_pem(
   Ok(Arc::new(config))
 }
 
+/// QUIC 传输参数：开启原生 datagram（UDP 隧道承载用）。
+fn quic_transport_with_datagrams() -> Arc<quinn::TransportConfig> {
+  let mut t = quinn::TransportConfig::default();
+  // 开启原生 datagram（UDP 隧道承载用）。单包上限 loopback 足够；跨网受路径 MTU 限制。
+  t.datagram_receive_buffer_size(Some(60000));
+  t.datagram_send_buffer_size(60000);
+  Arc::new(t)
+}
+
 pub fn quic_client_config_from_pem(
   ca_path: &Path,
   cert_path: &Path,
@@ -238,7 +247,7 @@ pub fn quic_client_config_from_pem(
   inner.alpn_protocols = vec![ALPN_QUIC.to_vec()];
   let quic = QuicClientConfig::try_from(inner).map_err(|e| IoError::Quic(format!("{e:?}")))?;
   let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
-  cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+  cfg.transport_config(quic_transport_with_datagrams());
   Ok(cfg)
 }
 
@@ -263,7 +272,9 @@ pub fn quic_server_config_from_pem(
     .with_single_cert(certs, key)?;
   inner.alpn_protocols = vec![ALPN_QUIC.to_vec()];
   let quic = QuicServerConfig::try_from(inner).map_err(|e| IoError::Quic(format!("{e:?}")))?;
-  Ok(quinn::ServerConfig::with_crypto(Arc::new(quic)))
+  let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
+  cfg.transport_config(quic_transport_with_datagrams());
+  Ok(cfg)
 }
 
 pub fn gencert_files(dir: &Path) -> Result<String, IoError> {

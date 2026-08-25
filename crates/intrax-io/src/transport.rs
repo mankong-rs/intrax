@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use intrax_core::{Message, TunnelKey};
+use intrax_core::{Message, TunnelKey, TunnelType};
 
 use crate::error::IoError;
 
@@ -18,6 +18,7 @@ pub trait ControlChannel: Send {
     &mut self,
     stream_id: u32,
     key: &TunnelKey,
+    tunnel_type: TunnelType,
   ) -> Result<Box<dyn DataStream>, IoError>;
   async fn close(&mut self) -> Result<(), IoError>;
 }

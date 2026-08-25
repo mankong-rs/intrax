@@ -1,8 +1,8 @@
-use crate::capability::Capabilities;
+use crate::capability::{Capabilities, TunnelType};
 use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
 use crate::tags::{
-  DO_KEY, DO_STREAM_ID, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ, HELLO_CAPABILITIES, HELLO_TOKEN,
+  DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ, HELLO_CAPABILITIES, HELLO_TOKEN,
   HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN,
   MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE,
   MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED,
@@ -297,6 +297,7 @@ impl FromTlvs for FlowClosed {
 pub struct DataOpen {
   pub stream_id: u32,
   pub tunnel_key: TunnelKey,
+  pub tunnel_type: TunnelType,
 }
 
 impl ToTlvs for DataOpen {
@@ -304,6 +305,7 @@ impl ToTlvs for DataOpen {
     vec![
       Tlv::new(DO_STREAM_ID, crate::wire::vec_u32(self.stream_id)),
       self.tunnel_key.to_tlv(DO_KEY),
+      Tlv::new(DO_TUNNEL_TYPE, crate::wire::vec_u16(self.tunnel_type.to_u16())),
     ]
   }
 }
@@ -326,9 +328,14 @@ impl FromTlvs for DataOpen {
         ));
       }
     };
+    let tunnel_type = match find_tlv(tlvs, DO_TUNNEL_TYPE)? {
+      Some(t) => TunnelType::from_u16(Reader::new(&t.value).read_u16()?),
+      None => TunnelType::Tcp,
+    };
     Ok(DataOpen {
       stream_id,
       tunnel_key,
+      tunnel_type,
     })
   }
 }
@@ -562,6 +569,7 @@ mod tests {
         tunnel_type: TunnelType::Tcp,
         selector: TunnelSelector::Port(2222),
       },
+      tunnel_type: TunnelType::Tcp,
     }));
   }
 

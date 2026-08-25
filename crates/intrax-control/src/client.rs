@@ -135,7 +135,10 @@ impl Client {
           match msg {
             Message::OpenFlow(OpenFlow { stream_id, tunnel_key }) => {
               if let Some(spec) = specs.get(&tunnel_key) {
-                match control.open_data(stream_id, &tunnel_key).await {
+                match control
+                  .open_data(stream_id, &tunnel_key, spec.tunnel_type)
+                  .await
+                {
                   Ok(stream) => {
                     let host = spec.local_host.clone();
                     let port = spec.local_port;

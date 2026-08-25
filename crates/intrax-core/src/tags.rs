@@ -54,6 +54,7 @@ pub const ERR_MSG: u16 = 2;
 // DataOpen
 pub const DO_STREAM_ID: u16 = 1;
 pub const DO_KEY: u16 = 2;
+pub const DO_TUNNEL_TYPE: u16 = 3;
 
 // TunnelSpec 嵌套
 pub const SPEC_TYPE: u16 = 1;

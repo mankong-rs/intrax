@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use async_trait::async_trait;
 use intrax_core::msg::DataOpen;
-use intrax_core::{Codec, Message, StreamDecoder, TunnelKey};
+use intrax_core::{Codec, Message, StreamDecoder, TunnelKey, TunnelType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -94,11 +94,10 @@ impl DataStream for QuicDataStream {
 }
 
 impl QuicDataStream {
-  /// 服务端：从刚接受的流上读取首帧 DataOpen，返回字段、over-read 余量与该流。
-  async fn from_recv(
+  /// 服务端：从刚接受的流上读取首帧 DataOpen，返回字段、over-read余量，以及原始流（供按需选择承载方式）。
+  async fn read_open(
     mut recv: quinn::RecvStream,
-    send: quinn::SendStream,
-  ) -> Result<(DataOpen, QuicDataStream), IoError> {
+  ) -> Result<(DataOpen, Vec<u8>, quinn::RecvStream), IoError> {
     let mut dec = StreamDecoder::new();
     let mut buf = [0u8; 4096];
     let open = loop {
@@ -121,13 +120,90 @@ impl QuicDataStream {
       dec.push(&buf[..n]);
     };
     let leftover = dec.drain_buffered();
-    Ok((
-      open,
-      QuicDataStream {
-        read: PrefixReader::with_prefix(leftover, recv),
-        send,
-      },
-    ))
+    Ok((open, leftover, recv))
+  }
+}
+
+/// UDP 隧道承载：QUIC 原生 datagram。读端从连接读取 datagram，写端以 datagram 发送。
+/// 每个 UDP 数据报对应一个 QUIC datagram（保留数据报边界，契合 UDP 语义）。
+pub struct QuicDatagramDataStream {
+  conn: quinn::Connection,
+  buf: Vec<u8>,
+  pos: usize,
+}
+
+impl QuicDatagramDataStream {
+  pub fn new(conn: quinn::Connection) -> Self {
+    Self { conn, buf: Vec::new(), pos: 0 }
+  }
+}
+
+#[async_trait]
+impl DataStream for QuicDatagramDataStream {
+  async fn read(&mut self, out: &mut [u8]) -> Result<usize, IoError> {
+    if self.pos >= self.buf.len() {
+      let dgram = self
+        .conn
+        .read_datagram()
+        .await
+        .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+      self.buf = dgram.to_vec();
+      self.pos = 0;
+    }
+    let n = std::cmp::min(out.len(), self.buf.len() - self.pos);
+    out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+    self.pos += n;
+    Ok(n)
+  }
+
+  async fn write(&mut self, data: &[u8]) -> Result<(), IoError> {
+    self
+      .conn
+      .send_datagram(bytes::Bytes::copy_from_slice(data))
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(())
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    Ok(())
+  }
+
+  fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+    // datagram 流读/写共享同一连接：读端取 datagram，写端发 datagram。
+    let conn = self.conn.clone();
+    (
+      Box::new(DatagramRead { s: self }),
+      Box::new(DatagramWrite { conn }),
+    )
+  }
+}
+
+struct DatagramRead {
+  s: Box<QuicDatagramDataStream>,
+}
+
+#[async_trait]
+impl DataRead for DatagramRead {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    self.s.read(buf).await
+  }
+}
+
+struct DatagramWrite {
+  conn: quinn::Connection,
+}
+
+#[async_trait]
+impl DataWrite for DatagramWrite {
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    self
+      .conn
+      .send_datagram(bytes::Bytes::copy_from_slice(buf))
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(())
+  }
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    Ok(())
   }
 }
 
@@ -152,6 +228,7 @@ impl ControlChannel for QuicControlChannel {
     &mut self,
     stream_id: u32,
     key: &TunnelKey,
+    tunnel_type: TunnelType,
   ) -> Result<Box<dyn DataStream>, IoError> {
     let (send, recv) = self
       .conn
@@ -162,6 +239,7 @@ impl ControlChannel for QuicControlChannel {
     let open = Message::DataOpen(DataOpen {
       stream_id,
       tunnel_key: key.clone(),
+      tunnel_type,
     });
     let bytes = Codec::encode(&open);
     send
@@ -172,10 +250,17 @@ impl ControlChannel for QuicControlChannel {
       .flush()
       .await
       .map_err(|e| IoError::Quic(format!("{e:?}")))?;
-    Ok(Box::new(QuicDataStream {
-      read: PrefixReader::new(recv),
-      send,
-    }))
+    if tunnel_type == TunnelType::Udp {
+      // UDP 隧道走 QUIC 原生 datagram：握手用可靠流，数据用 datagram。
+      drop(send);
+      drop(recv);
+      Ok(Box::new(QuicDatagramDataStream::new(self.conn.clone())))
+    } else {
+      Ok(Box::new(QuicDataStream {
+        read: PrefixReader::new(recv),
+        send,
+      }))
+    }
   }
 
   async fn close(&mut self) -> Result<(), IoError> {
@@ -290,12 +375,23 @@ impl QuicAcceptor {
               Ok(v) => v,
               Err(_) => break,
             };
-            match QuicDataStream::from_recv(dr, ds).await {
-              Ok((open, stream)) => {
+            match QuicDataStream::read_open(dr).await {
+              Ok((open, leftover, dr)) => {
+                let data: Box<dyn DataStream> = if open.tunnel_type == TunnelType::Udp {
+                  // UDP 隧道：丢弃握手流，改用 QUIC 原生 datagram 承载数据
+                  drop(dr);
+                  drop(ds);
+                  Box::new(QuicDatagramDataStream::new(conn.clone()))
+                } else {
+                  Box::new(QuicDataStream {
+                    read: PrefixReader::with_prefix(leftover, dr),
+                    send: ds,
+                  })
+                };
                 let _ = data_tx.send(Ok((
                   open.stream_id,
                   open.tunnel_key,
-                  Box::new(stream) as Box<dyn DataStream>,
+                  data,
                 )));
               }
               Err(e) => {

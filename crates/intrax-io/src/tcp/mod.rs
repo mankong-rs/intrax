@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use intrax_core::msg::DataOpen;
-use intrax_core::{Codec, Message, TunnelKey};
+use intrax_core::{Codec, Message, TunnelKey, TunnelType};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -144,6 +144,7 @@ impl ControlChannel for TcpControlChannel {
     &mut self,
     stream_id: u32,
     key: &TunnelKey,
+    _tunnel_type: TunnelType,
   ) -> Result<Box<dyn DataStream>, IoError> {
     let addr = self.server_addr.ok_or(IoError::Unsupported)?;
     let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
@@ -158,6 +159,7 @@ impl ControlChannel for TcpControlChannel {
     let open = Message::DataOpen(DataOpen {
       stream_id,
       tunnel_key: key.clone(),
+      tunnel_type: _tunnel_type,
     });
     let bytes = Codec::encode(&open);
     tls.write_all(&bytes).await?;

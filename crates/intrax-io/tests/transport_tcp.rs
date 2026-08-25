@@ -90,7 +90,10 @@ async fn tcp_data_echo() {
   };
   let mut control = dialer.connect_control().await.unwrap();
   control.send(&hello()).await.unwrap();
-  let mut stream = control.open_data(1, &tcp_key()).await.unwrap();
+  let mut stream = control
+    .open_data(1, &tcp_key(), TunnelType::Tcp)
+    .await
+    .unwrap();
 
   let payload = b"hello intrax";
   stream.write(payload).await.unwrap();

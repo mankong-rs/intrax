@@ -13,6 +13,7 @@ rcgen = "0.13"
 rustls-pemfile = "2"
 pem = "3"
 async-trait = "0.1"
+bytes = "1"
 tracing = "0.1"
 
 [[bench]]
