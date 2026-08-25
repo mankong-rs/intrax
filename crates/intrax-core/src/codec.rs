@@ -78,6 +78,10 @@ impl StreamDecoder {
     self.buf.drain(..total);
     Ok(Some(env))
   }
+
+  pub fn drain_buffered(&mut self) -> Vec<u8> {
+    std::mem::take(&mut self.buf)
+  }
 }
 
 impl Default for StreamDecoder {
@@ -196,5 +200,16 @@ mod tests {
       Codec::decode(&bytes[..bytes.len() - 1]),
       Err(IntraxError::Truncated)
     );
+  }
+
+  #[test]
+  fn drain_buffered_takes_leftover() {
+    let bytes = Codec::encode(&hello());
+    let mut dec = StreamDecoder::new();
+    dec.push(&bytes);
+    assert!(dec.try_next().unwrap().is_some());
+    assert!(dec.drain_buffered().is_empty());
+    dec.push(b"junk");
+    assert_eq!(dec.drain_buffered(), b"junk");
   }
 }

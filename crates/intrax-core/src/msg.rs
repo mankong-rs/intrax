@@ -2,11 +2,12 @@ use crate::capability::Capabilities;
 use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
 use crate::tags::{
-  ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ, HELLO_CAPABILITIES, HELLO_TOKEN, HELLO_VERSION,
-  HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_ERROR, MTYPE_FLOW_CLOSED,
-  MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL,
-  MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC,
-  PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
+  DO_KEY, DO_STREAM_ID, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ, HELLO_CAPABILITIES, HELLO_TOKEN,
+  HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN,
+  MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE,
+  MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED,
+  MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE,
+  TO_ERR_MSG, TO_KEY,
 };
 use crate::tlv::{Tlv, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
@@ -293,6 +294,35 @@ impl FromTlvs for FlowClosed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataOpen {
+  pub stream_id: u32,
+  pub tunnel_key: TunnelKey,
+}
+
+impl ToTlvs for DataOpen {
+  fn to_tlvs(&self) -> Vec<Tlv> {
+    vec![
+      Tlv::new(DO_STREAM_ID, crate::wire::vec_u32(self.stream_id)),
+      self.tunnel_key.to_tlv(DO_KEY),
+    ]
+  }
+}
+
+impl FromTlvs for DataOpen {
+  fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+    let stream_id = match find_tlv(tlvs, DO_STREAM_ID)? {
+      Some(t) => Reader::new(&t.value).read_u32()?,
+      None => return Err(IntraxError::InvalidData("data open missing stream id".into())),
+    };
+    let tunnel_key = match find_tlv(tlvs, DO_KEY)? {
+      Some(t) => TunnelKey::from_tlv(t)?,
+      None => return Err(IntraxError::InvalidData("data open missing tunnel key".into())),
+    };
+    Ok(DataOpen { stream_id, tunnel_key })
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heartbeat {
   pub seq: u64,
 }
@@ -364,6 +394,7 @@ pub enum Message {
   TunnelClosed(TunnelClosed),
   OpenFlow(OpenFlow),
   FlowClosed(FlowClosed),
+  DataOpen(DataOpen),
   Heartbeat(Heartbeat),
   Ping(Ping),
   Pong(Pong),
@@ -380,6 +411,7 @@ impl Message {
       Message::TunnelClosed(_) => MTYPE_TUNNEL_CLOSED,
       Message::OpenFlow(_) => MTYPE_OPEN_FLOW,
       Message::FlowClosed(_) => MTYPE_FLOW_CLOSED,
+      Message::DataOpen(_) => MTYPE_DATA_OPEN,
       Message::Heartbeat(_) => MTYPE_HEARTBEAT,
       Message::Ping(_) => MTYPE_PING,
       Message::Pong(_) => MTYPE_PONG,
@@ -396,6 +428,7 @@ impl Message {
       Message::TunnelClosed(m) => m.to_tlvs(),
       Message::OpenFlow(m) => m.to_tlvs(),
       Message::FlowClosed(m) => m.to_tlvs(),
+      Message::DataOpen(m) => m.to_tlvs(),
       Message::Heartbeat(m) => m.to_tlvs(),
       Message::Ping(m) => m.to_tlvs(),
       Message::Pong(m) => m.to_tlvs(),
@@ -412,6 +445,7 @@ impl Message {
       MTYPE_TUNNEL_CLOSED => Message::TunnelClosed(TunnelClosed::from_tlvs(&env.tlvs)?),
       MTYPE_OPEN_FLOW => Message::OpenFlow(OpenFlow::from_tlvs(&env.tlvs)?),
       MTYPE_FLOW_CLOSED => Message::FlowClosed(FlowClosed::from_tlvs(&env.tlvs)?),
+      MTYPE_DATA_OPEN => Message::DataOpen(DataOpen::from_tlvs(&env.tlvs)?),
       MTYPE_HEARTBEAT => Message::Heartbeat(Heartbeat::from_tlvs(&env.tlvs)?),
       MTYPE_PING => Message::Ping(Ping::from_tlvs(&env.tlvs)?),
       MTYPE_PONG => Message::Pong(Pong::from_tlvs(&env.tlvs)?),
@@ -511,6 +545,13 @@ mod tests {
       tunnel_key: key,
     }));
     round_trip(Message::FlowClosed(FlowClosed { stream_id: 7 }));
+    round_trip(Message::DataOpen(DataOpen {
+      stream_id: 7,
+      tunnel_key: TunnelKey {
+        tunnel_type: TunnelType::Tcp,
+        selector: TunnelSelector::Port(2222),
+      },
+    }));
   }
 
   #[test]

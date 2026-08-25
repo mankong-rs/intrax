@@ -10,6 +10,7 @@ pub const MTYPE_HEARTBEAT: u16 = 0x0008;
 pub const MTYPE_PING: u16 = 0x0009;
 pub const MTYPE_PONG: u16 = 0x000A;
 pub const MTYPE_ERROR: u16 = 0x000B;
+pub const MTYPE_DATA_OPEN: u16 = 0x000C;
 pub const MTYPE_EXT_BASE: u16 = 0x0100;
 
 // Hello
@@ -49,6 +50,10 @@ pub const PONG_SEQ: u16 = 1;
 // Error
 pub const ERR_CODE: u16 = 1;
 pub const ERR_MSG: u16 = 2;
+
+// DataOpen
+pub const DO_STREAM_ID: u16 = 1;
+pub const DO_KEY: u16 = 2;
 
 // TunnelSpec 嵌套
 pub const SPEC_TYPE: u16 = 1;
