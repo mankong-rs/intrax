@@ -5,15 +5,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
-use intrax_core::{IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector};
+use intrax_core::{
+  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType,
+};
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_with_prefix;
 use intrax_io::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
+use crate::udp::udp_tunnel_server;
 
 type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
 type Routes = Arc<RwLock<HashMap<String, TunnelKey>>>;
@@ -143,7 +146,11 @@ impl ServerCore {
                 Ok(key) => {
                   match &key.selector {
                     TunnelSelector::Port(port) => {
-                      self.spawn_tcp_listener(key.clone(), *port);
+                      if spec.tunnel_type == TunnelType::Udp {
+                        self.spawn_udp_listener(key.clone(), *port);
+                      } else {
+                        self.spawn_tcp_listener(key.clone(), *port);
+                      }
                     }
                     TunnelSelector::Domain(d) => {
                       self.routes.write().await.insert(d.to_ascii_lowercase(), key.clone());
@@ -211,6 +218,32 @@ impl ServerCore {
           core.handle_flow(key, socket, Vec::new()).await;
         });
       }
+    });
+  }
+
+  fn spawn_udp_listener(&self, key: TunnelKey, port: u16) {
+    let core = self.clone();
+    tokio::spawn(async move {
+      let udp = match UdpSocket::bind(("0.0.0.0", port)).await {
+        Ok(s) => s,
+        Err(e) => {
+          tracing::warn!("bind udp port {port} failed: {e}");
+          return;
+        }
+      };
+      let (sid, outbound, rx) = match core.begin_flow(&key).await {
+        Ok(v) => v,
+        Err(e) => {
+          tracing::warn!("begin flow for {key:?} failed: {e}");
+          return;
+        }
+      };
+      let stream = match rx.await {
+        Ok(s) => s,
+        Err(_) => return,
+      };
+      let _ = udp_tunnel_server(udp, stream).await;
+      let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
     });
   }
 }
