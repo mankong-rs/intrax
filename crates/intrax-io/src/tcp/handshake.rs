@@ -18,7 +18,7 @@ pub async fn read_data_open<R: tokio::io::AsyncRead + Unpin>(
         other => {
           return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
             format!("expected DataOpen, got mtype {}", other.mtype()),
-          )))
+          )));
         }
       };
       return Ok((open, dec.drain_buffered()));

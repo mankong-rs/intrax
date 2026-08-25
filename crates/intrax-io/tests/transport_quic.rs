@@ -14,7 +14,10 @@ fn hello() -> Message {
 }
 
 fn tcp_key() -> TunnelKey {
-  TunnelKey { tunnel_type: TunnelType::Tcp, selector: TunnelSelector::Port(2222) }
+  TunnelKey {
+    tunnel_type: TunnelType::Tcp,
+    selector: TunnelSelector::Port(2222),
+  }
 }
 
 #[tokio::test]
@@ -23,7 +26,9 @@ async fn quic_control_hello_round_trip() {
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
 
-  let (mut acceptor, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg).await.unwrap();
+  let (mut acceptor, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+    .await
+    .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = acceptor.accept_control().await.unwrap();
@@ -32,7 +37,10 @@ async fn quic_control_hello_round_trip() {
     control.send(&Message::Pong(Pong { seq: 1 })).await.unwrap();
   });
 
-  let dialer = QuicDialer { server_addr: addr, client_config: client_cfg };
+  let dialer = QuicDialer {
+    server_addr: addr,
+    client_config: client_cfg,
+  };
   let mut control = dialer.connect_control().await.unwrap();
   control.send(&hello()).await.unwrap();
   let msg = control.recv().await.unwrap();
@@ -47,7 +55,9 @@ async fn quic_data_echo() {
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
 
-  let (mut acceptor, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg).await.unwrap();
+  let (mut acceptor, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+    .await
+    .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = acceptor.accept_control().await.unwrap();
@@ -66,7 +76,10 @@ async fn quic_data_echo() {
     stream.shutdown().await.unwrap();
   });
 
-  let dialer = QuicDialer { server_addr: addr, client_config: client_cfg };
+  let dialer = QuicDialer {
+    server_addr: addr,
+    client_config: client_cfg,
+  };
   let mut control = dialer.connect_control().await.unwrap();
   control.send(&hello()).await.unwrap();
   let mut stream = control.open_data(1, &tcp_key()).await.unwrap();

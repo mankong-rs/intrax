@@ -22,6 +22,10 @@ pub mod handshake;
 type ReadHalf = Pin<Box<dyn AsyncRead + Send + Unpin>>;
 type WriteHalf = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
 
+type ControlResult = Result<Box<dyn ControlChannel>, IoError>;
+type DataOffer = (u32, TunnelKey, Box<dyn DataStream>);
+type DataResult = Result<DataOffer, IoError>;
+
 fn split_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(s: S) -> (ReadHalf, WriteHalf) {
   let (r, w) = tokio::io::split(s);
   (Box::pin(r), Box::pin(w))
@@ -103,13 +107,22 @@ impl ControlChannel for TcpControlChannel {
     let tcp = TcpStream::connect(addr).await?;
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
-    let mut tls = connector.connect(name, tcp).await.map_err(|e| IoError::Tls(e.to_string()))?;
-    let open = Message::DataOpen(DataOpen { stream_id, tunnel_key: key.clone() });
+    let mut tls = connector
+      .connect(name, tcp)
+      .await
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+    let open = Message::DataOpen(DataOpen {
+      stream_id,
+      tunnel_key: key.clone(),
+    });
     let bytes = Codec::encode(&open);
     tls.write_all(&bytes).await?;
     tls.flush().await?;
     let (r, w) = split_stream(tls);
-    Ok(Box::new(TcpDataStream { read: PrefixReader::new(r), write: w }))
+    Ok(Box::new(TcpDataStream {
+      read: PrefixReader::new(r),
+      write: w,
+    }))
   }
 
   async fn close(&mut self) -> Result<(), IoError> {
@@ -129,14 +142,21 @@ impl Dialer for TcpDialer {
     let tcp = TcpStream::connect(self.server_addr).await?;
     let connector = TlsConnector::from(self.control_config.clone());
     let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
-    let tls = connector.connect(name, tcp).await.map_err(|e| IoError::Tls(e.to_string()))?;
-    Ok(Box::new(TcpControlChannel::client(tls, self.server_addr, self.data_config.clone())))
+    let tls = connector
+      .connect(name, tcp)
+      .await
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+    Ok(Box::new(TcpControlChannel::client(
+      tls,
+      self.server_addr,
+      self.data_config.clone(),
+    )))
   }
 }
 
 pub struct TcpAcceptor {
-  control_rx: mpsc::UnboundedReceiver<Result<Box<dyn ControlChannel>, IoError>>,
-  data_rx: mpsc::UnboundedReceiver<Result<(u32, TunnelKey, Box<dyn DataStream>), IoError>>,
+  control_rx: mpsc::UnboundedReceiver<ControlResult>,
+  data_rx: mpsc::UnboundedReceiver<DataResult>,
 }
 
 impl TcpAcceptor {
@@ -196,7 +216,13 @@ impl TcpAcceptor {
         });
       }
     });
-    Ok((Self { control_rx, data_rx }, local))
+    Ok((
+      Self {
+        control_rx,
+        data_rx,
+      },
+      local,
+    ))
   }
 }
 

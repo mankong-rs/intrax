@@ -1,7 +1,9 @@
 use intrax_core::msg::{Hello, Pong};
 use intrax_core::{Capabilities, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelType};
 
-use intrax_io::cert::{generate_test_certs, client_tls_config, server_tls_config, ALPN_CONTROL, ALPN_DATA};
+use intrax_io::cert::{
+  ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
+};
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
 use intrax_io::transport::{Acceptor, Dialer};
 
@@ -14,7 +16,10 @@ fn hello() -> Message {
 }
 
 fn tcp_key() -> TunnelKey {
-  TunnelKey { tunnel_type: TunnelType::Tcp, selector: TunnelSelector::Port(2222) }
+  TunnelKey {
+    tunnel_type: TunnelType::Tcp,
+    selector: TunnelSelector::Port(2222),
+  }
 }
 
 #[tokio::test]
@@ -24,7 +29,9 @@ async fn tcp_control_hello_round_trip() {
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
 
-  let (mut acceptor, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg).await.unwrap();
+  let (mut acceptor, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+    .await
+    .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = acceptor.accept_control().await.unwrap();
@@ -33,7 +40,11 @@ async fn tcp_control_hello_round_trip() {
     control.send(&Message::Pong(Pong { seq: 1 })).await.unwrap();
   });
 
-  let dialer = TcpDialer { server_addr: addr, control_config: control_cfg, data_config: data_cfg };
+  let dialer = TcpDialer {
+    server_addr: addr,
+    control_config: control_cfg,
+    data_config: data_cfg,
+  };
   let mut control = dialer.connect_control().await.unwrap();
   control.send(&hello()).await.unwrap();
   let msg = control.recv().await.unwrap();
@@ -49,7 +60,9 @@ async fn tcp_data_echo() {
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
 
-  let (mut acceptor, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg).await.unwrap();
+  let (mut acceptor, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+    .await
+    .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = acceptor.accept_control().await.unwrap();
@@ -68,7 +81,11 @@ async fn tcp_data_echo() {
     stream.shutdown().await.unwrap();
   });
 
-  let dialer = TcpDialer { server_addr: addr, control_config: control_cfg, data_config: data_cfg };
+  let dialer = TcpDialer {
+    server_addr: addr,
+    control_config: control_cfg,
+    data_config: data_cfg,
+  };
   let mut control = dialer.connect_control().await.unwrap();
   control.send(&hello()).await.unwrap();
   let mut stream = control.open_data(1, &tcp_key()).await.unwrap();

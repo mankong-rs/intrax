@@ -312,13 +312,24 @@ impl FromTlvs for DataOpen {
   fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
     let stream_id = match find_tlv(tlvs, DO_STREAM_ID)? {
       Some(t) => Reader::new(&t.value).read_u32()?,
-      None => return Err(IntraxError::InvalidData("data open missing stream id".into())),
+      None => {
+        return Err(IntraxError::InvalidData(
+          "data open missing stream id".into(),
+        ));
+      }
     };
     let tunnel_key = match find_tlv(tlvs, DO_KEY)? {
       Some(t) => TunnelKey::from_tlv(t)?,
-      None => return Err(IntraxError::InvalidData("data open missing tunnel key".into())),
+      None => {
+        return Err(IntraxError::InvalidData(
+          "data open missing tunnel key".into(),
+        ));
+      }
     };
-    Ok(DataOpen { stream_id, tunnel_key })
+    Ok(DataOpen {
+      stream_id,
+      tunnel_key,
+    })
   }
 }
 

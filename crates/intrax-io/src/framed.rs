@@ -40,7 +40,10 @@ pub struct FramedReader<R: AsyncRead + Unpin> {
 
 impl<R: AsyncRead + Unpin> FramedReader<R> {
   pub fn new(r: R) -> Self {
-    Self { r, dec: StreamDecoder::new() }
+    Self {
+      r,
+      dec: StreamDecoder::new(),
+    }
   }
 
   pub async fn recv(&mut self) -> Result<Message, IoError> {
@@ -70,11 +73,19 @@ pub struct PrefixReader<R> {
 
 impl<R> PrefixReader<R> {
   pub fn new(inner: R) -> Self {
-    Self { prefix: Vec::new(), pos: 0, inner }
+    Self {
+      prefix: Vec::new(),
+      pos: 0,
+      inner,
+    }
   }
 
   pub fn with_prefix(prefix: Vec<u8>, inner: R) -> Self {
-    Self { prefix, pos: 0, inner }
+    Self {
+      prefix,
+      pos: 0,
+      inner,
+    }
   }
 }
 
@@ -105,8 +116,8 @@ mod tests {
   #[tokio::test]
   async fn framed_round_trip_over_duplex() {
     let (a, b) = duplex(4096);
-    let (ra, wa) = tokio::io::split(a);
-    let (rb, wb) = tokio::io::split(b);
+    let (_ra, wa) = tokio::io::split(a);
+    let (rb, _wb) = tokio::io::split(b);
 
     let mut writer = FramedWriter::new(wa);
     let mut reader = FramedReader::new(rb);
