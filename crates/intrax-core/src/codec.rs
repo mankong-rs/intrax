@@ -1,0 +1,161 @@
+use crate::error::IntraxError;
+use crate::frame::{FLAG_ERROR, FRAME_HEADER_LEN, FrameHeader};
+use crate::msg::Message;
+use crate::tlv::{decode_tlvs, encode_tlvs, Tlv};
+use crate::wire::Reader;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameEnvelope {
+    pub mtype: u16,
+    pub flags: u8,
+    pub tlvs: Vec<Tlv>,
+}
+
+pub struct Codec;
+
+impl Codec {
+    pub fn encode(msg: &Message) -> Vec<u8> {
+        let mut body = Vec::new();
+        encode_tlvs(&msg.to_tlvs(), &mut body);
+        let mut hdr = FrameHeader::new(msg.mtype(), body.len());
+        if matches!(msg, Message::Error(_)) {
+            hdr.flags |= FLAG_ERROR;
+        }
+        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
+        hdr.encode(&mut out);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<(FrameEnvelope, usize), IntraxError> {
+        let hdr = FrameHeader::decode(buf)?;
+        let total = FRAME_HEADER_LEN + hdr.len as usize;
+        if buf.len() < total {
+            return Err(IntraxError::Truncated);
+        }
+        let mut r = Reader::new(&buf[FRAME_HEADER_LEN..total]);
+        let tlvs = decode_tlvs(&mut r)?;
+        Ok((FrameEnvelope { mtype: hdr.mtype, flags: hdr.flags, tlvs }, total))
+    }
+}
+
+pub struct StreamDecoder {
+    buf: Vec<u8>,
+}
+
+impl StreamDecoder {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    pub fn try_next(&mut self) -> Result<Option<FrameEnvelope>, IntraxError> {
+        if self.buf.len() < FRAME_HEADER_LEN {
+            return Ok(None);
+        }
+        let hdr = FrameHeader::decode(&self.buf)?;
+        let total = FRAME_HEADER_LEN + hdr.len as usize;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let mut r = Reader::new(&self.buf[FRAME_HEADER_LEN..total]);
+        let tlvs = decode_tlvs(&mut r)?;
+        let env = FrameEnvelope { mtype: hdr.mtype, flags: hdr.flags, tlvs };
+        self.buf.drain(..total);
+        Ok(Some(env))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::{Capabilities, Transport, TunnelType};
+    use crate::msg::{FlowClosed, Hello, OpenFlow, Ping, Pong, TunnelOpened};
+    use crate::tunnel::{TunnelKey, TunnelSelector};
+    use crate::version::ProtocolVersion;
+    use std::collections::BTreeSet;
+
+    fn hello() -> Message {
+        let mut caps = Capabilities {
+            transports: BTreeSet::new(),
+            tunnel_types: BTreeSet::new(),
+            extensions: BTreeSet::new(),
+        };
+        caps.transports.insert(Transport::Tcp);
+        caps.tunnel_types.insert(TunnelType::Tcp);
+        Message::Hello(Hello { version: ProtocolVersion::CURRENT, token: "t".into(), capabilities: caps })
+    }
+
+    #[test]
+    fn all_messages_round_trip_through_codec() {
+        let key = TunnelKey { tunnel_type: TunnelType::Tcp, selector: TunnelSelector::Port(1) };
+        let msgs = vec![
+            hello(),
+            Message::Ping(Ping { seq: 1 }),
+            Message::Pong(Pong { seq: 1 }),
+            Message::OpenFlow(OpenFlow { stream_id: 3, tunnel_key: key.clone() }),
+            Message::FlowClosed(FlowClosed { stream_id: 3 }),
+            Message::TunnelOpened(TunnelOpened { tunnel_key: Some(key), error: None }),
+        ];
+        for m in msgs {
+            let bytes = Codec::encode(&m);
+            let (env, n) = Codec::decode(&bytes).unwrap();
+            assert_eq!(n, bytes.len());
+            assert_eq!(Message::from_envelope(env).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn error_message_sets_error_flag() {
+        let m = Message::Error(crate::msg::OpError { code: 1, message: "x".into() });
+        let bytes = Codec::encode(&m);
+        let (env, _) = Codec::decode(&bytes).unwrap();
+        assert_ne!(env.flags & FLAG_ERROR, 0);
+    }
+
+    #[test]
+    fn stream_decoder_assembles_byte_by_byte() {
+        let bytes = Codec::encode(&hello());
+        let mut dec = StreamDecoder::new();
+        for &b in &bytes[..bytes.len() - 1] {
+            dec.push(&[b]);
+            assert!(dec.try_next().unwrap().is_none());
+        }
+        dec.push(&[bytes[bytes.len() - 1]]);
+        let env = dec.try_next().unwrap().expect("message");
+        assert_eq!(Message::from_envelope(env).unwrap(), hello());
+        assert!(dec.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn stream_decoder_multiple_frames_in_one_chunk() {
+        let a = Codec::encode(&hello());
+        let b = Codec::encode(&Message::Ping(Ping { seq: 9 }));
+        let mut dec = StreamDecoder::new();
+        dec.push(&a);
+        dec.push(&b);
+        let m1 = Message::from_envelope(dec.try_next().unwrap().unwrap()).unwrap();
+        let m2 = Message::from_envelope(dec.try_next().unwrap().unwrap()).unwrap();
+        assert_eq!(m1, hello());
+        assert_eq!(m2, Message::Ping(Ping { seq: 9 }));
+        assert!(dec.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_unknown_mtype_yields_unsupported_message() {
+        let mut bytes = Codec::encode(&hello());
+        bytes[5] = 0x01;
+        bytes[6] = 0xFF;
+        let (env, _) = Codec::decode(&bytes).unwrap();
+        assert_eq!(Message::from_envelope(env), Err(IntraxError::UnsupportedMessage { mtype: 0x01FF }));
+    }
+
+    #[test]
+    fn decode_truncated_body_is_error() {
+        let bytes = Codec::encode(&hello());
+        assert_eq!(Codec::decode(&bytes[..bytes.len() - 1]), Err(IntraxError::Truncated));
+    }
+}
