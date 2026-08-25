@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/intrax-core", "crates/intrax-io", "crates/intrax-control"]
+members = [
+  "crates/intrax-core",
+  "crates/intrax-io",
+  "crates/intrax-control",
+  "server",
+  "client",
+]
 resolver = "2"
 
 [workspace.dependencies]

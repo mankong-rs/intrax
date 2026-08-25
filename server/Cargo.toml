@@ -1,0 +1,14 @@
+[package]
+name = "intrax-server"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "intrax-server"
+path = "main.rs"
+
+[dependencies]
+intrax-core = { path = "../crates/intrax-core" }
+intrax-control = { path = "../crates/intrax-control" }
+intrax-io = { path = "../crates/intrax-io" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros"] }

@@ -1,1 +1,165 @@
-//! TOML 配置文件解析（Task 7 填充）。
+use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
+use serde::Deserialize;
+
+fn default_transport() -> String {
+  "tcp".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerToml {
+  pub bind: String,
+  pub control_port: u16,
+  pub tls_cert_path: String,
+  pub tls_key_path: String,
+  pub ca_cert_path: String,
+  pub token: String,
+  #[serde(default = "default_transport")]
+  pub transport: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientToml {
+  pub server_addr: String,
+  pub server_port: u16,
+  pub token: String,
+  pub client_cert_path: String,
+  pub client_key_path: String,
+  pub ca_cert_path: String,
+  #[serde(default = "default_transport")]
+  pub transport: String,
+  pub tunnels: Vec<TunnelToml>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelToml {
+  pub r#type: String,
+  pub local_host: String,
+  pub local_port: u16,
+  pub public_port: Option<u16>,
+  pub domain: Option<String>,
+  #[serde(default)]
+  pub tls_terminate: bool,
+}
+
+impl TunnelToml {
+  pub fn to_spec(&self) -> Result<TunnelSpec, IntraxError> {
+    let tunnel_type = match self.r#type.as_str() {
+      "tcp" => TunnelType::Tcp,
+      "udp" => TunnelType::Udp,
+      "http" => TunnelType::Http,
+      "https" => TunnelType::Https,
+      other => return Err(IntraxError::InvalidData(format!("unknown tunnel type {other}"))),
+    };
+    Ok(TunnelSpec {
+      tunnel_type,
+      local_host: self.local_host.clone(),
+      local_port: self.local_port,
+      public_port: self.public_port,
+      domain: self.domain.clone(),
+      tls_terminate: self.tls_terminate,
+      extra: vec![],
+    })
+  }
+}
+
+fn parse_transport(s: &str) -> Result<Transport, String> {
+  match s {
+    "tcp" => Ok(Transport::Tcp),
+    "quic" => Ok(Transport::Quic),
+    other => Err(format!("unknown transport {other} (expected tcp|quic)")),
+  }
+}
+
+pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), String> {
+  let t: ServerToml = toml::from_str(input).map_err(|e| e.to_string())?;
+  let transport = parse_transport(&t.transport)?;
+  let config = ServerConfig {
+    bind: t.bind,
+    control_port: t.control_port,
+    tls_cert_path: t.tls_cert_path,
+    tls_key_path: t.tls_key_path,
+    ca_cert_path: t.ca_cert_path,
+    token: t.token,
+    ..ServerConfig::default()
+  };
+  config.validate().map_err(|e| e.to_string())?;
+  Ok((config, transport))
+}
+
+pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), String> {
+  let t: ClientToml = toml::from_str(input).map_err(|e| e.to_string())?;
+  let transport = parse_transport(&t.transport)?;
+  let tunnels = t
+    .tunnels
+    .iter()
+    .map(|tt| tt.to_spec())
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| e.to_string())?;
+  let config = ClientConfig {
+    server_addr: t.server_addr,
+    server_port: t.server_port,
+    token: t.token,
+    client_cert_path: t.client_cert_path,
+    client_key_path: t.client_key_path,
+    ca_cert_path: t.ca_cert_path,
+    transport,
+    tunnels,
+  };
+  config.validate().map_err(|e| e.to_string())?;
+  Ok((config, transport))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const SERVER_TOML: &str = r#"
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "certs/server.crt"
+tls_key_path = "certs/server.key"
+ca_cert_path = "certs/ca.crt"
+token = "secret"
+"#;
+
+  const CLIENT_TOML: &str = r#"
+server_addr = "127.0.0.1"
+server_port = 7000
+token = "secret"
+client_cert_path = "certs/client.crt"
+client_key_path = "certs/client.key"
+ca_cert_path = "certs/ca.crt"
+transport = "tcp"
+
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 22
+public_port = 2222
+"#;
+
+  #[test]
+  fn parse_server_toml_ok() {
+    let (cfg, transport) = parse_server_toml(SERVER_TOML).unwrap();
+    assert_eq!(transport, Transport::Tcp);
+    assert_eq!(cfg.control_port, 7000);
+    assert_eq!(cfg.token, "secret");
+  }
+
+  #[test]
+  fn parse_client_toml_ok() {
+    let (cfg, transport) = parse_client_toml(CLIENT_TOML).unwrap();
+    assert_eq!(transport, Transport::Tcp);
+    assert_eq!(cfg.tunnels.len(), 1);
+    assert_eq!(cfg.tunnels[0].public_port, Some(2222));
+  }
+
+  #[test]
+  fn parse_bad_transport_fails() {
+    let bad = CLIENT_TOML.replace("transport = \"tcp\"", "transport = \"weird\"");
+    assert!(parse_client_toml(&bad).is_err());
+  }
+}
