@@ -1,0 +1,135 @@
+use intrax_io::error::IoError;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::server::ServerCore;
+
+pub const MAX_HEAD_SIZE: usize = 16 * 1024;
+
+pub async fn http_router(port: u16, core: ServerCore) {
+  let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+    Ok(l) => l,
+    Err(e) => {
+      tracing::warn!("bind http port {port} failed: {e}");
+      return;
+    }
+  };
+  loop {
+    let (mut socket, peer) = match listener.accept().await {
+      Ok(v) => v,
+      Err(_) => continue,
+    };
+    let core = core.clone();
+    tokio::spawn(async move {
+      let (head, rest) = match read_head(&mut socket).await {
+        Ok(v) => v,
+        Err(_) => return,
+      };
+      let host = match parse_host(&head) {
+        Some(h) => h.to_ascii_lowercase(),
+        None => {
+          let _ = socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
+          return;
+        }
+      };
+      let key = match core.route_for(&host).await {
+        Some(k) => k,
+        None => {
+          let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+          return;
+        }
+      };
+      let mut prefix = inject_forwarded(&head, &peer.ip().to_string());
+      prefix.extend_from_slice(&rest);
+      core.handle_flow(key, socket, prefix).await;
+    });
+  }
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+  buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// 读取请求头直到 `\r\n\r\n`，返回 (头含结尾, over-read 余量)。
+async fn read_head(socket: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), IoError> {
+  let mut buf: Vec<u8> = Vec::with_capacity(4096);
+  let mut chunk = [0u8; 1024];
+  loop {
+    if let Some(pos) = find_double_crlf(&buf) {
+      let head = buf[..pos + 4].to_vec();
+      let rest = buf[pos + 4..].to_vec();
+      return Ok((head, rest));
+    }
+    if buf.len() >= MAX_HEAD_SIZE {
+      return Err(IoError::Closed);
+    }
+    let n = socket.read(&mut chunk).await?;
+    if n == 0 {
+      return Err(IoError::Closed);
+    }
+    buf.extend_from_slice(&chunk[..n]);
+  }
+}
+
+fn parse_host(head: &[u8]) -> Option<&str> {
+  let text = std::str::from_utf8(head).ok()?;
+  let mut lines = text.split("\r\n");
+  lines.next()?; // 请求行
+  for line in lines {
+    if line.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = line.split_once(':') {
+      if k.trim().eq_ignore_ascii_case("host") {
+        return Some(v.trim());
+      }
+    }
+  }
+  None
+}
+
+fn inject_forwarded(head: &[u8], client_ip: &str) -> Vec<u8> {
+  let text = std::str::from_utf8(head).unwrap_or("");
+  if let Some(pos) = text.find("\r\n\r\n") {
+    let mut out = text[..pos].to_string();
+    out.push_str("\r\n");
+    out.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
+    out.push_str(&format!("X-Real-IP: {client_ip}\r\n"));
+    out.push_str("\r\n");
+    out.into_bytes()
+  } else {
+    head.to_vec()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn find_double_crlf_works() {
+    assert_eq!(find_double_crlf(b"GET / HTTP/1.1\r\n\r\n"), Some(14));
+    assert_eq!(find_double_crlf(b"abc"), None);
+  }
+
+  #[test]
+  fn parse_host_extracts() {
+    let head = b"GET / HTTP/1.1\r\nHost: A.example.com\r\nUser-Agent: t\r\n\r\n";
+    assert_eq!(parse_host(head), Some("A.example.com"));
+    assert_eq!(parse_host(b"GET / HTTP/1.1\r\n\r\n"), None);
+  }
+
+  #[test]
+  fn inject_forwarded_adds_headers() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let out = inject_forwarded(head, "1.2.3.4");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("X-Forwarded-For: 1.2.3.4"));
+    assert!(text.contains("X-Real-IP: 1.2.3.4"));
+    assert!(text.ends_with("\r\n\r\n"));
+  }
+}

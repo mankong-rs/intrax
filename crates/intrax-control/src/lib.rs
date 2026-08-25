@@ -3,5 +3,7 @@
 pub mod client;
 pub mod config_file;
 pub mod handshake;
+pub mod http;
+pub mod https;
 pub mod registry;
 pub mod server;

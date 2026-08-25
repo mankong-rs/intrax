@@ -3,19 +3,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use intrax_core::msg::{
-  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
+  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed,
+  TunnelOpened,
 };
 use intrax_core::{IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector};
 use intrax_io::error::IoError;
-use intrax_io::forward::relay;
+use intrax_io::forward::relay_with_prefix;
 use intrax_io::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
 
 type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
+type Routes = Arc<RwLock<HashMap<String, TunnelKey>>>;
+type Clients = Arc<RwLock<HashMap<String, mpsc::UnboundedSender<Message>>>>;
 
 #[derive(Clone)]
 pub struct ServerCore {
@@ -24,9 +27,65 @@ pub struct ServerCore {
   pending: PendingFlows,
   stream_id: Arc<AtomicU64>,
   session_id: Arc<AtomicU64>,
+  clients: Clients,
+  routes: Routes,
+  http_port: Option<u16>,
+  https_port: Option<u16>,
 }
 
 impl ServerCore {
+  /// 按域名查 7 层路由。
+  pub async fn route_for(&self, host: &str) -> Option<TunnelKey> {
+    self.routes.read().await.get(host).cloned()
+  }
+
+  /// 分配流 ID、登记 pending、经客户端 outbound 发 OpenFlow，返回 (sid, outbound, rx)。
+  async fn begin_flow(
+    &self,
+    key: &TunnelKey,
+  ) -> Result<(u32, mpsc::UnboundedSender<Message>, oneshot::Receiver<Box<dyn DataStream>>), IoError>
+  {
+    let owner = self
+      .registry
+      .read()
+      .await
+      .get(key)
+      .map(|s| s.owner.clone())
+      .ok_or(IoError::Protocol(IntraxError::TunnelNotFound))?;
+    let outbound = self
+      .clients
+      .read()
+      .await
+      .get(&owner)
+      .cloned()
+      .ok_or(IoError::Closed)?;
+    let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
+    let (tx, rx) = oneshot::channel();
+    self.pending.lock().await.insert(sid, tx);
+    let _ = outbound.send(Message::OpenFlow(OpenFlow {
+      stream_id: sid,
+      tunnel_key: key.clone(),
+    }));
+    Ok((sid, outbound, rx))
+  }
+
+  /// 完整流生命周期：OpenFlow → 等待数据流 → 前缀转发 → FlowClosed。
+  pub async fn handle_flow(&self, key: TunnelKey, socket: TcpStream, prefix: Vec<u8>) {
+    let (sid, outbound, rx) = match self.begin_flow(&key).await {
+      Ok(v) => v,
+      Err(e) => {
+        tracing::warn!("begin flow for {key:?} failed: {e}");
+        return;
+      }
+    };
+    let stream = match rx.await {
+      Ok(s) => s,
+      Err(_) => return,
+    };
+    let _ = relay_with_prefix(stream, socket, prefix).await;
+    let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
+  }
+
   async fn handle_control(self, mut control: Box<dyn ControlChannel>) -> Result<(), IoError> {
     let hello = match control.recv().await? {
       Message::Hello(h) => h,
@@ -61,7 +120,9 @@ impl ServerCore {
       }))
       .await?;
 
+    let owner = format!("session-{session_id}");
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+    self.clients.write().await.insert(owner.clone(), outbound_tx.clone());
 
     loop {
       tokio::select! {
@@ -69,11 +130,15 @@ impl ServerCore {
           let msg = match incoming { Ok(m) => m, Err(_) => break };
           match msg {
             Message::OpenTunnel(OpenTunnel { spec }) => {
-              let owner = format!("session-{session_id}");
               match self.registry.write().await.register(&spec, &owner) {
                 Ok(key) => {
-                  if let TunnelSelector::Port(port) = &key.selector {
-                    self.spawn_tcp_listener(key.clone(), *port, outbound_tx.clone());
+                  match &key.selector {
+                    TunnelSelector::Port(port) => {
+                      self.spawn_tcp_listener(key.clone(), *port);
+                    }
+                    TunnelSelector::Domain(d) => {
+                      self.routes.write().await.insert(d.to_ascii_lowercase(), key.clone());
+                    }
                   }
                   control.send(&Message::TunnelOpened(TunnelOpened { tunnel_key: Some(key), error: None })).await?;
                 }
@@ -86,6 +151,9 @@ impl ServerCore {
               }
             }
             Message::TunnelClosed(TunnelClosed { tunnel_key }) => {
+              if let TunnelSelector::Domain(d) = &tunnel_key.selector {
+                self.routes.write().await.remove(&d.to_ascii_lowercase());
+              }
               self.registry.write().await.unregister(&tunnel_key);
             }
             Message::Ping(Ping { seq }) => {
@@ -101,17 +169,20 @@ impl ServerCore {
         }
       }
     }
+
+    // 会话断连：清理 clients / 注册表 / 路由表
+    self.clients.write().await.remove(&owner);
+    let removed = self.registry.write().await.unregister_owner(&owner);
+    for key in removed {
+      if let TunnelSelector::Domain(d) = &key.selector {
+        self.routes.write().await.remove(&d.to_ascii_lowercase());
+      }
+    }
     Ok(())
   }
 
-  fn spawn_tcp_listener(
-    &self,
-    key: TunnelKey,
-    port: u16,
-    outbound: mpsc::UnboundedSender<Message>,
-  ) {
-    let pending = self.pending.clone();
-    let stream_id = self.stream_id.clone();
+  fn spawn_tcp_listener(&self, key: TunnelKey, port: u16) {
+    let core = self.clone();
     tokio::spawn(async move {
       let listener = match TcpListener::bind(("0.0.0.0", port)).await {
         Ok(l) => l,
@@ -125,21 +196,10 @@ impl ServerCore {
           Ok(v) => v,
           Err(_) => continue,
         };
-        let sid = stream_id.fetch_add(1, Ordering::Relaxed) as u32;
-        let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(sid, tx);
-        let _ = outbound.send(Message::OpenFlow(OpenFlow {
-          stream_id: sid,
-          tunnel_key: key.clone(),
-        }));
-        let stream = match rx.await {
-          Ok(s) => s,
-          Err(_) => continue,
-        };
-        let outbound = outbound.clone();
+        let core = core.clone();
+        let key = key.clone();
         tokio::spawn(async move {
-          let _ = relay(stream, socket).await;
-          let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
+          core.handle_flow(key, socket, Vec::new()).await;
         });
       }
     });
@@ -159,6 +219,10 @@ impl Server {
         pending: Arc::new(Mutex::new(HashMap::new())),
         stream_id: Arc::new(AtomicU64::new(1)),
         session_id: Arc::new(AtomicU64::new(1)),
+        clients: Arc::new(RwLock::new(HashMap::new())),
+        routes: Arc::new(RwLock::new(HashMap::new())),
+        http_port: config.http_port,
+        https_port: config.https_port,
       },
     }
   }
@@ -180,6 +244,15 @@ impl Server {
         }
       }
     });
+
+    if let Some(port) = self.core.http_port {
+      let core = self.core.clone();
+      tokio::spawn(async move { crate::http::http_router(port, core).await; });
+    }
+    if let Some(port) = self.core.https_port {
+      let core = self.core.clone();
+      tokio::spawn(async move { crate::https::https_router(port, core).await; });
+    }
 
     loop {
       let control = match control_accept.accept_control().await {
