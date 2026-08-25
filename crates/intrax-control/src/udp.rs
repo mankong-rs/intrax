@@ -130,20 +130,20 @@ fn udp_clone(s: UdpSocket) -> std::io::Result<(UdpSocket, UdpSocket)> {
   Ok((a, b))
 }
 
+type ClientSessions = Arc<Mutex<HashMap<u32, (UdpSocket, Instant, tokio::task::JoinHandle<()>)>>>;
+
 /// 客户端 UDP 隧道桥：持久数据流 ↔ 本地 UDP 服务。
 pub async fn udp_client_bridge(
   stream: Box<dyn DataStream>,
   local: (&str, u16),
 ) -> Result<(), IoError> {
   let (mut dr, mut dw) = stream.split();
-  let local_addr: SocketAddr = format!("{}:{}", local.0, local.1)
-    .parse()
-    .map_err(|e| {
-      IoError::Protocol(intrax_core::IntraxError::InvalidData(format!("bad local addr: {e}")))
-    })?;
-  // session_id → (本地 UDP socket, 最后活跃, 回包读取任务)
-  let sessions: Arc<Mutex<HashMap<u32, (UdpSocket, Instant, tokio::task::JoinHandle<()>)>>> =
-    Arc::new(Mutex::new(HashMap::new()));
+  let local_addr: SocketAddr = format!("{}:{}", local.0, local.1).parse().map_err(|e| {
+    IoError::Protocol(intrax_core::IntraxError::InvalidData(format!(
+      "bad local addr: {e}"
+    )))
+  })?;
+  let sessions: ClientSessions = Arc::new(Mutex::new(HashMap::new()));
   let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Vec<u8>)>();
   let mut sweep = tokio::time::interval(SESSION_SWEEP);
   sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -203,7 +203,7 @@ pub async fn udp_client_bridge(
     }
   }
 
-  for (_, (_, _, h)) in sessions.lock().await.iter() {
+  for (_, _, h) in sessions.lock().await.values() {
     h.abort();
   }
   Ok(())
@@ -213,7 +213,7 @@ pub async fn udp_client_bridge(
 mod tests {
   use super::*;
   use async_trait::async_trait;
-  use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
   struct DuplexRead {
     r: tokio::io::ReadHalf<tokio::io::DuplexStream>,

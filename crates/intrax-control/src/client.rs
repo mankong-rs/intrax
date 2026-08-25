@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong};
-use intrax_core::{ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSpec, TunnelType};
+use intrax_core::{
+  ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSpec, TunnelType,
+};
 use intrax_io::error::IoError;
 use intrax_io::forward::relay;
 use intrax_io::transport::Dialer;

@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
 use intrax_io::cert::{
-  generate_test_certs, client_tls_config, quic_client_config, quic_server_config,
-  server_tls_config, ALPN_CONTROL, ALPN_DATA,
+  ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, quic_client_config,
+  quic_server_config, server_tls_config,
 };
 use intrax_io::quic::{QuicAcceptor, QuicDialer};
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
@@ -39,7 +39,10 @@ async fn e2e(
   tokio::spawn(udp_echo_service(local_addr));
   let public_port = free_port().await;
 
-  let server_cfg = ServerConfig { token: "t".into(), ..ServerConfig::default() };
+  let server_cfg = ServerConfig {
+    token: "t".into(),
+    ..ServerConfig::default()
+  };
   tokio::spawn(Server::new(server_cfg).run(control_acc, data_acc));
 
   let client_cfg = ClientConfig {
@@ -68,7 +71,11 @@ async fn e2e(
   for _ in 0..200 {
     let _ = ext.send_to(b"udp-echo", ("127.0.0.1", public_port)).await;
     let mut buf = [0u8; 64];
-    match tokio::time::timeout(std::time::Duration::from_millis(100), ext.recv_from(&mut buf)).await
+    match tokio::time::timeout(
+      std::time::Duration::from_millis(100),
+      ext.recv_from(&mut buf),
+    )
+    .await
     {
       Ok(Ok((n, _))) if &buf[..n] == b"udp-echo" => {
         ok = true;
@@ -85,10 +92,16 @@ async fn e2e(
 async fn udp_tunnel_tcp_transport() {
   let certs = generate_test_certs();
   let server_tls = server_tls_config(&certs).unwrap();
-  let (c, d, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls).await.unwrap();
+  let (c, d, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
-  let dialer = TcpDialer { server_addr: addr, control_config: control_cfg, data_config: data_cfg };
+  let dialer = TcpDialer {
+    server_addr: addr,
+    control_config: control_cfg,
+    data_config: data_cfg,
+  };
   e2e(Box::new(c), Box::new(d), Box::new(dialer), Transport::Tcp).await;
 }
 
@@ -97,7 +110,12 @@ async fn udp_tunnel_quic_transport() {
   let certs = generate_test_certs();
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
-  let (c, d, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg).await.unwrap();
-  let dialer = QuicDialer { server_addr: addr, client_config: client_cfg };
+  let (c, d, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+    .await
+    .unwrap();
+  let dialer = QuicDialer {
+    server_addr: addr,
+    client_config: client_cfg,
+  };
   e2e(Box::new(c), Box::new(d), Box::new(dialer), Transport::Quic).await;
 }
