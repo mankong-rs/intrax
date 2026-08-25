@@ -1,0 +1,17 @@
+[package]
+name = "intrax-io"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+intrax-core = { path = "../intrax-core" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+rustls = "0.23"
+tokio-rustls = "0.26"
+quinn = "0.11"
+async-trait = "0.1"
+tracing = "0.1"
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio = { version = "1", features = ["full", "macros"] }
