@@ -143,9 +143,12 @@ pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, IoEr
   let mut reader = BufReader::new(File::open(path).map_err(IoError::Io)?);
   let certs = rustls_pemfile::certs(&mut reader)
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| IoError::Io(e))?;
+    .map_err(IoError::Io)?;
   if certs.is_empty() {
-    return Err(IoError::Tls(format!("no certificates in {}", path.display())));
+    return Err(IoError::Tls(format!(
+      "no certificates in {}",
+      path.display()
+    )));
   }
   Ok(certs)
 }
@@ -153,7 +156,7 @@ pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, IoEr
 pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, IoError> {
   let mut reader = BufReader::new(File::open(path).map_err(IoError::Io)?);
   rustls_pemfile::private_key(&mut reader)
-    .map_err(|e| IoError::Io(e))?
+    .map_err(IoError::Io)?
     .ok_or_else(|| IoError::Tls(format!("no private key in {}", path.display())))
 }
 
@@ -257,9 +260,17 @@ pub fn gencert_files(dir: &Path) -> Result<String, IoError> {
   };
   write("ca.crt", certs.ca_der.as_ref(), "CERTIFICATE")?;
   write("server.crt", certs.server_cert.as_ref(), "CERTIFICATE")?;
-  write("server.key", &private_key_der_bytes(&certs.server_key), "PRIVATE KEY")?;
+  write(
+    "server.key",
+    &private_key_der_bytes(&certs.server_key),
+    "PRIVATE KEY",
+  )?;
   write("client.crt", certs.client_cert.as_ref(), "CERTIFICATE")?;
-  write("client.key", &private_key_der_bytes(&certs.client_key), "PRIVATE KEY")?;
+  write(
+    "client.key",
+    &private_key_der_bytes(&certs.client_key),
+    "PRIVATE KEY",
+  )?;
   let now = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|d| d.as_nanos())
@@ -300,31 +311,39 @@ mod tests {
     assert!(dir.join("server.crt").exists());
     assert!(dir.join("client.key").exists());
 
-    assert!(client_tls_config_from_pem(
-      &dir.join("ca.crt"),
-      &dir.join("client.crt"),
-      &dir.join("client.key"),
-      ALPN_CONTROL
-    )
-    .is_ok());
-    assert!(server_tls_config_from_pem(
-      &dir.join("ca.crt"),
-      &dir.join("server.crt"),
-      &dir.join("server.key")
-    )
-    .is_ok());
-    assert!(quic_client_config_from_pem(
-      &dir.join("ca.crt"),
-      &dir.join("client.crt"),
-      &dir.join("client.key")
-    )
-    .is_ok());
-    assert!(quic_server_config_from_pem(
-      &dir.join("ca.crt"),
-      &dir.join("server.crt"),
-      &dir.join("server.key")
-    )
-    .is_ok());
+    assert!(
+      client_tls_config_from_pem(
+        &dir.join("ca.crt"),
+        &dir.join("client.crt"),
+        &dir.join("client.key"),
+        ALPN_CONTROL
+      )
+      .is_ok()
+    );
+    assert!(
+      server_tls_config_from_pem(
+        &dir.join("ca.crt"),
+        &dir.join("server.crt"),
+        &dir.join("server.key")
+      )
+      .is_ok()
+    );
+    assert!(
+      quic_client_config_from_pem(
+        &dir.join("ca.crt"),
+        &dir.join("client.crt"),
+        &dir.join("client.key")
+      )
+      .is_ok()
+    );
+    assert!(
+      quic_server_config_from_pem(
+        &dir.join("ca.crt"),
+        &dir.join("server.crt"),
+        &dir.join("server.key")
+      )
+      .is_ok()
+    );
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

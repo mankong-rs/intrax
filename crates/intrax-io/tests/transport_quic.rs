@@ -26,9 +26,10 @@ async fn quic_control_hello_round_trip() {
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
 
-  let (mut control_acc, mut data_acc, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
-    .await
-    .unwrap();
+  let (mut control_acc, _data_acc, addr) =
+    QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+      .await
+      .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = control_acc.accept_control().await.unwrap();
@@ -55,9 +56,10 @@ async fn quic_data_echo() {
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
 
-  let (mut control_acc, mut data_acc, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
-    .await
-    .unwrap();
+  let (mut control_acc, mut data_acc, addr) =
+    QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+      .await
+      .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = control_acc.accept_control().await.unwrap();

@@ -31,7 +31,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )?;
       let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
       let (c, d, a) = intrax_io::tcp::TcpAcceptor::bind(bind, cfg).await?;
-      (Box::new(c) as Box<dyn ControlAcceptor>, Box::new(d) as Box<dyn DataAcceptor>, a)
+      (
+        Box::new(c) as Box<dyn ControlAcceptor>,
+        Box::new(d) as Box<dyn DataAcceptor>,
+        a,
+      )
     }
     Transport::Quic => {
       let cfg = intrax_io::cert::quic_server_config_from_pem(
@@ -41,7 +45,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )?;
       let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
       let (c, d, a) = intrax_io::quic::QuicAcceptor::bind(bind, cfg).await?;
-      (Box::new(c) as Box<dyn ControlAcceptor>, Box::new(d) as Box<dyn DataAcceptor>, a)
+      (
+        Box::new(c) as Box<dyn ControlAcceptor>,
+        Box::new(d) as Box<dyn DataAcceptor>,
+        a,
+      )
     }
   };
   println!("intrax-server control listening on {addr}");

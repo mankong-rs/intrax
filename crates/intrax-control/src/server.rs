@@ -1,28 +1,27 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use intrax_core::msg::{
-  FlowClosed, HelloResponse, OpenFlow, OpenTunnel, OpError, Ping, Pong, TunnelClosed,
-  TunnelOpened,
+  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
-use intrax_core::{
-  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector,
-};
+use intrax_core::{IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector};
 use intrax_io::error::IoError;
 use intrax_io::forward::relay;
 use intrax_io::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
+
+type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
 
 #[derive(Clone)]
 pub struct ServerCore {
   token: String,
   registry: Arc<RwLock<TunnelRegistry>>,
-  pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>,
+  pending: PendingFlows,
   stream_id: Arc<AtomicU64>,
   session_id: Arc<AtomicU64>,
 }
@@ -31,7 +30,11 @@ impl ServerCore {
   async fn handle_control(self, mut control: Box<dyn ControlChannel>) -> Result<(), IoError> {
     let hello = match control.recv().await? {
       Message::Hello(h) => h,
-      _ => return Err(IoError::Protocol(IntraxError::InvalidData("expected Hello".into()))),
+      _ => {
+        return Err(IoError::Protocol(IntraxError::InvalidData(
+          "expected Hello".into(),
+        )));
+      }
     };
     let (version, _caps) = match negotiate_hello(&self.token, &hello) {
       Ok(r) => (r.version, r.capabilities),
@@ -40,7 +43,10 @@ impl ServerCore {
           .send(&Message::HelloResponse(HelloResponse {
             negotiated_version: ProtocolVersion::CURRENT,
             session_id: 0,
-            error: Some(OpError { code: e.code(), message: e.to_string() }),
+            error: Some(OpError {
+              code: e.code(),
+              message: e.to_string(),
+            }),
           }))
           .await;
         return Ok(());
@@ -122,7 +128,10 @@ impl ServerCore {
         let sid = stream_id.fetch_add(1, Ordering::Relaxed) as u32;
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(sid, tx);
-        let _ = outbound.send(Message::OpenFlow(OpenFlow { stream_id: sid, tunnel_key: key.clone() }));
+        let _ = outbound.send(Message::OpenFlow(OpenFlow {
+          stream_id: sid,
+          tunnel_key: key.clone(),
+        }));
         let stream = match rx.await {
           Ok(s) => s,
           Err(_) => continue,

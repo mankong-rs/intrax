@@ -28,7 +28,11 @@ impl Client {
     control.send(&hello).await?;
     let resp = match control.recv().await? {
       Message::HelloResponse(r) => r,
-      _ => return Err(IoError::Protocol(IntraxError::InvalidData("expected HelloResponse".into()))),
+      _ => {
+        return Err(IoError::Protocol(IntraxError::InvalidData(
+          "expected HelloResponse".into(),
+        )));
+      }
     };
     if let Some(e) = resp.error {
       return Err(IoError::Protocol(IntraxError::InvalidData(format!(
@@ -39,23 +43,27 @@ impl Client {
 
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     for spec in &self.config.tunnels {
-      control.send(&Message::OpenTunnel(OpenTunnel { spec: spec.clone() })).await?;
-      match control.recv().await? {
-        Message::TunnelOpened(t) => match (t.tunnel_key, t.error) {
+      control
+        .send(&Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
+        .await?;
+      if let Message::TunnelOpened(t) = control.recv().await? {
+        match (t.tunnel_key, t.error) {
           (Some(key), None) => {
             specs.insert(key.clone(), spec.clone());
             tracing::info!("tunnel registered: {key:?}");
           }
           (None, Some(e)) => tracing::warn!("tunnel rejected: code={} msg={}", e.code, e.message),
           _ => {}
-        },
-        _ => {}
+        }
       }
     }
 
     loop {
       match control.recv().await? {
-        Message::OpenFlow(OpenFlow { stream_id, tunnel_key }) => {
+        Message::OpenFlow(OpenFlow {
+          stream_id,
+          tunnel_key,
+        }) => {
           if let Some(spec) = specs.get(&tunnel_key) {
             match control.open_data(stream_id, &tunnel_key).await {
               Ok(stream) => {

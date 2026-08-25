@@ -6,7 +6,12 @@ pub fn server_capabilities() -> Capabilities {
   let mut caps = Capabilities::default();
   caps.transports.insert(Transport::Tcp);
   caps.transports.insert(Transport::Quic);
-  for t in [TunnelType::Tcp, TunnelType::Udp, TunnelType::Http, TunnelType::Https] {
+  for t in [
+    TunnelType::Tcp,
+    TunnelType::Udp,
+    TunnelType::Http,
+    TunnelType::Https,
+  ] {
     caps.tunnel_types.insert(t);
   }
   caps
@@ -32,7 +37,10 @@ pub fn negotiate_hello(server_token: &str, hello: &Hello) -> Result<HandshakeRes
     &server_capabilities(),
     &hello.capabilities,
   )?;
-  Ok(HandshakeResult { version: negotiation.version, capabilities: negotiation.capabilities })
+  Ok(HandshakeResult {
+    version: negotiation.version,
+    capabilities: negotiation.capabilities,
+  })
 }
 
 #[cfg(test)]
@@ -40,7 +48,11 @@ mod tests {
   use super::*;
 
   fn hello_with(token: &str, version: ProtocolVersion) -> Hello {
-    Hello { version, token: token.into(), capabilities: client_capabilities() }
+    Hello {
+      version,
+      token: token.into(),
+      capabilities: client_capabilities(),
+    }
   }
 
   #[test]
@@ -55,12 +67,18 @@ mod tests {
   #[test]
   fn wrong_token_is_auth_failed() {
     let h = hello_with("bad", ProtocolVersion::CURRENT);
-    assert!(matches!(negotiate_hello("secret", &h), Err(IntraxError::AuthFailed)));
+    assert!(matches!(
+      negotiate_hello("secret", &h),
+      Err(IntraxError::AuthFailed)
+    ));
   }
 
   #[test]
   fn major_mismatch_is_version_error() {
     let h = hello_with("secret", ProtocolVersion { major: 2, minor: 0 });
-    assert!(matches!(negotiate_hello("secret", &h), Err(IntraxError::VersionMismatch { .. })));
+    assert!(matches!(
+      negotiate_hello("secret", &h),
+      Err(IntraxError::VersionMismatch { .. })
+    ));
   }
 }

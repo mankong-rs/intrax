@@ -51,7 +51,11 @@ impl TunnelToml {
       "udp" => TunnelType::Udp,
       "http" => TunnelType::Http,
       "https" => TunnelType::Https,
-      other => return Err(IntraxError::InvalidData(format!("unknown tunnel type {other}"))),
+      other => {
+        return Err(IntraxError::InvalidData(format!(
+          "unknown tunnel type {other}"
+        )));
+      }
     };
     Ok(TunnelSpec {
       tunnel_type,

@@ -15,7 +15,9 @@ use crate::cert::{ALPN_CONTROL, ALPN_DATA};
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
 use crate::tcp::handshake::read_data_open;
-use crate::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer};
+use crate::transport::{
+  ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer,
+};
 
 pub mod handshake;
 
@@ -83,7 +85,10 @@ impl DataStream for TcpDataStream {
   }
 
   fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
-    (Box::new(TcpRead { r: self.read }), Box::new(TcpWrite { w: self.write }))
+    (
+      Box::new(TcpRead { r: self.read }),
+      Box::new(TcpWrite { w: self.write }),
+    )
   }
 }
 
@@ -268,6 +273,10 @@ impl TcpAcceptor {
         });
       }
     });
-    Ok((TcpControlAcceptor { rx: control_rx }, TcpDataAcceptor { rx: data_rx }, local))
+    Ok((
+      TcpControlAcceptor { rx: control_rx },
+      TcpDataAcceptor { rx: data_rx },
+      local,
+    ))
   }
 }

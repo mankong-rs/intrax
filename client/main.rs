@@ -43,7 +43,10 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         Path::new(&config.client_key_path),
       )?;
       let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port).parse()?;
-      Box::new(intrax_io::quic::QuicDialer { server_addr: addr, client_config: client_cfg })
+      Box::new(intrax_io::quic::QuicDialer {
+        server_addr: addr,
+        client_config: client_cfg,
+      })
     }
   };
   println!("intrax-client connecting to {}", config.server_addr);

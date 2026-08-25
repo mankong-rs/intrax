@@ -29,9 +29,10 @@ async fn tcp_control_hello_round_trip() {
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
 
-  let (mut control_acc, mut data_acc, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
-    .await
-    .unwrap();
+  let (mut control_acc, _data_acc, addr) =
+    TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+      .await
+      .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = control_acc.accept_control().await.unwrap();
@@ -60,9 +61,10 @@ async fn tcp_data_echo() {
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
 
-  let (mut control_acc, mut data_acc, addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
-    .await
-    .unwrap();
+  let (mut control_acc, mut data_acc, addr) =
+    TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+      .await
+      .unwrap();
 
   let server_task = tokio::spawn(async move {
     let mut control = control_acc.accept_control().await.unwrap();

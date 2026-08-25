@@ -53,7 +53,7 @@ async fn socket_to_stream(
 mod tests {
   use super::*;
   use async_trait::async_trait;
-  use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
   use tokio::net::TcpListener;
 
   struct DuplexRead {
@@ -104,7 +104,10 @@ mod tests {
       Ok(())
     }
     fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
-      (Box::new(DuplexRead { r: self.read }), Box::new(DuplexWrite { w: self.write }))
+      (
+        Box::new(DuplexRead { r: self.read }),
+        Box::new(DuplexWrite { w: self.write }),
+      )
     }
   }
 
@@ -112,7 +115,10 @@ mod tests {
   async fn relay_forwards_both_directions() {
     let (a, mut b) = duplex(64 * 1024);
     let (ra, wa) = tokio::io::split(a);
-    let ds = DuplexDataStream { read: ra, write: wa };
+    let ds = DuplexDataStream {
+      read: ra,
+      write: wa,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -40,12 +40,19 @@ impl DataWrite for QuicWrite {
       .write_all(buf)
       .await
       .map_err(|e| IoError::Quic(format!("{e:?}")))?;
-    self.w.flush().await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    self
+      .w
+      .flush()
+      .await
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
     Ok(())
   }
 
   async fn shutdown(&mut self) -> Result<(), IoError> {
-    self.w.finish().map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    self
+      .w
+      .finish()
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
     Ok(())
   }
 }
@@ -79,7 +86,10 @@ impl DataStream for QuicDataStream {
   }
 
   fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
-    (Box::new(QuicRead { r: self.read }), Box::new(QuicWrite { w: self.send }))
+    (
+      Box::new(QuicRead { r: self.read }),
+      Box::new(QuicWrite { w: self.send }),
+    )
   }
 }
 
@@ -296,6 +306,10 @@ impl QuicAcceptor {
         });
       }
     });
-    Ok((QuicControlAcceptor { rx: control_rx }, QuicDataAcceptor { rx: data_rx }, local))
+    Ok((
+      QuicControlAcceptor { rx: control_rx },
+      QuicDataAcceptor { rx: data_rx },
+      local,
+    ))
   }
 }
