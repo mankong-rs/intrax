@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use intrax_core::Transport;
 use intrax_io::transport::{ControlAcceptor, DataAcceptor};
@@ -21,6 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let input = std::fs::read_to_string(config_path)?;
   let (config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
+  let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
+  let dashboard_port = config.dashboard_port;
 
   let (control_acc, data_acc, addr) = match transport {
     Transport::Tcp => {
@@ -52,8 +55,16 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )
     }
   };
+  if let Some(port) = dashboard_port {
+    let m = metrics.clone();
+    tokio::spawn(async move {
+      if let Err(e) = intrax_dashboard::serve(port, m).await {
+        eprintln!("dashboard error: {e}");
+      }
+    });
+  }
   println!("intrax-server control listening on {addr}");
-  let server = intrax_control::server::Server::new(config);
+  let server = intrax_control::server::Server::new(config).with_metrics(metrics);
   server.run(control_acc, data_acc).await?;
   Ok(())
 }
