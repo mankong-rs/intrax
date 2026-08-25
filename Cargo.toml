@@ -1,5 +1,5 @@
 [workspace]
-members = []
+members = ["crates/intrax-core"]
 resolver = "2"
 
 [workspace.dependencies]
