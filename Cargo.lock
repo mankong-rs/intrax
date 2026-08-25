@@ -325,8 +325,10 @@ version = "0.1.0"
 dependencies = [
  "intrax-core",
  "intrax-io",
+ "rustls",
  "serde",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
 ]
