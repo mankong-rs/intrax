@@ -1,0 +1,305 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use intrax_io::error::IoError;
+use intrax_io::transport::{DataRead, DataStream};
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+
+pub const SESSION_TTL: Duration = Duration::from_secs(300);
+pub const SESSION_SWEEP: Duration = Duration::from_secs(30);
+pub const MAX_DATAGRAM: usize = 65507;
+
+/// 数据报帧：u32 session_id BE | u16 len BE | payload
+pub fn encode_frame(session_id: u32, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(6 + payload.len());
+  out.extend_from_slice(&session_id.to_be_bytes());
+  out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+  out.extend_from_slice(payload);
+  out
+}
+
+async fn read_exact_data(dr: &mut dyn DataRead, buf: &mut [u8]) -> Result<(), IoError> {
+  let mut off = 0;
+  while off < buf.len() {
+    let n = dr.read(&mut buf[off..]).await?;
+    if n == 0 {
+      return Err(IoError::Closed);
+    }
+    off += n;
+  }
+  Ok(())
+}
+
+pub async fn read_frame_data(dr: &mut dyn DataRead) -> Result<(u32, Vec<u8>), IoError> {
+  let mut hdr = [0u8; 6];
+  read_exact_data(dr, &mut hdr).await?;
+  let session_id = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+  let len = u16::from_be_bytes(hdr[4..6].try_into().unwrap()) as usize;
+  if len > MAX_DATAGRAM {
+    return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
+      "datagram too large".into(),
+    )));
+  }
+  let mut payload = vec![0u8; len];
+  read_exact_data(dr, &mut payload).await?;
+  Ok((session_id, payload))
+}
+
+#[derive(Debug, Clone)]
+struct ServerSession {
+  ext: SocketAddr,
+  last_active: Instant,
+}
+
+/// 服务端 UDP 隧道桥：公网 UDP socket ↔ 持久数据流。
+pub async fn udp_tunnel_server(udp: UdpSocket, stream: Box<dyn DataStream>) -> Result<(), IoError> {
+  let (mut dr, mut dw) = stream.split();
+  let sessions = Arc::new(Mutex::new(HashMap::<u32, ServerSession>::new()));
+  let ext_map = Arc::new(Mutex::new(HashMap::<SocketAddr, u32>::new()));
+  let next = Arc::new(AtomicU32::new(1));
+  let mut sweep = tokio::time::interval(SESSION_SWEEP);
+  sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+  let mut buf = [0u8; MAX_DATAGRAM];
+  loop {
+    tokio::select! {
+      r = udp.recv_from(&mut buf) => {
+        let (n, ext) = match r { Ok(v) => v, Err(_) => break };
+        let sid = {
+          let mut m = ext_map.lock().await;
+          match m.get(&ext) {
+            Some(&s) => s,
+            None => {
+              let s = next.fetch_add(1, Ordering::Relaxed);
+              m.insert(ext, s);
+              sessions.lock().await.insert(s, ServerSession { ext, last_active: Instant::now() });
+              s
+            }
+          }
+        };
+        if let Some(s) = sessions.lock().await.get_mut(&sid) {
+          s.last_active = Instant::now();
+        }
+        let frame = encode_frame(sid, &buf[..n]);
+        if dw.write(&frame).await.is_err() {
+          break;
+        }
+      }
+      r = read_frame_data(&mut *dr) => {
+        let (sid, payload) = match r { Ok(v) => v, Err(_) => break };
+        let ext = match sessions.lock().await.get(&sid).map(|s| s.ext) {
+          Some(e) => e,
+          None => continue,
+        };
+        if let Some(s) = sessions.lock().await.get_mut(&sid) {
+          s.last_active = Instant::now();
+        }
+        if udp.send_to(&payload, ext).await.is_err() {
+          break;
+        }
+      }
+      _ = sweep.tick() => {
+        let now = Instant::now();
+        let mut m = sessions.lock().await;
+        let expired: Vec<u32> = m
+          .iter()
+          .filter(|(_, v)| now.duration_since(v.last_active) > SESSION_TTL)
+          .map(|(k, _)| *k)
+          .collect();
+        for sid in expired {
+          if let Some(v) = m.remove(&sid) {
+            ext_map.lock().await.remove(&v.ext);
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// 克隆一个 tokio UdpSocket（通过 std 往返；tokio 无直接 try_clone）。
+fn udp_clone(s: UdpSocket) -> std::io::Result<(UdpSocket, UdpSocket)> {
+  let std_sock = s.into_std()?;
+  let c = std_sock.try_clone()?;
+  let a = UdpSocket::from_std(std_sock)?;
+  let b = UdpSocket::from_std(c)?;
+  Ok((a, b))
+}
+
+/// 客户端 UDP 隧道桥：持久数据流 ↔ 本地 UDP 服务。
+pub async fn udp_client_bridge(
+  stream: Box<dyn DataStream>,
+  local: (&str, u16),
+) -> Result<(), IoError> {
+  let (mut dr, mut dw) = stream.split();
+  let local_addr: SocketAddr = format!("{}:{}", local.0, local.1)
+    .parse()
+    .map_err(|e| {
+      IoError::Protocol(intrax_core::IntraxError::InvalidData(format!("bad local addr: {e}")))
+    })?;
+  // session_id → (本地 UDP socket, 最后活跃, 回包读取任务)
+  let sessions: Arc<Mutex<HashMap<u32, (UdpSocket, Instant, tokio::task::JoinHandle<()>)>>> =
+    Arc::new(Mutex::new(HashMap::new()));
+  let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Vec<u8>)>();
+  let mut sweep = tokio::time::interval(SESSION_SWEEP);
+  sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+  loop {
+    tokio::select! {
+      _ = sweep.tick() => {
+        let now = Instant::now();
+        let mut m = sessions.lock().await;
+        let expired: Vec<u32> = m
+          .iter()
+          .filter(|(_, (_, last, _))| now.duration_since(*last) > SESSION_TTL)
+          .map(|(k, _)| *k)
+          .collect();
+        for sid in expired {
+          if let Some((_, _, h)) = m.remove(&sid) {
+            h.abort();
+          }
+        }
+      }
+      r = read_frame_data(&mut *dr) => {
+        let (sid, payload) = match r { Ok(v) => v, Err(_) => break };
+        let mut m = sessions.lock().await;
+        match m.get_mut(&sid) {
+          Some((s, last, _)) => {
+            *last = Instant::now();
+            let _ = s.send_to(&payload, local_addr).await;
+          }
+          None => {
+            let sock = UdpSocket::bind("0.0.0.0:0").await.map_err(IoError::Io)?;
+            let (send_sock, reader_sock) = udp_clone(sock).map_err(IoError::Io)?;
+            let tx = reply_tx.clone();
+            let sid2 = sid;
+            let handle = tokio::spawn(async move {
+              let mut buf = [0u8; MAX_DATAGRAM];
+              loop {
+                let (n, _) = match reader_sock.recv_from(&mut buf).await {
+                  Ok(v) => v,
+                  Err(_) => break,
+                };
+                if tx.send((sid2, buf[..n].to_vec())).is_err() {
+                  break;
+                }
+              }
+            });
+            let _ = send_sock.send_to(&payload, local_addr).await;
+            m.insert(sid, (send_sock, Instant::now(), handle));
+          }
+        }
+      }
+      r = reply_rx.recv() => {
+        let (sid, payload) = match r { Some(v) => v, None => break };
+        if dw.write(&encode_frame(sid, &payload)).await.is_err() {
+          break;
+        }
+      }
+    }
+  }
+
+  for (_, (_, _, h)) in sessions.lock().await.iter() {
+    h.abort();
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use async_trait::async_trait;
+  use intrax_io::transport::DataWrite;
+  use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+  struct DuplexRead {
+    r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+  }
+
+  #[async_trait]
+  impl DataRead for DuplexRead {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+      Ok(self.r.read(buf).await?)
+    }
+  }
+
+  struct DuplexWrite {
+    w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+  }
+
+  #[async_trait]
+  impl DataWrite for DuplexWrite {
+    async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+      self.w.write_all(buf).await?;
+      self.w.flush().await?;
+      Ok(())
+    }
+    async fn shutdown(&mut self) -> Result<(), IoError> {
+      self.w.shutdown().await?;
+      Ok(())
+    }
+  }
+
+  struct DuplexDataStream {
+    read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+  }
+
+  #[async_trait]
+  impl DataStream for DuplexDataStream {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+      Ok(self.read.read(buf).await?)
+    }
+    async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+      self.write.write_all(buf).await?;
+      self.write.flush().await?;
+      Ok(())
+    }
+    async fn shutdown(&mut self) -> Result<(), IoError> {
+      self.write.shutdown().await?;
+      Ok(())
+    }
+    fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+      (Box::new(DuplexRead { r: self.read }), Box::new(DuplexWrite { w: self.write }))
+    }
+  }
+
+  #[test]
+  fn encode_frame_layout() {
+    let f = encode_frame(0x01020304, b"hi");
+    assert_eq!(&f[..4], &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(&f[4..6], &[0x00, 0x02]);
+    assert_eq!(&f[6..], b"hi");
+  }
+
+  #[tokio::test]
+  async fn read_frame_round_trip() {
+    let (a, mut b) = duplex(4096);
+    let (ra, _wa) = tokio::io::split(a);
+    tokio::spawn(async move {
+      let _ = b.write_all(&encode_frame(42, b"payload")).await;
+    });
+    let mut dr = DuplexRead { r: ra };
+    let (sid, payload) = read_frame_data(&mut dr).await.unwrap();
+    assert_eq!(sid, 42);
+    assert_eq!(payload, b"payload");
+  }
+
+  #[tokio::test]
+  async fn read_frame_rejects_oversized_len() {
+    let (a, mut b) = duplex(4096);
+    let (ra, _wa) = tokio::io::split(a);
+    tokio::spawn(async move {
+      let mut f = vec![0u8; 6];
+      f[4] = 0xFF;
+      f[5] = 0xFF;
+      let _ = b.write_all(&f).await;
+    });
+    let mut dr = DuplexRead { r: ra };
+    assert!(read_frame_data(&mut dr).await.is_err());
+  }
+}
