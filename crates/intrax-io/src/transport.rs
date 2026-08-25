@@ -1,0 +1,44 @@
+use async_trait::async_trait;
+use intrax_core::{Message, TunnelKey};
+
+use crate::error::IoError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportName {
+  Tcp,
+  Quic,
+}
+
+/// 长期控制通道：双向消息流。客户端侧可打开数据流。
+#[async_trait]
+pub trait ControlChannel: Send {
+  async fn send(&mut self, msg: &Message) -> Result<(), IoError>;
+  async fn recv(&mut self) -> Result<Message, IoError>;
+  async fn open_data(
+    &mut self,
+    stream_id: u32,
+    key: &TunnelKey,
+  ) -> Result<Box<dyn DataStream>, IoError>;
+  async fn close(&mut self);
+}
+
+/// 数据流：双向字节流，对应一条外部连接。
+#[async_trait]
+pub trait DataStream: Send {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError>;
+  async fn shutdown(&mut self) -> Result<(), IoError>;
+}
+
+/// 客户端入口：建立控制连接。
+#[async_trait]
+pub trait Dialer: Send + Sync {
+  async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError>;
+}
+
+/// 服务端入口：接受控制连接与数据流。
+#[async_trait]
+pub trait Acceptor: Send {
+  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError>;
+  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError>;
+}
