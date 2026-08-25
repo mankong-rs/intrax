@@ -1,3 +1,6 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
 use std::sync::Arc;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
@@ -136,6 +139,145 @@ pub fn quic_server_config(certs: &TestCerts) -> Result<quinn::ServerConfig, IoEr
   Ok(quinn::ServerConfig::with_crypto(Arc::new(quic)))
 }
 
+pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, IoError> {
+  let mut reader = BufReader::new(File::open(path).map_err(IoError::Io)?);
+  let certs = rustls_pemfile::certs(&mut reader)
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| IoError::Io(e))?;
+  if certs.is_empty() {
+    return Err(IoError::Tls(format!("no certificates in {}", path.display())));
+  }
+  Ok(certs)
+}
+
+pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, IoError> {
+  let mut reader = BufReader::new(File::open(path).map_err(IoError::Io)?);
+  rustls_pemfile::private_key(&mut reader)
+    .map_err(|e| IoError::Io(e))?
+    .ok_or_else(|| IoError::Tls(format!("no private key in {}", path.display())))
+}
+
+fn root_store_from_path(path: &Path) -> Result<RootCertStore, IoError> {
+  let mut roots = RootCertStore::empty();
+  for c in load_cert_chain(path)? {
+    roots.add(c).map_err(|e| IoError::Tls(e.to_string()))?;
+  }
+  Ok(roots)
+}
+
+pub fn client_tls_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+  alpn: &[u8],
+) -> Result<Arc<ClientConfig>, IoError> {
+  ensure_provider();
+  let roots = root_store_from_path(ca_path)?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut config = ClientConfig::builder()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(certs, key)?;
+  config.alpn_protocols = vec![alpn.to_vec()];
+  Ok(Arc::new(config))
+}
+
+pub fn server_tls_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<Arc<ServerConfig>, IoError> {
+  ensure_provider();
+  let roots = Arc::new(root_store_from_path(ca_path)?);
+  let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
+    .build()
+    .map_err(|e| IoError::Tls(e.to_string()))?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut config = ServerConfig::builder()
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(certs, key)?;
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  Ok(Arc::new(config))
+}
+
+pub fn quic_client_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<quinn::ClientConfig, IoError> {
+  use quinn::crypto::rustls::QuicClientConfig;
+
+  ensure_provider();
+  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  let roots = root_store_from_path(ca_path)?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut inner = ClientConfig::builder_with_provider(provider.into())
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_client_auth_cert(certs, key)?;
+  inner.alpn_protocols = vec![ALPN_QUIC.to_vec()];
+  let quic = QuicClientConfig::try_from(inner).map_err(|e| IoError::Quic(format!("{e:?}")))?;
+  let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
+  cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+  Ok(cfg)
+}
+
+pub fn quic_server_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<quinn::ServerConfig, IoError> {
+  use quinn::crypto::rustls::QuicServerConfig;
+
+  ensure_provider();
+  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  let roots = Arc::new(root_store_from_path(ca_path)?);
+  let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
+    .build()
+    .map_err(|e| IoError::Tls(e.to_string()))?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut inner = ServerConfig::builder_with_provider(provider.into())
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(certs, key)?;
+  inner.alpn_protocols = vec![ALPN_QUIC.to_vec()];
+  let quic = QuicServerConfig::try_from(inner).map_err(|e| IoError::Quic(format!("{e:?}")))?;
+  Ok(quinn::ServerConfig::with_crypto(Arc::new(quic)))
+}
+
+pub fn gencert_files(dir: &Path) -> Result<String, IoError> {
+  std::fs::create_dir_all(dir).map_err(IoError::Io)?;
+  let certs = generate_test_certs();
+  let write = |name: &str, der: &[u8], kind: &str| -> Result<(), IoError> {
+    let p = pem::Pem::new(kind, der);
+    std::fs::write(dir.join(name), pem::encode(&p).into_bytes()).map_err(IoError::Io)
+  };
+  write("ca.crt", certs.ca_der.as_ref(), "CERTIFICATE")?;
+  write("server.crt", certs.server_cert.as_ref(), "CERTIFICATE")?;
+  write("server.key", &private_key_der_bytes(&certs.server_key), "PRIVATE KEY")?;
+  write("client.crt", certs.client_cert.as_ref(), "CERTIFICATE")?;
+  write("client.key", &private_key_der_bytes(&certs.client_key), "PRIVATE KEY")?;
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_nanos())
+    .unwrap_or(0);
+  let token = format!("{now:032x}-{:04x}", std::process::id());
+  std::fs::write(dir.join("token.txt"), token.as_bytes()).map_err(IoError::Io)?;
+  Ok(token)
+}
+
+fn private_key_der_bytes(key: &PrivateKeyDer<'_>) -> Vec<u8> {
+  match key {
+    PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
+    PrivateKeyDer::Sec1(k) => k.secret_sec1_der().to_vec(),
+    PrivateKeyDer::Pkcs1(k) => k.secret_pkcs1_der().to_vec(),
+    _ => Vec::new(),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -147,5 +289,42 @@ mod tests {
     assert!(server_tls_config(&certs).is_ok());
     assert!(quic_client_config(&certs).is_ok());
     assert!(quic_server_config(&certs).is_ok());
+  }
+
+  #[test]
+  fn pem_round_trip_configs_build() {
+    let dir = std::env::temp_dir().join(format!("intrax-cert-test-{}", std::process::id()));
+    let token = gencert_files(&dir).unwrap();
+    assert!(!token.is_empty());
+    assert!(dir.join("ca.crt").exists());
+    assert!(dir.join("server.crt").exists());
+    assert!(dir.join("client.key").exists());
+
+    assert!(client_tls_config_from_pem(
+      &dir.join("ca.crt"),
+      &dir.join("client.crt"),
+      &dir.join("client.key"),
+      ALPN_CONTROL
+    )
+    .is_ok());
+    assert!(server_tls_config_from_pem(
+      &dir.join("ca.crt"),
+      &dir.join("server.crt"),
+      &dir.join("server.key")
+    )
+    .is_ok());
+    assert!(quic_client_config_from_pem(
+      &dir.join("ca.crt"),
+      &dir.join("client.crt"),
+      &dir.join("client.key")
+    )
+    .is_ok());
+    assert!(quic_server_config_from_pem(
+      &dir.join("ca.crt"),
+      &dir.join("server.crt"),
+      &dir.join("server.key")
+    )
+    .is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }
