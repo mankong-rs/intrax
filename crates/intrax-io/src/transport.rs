@@ -19,7 +19,7 @@ pub trait ControlChannel: Send {
     stream_id: u32,
     key: &TunnelKey,
   ) -> Result<Box<dyn DataStream>, IoError>;
-  async fn close(&mut self);
+  async fn close(&mut self) -> Result<(), IoError>;
 }
 
 /// 数据流：双向字节流，对应一条外部连接。

@@ -1,0 +1,212 @@
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use intrax_core::msg::DataOpen;
+use intrax_core::{Codec, Message, TunnelKey};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::cert::{ALPN_CONTROL, ALPN_DATA};
+use crate::error::IoError;
+use crate::framed::{FramedReader, FramedWriter, PrefixReader};
+use crate::tcp::handshake::read_data_open;
+use crate::transport::{Acceptor, ControlChannel, DataStream, Dialer};
+
+pub mod handshake;
+
+type ReadHalf = Pin<Box<dyn AsyncRead + Send + Unpin>>;
+type WriteHalf = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
+
+fn split_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(s: S) -> (ReadHalf, WriteHalf) {
+  let (r, w) = tokio::io::split(s);
+  (Box::pin(r), Box::pin(w))
+}
+
+pub struct TcpDataStream {
+  read: PrefixReader<ReadHalf>,
+  write: WriteHalf,
+}
+
+#[async_trait]
+impl DataStream for TcpDataStream {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    Ok(self.read.read(buf).await?)
+  }
+
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    self.write.write_all(buf).await?;
+    self.write.flush().await?;
+    Ok(())
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    self.write.shutdown().await?;
+    Ok(())
+  }
+}
+
+pub struct TcpControlChannel {
+  reader: FramedReader<ReadHalf>,
+  writer: FramedWriter<WriteHalf>,
+  server_addr: Option<SocketAddr>,
+  data_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl TcpControlChannel {
+  fn client(
+    tls: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    server_addr: SocketAddr,
+    data_config: Arc<rustls::ClientConfig>,
+  ) -> Self {
+    let (r, w) = split_stream(tls);
+    Self {
+      reader: FramedReader::new(r),
+      writer: FramedWriter::new(w),
+      server_addr: Some(server_addr),
+      data_config: Some(data_config),
+    }
+  }
+
+  fn server(tls: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+    let (r, w) = split_stream(tls);
+    Self {
+      reader: FramedReader::new(r),
+      writer: FramedWriter::new(w),
+      server_addr: None,
+      data_config: None,
+    }
+  }
+}
+
+#[async_trait]
+impl ControlChannel for TcpControlChannel {
+  async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
+    self.writer.send(msg).await
+  }
+
+  async fn recv(&mut self) -> Result<Message, IoError> {
+    self.reader.recv().await
+  }
+
+  async fn open_data(
+    &mut self,
+    stream_id: u32,
+    key: &TunnelKey,
+  ) -> Result<Box<dyn DataStream>, IoError> {
+    let addr = self.server_addr.ok_or(IoError::Unsupported)?;
+    let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
+    let tcp = TcpStream::connect(addr).await?;
+    let connector = TlsConnector::from(config);
+    let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
+    let mut tls = connector.connect(name, tcp).await.map_err(|e| IoError::Tls(e.to_string()))?;
+    let open = Message::DataOpen(DataOpen { stream_id, tunnel_key: key.clone() });
+    let bytes = Codec::encode(&open);
+    tls.write_all(&bytes).await?;
+    tls.flush().await?;
+    let (r, w) = split_stream(tls);
+    Ok(Box::new(TcpDataStream { read: PrefixReader::new(r), write: w }))
+  }
+
+  async fn close(&mut self) -> Result<(), IoError> {
+    self.writer.shutdown().await
+  }
+}
+
+pub struct TcpDialer {
+  pub server_addr: SocketAddr,
+  pub control_config: Arc<rustls::ClientConfig>,
+  pub data_config: Arc<rustls::ClientConfig>,
+}
+
+#[async_trait]
+impl Dialer for TcpDialer {
+  async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError> {
+    let tcp = TcpStream::connect(self.server_addr).await?;
+    let connector = TlsConnector::from(self.control_config.clone());
+    let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
+    let tls = connector.connect(name, tcp).await.map_err(|e| IoError::Tls(e.to_string()))?;
+    Ok(Box::new(TcpControlChannel::client(tls, self.server_addr, self.data_config.clone())))
+  }
+}
+
+pub struct TcpAcceptor {
+  control_rx: mpsc::UnboundedReceiver<Result<Box<dyn ControlChannel>, IoError>>,
+  data_rx: mpsc::UnboundedReceiver<Result<(u32, TunnelKey, Box<dyn DataStream>), IoError>>,
+}
+
+impl TcpAcceptor {
+  pub async fn bind(
+    addr: SocketAddr,
+    server_config: Arc<rustls::ServerConfig>,
+  ) -> Result<(Self, SocketAddr), IoError> {
+    let listener = TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (data_tx, data_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+      loop {
+        let (tcp, _) = match listener.accept().await {
+          Ok(v) => v,
+          Err(_) => continue,
+        };
+        let config = server_config.clone();
+        let control_tx = control_tx.clone();
+        let data_tx = data_tx.clone();
+        tokio::spawn(async move {
+          let tls = match TlsAcceptor::from(config).accept(tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+              let _ = control_tx.send(Err(IoError::Tls(e.to_string())));
+              return;
+            }
+          };
+          let alpn = tls.get_ref().1.alpn_protocol();
+          match alpn {
+            Some(a) if a == ALPN_CONTROL => {
+              let ch = TcpControlChannel::server(tls);
+              let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
+            }
+            Some(a) if a == ALPN_DATA => {
+              let mut tls = tls;
+              match read_data_open(&mut tls).await {
+                Ok((open, leftover)) => {
+                  let (r, w) = split_stream(tls);
+                  let ds = TcpDataStream {
+                    read: PrefixReader::with_prefix(leftover, r),
+                    write: w,
+                  };
+                  let _ = data_tx.send(Ok((
+                    open.stream_id,
+                    open.tunnel_key,
+                    Box::new(ds) as Box<dyn DataStream>,
+                  )));
+                }
+                Err(e) => {
+                  let _ = data_tx.send(Err(e));
+                }
+              }
+            }
+            _ => {}
+          }
+        });
+      }
+    });
+    Ok((Self { control_rx, data_rx }, local))
+  }
+}
+
+#[async_trait]
+impl Acceptor for TcpAcceptor {
+  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError> {
+    self.control_rx.recv().await.ok_or(IoError::Closed)?
+  }
+
+  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
+    self.data_rx.recv().await.ok_or(IoError::Closed)?
+  }
+}
