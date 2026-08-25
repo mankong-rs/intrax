@@ -1,0 +1,196 @@
+use crate::capability::Transport;
+use crate::error::IntraxError;
+use crate::tunnel::TunnelSpec;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub control_port: u16,
+    pub tls_cert_path: String,
+    pub tls_key_path: String,
+    pub ca_cert_path: String,
+    pub token: String,
+    pub dashboard_port: Option<u16>,
+    pub max_clients: usize,
+    pub max_connections_per_client: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0".into(),
+            control_port: 7000,
+            tls_cert_path: String::new(),
+            tls_key_path: String::new(),
+            ca_cert_path: String::new(),
+            token: String::new(),
+            dashboard_port: Some(7500),
+            max_clients: 1000,
+            max_connections_per_client: 10_000,
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn validate(&self) -> Result<(), IntraxError> {
+        if self.control_port == 0 {
+            return Err(IntraxError::InvalidPort { port: self.control_port });
+        }
+        if self.tls_cert_path.is_empty() {
+            return Err(IntraxError::InvalidData("server: tls_cert_path required".into()));
+        }
+        if self.tls_key_path.is_empty() {
+            return Err(IntraxError::InvalidData("server: tls_key_path required".into()));
+        }
+        if self.ca_cert_path.is_empty() {
+            return Err(IntraxError::InvalidData("server: ca_cert_path required".into()));
+        }
+        if self.token.is_empty() {
+            return Err(IntraxError::InvalidData("server: token required".into()));
+        }
+        if self.dashboard_port == Some(0) {
+            return Err(IntraxError::InvalidPort { port: 0 });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientConfig {
+    pub server_addr: String,
+    pub server_port: u16,
+    pub token: String,
+    pub client_cert_path: String,
+    pub client_key_path: String,
+    pub ca_cert_path: String,
+    pub transport: Transport,
+    pub tunnels: Vec<TunnelSpec>,
+}
+
+impl ClientConfig {
+    pub fn validate(&self) -> Result<(), IntraxError> {
+        if self.server_addr.is_empty() {
+            return Err(IntraxError::InvalidData("client: server_addr required".into()));
+        }
+        if self.server_port == 0 {
+            return Err(IntraxError::InvalidPort { port: self.server_port });
+        }
+        if self.token.is_empty() {
+            return Err(IntraxError::InvalidData("client: token required".into()));
+        }
+        if self.client_cert_path.is_empty() {
+            return Err(IntraxError::InvalidData("client: client_cert_path required".into()));
+        }
+        if self.client_key_path.is_empty() {
+            return Err(IntraxError::InvalidData("client: client_key_path required".into()));
+        }
+        if self.ca_cert_path.is_empty() {
+            return Err(IntraxError::InvalidData("client: ca_cert_path required".into()));
+        }
+        let mut domains: Vec<String> = Vec::new();
+        for t in &self.tunnels {
+            t.validate()?;
+            if let Some(d) = &t.domain {
+                let lower = d.to_ascii_lowercase();
+                if domains.contains(&lower) {
+                    return Err(IntraxError::DomainConflict { domain: d.clone() });
+                }
+                domains.push(lower);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::TunnelType;
+
+    fn server() -> ServerConfig {
+        ServerConfig {
+            tls_cert_path: "c.pem".into(),
+            tls_key_path: "k.pem".into(),
+            ca_cert_path: "ca.pem".into(),
+            token: "secret".into(),
+            ..ServerConfig::default()
+        }
+    }
+
+    fn tcp_spec() -> TunnelSpec {
+        TunnelSpec {
+            tunnel_type: TunnelType::Tcp,
+            local_host: "127.0.0.1".into(),
+            local_port: 22,
+            public_port: Some(2222),
+            domain: None,
+            tls_terminate: false,
+            extra: vec![],
+        }
+    }
+
+    #[test]
+    fn server_valid_config_passes() {
+        assert!(server().validate().is_ok());
+    }
+
+    #[test]
+    fn server_missing_cert_fails() {
+        let c = ServerConfig::default();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn client_valid_config_passes() {
+        let c = ClientConfig {
+            server_addr: "s.example.com".into(),
+            server_port: 7000,
+            token: "secret".into(),
+            client_cert_path: "c.pem".into(),
+            client_key_path: "k.pem".into(),
+            ca_cert_path: "ca.pem".into(),
+            transport: Transport::Tcp,
+            tunnels: vec![tcp_spec()],
+        };
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn client_missing_server_addr_fails() {
+        let c = ClientConfig {
+            server_addr: String::new(),
+            server_port: 7000,
+            token: "secret".into(),
+            client_cert_path: "c.pem".into(),
+            client_key_path: "k.pem".into(),
+            ca_cert_path: "ca.pem".into(),
+            transport: Transport::Tcp,
+            tunnels: vec![tcp_spec()],
+        };
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn client_duplicate_domain_fails() {
+        let make = |domain: &str| TunnelSpec {
+            tunnel_type: TunnelType::Http,
+            local_host: "127.0.0.1".into(),
+            local_port: 80,
+            public_port: None,
+            domain: Some(domain.into()),
+            tls_terminate: false,
+            extra: vec![],
+        };
+        let c = ClientConfig {
+            server_addr: "s.example.com".into(),
+            server_port: 7000,
+            token: "secret".into(),
+            client_cert_path: "c.pem".into(),
+            client_key_path: "k.pem".into(),
+            ca_cert_path: "ca.pem".into(),
+            transport: Transport::Tcp,
+            tunnels: vec![make("A.example.com"), make("a.example.com")],
+        };
+        assert_eq!(c.validate(), Err(IntraxError::DomainConflict { domain: "a.example.com".into() }));
+    }
+}

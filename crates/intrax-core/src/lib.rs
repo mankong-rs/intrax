@@ -2,6 +2,7 @@
 
 pub mod capability;
 pub mod codec;
+pub mod config;
 pub mod error;
 pub mod frame;
 pub mod msg;
@@ -13,6 +14,7 @@ pub mod wire;
 
 pub use capability::{Capabilities, Negotiation, Transport, TunnelType};
 pub use codec::{Codec, FrameEnvelope, StreamDecoder};
+pub use config::{ClientConfig, ServerConfig};
 pub use error::IntraxError;
 pub use frame::FrameHeader;
 pub use msg::{FromTlvs, Message, ToTlvs};
