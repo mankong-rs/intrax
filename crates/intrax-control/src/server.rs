@@ -7,7 +7,7 @@ use intrax_core::msg::{
   TunnelOpened,
 };
 use intrax_core::{
-  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelSpec,
+  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay;
