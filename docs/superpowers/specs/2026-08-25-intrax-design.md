@@ -26,8 +26,13 @@
 采用 **tokio-uring 混合架构**：
 
 - **控制面**（控制通道、TLS 握手、HTTP/HTTPS 域名路由、鉴权、仪表盘、指标）跑标准 `tokio` + `tokio-rustls`
-- **数据面**（TCP/UDP 转发）跑 `tokio-uring`，registered buffers + `splice`/`sendfile` 实现用户态零拷贝
-- 非 Linux 平台数据面降级为 tokio `AsyncFd` + `splice`（epoll/kqueue 的 sendfile 同样零拷贝，性能略逊）
+- **数据面**（TCP/UDP 转发）跑 `tokio-uring` + **kTLS**，registered files + `splice`/`sendfile` 实现内核态零拷贝
+- 非 Linux 平台数据面降级为 tokio `AsyncFd` + `splice`（sendfile 同样零拷贝，性能略逊）
+
+**传输层关键决策——双通道**：
+
+- **控制通道**为 rustls TLS 1.3（用户态加解密），只承载低频控制消息
+- **数据通道**为 kTLS（内核 TLS）专用 TCP 连接：握手在用户态 rustls 完成，`setsockopt(TCP_ULP, "tls")` 移交内核后加解密全部在内核态完成——这是 **splice/sendfile 零拷贝与数据加密同时成立**的前提
 
 ## 工作区布局
 
@@ -38,7 +43,7 @@ intrax/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── intrax-core/        # 协议编解码、消息定义、配置模型（无 I/O，纯逻辑）
-│   ├── intrax-io/          # 数据面转发引擎（tokio-uring splice/sendfile 零拷贝）+ 平台降级
+│   ├── intrax-io/          # 数据面转发引擎（tokio-uring + kTLS splice/sendfile 零拷贝）+ 平台降级
 │   ├── intrax-control/     # 控制通道：TLS 握手、Token 校验、隧道生命周期管理、注册表
 │   ├── intrax-metrics/     # 指标采集、Prometheus exporter、仪表盘数据源
 │   └── intrax-dashboard/   # Web 仪表盘（axum + WebSocket 实时刷新）
@@ -49,15 +54,20 @@ intrax/
 **解耦原则**：
 - `intrax-core` 零 I/O 依赖，协议与配置可独立单测
 - 数据面与协议面通过 trait 接口隔离，`tokio-uring` 只存在于 `intrax-io` 内部，未来可替换
-- 控制连接与数据复用同一 TCP 连接上的多路复用（避免每个数据连接单独建 TLS）
+- 控制与数据分离：控制连接承载低频控制消息，数据流走独立 kTLS 连接，互不阻塞
 
 ## 控制通道与协议
 
 ### 连接模型
 
-每个客户端与服务端建立一条**长期控制连接**（TCP + TLS + mTLS），控制消息与数据流在**同一连接上多路复用**。避免 frp 中"每个数据连接单独打隧道"的开销，是连接建立毫秒级的关键。
+**双通道设计——用户态与内核态各司其职**：
 
-### 帧协议
+- **控制连接**：每个客户端与服务端一条长期连接（TCP + rustls TLS 1.3）。只承载低频控制消息（注册、心跳、流协调、配置下发），帧协议见下。用户态加解密，控制消息体量小，开销可忽略。
+- **数据通道**：每条外部流对应一条**专用 TCP 连接**（服务端↔客户端），启用 kTLS。数据加解密在内核态完成，与 splice/sendfile 零拷贝无缝衔接。
+
+建连毫秒级的关键：数据连接复用 TLS 1.3 会话票据（rustls 握手 + 移交内核 kTLS），省去 frp 每个数据连接单独用户态握手的开销。
+
+### 帧协议（控制通道）
 
 `intrax-core` 定义，长度前缀 + 消息体：
 
@@ -75,17 +85,19 @@ intrax/
 | `OpenTunnel` | C→S | 请求注册一条隧道（类型/本地端口/公网端口/域名） |
 | `TunnelOpened` | S→C | 确认注册，返回分配的公网端口/域名 |
 | `TunnelClosed` | 双向 | 隧道生命周期终止 |
-| `Forward` | 双向 | 数据帧：携带流 ID（数据面控制） |
-| `FrameAck` | 双向 | 数据面背压与流控制 |
+| `OpenFlow` | S→C | 流协调：外部连接到达，通知客户端开数据连接（带流 ID） |
+| `FlowClosed` | 双向 | 数据流结束通知 |
 | `Heartbeat` | 双向 | 保活（默认 30s，超时 3 次判定断开） |
 | `Ping/Pong` | 双向 | 延迟测量（用于仪表盘） |
 
-### 数据面多路复用
+### 数据面传输
 
-数据面不逐字节加帧——`Forward` 帧只承载**流建立/关闭信号**，实际数据通过：
+数据面**不**复用控制连接——每个数据流走专用 kTLS 连接，内核态加密 + splice 零拷贝：
 
-- **TCP 流**：复用控制连接上按流分段的零拷贝 splice（基于 io_uring linked 操作实现同一 fd 内的 splice，避免数据拷贝到用户态）
-- **UDP**：封装为 `Forward` 帧带流 ID 与序号，服务端做有状态 NAT 会话映射
+- **TCP**：外部连接到达 → 服务端经控制通道发 `OpenFlow(流ID)` → 客户端建立到本地端口的连接 + 与服务端的 kTLS 数据连接 → 双向 splice 转发。两腿 splice 均在 Linux 内核完成（kTLS 保证 socket 层面为明文流，内核边收发边加解密）。
+- **UDP**：每隧道一条加密数据报通道，每个数据报带流/会话 ID 用于往返映射；服务端有状态会话表做 5 元组→会话 ID 映射与超时淘汰。
+
+**流控制**：每条数据连接是独立 TCP 连接，靠内核缓冲 + 有界应用层发送队列（默认 64KB）背压。隧道之间天然隔离，单条慢流不影响其他隧道。
 
 ### 隧道注册表
 
@@ -99,25 +111,26 @@ intrax/
 
 ## 隧道类型与数据转发路径
 
-公共链路：外部流量到达服务端监听端口后，进入对应隧道处理器，通过控制连接的多路复用通道转发到客户端，客户端再转发到本地服务。所有路径共享同一套 `intrax-io` 转发引擎。
+公共链路：外部流量到达服务端监听端口后，进入对应隧道处理器，经控制通道协调建立 kTLS 数据连接，转发到客户端，客户端再转发到本地服务。所有路径共享同一套 `intrax-io` 转发引擎。
 
 ### TCP 隧道（原始端口映射）
 
 ```
-外部连接 ──► 服务端监听 ──► [零拷贝 splice] ──► 控制连接流 ──► [零拷贝 splice] ──► 客户端本地端口
+外部连接 ──► 服务端监听 ──► OpenFlow 协调 ──► kTLS 数据连接 ──► 客户端本地端口
+               └──────── splice 零拷贝（服务端腿） ──┘ └ splice（客户端腿）──┘
 ```
 
-- 数据面纯 splice 转发，全程用户态零拷贝
-- 一条外部连接在控制连接上对应一条虚拟流（4B 流 ID 头），关闭时发 `Forward(Close)` 释放
+- 数据面纯 splice 转发，全程内核态零拷贝
+- 一条外部连接 = 一条专用 kTLS 数据连接（流 ID 关联），关闭时双向 `FlowClosed` 释放
 
 ### UDP 隧道（有状态 NAT 会话）
 
 ```
-外部 UDP ──► 服务端 socket ──► 会话表(5元组→流ID) ──► 控制连接 Forward 帧 ──► 客户端 socket
+外部 UDP ──► 服务端 socket ──► 会话表(5元组→会话ID) ──► 加密数据报通道 ──► 客户端 socket
 ```
 
 - 会话表超时淘汰（默认 5min idle），避免 UDP 连接无限累积
-- 客户端复用单个 UDP socket 承载多条会话，靠流 ID 区分
+- 每隧道一条加密数据报通道，客户端复用单个 UDP socket 承载多条会话，靠会话 ID 区分
 
 ### HTTP 隧道（7 层域名路由）
 
@@ -127,49 +140,52 @@ intrax/
 
 - 读 Host 头 + `X-Forwarded-For`/`X-Real-IP` 注入
 - 单隧道 = 单域名，路由表 `<domain> → TunnelKey`；未知域名返回 404
-- 请求头解析后继续走零拷贝数据面（HTTP 只做第一跳路由决策）
+- 路由决策在用户态读请求头完成，随后**已读头部字节写回 + 剩余 body 走 splice 零拷贝**（HTTP 只做第一跳路由决策）
 
 ### HTTPS 隧道（TLS 终结/透传两种模式）
 
-- **透传模式**：SNI 解析出域名做路由，但不解密，整个 TLS 握手字节原样 splice 转发——性能最佳、隐私最安全（默认）
+- **透传模式**：用户态读取 ClientHello 前几个字节解析 SNI 做路由，不解密；已读字节写回后，**整个 TLS 握手与数据流原样 splice 转发**——性能最佳、隐私最安全（默认）
 - **终结模式**：服务端持有证书做 TLS 终结，把明文 HTTP 转发给客户端（用于需要服务端做 7 层控制、或客户端本地就是 HTTP 的场景）
 
 HTTP/HTTPS 隧道在服务端共用同一个 80/443 监听端口（通过 Host/SNI 分流），不占用额外端口；TCP/UDP 隧道各自独占一个公网端口。
 
 ## 安全模型
 
-四层防线，全部基于 rustls（内存安全、无 OpenSSL 依赖）：
+四层防线，控制通道基于 rustls（内存安全、无 OpenSSL 依赖），数据通道基于内核 kTLS：
 
 | 层 | 机制 |
 |----|------|
-| 传输 | TLS 1.3 加密控制连接与数据面 |
+| 控制传输 | rustls TLS 1.3 加密控制连接（用户态） |
+| 数据传输 | **kTLS**（内核态 TLS 1.3）加密每条数据流连接 |
 | 身份 | **双向证书 (mTLS)**：服务端验证客户端证书、客户端验证服务端证书 |
 | 会话 | `Hello` 中的 Token 校验，防止未授权客户端接入 |
 | 授权 | 隧道注册白名单：服务端配置声明哪些客户端可开哪些隧道 |
 
 - 证书签发：内建 `intrax-gencert` 子命令生成 CA + 客户端证书（或接入外部 PKI）
-- 数据面沿用控制连接的 TLS 会话加密（无额外握手）
+- UDP 数据报通道用 AEAD 加密（AES-256-GCM），密钥由 mTLS 会话派生
+- kTLS 会话密钥由 rustls 完成用户态握手后经 `setsockopt` 移交内核，密钥来源与 mTLS 身份强绑定
 
 ## 性能工程
 
-数据面（`intrax-io`）的 io_uring 细节：
+数据面（`intrax-io`）的 io_uring + kTLS 细节：
 
-1. **注册文件与固定缓冲**：`io_uring_register_files` + `IORING_REGISTER_BUFFERS`，splice 的 in/out fd 预注册，避免每次 syscall 的查找开销
-2. **Linked 链式操作**：`SPLICE(SOCK_IN→PIPE) -> SPLICE(PIPE→SOCK_OUT)` 用 `IOSQE_IO_LINK` 链式提交，一次 submission 完成双向转发，减少 wakeup 次数
-3. **Provided buffers**：`IORING_REGISTER_PROVIDED_BUFFERS` 让内核直接提供可复用缓冲，避免用户态内存分配
+1. **kTLS 前置**：数据连接先在用户态用 rustls 完成 TLS 1.3 握手，随后 `setsockopt(TCP_ULP, "tls")` + `TLS_TX/TLS_RX` 移交内核。此后 splice/sendfile 在该 socket 上合法，加密在内核完成。握手用 TLS 1.3 会话票据复用，建连开销降至 1 次 RTT。
+2. **注册文件**：`io_uring_register_files` 预注册 splice 的 in/out fd（外部连接 fd 与数据连接 fd），避免每次 syscall 的查找开销
+3. **Linked 链式操作**：`SPLICE(SOCK_IN→PIPE) -> SPLICE(PIPE→SOCK_OUT)` 用 `IOSQE_IO_LINK` 链式提交，一次 submission 完成双向转发，减少 wakeup 次数
 4. **多实例**：按 CPU 核数开多个 io_uring 实例，数据流按流 ID 哈希固定到实例，保证无跨线程数据竞争
 5. **零拷贝路径**：`sendfile` 用于纯 socket→socket；`splice` + pipe 用于需要解耦的场景
-6. **UDP 汇合**：`IORING_OP_RECV` 多缓冲一次收多包
+6. **UDP 路径**：用户态封帧 + AEAD，`IORING_OP_RECV` 多缓冲一次收多包
 
 **背压与流控**：
-- 每流读写各一个有界环形缓冲（默认 64KB），高水位触发 `FrameAck` 暂停对端
-- 防止单条慢流拖垮整条控制连接
+- 每条数据连接独立 TCP 内核缓冲 + 有界应用层发送队列（默认 64KB），高水位暂停对端写入
+- 隧道之间天然隔离，单条慢流不影响其他隧道
 
 **控制面开销控制**：
 - 心跳/路由/指标都在 tokio 控制面，与数据面零耦合，任何控制面延迟不影响转发吞吐
+- 控制消息低频，rustls 用户态加解密开销可忽略
 - 指标采集零成本：仅原子计数器，按 15s 间隔聚合导出，不逐包采样
 
-**非 Linux 降级**：`intrax-io` 抽象为 trait，Linux 走 io_uring 路径，其他平台走 tokio `AsyncFd` + `splice`（sendfile 同样零拷贝，性能仅略逊）。
+**非 Linux 降级**：`intrax-io` 抽象为 trait，Linux 走 io_uring + kTLS 路径；其他平台数据连接退回 rustls 用户态 TLS（无 kTLS），本地腿仍可 splice（两端皆为明文 fd）。
 
 ## 并发与资源管理
 
@@ -211,6 +227,6 @@ HTTP/HTTPS 隧道在服务端共用同一个 80/443 监听端口（通过 Host/S
 | 单元 | `intrax-core` 帧编解码、路由表、会话表、配置校验 —— 纯逻辑无 I/O |
 | 集成 | 本地起 server+client，打通 TCP/UDP/HTTP 真实数据流（`tokio::test`） |
 | 性能基准 | `criterion` 基准 + 单隧道吞吐/并发压测（CI benchmark job） |
-| 平台矩阵 | 单元测试全平台跑；io_uring 专属测试带 `#[cfg(linux)]` 标记 |
+| 平台矩阵 | 单元测试全平台跑；io_uring + kTLS 专属测试带 `#[cfg(linux)]` 标记 |
 | 模糊测试 | 帧解析用 `proptest`/`cargo-fuzz` 防畸形输入崩溃 |
 | 端到端 | 完整场景：token 鉴权失败、端口冲突、心跳断连重连、UDP 超时淘汰 |
