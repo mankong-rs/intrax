@@ -36,9 +36,14 @@ pub trait Dialer: Send + Sync {
   async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError>;
 }
 
-/// 服务端入口：接受控制连接与数据流。
+/// 服务端入口：接受控制连接。
 #[async_trait]
-pub trait Acceptor: Send {
+pub trait ControlAcceptor: Send {
   async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError>;
+}
+
+/// 服务端入口：接受数据流。
+#[async_trait]
+pub trait DataAcceptor: Send {
   async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError>;
 }

@@ -9,6 +9,8 @@ pub mod transport;
 
 pub use cert::{ALPN_CONTROL, ALPN_DATA};
 pub use error::IoError;
-pub use quic::{QuicAcceptor, QuicDialer};
-pub use tcp::{TcpAcceptor, TcpDialer};
-pub use transport::{Acceptor, ControlChannel, DataStream, Dialer, TransportName};
+pub use quic::{QuicAcceptor, QuicControlAcceptor, QuicDataAcceptor, QuicDialer};
+pub use tcp::{TcpAcceptor, TcpControlAcceptor, TcpDataAcceptor, TcpDialer};
+pub use transport::{
+  ControlAcceptor, ControlChannel, DataAcceptor, DataStream, Dialer, TransportName,
+};

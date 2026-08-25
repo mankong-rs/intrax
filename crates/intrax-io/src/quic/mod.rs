@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
-use crate::transport::{Acceptor, ControlChannel, DataStream, Dialer};
+use crate::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream, Dialer};
 
 pub struct QuicDataStream {
   read: PrefixReader<quinn::RecvStream>,
@@ -174,16 +174,35 @@ type ControlResult = Result<Box<dyn ControlChannel>, IoError>;
 type DataOffer = (u32, TunnelKey, Box<dyn DataStream>);
 type DataResult = Result<DataOffer, IoError>;
 
-pub struct QuicAcceptor {
-  control_rx: mpsc::UnboundedReceiver<ControlResult>,
-  data_rx: mpsc::UnboundedReceiver<DataResult>,
+pub struct QuicControlAcceptor {
+  rx: mpsc::UnboundedReceiver<ControlResult>,
 }
+
+#[async_trait]
+impl ControlAcceptor for QuicControlAcceptor {
+  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError> {
+    self.rx.recv().await.ok_or(IoError::Closed)?
+  }
+}
+
+pub struct QuicDataAcceptor {
+  rx: mpsc::UnboundedReceiver<DataResult>,
+}
+
+#[async_trait]
+impl DataAcceptor for QuicDataAcceptor {
+  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
+    self.rx.recv().await.ok_or(IoError::Closed)?
+  }
+}
+
+pub struct QuicAcceptor;
 
 impl QuicAcceptor {
   pub async fn bind(
     addr: SocketAddr,
     server_config: quinn::ServerConfig,
-  ) -> Result<(Self, SocketAddr), IoError> {
+  ) -> Result<(QuicControlAcceptor, QuicDataAcceptor, SocketAddr), IoError> {
     let endpoint =
       quinn::Endpoint::server(server_config, addr).map_err(|e| IoError::Quic(format!("{e:?}")))?;
     let local = endpoint
@@ -238,23 +257,6 @@ impl QuicAcceptor {
         });
       }
     });
-    Ok((
-      Self {
-        control_rx,
-        data_rx,
-      },
-      local,
-    ))
-  }
-}
-
-#[async_trait]
-impl Acceptor for QuicAcceptor {
-  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError> {
-    self.control_rx.recv().await.ok_or(IoError::Closed)?
-  }
-
-  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
-    self.data_rx.recv().await.ok_or(IoError::Closed)?
+    Ok((QuicControlAcceptor { rx: control_rx }, QuicDataAcceptor { rx: data_rx }, local))
   }
 }

@@ -3,7 +3,7 @@ use intrax_core::{Capabilities, Message, ProtocolVersion, TunnelKey, TunnelSelec
 
 use intrax_io::cert::{generate_test_certs, quic_client_config, quic_server_config};
 use intrax_io::quic::{QuicAcceptor, QuicDialer};
-use intrax_io::transport::{Acceptor, Dialer};
+use intrax_io::transport::{ControlAcceptor, DataAcceptor, Dialer};
 
 fn hello() -> Message {
   Message::Hello(Hello {
@@ -26,12 +26,12 @@ async fn quic_control_hello_round_trip() {
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
 
-  let (mut acceptor, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+  let (mut control_acc, mut data_acc, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
     .await
     .unwrap();
 
   let server_task = tokio::spawn(async move {
-    let mut control = acceptor.accept_control().await.unwrap();
+    let mut control = control_acc.accept_control().await.unwrap();
     let msg = control.recv().await.unwrap();
     assert_eq!(msg, hello());
     control.send(&Message::Pong(Pong { seq: 1 })).await.unwrap();
@@ -55,14 +55,14 @@ async fn quic_data_echo() {
   let server_cfg = quic_server_config(&certs).unwrap();
   let client_cfg = quic_client_config(&certs).unwrap();
 
-  let (mut acceptor, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+  let (mut control_acc, mut data_acc, addr) = QuicAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
     .await
     .unwrap();
 
   let server_task = tokio::spawn(async move {
-    let mut control = acceptor.accept_control().await.unwrap();
+    let mut control = control_acc.accept_control().await.unwrap();
     let _ = control.recv().await; // Hello
-    let (sid, key, mut stream) = acceptor.accept_data().await.unwrap();
+    let (sid, key, mut stream) = data_acc.accept_data().await.unwrap();
     assert_eq!(sid, 1);
     assert_eq!(key, tcp_key());
     let mut buf = [0u8; 1024];

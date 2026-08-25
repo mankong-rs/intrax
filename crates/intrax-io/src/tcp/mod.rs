@@ -15,7 +15,7 @@ use crate::cert::{ALPN_CONTROL, ALPN_DATA};
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
 use crate::tcp::handshake::read_data_open;
-use crate::transport::{Acceptor, ControlChannel, DataStream, Dialer};
+use crate::transport::{ControlAcceptor, ControlChannel, DataAcceptor, DataStream, Dialer};
 
 pub mod handshake;
 
@@ -154,16 +154,35 @@ impl Dialer for TcpDialer {
   }
 }
 
-pub struct TcpAcceptor {
-  control_rx: mpsc::UnboundedReceiver<ControlResult>,
-  data_rx: mpsc::UnboundedReceiver<DataResult>,
+pub struct TcpControlAcceptor {
+  rx: mpsc::UnboundedReceiver<ControlResult>,
 }
+
+#[async_trait]
+impl ControlAcceptor for TcpControlAcceptor {
+  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError> {
+    self.rx.recv().await.ok_or(IoError::Closed)?
+  }
+}
+
+pub struct TcpDataAcceptor {
+  rx: mpsc::UnboundedReceiver<DataResult>,
+}
+
+#[async_trait]
+impl DataAcceptor for TcpDataAcceptor {
+  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
+    self.rx.recv().await.ok_or(IoError::Closed)?
+  }
+}
+
+pub struct TcpAcceptor;
 
 impl TcpAcceptor {
   pub async fn bind(
     addr: SocketAddr,
     server_config: Arc<rustls::ServerConfig>,
-  ) -> Result<(Self, SocketAddr), IoError> {
+  ) -> Result<(TcpControlAcceptor, TcpDataAcceptor, SocketAddr), IoError> {
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -216,23 +235,6 @@ impl TcpAcceptor {
         });
       }
     });
-    Ok((
-      Self {
-        control_rx,
-        data_rx,
-      },
-      local,
-    ))
-  }
-}
-
-#[async_trait]
-impl Acceptor for TcpAcceptor {
-  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError> {
-    self.control_rx.recv().await.ok_or(IoError::Closed)?
-  }
-
-  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
-    self.data_rx.recv().await.ok_or(IoError::Closed)?
+    Ok((TcpControlAcceptor { rx: control_rx }, TcpDataAcceptor { rx: data_rx }, local))
   }
 }
