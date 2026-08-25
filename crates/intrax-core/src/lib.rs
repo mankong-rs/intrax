@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod version;
+pub mod wire;
 
 pub use error::IntraxError;
 pub use version::ProtocolVersion;
