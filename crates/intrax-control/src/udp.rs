@@ -213,7 +213,6 @@ pub async fn udp_client_bridge(
 mod tests {
   use super::*;
   use async_trait::async_trait;
-  use intrax_io::transport::DataWrite;
   use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
   struct DuplexRead {
@@ -224,47 +223,6 @@ mod tests {
   impl DataRead for DuplexRead {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
       Ok(self.r.read(buf).await?)
-    }
-  }
-
-  struct DuplexWrite {
-    w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-  }
-
-  #[async_trait]
-  impl DataWrite for DuplexWrite {
-    async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
-      self.w.write_all(buf).await?;
-      self.w.flush().await?;
-      Ok(())
-    }
-    async fn shutdown(&mut self) -> Result<(), IoError> {
-      self.w.shutdown().await?;
-      Ok(())
-    }
-  }
-
-  struct DuplexDataStream {
-    read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-    write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-  }
-
-  #[async_trait]
-  impl DataStream for DuplexDataStream {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-      Ok(self.read.read(buf).await?)
-    }
-    async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
-      self.write.write_all(buf).await?;
-      self.write.flush().await?;
-      Ok(())
-    }
-    async fn shutdown(&mut self) -> Result<(), IoError> {
-      self.write.shutdown().await?;
-      Ok(())
-    }
-    fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
-      (Box::new(DuplexRead { r: self.read }), Box::new(DuplexWrite { w: self.write }))
     }
   }
 
