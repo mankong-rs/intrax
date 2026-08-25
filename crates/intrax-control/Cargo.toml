@@ -12,7 +12,12 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tracing = "0.1"
 
+[[bench]]
+name = "data_plane"
+harness = false
+
 [dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
 tokio = { version = "1", features = ["full", "macros"] }
 rustls = "0.23"
 tokio-rustls = "0.26"

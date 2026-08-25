@@ -15,5 +15,10 @@ pem = "3"
 async-trait = "0.1"
 tracing = "0.1"
 
+[[bench]]
+name = "relay"
+harness = false
+
 [dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
 tokio = { version = "1", features = ["full", "macros"] }
