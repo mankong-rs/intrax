@@ -1,0 +1,211 @@
+use std::net::SocketAddr;
+
+use async_trait::async_trait;
+use intrax_core::msg::DataOpen;
+use intrax_core::{Codec, Message, StreamDecoder, TunnelKey};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::error::IoError;
+use crate::framed::{FramedReader, FramedWriter, PrefixReader};
+use crate::transport::{Acceptor, ControlChannel, DataStream, Dialer};
+
+pub struct QuicDataStream {
+  read: PrefixReader<quinn::RecvStream>,
+  send: quinn::SendStream,
+}
+
+#[async_trait]
+impl DataStream for QuicDataStream {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    Ok(self.read.read(buf).await?)
+  }
+
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    self
+      .send
+      .write_all(buf)
+      .await
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    self.send.flush().await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(())
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    self.send.finish().map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(())
+  }
+}
+
+impl QuicDataStream {
+  /// 服务端：从刚接受的流上读取首帧 DataOpen，返回字段、over-read 余量与该流。
+  async fn from_recv(
+    mut recv: quinn::RecvStream,
+    send: quinn::SendStream,
+  ) -> Result<(DataOpen, QuicDataStream), IoError> {
+    let mut dec = StreamDecoder::new();
+    let mut buf = [0u8; 4096];
+    let open = loop {
+      if let Some(env) = dec.try_next()? {
+        let msg = Message::from_envelope(env)?;
+        match msg {
+          Message::DataOpen(o) => break o,
+          other => {
+            return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
+              format!("expected DataOpen, got mtype {}", other.mtype()),
+            )))
+          }
+        }
+      }
+      let n = match recv.read(&mut buf).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return Err(IoError::Closed),
+        Err(e) => return Err(IoError::Quic(format!("{e:?}"))),
+      };
+      dec.push(&buf[..n]);
+    };
+    let leftover = dec.drain_buffered();
+    Ok((open, QuicDataStream { read: PrefixReader::with_prefix(leftover, recv), send }))
+  }
+}
+
+pub struct QuicControlChannel {
+  reader: FramedReader<quinn::RecvStream>,
+  writer: FramedWriter<quinn::SendStream>,
+  conn: quinn::Connection,
+  _endpoint: Option<quinn::Endpoint>,
+}
+
+#[async_trait]
+impl ControlChannel for QuicControlChannel {
+  async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
+    self.writer.send(msg).await
+  }
+
+  async fn recv(&mut self) -> Result<Message, IoError> {
+    self.reader.recv().await
+  }
+
+  async fn open_data(
+    &mut self,
+    stream_id: u32,
+    key: &TunnelKey,
+  ) -> Result<Box<dyn DataStream>, IoError> {
+    let (send, recv) = self.conn.open_bi().await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    let mut send = send;
+    let open = Message::DataOpen(DataOpen { stream_id, tunnel_key: key.clone() });
+    let bytes = Codec::encode(&open);
+    send.write_all(&bytes).await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    send.flush().await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(Box::new(QuicDataStream { read: PrefixReader::new(recv), send }))
+  }
+
+  async fn close(&mut self) -> Result<(), IoError> {
+    self.conn.close(0u32.into(), b"bye");
+    let _ = self.writer.shutdown().await;
+    Ok(())
+  }
+}
+
+pub struct QuicDialer {
+  pub server_addr: SocketAddr,
+  pub client_config: quinn::ClientConfig,
+}
+
+#[async_trait]
+impl Dialer for QuicDialer {
+  async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError> {
+    let mut endpoint =
+      quinn::Endpoint::client("0.0.0.0:0".parse().map_err(|e| IoError::Quic(format!("{e:?}")))?)
+        .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    endpoint.set_default_client_config(self.client_config.clone());
+    let connecting = endpoint
+      .connect(self.server_addr, "localhost")
+      .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    let conn = connecting.await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    let (send, recv) = conn.open_bi().await.map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    Ok(Box::new(QuicControlChannel {
+      reader: FramedReader::new(recv),
+      writer: FramedWriter::new(send),
+      conn: conn.clone(),
+      _endpoint: Some(endpoint),
+    }))
+  }
+}
+
+pub struct QuicAcceptor {
+  control_rx: mpsc::UnboundedReceiver<Result<Box<dyn ControlChannel>, IoError>>,
+  data_rx: mpsc::UnboundedReceiver<Result<(u32, TunnelKey, Box<dyn DataStream>), IoError>>,
+}
+
+impl QuicAcceptor {
+  pub async fn bind(
+    addr: SocketAddr,
+    server_config: quinn::ServerConfig,
+  ) -> Result<(Self, SocketAddr), IoError> {
+    let endpoint =
+      quinn::Endpoint::server(server_config, addr).map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    let local = endpoint.local_addr().map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (data_tx, data_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+      while let Some(incoming) = endpoint.accept().await {
+        let control_tx = control_tx.clone();
+        let data_tx = data_tx.clone();
+        tokio::spawn(async move {
+          let conn = match incoming.await {
+            Ok(c) => c,
+            Err(e) => {
+              let _ = control_tx.send(Err(IoError::Quic(format!("{e:?}"))));
+              return;
+            }
+          };
+          let (cs, cr) = match conn.accept_bi().await {
+            Ok(v) => v,
+            Err(e) => {
+              let _ = control_tx.send(Err(IoError::Quic(format!("{e:?}"))));
+              return;
+            }
+          };
+          let ch = QuicControlChannel {
+            reader: FramedReader::new(cr),
+            writer: FramedWriter::new(cs),
+            conn: conn.clone(),
+            _endpoint: None,
+          };
+          let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
+          loop {
+            let (ds, dr) = match conn.accept_bi().await {
+              Ok(v) => v,
+              Err(_) => break,
+            };
+            match QuicDataStream::from_recv(dr, ds).await {
+              Ok((open, stream)) => {
+                let _ = data_tx.send(Ok((
+                  open.stream_id,
+                  open.tunnel_key,
+                  Box::new(stream) as Box<dyn DataStream>,
+                )));
+              }
+              Err(e) => {
+                let _ = data_tx.send(Err(e));
+              }
+            }
+          }
+        });
+      }
+    });
+    Ok((Self { control_rx, data_rx }, local))
+  }
+}
+
+#[async_trait]
+impl Acceptor for QuicAcceptor {
+  async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError> {
+    self.control_rx.recv().await.ok_or(IoError::Closed)?
+  }
+
+  async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
+    self.data_rx.recv().await.ok_or(IoError::Closed)?
+  }
+}
