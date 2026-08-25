@@ -1,0 +1,475 @@
+use crate::capability::{Capabilities, TunnelType};
+use crate::codec::FrameEnvelope;
+use crate::error::IntraxError;
+use crate::tags::{
+    ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ, HELLO_CAPABILITIES, HELLO_TOKEN, HELLO_VERSION,
+    HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_ERROR, MTYPE_FLOW_CLOSED,
+    MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL,
+    MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID,
+    OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
+};
+use crate::tlv::{find_tlv, Tlv};
+use crate::tunnel::{TunnelKey, TunnelSpec};
+use crate::version::ProtocolVersion;
+use crate::wire::{vec_str, vec_u64, vec_u8, Reader};
+
+pub trait ToTlvs {
+    fn to_tlvs(&self) -> Vec<Tlv>;
+}
+
+pub trait FromTlvs: Sized {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpError {
+    pub code: u16,
+    pub message: String,
+}
+
+impl ToTlvs for OpError {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![
+            Tlv::new(ERR_CODE, crate::wire::vec_u16(self.code)),
+            Tlv::new(ERR_MSG, vec_str(&self.message)),
+        ]
+    }
+}
+
+impl FromTlvs for OpError {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let code = match find_tlv(tlvs, ERR_CODE)? {
+            Some(t) => Reader::new(&t.value).read_u16()?,
+            None => return Err(IntraxError::InvalidData("error missing code".into())),
+        };
+        let message = match find_tlv(tlvs, ERR_MSG)? {
+            Some(t) => Reader::new(&t.value).read_str()?.to_string(),
+            None => String::new(),
+        };
+        Ok(OpError { code, message })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub version: ProtocolVersion,
+    pub token: String,
+    pub capabilities: Capabilities,
+}
+
+impl ToTlvs for Hello {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![
+            Tlv::new(HELLO_VERSION, vec_u8(self.version.to_byte())),
+            Tlv::new(HELLO_TOKEN, vec_str(&self.token)),
+            Tlv::new(HELLO_CAPABILITIES, self.capabilities.to_bytes()),
+        ]
+    }
+}
+
+impl FromTlvs for Hello {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let version = match find_tlv(tlvs, HELLO_VERSION)? {
+            Some(t) => ProtocolVersion::from_byte(Reader::new(&t.value).read_u8()?),
+            None => return Err(IntraxError::InvalidData("hello missing version".into())),
+        };
+        let token = match find_tlv(tlvs, HELLO_TOKEN)? {
+            Some(t) => Reader::new(&t.value).read_str()?.to_string(),
+            None => return Err(IntraxError::InvalidData("hello missing token".into())),
+        };
+        let capabilities = match find_tlv(tlvs, HELLO_CAPABILITIES)? {
+            Some(t) => Capabilities::from_bytes(&t.value)?,
+            None => Capabilities::default(),
+        };
+        Ok(Hello { version, token, capabilities })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloResponse {
+    pub negotiated_version: ProtocolVersion,
+    pub session_id: u64,
+    pub error: Option<OpError>,
+}
+
+impl ToTlvs for HelloResponse {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        let mut out = vec![
+            Tlv::new(HR_NEGOTIATED_VERSION, vec_u8(self.negotiated_version.to_byte())),
+            Tlv::new(HR_SESSION_ID, vec_u64(self.session_id)),
+        ];
+        if let Some(e) = &self.error {
+            out.push(Tlv::new(HR_ERR_CODE, crate::wire::vec_u16(e.code)));
+            out.push(Tlv::new(HR_ERR_MSG, vec_str(&e.message)));
+        }
+        out
+    }
+}
+
+impl FromTlvs for HelloResponse {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let negotiated_version = match find_tlv(tlvs, HR_NEGOTIATED_VERSION)? {
+            Some(t) => ProtocolVersion::from_byte(Reader::new(&t.value).read_u8()?),
+            None => return Err(IntraxError::InvalidData("hello response missing version".into())),
+        };
+        let session_id = match find_tlv(tlvs, HR_SESSION_ID)? {
+            Some(t) => Reader::new(&t.value).read_u64()?,
+            None => return Err(IntraxError::InvalidData("hello response missing session id".into())),
+        };
+        let error = match (find_tlv(tlvs, HR_ERR_CODE)?, find_tlv(tlvs, HR_ERR_MSG)?) {
+            (Some(c), Some(m)) => Some(OpError {
+                code: Reader::new(&c.value).read_u16()?,
+                message: Reader::new(&m.value).read_str()?.to_string(),
+            }),
+            (None, None) => None,
+            _ => return Err(IntraxError::InvalidData("partial error fields".into())),
+        };
+        Ok(HelloResponse { negotiated_version, session_id, error })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTunnel {
+    pub spec: TunnelSpec,
+}
+
+impl ToTlvs for OpenTunnel {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![self.spec.to_tlv(OT_SPEC)]
+    }
+}
+
+impl FromTlvs for OpenTunnel {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let spec = match find_tlv(tlvs, OT_SPEC)? {
+            Some(t) => TunnelSpec::from_tlv(t)?,
+            None => return Err(IntraxError::InvalidData("open tunnel missing spec".into())),
+        };
+        Ok(OpenTunnel { spec })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelOpened {
+    pub tunnel_key: Option<TunnelKey>,
+    pub error: Option<OpError>,
+}
+
+impl ToTlvs for TunnelOpened {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        let mut out = Vec::new();
+        if let Some(k) = &self.tunnel_key {
+            out.push(k.to_tlv(TO_KEY));
+        }
+        if let Some(e) = &self.error {
+            out.push(Tlv::new(TO_ERR_CODE, crate::wire::vec_u16(e.code)));
+            out.push(Tlv::new(TO_ERR_MSG, vec_str(&e.message)));
+        }
+        out
+    }
+}
+
+impl FromTlvs for TunnelOpened {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let tunnel_key = match find_tlv(tlvs, TO_KEY)? {
+            Some(t) => Some(TunnelKey::from_tlv(t)?),
+            None => None,
+        };
+        let error = match (find_tlv(tlvs, TO_ERR_CODE)?, find_tlv(tlvs, TO_ERR_MSG)?) {
+            (Some(c), Some(m)) => Some(OpError {
+                code: Reader::new(&c.value).read_u16()?,
+                message: Reader::new(&m.value).read_str()?.to_string(),
+            }),
+            (None, None) => None,
+            _ => return Err(IntraxError::InvalidData("partial error fields".into())),
+        };
+        Ok(TunnelOpened { tunnel_key, error })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelClosed {
+    pub tunnel_key: TunnelKey,
+}
+
+impl ToTlvs for TunnelClosed {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![self.tunnel_key.to_tlv(TC_KEY)]
+    }
+}
+
+impl FromTlvs for TunnelClosed {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let tunnel_key = match find_tlv(tlvs, TC_KEY)? {
+            Some(t) => TunnelKey::from_tlv(t)?,
+            None => return Err(IntraxError::InvalidData("tunnel closed missing key".into())),
+        };
+        Ok(TunnelClosed { tunnel_key })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFlow {
+    pub stream_id: u32,
+    pub tunnel_key: TunnelKey,
+}
+
+impl ToTlvs for OpenFlow {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![
+            Tlv::new(OF_STREAM_ID, crate::wire::vec_u32(self.stream_id)),
+            self.tunnel_key.to_tlv(OF_KEY),
+        ]
+    }
+}
+
+impl FromTlvs for OpenFlow {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let stream_id = match find_tlv(tlvs, OF_STREAM_ID)? {
+            Some(t) => Reader::new(&t.value).read_u32()?,
+            None => return Err(IntraxError::InvalidData("open flow missing stream id".into())),
+        };
+        let tunnel_key = match find_tlv(tlvs, OF_KEY)? {
+            Some(t) => TunnelKey::from_tlv(t)?,
+            None => return Err(IntraxError::InvalidData("open flow missing tunnel key".into())),
+        };
+        Ok(OpenFlow { stream_id, tunnel_key })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowClosed {
+    pub stream_id: u32,
+}
+
+impl ToTlvs for FlowClosed {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![Tlv::new(FC_STREAM_ID, crate::wire::vec_u32(self.stream_id))]
+    }
+}
+
+impl FromTlvs for FlowClosed {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let stream_id = match find_tlv(tlvs, FC_STREAM_ID)? {
+            Some(t) => Reader::new(&t.value).read_u32()?,
+            None => return Err(IntraxError::InvalidData("flow closed missing stream id".into())),
+        };
+        Ok(FlowClosed { stream_id })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub seq: u64,
+}
+
+impl ToTlvs for Heartbeat {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![Tlv::new(HB_SEQ, vec_u64(self.seq))]
+    }
+}
+
+impl FromTlvs for Heartbeat {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let seq = match find_tlv(tlvs, HB_SEQ)? {
+            Some(t) => Reader::new(&t.value).read_u64()?,
+            None => return Err(IntraxError::InvalidData("heartbeat missing seq".into())),
+        };
+        Ok(Heartbeat { seq })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ping {
+    pub seq: u64,
+}
+
+impl ToTlvs for Ping {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![Tlv::new(PING_SEQ, vec_u64(self.seq))]
+    }
+}
+
+impl FromTlvs for Ping {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let seq = match find_tlv(tlvs, PING_SEQ)? {
+            Some(t) => Reader::new(&t.value).read_u64()?,
+            None => return Err(IntraxError::InvalidData("ping missing seq".into())),
+        };
+        Ok(Ping { seq })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pong {
+    pub seq: u64,
+}
+
+impl ToTlvs for Pong {
+    fn to_tlvs(&self) -> Vec<Tlv> {
+        vec![Tlv::new(PONG_SEQ, vec_u64(self.seq))]
+    }
+}
+
+impl FromTlvs for Pong {
+    fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+        let seq = match find_tlv(tlvs, PONG_SEQ)? {
+            Some(t) => Reader::new(&t.value).read_u64()?,
+            None => return Err(IntraxError::InvalidData("pong missing seq".into())),
+        };
+        Ok(Pong { seq })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Hello(Hello),
+    HelloResponse(HelloResponse),
+    OpenTunnel(OpenTunnel),
+    TunnelOpened(TunnelOpened),
+    TunnelClosed(TunnelClosed),
+    OpenFlow(OpenFlow),
+    FlowClosed(FlowClosed),
+    Heartbeat(Heartbeat),
+    Ping(Ping),
+    Pong(Pong),
+    Error(OpError),
+}
+
+impl Message {
+    pub fn mtype(&self) -> u16 {
+        match self {
+            Message::Hello(_) => MTYPE_HELLO,
+            Message::HelloResponse(_) => MTYPE_HELLO_RESPONSE,
+            Message::OpenTunnel(_) => MTYPE_OPEN_TUNNEL,
+            Message::TunnelOpened(_) => MTYPE_TUNNEL_OPENED,
+            Message::TunnelClosed(_) => MTYPE_TUNNEL_CLOSED,
+            Message::OpenFlow(_) => MTYPE_OPEN_FLOW,
+            Message::FlowClosed(_) => MTYPE_FLOW_CLOSED,
+            Message::Heartbeat(_) => MTYPE_HEARTBEAT,
+            Message::Ping(_) => MTYPE_PING,
+            Message::Pong(_) => MTYPE_PONG,
+            Message::Error(_) => MTYPE_ERROR,
+        }
+    }
+
+    pub fn to_tlvs(&self) -> Vec<Tlv> {
+        match self {
+            Message::Hello(m) => m.to_tlvs(),
+            Message::HelloResponse(m) => m.to_tlvs(),
+            Message::OpenTunnel(m) => m.to_tlvs(),
+            Message::TunnelOpened(m) => m.to_tlvs(),
+            Message::TunnelClosed(m) => m.to_tlvs(),
+            Message::OpenFlow(m) => m.to_tlvs(),
+            Message::FlowClosed(m) => m.to_tlvs(),
+            Message::Heartbeat(m) => m.to_tlvs(),
+            Message::Ping(m) => m.to_tlvs(),
+            Message::Pong(m) => m.to_tlvs(),
+            Message::Error(m) => m.to_tlvs(),
+        }
+    }
+
+    pub fn from_envelope(env: FrameEnvelope) -> Result<Message, IntraxError> {
+        let m = match env.mtype {
+            MTYPE_HELLO => Message::Hello(Hello::from_tlvs(&env.tlvs)?),
+            MTYPE_HELLO_RESPONSE => Message::HelloResponse(HelloResponse::from_tlvs(&env.tlvs)?),
+            MTYPE_OPEN_TUNNEL => Message::OpenTunnel(OpenTunnel::from_tlvs(&env.tlvs)?),
+            MTYPE_TUNNEL_OPENED => Message::TunnelOpened(TunnelOpened::from_tlvs(&env.tlvs)?),
+            MTYPE_TUNNEL_CLOSED => Message::TunnelClosed(TunnelClosed::from_tlvs(&env.tlvs)?),
+            MTYPE_OPEN_FLOW => Message::OpenFlow(OpenFlow::from_tlvs(&env.tlvs)?),
+            MTYPE_FLOW_CLOSED => Message::FlowClosed(FlowClosed::from_tlvs(&env.tlvs)?),
+            MTYPE_HEARTBEAT => Message::Heartbeat(Heartbeat::from_tlvs(&env.tlvs)?),
+            MTYPE_PING => Message::Ping(Ping::from_tlvs(&env.tlvs)?),
+            MTYPE_PONG => Message::Pong(Pong::from_tlvs(&env.tlvs)?),
+            MTYPE_ERROR => Message::Error(OpError::from_tlvs(&env.tlvs)?),
+            other => return Err(IntraxError::UnsupportedMessage { mtype: other }),
+        };
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::FrameEnvelope;
+    use crate::tunnel::{TunnelSelector, TunnelSpec};
+    use std::collections::BTreeSet;
+
+    fn hello() -> Hello {
+        let mut caps = Capabilities {
+            transports: BTreeSet::new(),
+            tunnel_types: BTreeSet::new(),
+            extensions: BTreeSet::new(),
+        };
+        caps.transports.insert(crate::capability::Transport::Tcp);
+        caps.tunnel_types.insert(TunnelType::Tcp);
+        Hello { version: ProtocolVersion::CURRENT, token: "tok-123".into(), capabilities: caps }
+    }
+
+    fn round_trip(m: Message) {
+        let env = FrameEnvelope { mtype: m.mtype(), flags: 0, tlvs: m.to_tlvs() };
+        assert_eq!(Message::from_envelope(env).unwrap(), m);
+    }
+
+    #[test]
+    fn hello_round_trip() {
+        round_trip(Message::Hello(hello()));
+    }
+
+    #[test]
+    fn hello_response_round_trip_ok_and_err() {
+        round_trip(Message::HelloResponse(HelloResponse {
+            negotiated_version: ProtocolVersion { major: 1, minor: 0 },
+            session_id: 42,
+            error: None,
+        }));
+        round_trip(Message::HelloResponse(HelloResponse {
+            negotiated_version: ProtocolVersion { major: 1, minor: 0 },
+            session_id: 0,
+            error: Some(OpError { code: 2, message: "version mismatch".into() }),
+        }));
+    }
+
+    #[test]
+    fn tunnel_messages_round_trip() {
+        let spec = TunnelSpec {
+            tunnel_type: TunnelType::Tcp,
+            local_host: "127.0.0.1".into(),
+            local_port: 22,
+            public_port: Some(2222),
+            domain: None,
+            tls_terminate: false,
+            extra: vec![],
+        };
+        let key = TunnelKey { tunnel_type: TunnelType::Tcp, selector: TunnelSelector::Port(2222) };
+        round_trip(Message::OpenTunnel(OpenTunnel { spec }));
+        round_trip(Message::TunnelOpened(TunnelOpened { tunnel_key: Some(key.clone()), error: None }));
+        round_trip(Message::TunnelOpened(TunnelOpened { tunnel_key: None, error: Some(OpError { code: 4, message: "port in use".into() }) }));
+        round_trip(Message::TunnelClosed(TunnelClosed { tunnel_key: key.clone() }));
+        round_trip(Message::OpenFlow(OpenFlow { stream_id: 7, tunnel_key: key }));
+        round_trip(Message::FlowClosed(FlowClosed { stream_id: 7 }));
+    }
+
+    #[test]
+    fn control_messages_round_trip() {
+        round_trip(Message::Heartbeat(Heartbeat { seq: 1 }));
+        round_trip(Message::Ping(Ping { seq: 2 }));
+        round_trip(Message::Pong(Pong { seq: 2 }));
+        round_trip(Message::Error(OpError { code: 5, message: "domain taken".into() }));
+    }
+
+    #[test]
+    fn unknown_noncritical_tlv_is_ignored() {
+        let mut tlvs = hello().to_tlvs();
+        tlvs.push(Tlv::new(0x7FFF, vec![1, 2, 3]));
+        let h = Hello::from_tlvs(&tlvs).unwrap();
+        assert_eq!(h.token, "tok-123");
+    }
+
+    #[test]
+    fn unknown_critical_tlv_is_error() {
+        let mut tlvs = hello().to_tlvs();
+        tlvs.push(Tlv::critical(0x7FFF, vec![1, 2, 3]));
+        assert_eq!(Hello::from_tlvs(&tlvs), Err(IntraxError::UnsupportedField { tag: 0x7FFF }));
+    }
+}
