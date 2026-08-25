@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong};
-use intrax_core::{ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSpec};
+use intrax_core::{ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSpec, TunnelType};
 use intrax_io::error::IoError;
 use intrax_io::forward::relay;
 use intrax_io::transport::Dialer;
 use tokio::net::TcpStream;
 
 use crate::handshake::client_capabilities;
+use crate::udp::udp_client_bridge;
 
 pub struct Client {
   config: ClientConfig,
@@ -69,14 +70,20 @@ impl Client {
               Ok(stream) => {
                 let host = spec.local_host.clone();
                 let port = spec.local_port;
-                tokio::spawn(async move {
-                  match TcpStream::connect((host.as_str(), port)).await {
-                    Ok(socket) => {
-                      let _ = relay(stream, socket).await;
+                if spec.tunnel_type == TunnelType::Udp {
+                  tokio::spawn(async move {
+                    let _ = udp_client_bridge(stream, (host.as_str(), port)).await;
+                  });
+                } else {
+                  tokio::spawn(async move {
+                    match TcpStream::connect((host.as_str(), port)).await {
+                      Ok(socket) => {
+                        let _ = relay(stream, socket).await;
+                      }
+                      Err(e) => tracing::warn!("connect local {host}:{port} failed: {e}"),
                     }
-                    Err(e) => tracing::warn!("connect local {host}:{port} failed: {e}"),
-                  }
-                });
+                  });
+                }
               }
               Err(e) => tracing::warn!("open data stream failed: {e}"),
             }
