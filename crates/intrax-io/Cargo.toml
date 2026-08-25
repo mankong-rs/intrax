@@ -15,6 +15,12 @@ pem = "3"
 async-trait = "0.1"
 bytes = "1"
 tracing = "0.1"
+libc = "0.2"
+io-uring = { version = "0.7", optional = true }
+
+[features]
+# io_uring 零拷贝转发（仅 Linux 启用，对其他平台无副作用）
+io-uring = ["dep:io-uring"]
 
 [[bench]]
 name = "relay"

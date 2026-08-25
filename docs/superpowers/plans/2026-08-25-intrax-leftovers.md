@@ -64,4 +64,22 @@
 ## Self-Review
 
 - 各项均有对应测试或分级验证声明；kTLS/io_uring 的运行时门槛显式记录于本计划头表格与代码注释。
-- 类型一致性关键点：`quic_conn` 默认方法不破坏对象安全（返回 owned Option）；`relay_halves` 泛型化后现有调用点（TcpStream）无需改动；UDP 桥签名变更同步 server/client 两处调用。
+- 类型一致性关键点：`relay_halves` 泛型化后现有调用点（TcpStream）无需改动；`open_data` 新增 `tunnel_type` 参数贯穿 tcp/quic/client 三处调用点。
+
+## 实际落地（与计划偏差）
+
+- **C1 重连 / C2 终结 / C3 QUIC datagram**：按计划落地，且均在 macOS 全测通过（含新增 e2e 测试）。
+- **C4 kTLS**：落地为 **Phase A 内核能力激活**（`intrax-io/src/ktls.rs`），实现 `try_enable_ktls_ulp`（Linux 下调 `setsockopt(SOL_TCP, TCP_ULP, "tls")`，返回内核是否具备 kTLS）与 `try_install_tx_keys` 占位（Phase B 扩展点，因 rustls 0.23 未稳定暴露记录层原始流量密钥）。未实现计划中更重的 `ktls_derive.rs` 套件；逐会话密钥安装留作 Phase B。非 Linux 安全回退 `Ok(false)`。
+- **C5 io_uring**：落地为 `intrax-io/src/splice.rs`，`try_io_uring_splice(rfd, wfd)` 在 `cfg(linux)+feature=io-uring` 下用 `io_uring::opcode::Splice` 经 pipe 双向零拷贝搬运；其他平台返回 `Unsupported` 供调用方回退。feature 默认关闭。未接入实时数据路径（仍走进程内 relay），属模块化交付。
+- **C6 交叉编译**：已验证 `cargo zigbuild` 对 `x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu` 均成功产出 `intrax-server`/`intrax-client` release 二进制（含 `io-uring` feature 编译通过）。新增 `scripts/cross-build.sh`。
+
+## 验证状态（最终）
+
+| 项 | macOS 编译 | macOS 测试 | Linux 交叉编译 |
+|----|-----------|-----------|----------------|
+| C1 重连 | ✅ | ✅ reconnect_e2e | — |
+| C2 终结 | ✅ | ✅ layer7_e2e (https_terminate) | — |
+| C3 QUIC datagram | ✅ | ✅ transport_quic + udp_e2e | — |
+| C4 kTLS | ✅ | ✅ 单元（回退路径） | ✅（cfg linux 代码） |
+| C5 io_uring | ✅ | ✅ 单元（Unsupported 回退） | ✅（feature 开启） |
+| C6 交叉编译 | — | — | ✅ aarch64 + x86_64 |

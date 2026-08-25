@@ -4,7 +4,9 @@ pub mod cert;
 pub mod error;
 pub mod forward;
 pub mod framed;
+pub mod ktls;
 pub mod quic;
+pub mod splice;
 pub mod tcp;
 pub mod transport;
 
