@@ -242,7 +242,8 @@ impl ServerCore {
         Ok(s) => s,
         Err(_) => return,
       };
-      let _ = udp_tunnel_server(udp, stream).await;
+      let (dr, dw) = stream.split();
+      let _ = udp_tunnel_server(udp, dr, dw).await;
       let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
     });
   }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use intrax_io::error::IoError;
-use intrax_io::transport::{DataRead, DataStream};
+use intrax_io::transport::{DataRead, DataWrite};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
@@ -56,8 +56,11 @@ struct ServerSession {
 }
 
 /// 服务端 UDP 隧道桥：公网 UDP socket ↔ 持久数据流。
-pub async fn udp_tunnel_server(udp: UdpSocket, stream: Box<dyn DataStream>) -> Result<(), IoError> {
-  let (mut dr, mut dw) = stream.split();
+pub async fn udp_tunnel_server(
+  udp: UdpSocket,
+  mut dr: Box<dyn DataRead>,
+  mut dw: Box<dyn DataWrite>,
+) -> Result<(), IoError> {
   let sessions = Arc::new(Mutex::new(HashMap::<u32, ServerSession>::new()));
   let ext_map = Arc::new(Mutex::new(HashMap::<SocketAddr, u32>::new()));
   let next = Arc::new(AtomicU32::new(1));
@@ -134,10 +137,10 @@ type ClientSessions = Arc<Mutex<HashMap<u32, (UdpSocket, Instant, tokio::task::J
 
 /// 客户端 UDP 隧道桥：持久数据流 ↔ 本地 UDP 服务。
 pub async fn udp_client_bridge(
-  stream: Box<dyn DataStream>,
+  mut dr: Box<dyn DataRead>,
+  mut dw: Box<dyn DataWrite>,
   local: (&str, u16),
 ) -> Result<(), IoError> {
-  let (mut dr, mut dw) = stream.split();
   let local_addr: SocketAddr = format!("{}:{}", local.0, local.1).parse().map_err(|e| {
     IoError::Protocol(intrax_core::IntraxError::InvalidData(format!(
       "bad local addr: {e}"

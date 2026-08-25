@@ -74,7 +74,8 @@ impl Client {
                 let port = spec.local_port;
                 if spec.tunnel_type == TunnelType::Udp {
                   tokio::spawn(async move {
-                    let _ = udp_client_bridge(stream, (host.as_str(), port)).await;
+                    let (dr, dw) = stream.split();
+                    let _ = udp_client_bridge(dr, dw, (host.as_str(), port)).await;
                   });
                 } else {
                   tokio::spawn(async move {
