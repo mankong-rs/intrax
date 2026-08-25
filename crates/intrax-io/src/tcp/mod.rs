@@ -21,6 +21,11 @@ use crate::transport::{
 
 pub mod handshake;
 
+/// 数据面/控制面 socket 统一调优：小包低延迟优先（隧道场景默认收益）。
+pub fn tune_socket(sock: &TcpStream) {
+  let _ = sock.set_nodelay(true);
+}
+
 type ReadHalf = Pin<Box<dyn AsyncRead + Send + Unpin>>;
 type WriteHalf = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
 
@@ -143,6 +148,7 @@ impl ControlChannel for TcpControlChannel {
     let addr = self.server_addr.ok_or(IoError::Unsupported)?;
     let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
     let tcp = TcpStream::connect(addr).await?;
+    tune_socket(&tcp);
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
     let mut tls = connector
@@ -178,6 +184,7 @@ pub struct TcpDialer {
 impl Dialer for TcpDialer {
   async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError> {
     let tcp = TcpStream::connect(self.server_addr).await?;
+    tune_socket(&tcp);
     let connector = TlsConnector::from(self.control_config.clone());
     let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
     let tls = connector
@@ -231,6 +238,7 @@ impl TcpAcceptor {
           Ok(v) => v,
           Err(_) => continue,
         };
+        tune_socket(&tcp);
         let config = server_config.clone();
         let control_tx = control_tx.clone();
         let data_tx = data_tx.clone();
@@ -278,5 +286,21 @@ impl TcpAcceptor {
       TcpDataAcceptor { rx: data_rx },
       local,
     ))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn tune_socket_enables_nodelay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (_server, _) = listener.accept().await.unwrap();
+    assert!(!client.nodelay().unwrap_or(false));
+    tune_socket(&client);
+    assert!(client.nodelay().unwrap());
   }
 }

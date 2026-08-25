@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use intrax_core::capability::{Capabilities, Transport, TunnelType};
 use intrax_core::msg::{Hello, Message, Ping};
 use intrax_core::{Codec, ProtocolVersion};

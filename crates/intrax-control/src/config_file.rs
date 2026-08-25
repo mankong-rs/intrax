@@ -86,7 +86,7 @@ fn parse_transport(s: &str) -> Result<Transport, String> {
 pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), String> {
   let t: ServerToml = toml::from_str(input).map_err(|e| e.to_string())?;
   let transport = parse_transport(&t.transport)?;
-    let config = ServerConfig {
+  let config = ServerConfig {
     bind: t.bind,
     control_port: t.control_port,
     tls_cert_path: t.tls_cert_path,

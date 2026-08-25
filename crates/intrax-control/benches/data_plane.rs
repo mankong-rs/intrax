@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 
 use intrax_control::registry::TunnelRegistry;
 use intrax_control::udp::encode_frame;
@@ -39,7 +39,10 @@ fn bench_registry_get_hit(c: &mut Criterion) {
   for i in 0..100u16 {
     r.register(&spec(20000 + i), "c").unwrap();
   }
-  let key = TunnelKey { tunnel_type: TunnelType::Tcp, selector: TunnelSelector::Port(20050) };
+  let key = TunnelKey {
+    tunnel_type: TunnelType::Tcp,
+    selector: TunnelSelector::Port(20050),
+  };
   c.bench_function("registry_get_hit", |b| {
     b.iter(|| r.get(black_box(&key)).is_some())
   });

@@ -16,7 +16,10 @@ pub async fn https_router(port: u16, core: ServerCore) {
   };
   loop {
     let (mut socket, _peer) = match listener.accept().await {
-      Ok(v) => v,
+      Ok(v) => {
+        let _ = v.0.set_nodelay(true);
+        v
+      }
       Err(_) => continue,
     };
     let core = core.clone();

@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use intrax_io::error::IoError;
 use intrax_io::forward::relay;
 use intrax_io::transport::{DataRead, DataStream, DataWrite};
-use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::net::{TcpListener, TcpStream};
 
 const MIB: usize = 1024 * 1024;
@@ -74,7 +74,10 @@ fn bench_relay_echo_1mib(c: &mut Criterion) {
   let mut external = rt.block_on(async {
     let (a, mut remote) = duplex(512 * 1024);
     let (ra, wa) = tokio::io::split(a);
-    let ds = BenchDataStream { read: ra, write: wa };
+    let ds = BenchDataStream {
+      read: ra,
+      write: wa,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
