@@ -16,6 +16,10 @@ pub struct ServerToml {
   pub token: String,
   #[serde(default = "default_transport")]
   pub transport: String,
+  #[serde(default)]
+  pub http_port: Option<u16>,
+  #[serde(default)]
+  pub https_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +91,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     tls_key_path: t.tls_key_path,
     ca_cert_path: t.ca_cert_path,
     token: t.token,
+    http_port: t.http_port,
+    https_port: t.https_port,
     ..ServerConfig::default()
   };
   config.validate().map_err(|e| e.to_string())?;
@@ -127,6 +133,8 @@ tls_cert_path = "certs/server.crt"
 tls_key_path = "certs/server.key"
 ca_cert_path = "certs/ca.crt"
 token = "secret"
+http_port = 8080
+https_port = 8443
 "#;
 
   const CLIENT_TOML: &str = r#"
@@ -151,6 +159,8 @@ public_port = 2222
     assert_eq!(transport, Transport::Tcp);
     assert_eq!(cfg.control_port, 7000);
     assert_eq!(cfg.token, "secret");
+    assert_eq!(cfg.http_port, Some(8080));
+    assert_eq!(cfg.https_port, Some(8443));
   }
 
   #[test]
