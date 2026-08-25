@@ -1,4 +1,4 @@
-use crate::capability::{Capabilities, TunnelType};
+use crate::capability::Capabilities;
 use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
 use crate::tags::{
@@ -391,6 +391,7 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::TunnelType;
     use crate::codec::FrameEnvelope;
     use crate::tunnel::{TunnelSelector, TunnelSpec};
     use std::collections::BTreeSet;
