@@ -2,6 +2,7 @@
 
 pub mod cert;
 pub mod error;
+pub mod framed;
 
 pub use cert::{ALPN_CONTROL, ALPN_DATA};
 pub use error::IoError;
