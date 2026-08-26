@@ -1,12 +1,12 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use intrax_core::{ClientConfig, Transport};
 use intrax_io::cert::{
-  generate_test_certs, client_tls_config, server_tls_config, ALPN_CONTROL, ALPN_DATA,
+  ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
 };
 use intrax_io::error::IoError;
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
@@ -33,14 +33,20 @@ async fn client_reconnects_after_server_drop() {
   let certs = generate_test_certs();
   let server_cfg = server_tls_config(&certs).unwrap();
   let (mut control_acc, _data_acc, addr) =
-    TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg).await.unwrap();
+    TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_cfg)
+      .await
+      .unwrap();
 
   let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
   let count = Arc::new(AtomicUsize::new(0));
 
   let dialer = CountingDialer {
-    inner: TcpDialer { server_addr: addr, control_config: control_cfg, data_config: data_cfg },
+    inner: TcpDialer {
+      server_addr: addr,
+      control_config: control_cfg,
+      data_config: data_cfg,
+    },
     count: count.clone(),
   };
 
@@ -54,7 +60,12 @@ async fn client_reconnects_after_server_drop() {
     transport: Transport::Tcp,
     tunnels: vec![],
   };
-  tokio::spawn(async move { Client::new(client_cfg).with_heartbeat(Duration::from_millis(50), Duration::from_millis(500)).run(Box::new(dialer)).await });
+  tokio::spawn(async move {
+    Client::new(client_cfg)
+      .with_heartbeat(Duration::from_millis(50), Duration::from_millis(500))
+      .run(Box::new(dialer))
+      .await
+  });
 
   // 服务端循环：接受 → 读 Hello → 回 HelloResponse → 立即粗暴断开
   // 客户端应在会话失败后自动重连（拨号次数持续增长）

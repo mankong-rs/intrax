@@ -134,7 +134,11 @@ pub struct QuicDatagramDataStream {
 
 impl QuicDatagramDataStream {
   pub fn new(conn: quinn::Connection) -> Self {
-    Self { conn, buf: Vec::new(), pos: 0 }
+    Self {
+      conn,
+      buf: Vec::new(),
+      pos: 0,
+    }
   }
 }
 
@@ -388,11 +392,7 @@ impl QuicAcceptor {
                     send: ds,
                   })
                 };
-                let _ = data_tx.send(Ok((
-                  open.stream_id,
-                  open.tunnel_key,
-                  data,
-                )));
+                let _ = data_tx.send(Ok((open.stream_id, open.tunnel_key, data)));
               }
               Err(e) => {
                 let _ = data_tx.send(Err(e));

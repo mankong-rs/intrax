@@ -39,10 +39,7 @@ where
   }
 }
 
-async fn stream_to_socket<W>(
-  reader: &mut dyn DataRead,
-  socket: &mut W,
-) -> Result<(), IoError>
+async fn stream_to_socket<W>(reader: &mut dyn DataRead, socket: &mut W) -> Result<(), IoError>
 where
   W: AsyncWrite + Unpin,
 {

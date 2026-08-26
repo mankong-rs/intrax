@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use intrax_io::error::IoError;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::http::{inject_forwarded, read_head};
@@ -41,7 +41,9 @@ pub async fn https_router(port: u16, core: ServerCore) {
       if terminate {
         // 终结模式：服务端持有证书，TLS 在此结束，之后按明文 HTTP 处理。
         // 注意 read_sni 已消费 ClientHello，需用 ReplayStream 把缓冲字节回灌给接受器。
-        let Some(acceptor) = core.terminator() else { return };
+        let Some(acceptor) = core.terminator() else {
+          return;
+        };
         let replay = ReplayStream::new(socket, buf);
         let mut tls = match acceptor.accept(replay).await {
           Ok(t) => t,

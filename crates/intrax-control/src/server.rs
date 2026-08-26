@@ -14,7 +14,7 @@ use intrax_io::transport::{
   ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite,
 };
 use intrax_metrics::{CountingRead, CountingWrite, MetricsRegistry};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 

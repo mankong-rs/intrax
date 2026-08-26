@@ -282,7 +282,10 @@ async fn https_terminate_tunnel() {
   let visitor_cfg = Arc::new(
     rustls::ServerConfig::builder()
       .with_no_client_auth()
-      .with_single_cert(vec![certs.server_cert.clone()], certs.server_key.clone_key())
+      .with_single_cert(
+        vec![certs.server_cert.clone()],
+        certs.server_key.clone_key(),
+      )
       .unwrap(),
   );
   let acceptor = tokio_rustls::TlsAcceptor::from(visitor_cfg);

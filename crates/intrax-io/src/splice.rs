@@ -6,7 +6,7 @@
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 mod sys {
-  use io_uring::{opcode, types::Fd, IoUring};
+  use io_uring::{IoUring, opcode, types::Fd};
   use std::io;
   use std::os::unix::io::RawFd;
 

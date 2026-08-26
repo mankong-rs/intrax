@@ -7,7 +7,7 @@
 
 #[cfg(target_os = "linux")]
 mod sys {
-  pub use libc::{c_void, socklen_t, SOL_TCP, TCP_ULP};
+  pub use libc::{SOL_TCP, TCP_ULP, c_void, socklen_t};
   use std::io;
   use std::os::fd::{AsRawFd, RawFd};
 

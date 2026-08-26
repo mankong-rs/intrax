@@ -2,12 +2,12 @@ use crate::capability::{Capabilities, TunnelType};
 use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
 use crate::tags::{
-  DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ, HELLO_CAPABILITIES, HELLO_TOKEN,
-  HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN,
-  MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE,
-  MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED,
-  MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE,
-  TO_ERR_MSG, TO_KEY,
+  DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ,
+  HELLO_CAPABILITIES, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION,
+  HR_SESSION_ID, MTYPE_DATA_OPEN, MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO,
+  MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG,
+  MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ,
+  TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
 };
 use crate::tlv::{Tlv, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
@@ -305,7 +305,10 @@ impl ToTlvs for DataOpen {
     vec![
       Tlv::new(DO_STREAM_ID, crate::wire::vec_u32(self.stream_id)),
       self.tunnel_key.to_tlv(DO_KEY),
-      Tlv::new(DO_TUNNEL_TYPE, crate::wire::vec_u16(self.tunnel_type.to_u16())),
+      Tlv::new(
+        DO_TUNNEL_TYPE,
+        crate::wire::vec_u16(self.tunnel_type.to_u16()),
+      ),
     ]
   }
 }

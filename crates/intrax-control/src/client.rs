@@ -104,6 +104,10 @@ impl Client {
             }
             _ => {}
           },
+          // 注册窗口内仍须回应心跳，避免被对端判定超时
+          Message::Ping(Ping { seq }) => {
+            control.send(&Message::Pong(Pong { seq })).await?;
+          }
           _ => {}
         }
       }

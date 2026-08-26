@@ -1,6 +1,6 @@
 use intrax_io::error::IoError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use crate::server::ServerCore;
 
