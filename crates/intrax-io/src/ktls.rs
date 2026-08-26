@@ -82,7 +82,6 @@ mod tests {
   #[test]
   fn enable_ulp_is_safe_on_non_linux() {
     // 非 Linux 平台必须安全回退，不应 panic 或错误。
-    assert!(!KTLS_COMPILE_SUPPORTED || true);
     let r = try_enable_ktls_ulp(std::os::fd::RawFd::MIN);
     assert!(r.is_ok());
   }
