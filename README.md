@@ -208,4 +208,6 @@ git push origin v0.1.0
 ```
 
 CI（`.github/workflows/ci.yml`）在每次 PR/推送到 `main` 时跑 `fmt` / `clippy -D warnings` / `test`；
-Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux 与 macOS 通用二进制，附 shell 安装脚本与校验和。
+Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和。
+
+> **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 `kTLS`（Phase A）与 `io_uring` splice 为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。
