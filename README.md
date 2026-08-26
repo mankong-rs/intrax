@@ -53,20 +53,20 @@ intrax-server gencert ./certs
 
 字段（严格模式，`deny_unknown_fields`，只允许下列键）：
 
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `bind` | string | 监听地址，如 `0.0.0.0` |
-| `control_port` | u16 | 控制/数据复用端口（TLS，ALPN 区分） |
-| `tls_cert_path` | string | 服务端证书 |
-| `tls_key_path` | string | 服务端私钥 |
-| `ca_cert_path` | string | 根 CA（用于校验客户端证书，强制 mTLS） |
-| `token` | string | 注册 Token，须与客户端一致 |
-| `transport` | string | `tcp`（默认）或 `quic` |
-| `http_port` | u16? | 访客侧 HTTP 监听端口（域名路由用） |
-| `https_port` | u16? | 访客侧 HTTPS 监听端口（TLS 终结用） |
+| 字段              | 类型    | 说明                                     |
+| ----------------- | ------- | ---------------------------------------- |
+| `bind`            | string  | 监听地址，如 `0.0.0.0`                   |
+| `control_port`    | u16     | 控制/数据复用端口（TLS，ALPN 区分）      |
+| `tls_cert_path`   | string  | 服务端证书                               |
+| `tls_key_path`    | string  | 服务端私钥                               |
+| `ca_cert_path`    | string  | 根 CA（用于校验客户端证书，强制 mTLS）   |
+| `token`           | string  | 注册 Token，须与客户端一致               |
+| `transport`       | string  | `tcp`（默认）或 `quic`                   |
+| `http_port`       | u16?    | 访客侧 HTTP 监听端口（域名路由用）       |
+| `https_port`      | u16?    | 访客侧 HTTPS 监听端口（TLS 终结用）      |
 | `https_cert_path` | string? | HTTPS 终结证书；缺省复用 `tls_cert_path` |
-| `https_key_path` | string? | HTTPS 终结私钥；缺省复用 `tls_key_path` |
-| `dashboard_port` | u16? | metrics 仪表盘端口 |
+| `https_key_path`  | string? | HTTPS 终结私钥；缺省复用 `tls_key_path`  |
+| `dashboard_port`  | u16?    | metrics 仪表盘端口                       |
 
 示例：
 
@@ -103,16 +103,16 @@ intrax-server server.toml
 
 字段：
 
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `server_addr` | string | 服务端地址/IP |
-| `server_port` | u16 | 服务端 `control_port` |
-| `token` | string | 与服务端一致 |
-| `client_cert_path` | string | 客户端证书 |
-| `client_key_path` | string | 客户端私钥 |
-| `ca_cert_path` | string | 根 CA |
-| `transport` | string | `tcp`（默认）或 `quic` |
-| `tunnels` | list | 见下 |
+| 字段               | 类型   | 说明                   |
+| ------------------ | ------ | ---------------------- |
+| `server_addr`      | string | 服务端地址/IP          |
+| `server_port`      | u16    | 服务端 `control_port`  |
+| `token`            | string | 与服务端一致           |
+| `client_cert_path` | string | 客户端证书             |
+| `client_key_path`  | string | 客户端私钥             |
+| `ca_cert_path`     | string | 根 CA                  |
+| `transport`        | string | `tcp`（默认）或 `quic` |
+| `tunnels`          | list   | 见下                   |
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
 
@@ -139,6 +139,7 @@ local_host = "127.0.0.1"
 local_port = 22
 public_port = 2222
 ```
+
 访问 `服务端:2222` → 隧道 → 本地 `127.0.0.1:22`。
 
 ### 示例 2：UDP 转发
@@ -150,6 +151,7 @@ local_host = "127.0.0.1"
 local_port = 53
 public_port = 5353
 ```
+
 `transport = "quic"` 时 UDP 载荷走原生 QUIC datagram；`transport = "tcp"` 时按流转发。
 
 ### 示例 3：HTTPS 按域名路由 + 服务端终结 TLS
@@ -162,6 +164,7 @@ local_host = "127.0.0.1"
 local_port = 8443
 tls_terminate = true
 ```
+
 - `tls_terminate = true`：服务端用 `https_cert_path`/`https_key_path`（缺省复用服务端证书）终结访客 TLS，转发明文给本地服务。
 - `tls_terminate = false`：原样透传加密字节，由本地服务自行终结 TLS。
 
