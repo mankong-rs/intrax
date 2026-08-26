@@ -79,10 +79,22 @@ pub fn try_install_tx_keys(
 mod tests {
   use super::*;
 
+  #[cfg(not(target_os = "linux"))]
   #[test]
   fn enable_ulp_is_safe_on_non_linux() {
     // 非 Linux 平台必须安全回退，不应 panic 或错误。
     let r = try_enable_ktls_ulp(std::os::fd::RawFd::MIN);
     assert!(r.is_ok());
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn enable_ulp_is_safe_on_linux() {
+    // Linux 上用真实 TCP socket；无论内核是否支持 kTLS，都应安全返回 Ok
+    // （不支持时回退为 Ok(false)，而非返回错误）。
+    use std::os::fd::AsRawFd;
+    let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = try_enable_ktls_ulp(s.as_raw_fd());
+    assert!(r.is_ok(), "try_enable_ktls_ulp 不应在 Linux 上返回错误: {r:?}");
   }
 }
