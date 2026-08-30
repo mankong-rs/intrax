@@ -5,6 +5,12 @@ use intrax_core::Transport;
 use intrax_io::transport::Dialer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+  tracing_subscriber::fmt()
+    .with_env_filter(
+      tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    )
+    .init();
   let args: Vec<String> = std::env::args().collect();
   let config_path = args.get(1).cloned().unwrap_or_else(|| "client.toml".into());
   let rt = tokio::runtime::Runtime::new()?;

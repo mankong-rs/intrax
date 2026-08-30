@@ -6,6 +6,12 @@ use intrax_core::Transport;
 use intrax_io::transport::{ControlAcceptor, DataAcceptor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+  tracing_subscriber::fmt()
+    .with_env_filter(
+      tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    )
+    .init();
   let args: Vec<String> = std::env::args().collect();
   if args.len() >= 2 && args[1] == "gencert" {
     let dir = args.get(2).ok_or("usage: intrax-server gencert <dir>")?;

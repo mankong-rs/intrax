@@ -170,6 +170,53 @@ tls_terminate = true
 
 服务端须同时配置 `https_port`（访客流量入口）。
 
+### 示例 4：一个客户端同时开多条隧道
+
+多个 `[[tunnels]]` 直接依次排列即可，四种子类型可以任意混用：
+
+```toml
+server_addr = "203.0.113.10"
+server_port = 7000
+token = "粘贴 token.txt 的内容"
+client_cert_path = "certs/client.crt"
+client_key_path  = "certs/client.key"
+ca_cert_path     = "certs/ca.crt"
+transport = "quic"
+
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 22
+public_port = 2222
+
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 5432
+public_port = 15432
+
+[[tunnels]]
+type = "udp"
+local_host = "127.0.0.1"
+local_port = 53
+public_port = 5353
+
+[[tunnels]]
+type = "http"
+domain = "web.example.com"
+local_host = "127.0.0.1"
+local_port = 3000
+
+[[tunnels]]
+type = "https"
+domain = "app.example.com"
+local_host = "127.0.0.1"
+local_port = 8443
+tls_terminate = true
+```
+
+对应关系：`服务端:2222 → 本机 SSH`、`服务端:15432 → 本机 PostgreSQL`、`服务端:5353/udp → 本机 DNS`、`服务端 http_port 上 Host=web.example.com → 本机:3000`、`服务端 https_port 上 Host=app.example.com → 本机:8443`。服务端记得放行 `control_port`、各 `public_port`、`http_port`、`https_port`。
+
 ---
 
 ## 5. Linux 部署要点
@@ -195,6 +242,100 @@ User=intrax
 [Install]
 WantedBy=multi-user.target
 ```
+
+### pm2 启动脚本（示例）
+
+用 pm2 托管两端二进制（适合无 root/systemd 的环境，pm2 会自动拉起崩溃进程并支持开机自启）。
+
+**只启动 server：**
+
+```bash
+pm2 start /opt/intrax/intrax-server \
+  --name intrax-server \
+  --cwd /opt/intrax \
+  -- /opt/intrax/server.toml
+```
+
+**只启动 client：**
+
+```bash
+pm2 start /opt/intrax/intrax-client \
+  --name intrax-client \
+  --cwd /opt/intrax \
+  -- /opt/intrax/client.toml
+```
+
+无论哪种方式，最后都要保存进程列表并设置开机自启（在启动的那台机器上执行）：
+
+```bash
+pm2 save          # 保存当前进程列表
+pm2 startup       # 按提示执行输出命令，设置开机自启
+```
+
+也可以用 ecosystem 文件统一管理。**只启动 server**（`/opt/intrax/ecosystem.server.js`）：
+
+```js
+module.exports = {
+  apps: [
+    {
+      name: "intrax-server",
+      script: "/opt/intrax/intrax-server",
+      args: "/opt/intrax/server.toml",
+      cwd: "/opt/intrax",
+      restart_delay: 3000,
+    },
+  ],
+};
+```
+
+**只启动 client**（`/opt/intrax/ecosystem.client.js`）：
+
+```js
+module.exports = {
+  apps: [
+    {
+      name: "intrax-client",
+      script: "/opt/intrax/intrax-client",
+      args: "/opt/intrax/client.toml",
+      cwd: "/opt/intrax",
+      restart_delay: 3000,
+    },
+  ],
+};
+```
+
+**server + client 一起**（同一台机器调试时，`/opt/intrax/ecosystem.config.js`）：
+
+```js
+module.exports = {
+  apps: [
+    {
+      name: "intrax-server",
+      script: "/opt/intrax/intrax-server",
+      args: "/opt/intrax/server.toml",
+      cwd: "/opt/intrax",
+      restart_delay: 3000,
+    },
+    {
+      name: "intrax-client",
+      script: "/opt/intrax/intrax-client",
+      args: "/opt/intrax/client.toml",
+      cwd: "/opt/intrax",
+      restart_delay: 3000,
+    },
+  ],
+};
+```
+
+```bash
+pm2 start /opt/intrax/ecosystem.server.js   # 只起 server
+pm2 start /opt/intrax/ecosystem.client.js   # 只起 client
+pm2 start /opt/intrax/ecosystem.config.js   # 两端一起
+
+pm2 logs intrax-server   # 查看日志
+```
+
+> 注意：`cwd` 建议指向配置文件所在目录，这样配置中的相对路径（如 `certs/client.crt`）能正确解析；证书路径也可直接写绝对路径避免歧义。
 
 ---
 

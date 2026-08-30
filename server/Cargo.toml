@@ -17,3 +17,4 @@ intrax-io = { path = "../crates/intrax-io" }
 intrax-metrics = { path = "../crates/intrax-metrics" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros"] }
 tokio-rustls = "0.26"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
