@@ -10,6 +10,7 @@ use intrax_core::{
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
+use intrax_io::limiter::{Admission, LimitedRead, Limiter, now_unix};
 use intrax_io::transport::{
   ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite,
 };
@@ -70,6 +71,7 @@ pub struct ServerCore {
   metrics: Option<Arc<MetricsRegistry>>,
   /// HTTPS 终结模式的 TLS 接受器（公网访客无客户端证书，独立于控制面配置）。
   terminator: Option<Arc<TlsAcceptor>>,
+  limiter: Option<Arc<Limiter>>,
 }
 
 impl ServerCore {
@@ -81,6 +83,17 @@ impl ServerCore {
   /// 按域名查 7 层路由，返回 (隧道键, 是否 TLS 终结)。
   pub async fn route_for(&self, host: &str) -> Option<(TunnelKey, bool)> {
     self.routes.read().await.get(host).cloned()
+  }
+
+  /// 该隧道是否因配额被拒。
+  pub fn admission_denied(&self, key: &TunnelKey) -> bool {
+    match &self.limiter {
+      Some(l) => matches!(
+        l.check_admission(&metrics_id(key), now_unix()),
+        Admission::DenyQuota
+      ),
+      None => false,
+    }
   }
 
   /// 分配流 ID、登记 pending、经客户端 outbound 发 OpenFlow，返回 (sid, outbound, rx)。
@@ -124,6 +137,11 @@ impl ServerCore {
   where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
   {
+    let id = metrics_id(&key);
+    if self.admission_denied(&key) {
+      tracing::warn!("admission denied (quota) for {id}");
+      return;
+    }
     let (sid, outbound, rx) = match self.begin_flow(&key).await {
       Ok(v) => v,
       Err(e) => {
@@ -139,7 +157,7 @@ impl ServerCore {
       .map(|s| s.owner.clone());
     let (tcounters, ccounters) = match self.metrics.as_ref() {
       Some(m) => (
-        m.tunnel(&metrics_id(&key)),
+        m.tunnel(&id),
         owner.as_deref().and_then(|o| m.client(o)),
       ),
       None => (None, None),
@@ -165,10 +183,11 @@ impl ServerCore {
     let (dr, dw) = stream.split();
     let (egress_targets, ingress_targets) =
       count_targets(tcounters.as_deref(), ccounters.as_deref());
-    let (dr, dw) = (
-      Box::new(CountingRead::new(dr, egress_targets)) as Box<dyn DataRead>,
-      Box::new(CountingWrite::new(dw, ingress_targets)) as Box<dyn DataWrite>,
-    );
+    let dr: Box<dyn DataRead> = match &self.limiter {
+      Some(l) => Box::new(LimitedRead::new(dr, l.handle(&id, now_unix()), egress_targets)),
+      None => Box::new(CountingRead::new(dr, egress_targets)),
+    };
+    let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
     let res = relay_halves(dr, dw, socket, prefix).await;
     if let Some(c) = &tcounters {
       c.flow_ended(res.is_err());
@@ -405,6 +424,7 @@ impl Server {
         https_key_path: config.https_key_path,
         metrics: None,
         terminator: None,
+        limiter: None,
       },
     }
   }
@@ -412,6 +432,12 @@ impl Server {
   /// 挂载指标注册表（流生命周期与字节计数埋点）。
   pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
     self.core.metrics = Some(metrics);
+    self
+  }
+
+  /// 挂载配额/限速器。
+  pub fn with_limiter(mut self, limiter: Arc<Limiter>) -> Self {
+    self.core.limiter = Some(limiter);
     self
   }
 
