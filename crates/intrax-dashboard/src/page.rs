@@ -11,7 +11,7 @@ pub const PAGE: &str = r#"<!doctype html>
 </style></head><body>
 <h1>intrax <span id="flows"></span></h1>
 <h2>tunnels</h2>
-<table id="tunnels"><thead><tr><th>id</th><th>active</th><th>total</th><th>egress</th><th>ingress</th><th>egress/s</th><th>ingress/s</th><th>errors</th></tr></thead><tbody></tbody></table>
+<table id="tunnels"><thead><tr><th>id</th><th>active</th><th>total</th><th>egress</th><th>ingress</th><th>egress/s</th><th>ingress/s</th><th>errors</th><th>quota</th><th>used</th><th>remaining</th><th>limited</th></tr></thead><tbody></tbody></table>
 <h2>clients</h2>
 <table id="clients"><thead><tr><th>id</th><th>active</th><th>total</th><th>egress</th><th>ingress</th><th>egress/s</th><th>ingress/s</th><th>errors</th></tr></thead><tbody></tbody></table>
 <h2>cumulative traffic</h2>
@@ -35,7 +35,7 @@ fetch('/api/v1/history').then(r=>r.json()).then(drawChart);
 setInterval(()=>fetch('/api/v1/history').then(r=>r.json()).then(drawChart),5000);
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
 ws.onmessage=e=>{const s=JSON.parse(e.data);
- fill('tunnels',s.tunnels,['id','active_flows','total_flows','bytes_egress','bytes_ingress','egress_bps','ingress_bps','errors']);
+ fill('tunnels',s.tunnels,['id','active_flows','total_flows','bytes_egress','bytes_ingress','egress_bps','ingress_bps','errors','daily_quota','used_today','remaining','limited']);
  fill('clients',s.clients,['id','active_flows','total_flows','bytes_egress','bytes_ingress','egress_bps','ingress_bps','errors']);
  document.getElementById('flows').textContent='— active flows '+s.total_active_flows;};
 ws.onerror=()=>document.getElementById('flows').textContent='— ws error';

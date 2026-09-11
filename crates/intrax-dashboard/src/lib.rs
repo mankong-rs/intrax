@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{MetricsRegistry, Snapshot};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ struct AppState {
   registry: Arc<MetricsRegistry>,
   history: Arc<Mutex<VecDeque<HistoryPoint>>>,
   ledger: Option<Arc<Ledger>>,
+  limiter: Option<Arc<Limiter>>,
 }
 
 fn now_ts() -> u64 {
@@ -49,11 +51,13 @@ pub async fn serve(
   port: u16,
   registry: Arc<MetricsRegistry>,
   ledger: Option<Arc<Ledger>>,
+  limiter: Option<Arc<Limiter>>,
 ) -> std::io::Result<()> {
   let state = AppState {
     registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
     ledger,
+    limiter,
   };
 
   let hs = state.clone();
@@ -81,6 +85,7 @@ pub async fn serve(
     .route("/api/v1/snapshot", get(snapshot_handler))
     .route("/api/v1/history", get(history_handler))
     .route("/api/v1/ledger/report", get(report_handler))
+    .route("/api/v1/limits", get(limits_handler))
     .route("/ws", get(ws_handler))
     .with_state(state);
 
@@ -91,7 +96,10 @@ pub async fn serve(
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
-  let text = intrax_metrics::prometheus::render(&state.registry);
+  let mut text = intrax_metrics::prometheus::render(&state.registry);
+  if let Some(l) = &state.limiter {
+    text.push_str(&l.render_prometheus(now_unix()));
+  }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -113,6 +121,10 @@ struct TunnelView {
   errors: u64,
   egress_bps: u64,
   ingress_bps: u64,
+  daily_quota: u64,
+  used_today: u64,
+  remaining: u64,
+  limited: bool,
 }
 
 #[derive(Serialize)]
@@ -140,7 +152,13 @@ fn bps(cur: u64, prev: u64, dt: f64) -> u64 {
   (cur.saturating_sub(prev) as f64 / dt) as u64
 }
 
-fn live_view(cur: &Snapshot, prev: &Snapshot, dt: f64) -> LiveView {
+fn live_view(
+  cur: &Snapshot,
+  prev: &Snapshot,
+  dt: f64,
+  limiter: Option<&Limiter>,
+  now: u64,
+) -> LiveView {
   use std::collections::HashMap;
   let prev_t: HashMap<&str, (u64, u64)> = prev
     .tunnels
@@ -155,6 +173,7 @@ fn live_view(cur: &Snapshot, prev: &Snapshot, dt: f64) -> LiveView {
         .get(t.id.as_str())
         .copied()
         .unwrap_or((t.bytes_egress, t.bytes_ingress));
+      let ls = limiter.map(|l| l.status_for(&t.id, now));
       TunnelView {
         id: t.id.clone(),
         active_flows: t.active_flows,
@@ -164,6 +183,10 @@ fn live_view(cur: &Snapshot, prev: &Snapshot, dt: f64) -> LiveView {
         errors: t.errors,
         egress_bps: bps(t.bytes_egress, pe, dt),
         ingress_bps: bps(t.bytes_ingress, pi, dt),
+        daily_quota: ls.map(|s| s.daily_quota).unwrap_or(0),
+        used_today: ls.map(|s| s.used_today).unwrap_or(0),
+        remaining: ls.map(|s| s.remaining).unwrap_or(0),
+        limited: ls.map(|s| s.limited).unwrap_or(false),
       }
     })
     .collect();
@@ -210,7 +233,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Resp
       let cur = state.registry.snapshot();
       let now = std::time::Instant::now();
       let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
-      let view = live_view(&cur, &last, dt);
+      let view = live_view(&cur, &last, dt, state.limiter.as_deref(), now_unix());
       last = cur;
       last_at = now;
       let Ok(text) = serde_json::to_string(&view) else {
@@ -239,5 +262,12 @@ async fn report_handler(State(state): State<AppState>, Query(q): Query<ReportQue
   match ledger.aggregate(from, to) {
     Ok(report) => Json(report).into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+  }
+}
+
+async fn limits_handler(State(state): State<AppState>) -> Response {
+  match &state.limiter {
+    Some(l) => Json(l.all_status(now_unix())).into_response(),
+    None => (StatusCode::NOT_IMPLEMENTED, "limits not enabled").into_response(),
   }
 }
