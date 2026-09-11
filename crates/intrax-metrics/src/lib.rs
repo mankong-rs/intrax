@@ -1,5 +1,6 @@
 //! intrax-metrics：原子计数器采集、Prometheus 导出、字节计数装饰器。
 
+pub mod ledger;
 pub mod prometheus;
 pub mod registry;
 
