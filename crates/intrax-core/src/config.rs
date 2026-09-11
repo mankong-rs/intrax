@@ -18,6 +18,10 @@ pub struct ServerConfig {
   pub https_key_path: String,
   pub max_clients: usize,
   pub max_connections_per_client: usize,
+  /// 账本目录；`None` 表示仅进程内计量（不持久化）。
+  pub ledger_dir: Option<String>,
+  /// 账本 flush 周期（秒）。
+  pub ledger_flush_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -36,6 +40,8 @@ impl Default for ServerConfig {
       https_key_path: String::new(),
       max_clients: 1000,
       max_connections_per_client: 10_000,
+      ledger_dir: None,
+      ledger_flush_secs: 60,
     }
   }
 }

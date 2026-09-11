@@ -27,6 +27,10 @@ pub struct ServerToml {
   pub https_key_path: Option<String>,
   #[serde(default)]
   pub dashboard_port: Option<u16>,
+  #[serde(default)]
+  pub ledger_dir: Option<String>,
+  #[serde(default)]
+  pub ledger_flush_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +109,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     https_cert_path: https_cert,
     https_key_path: https_key,
     dashboard_port: t.dashboard_port,
+    ledger_dir: t.ledger_dir,
+    ledger_flush_secs: t.ledger_flush_secs.unwrap_or(60),
     ..ServerConfig::default()
   };
   config.validate().map_err(|e| e.to_string())?;
@@ -164,6 +170,27 @@ local_host = "127.0.0.1"
 local_port = 22
 public_port = 2222
 "#;
+
+  const SERVER_TOML_WITH_LEDGER: &str = r#"
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "certs/server.crt"
+tls_key_path = "certs/server.key"
+ca_cert_path = "certs/ca.crt"
+token = "secret"
+ledger_dir = "/var/lib/intrax/ledger"
+ledger_flush_secs = 30
+"#;
+
+  #[test]
+  fn parse_server_ledger_fields() {
+    let (cfg, _) = parse_server_toml(SERVER_TOML_WITH_LEDGER).unwrap();
+    assert_eq!(cfg.ledger_dir.as_deref(), Some("/var/lib/intrax/ledger"));
+    assert_eq!(cfg.ledger_flush_secs, 30);
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(def.ledger_dir.is_none());
+    assert_eq!(def.ledger_flush_secs, 60);
+  }
 
   #[test]
   fn parse_server_toml_ok() {
