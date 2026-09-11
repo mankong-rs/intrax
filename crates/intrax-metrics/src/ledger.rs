@@ -206,6 +206,63 @@ impl Ledger {
     }
     Ok(())
   }
+
+  /// 计算自上次 flush 以来的增量，追加到当日 JSONL 并原子更新 totals。
+  /// `now` 为 unix 秒（调用方注入，便于测试）。
+  pub fn flush(&self, registry: &MetricsRegistry, now: u64) -> Result<(), LedgerError> {
+    let snap = registry.snapshot();
+    let mut st = self.state.lock().unwrap();
+    let interval_secs = now.saturating_sub(st.last_flush_at);
+    let mut rec = Record {
+      ts: now,
+      interval_secs,
+      tunnels: BTreeMap::new(),
+      clients: BTreeMap::new(),
+    };
+
+    for t in &snap.tunnels {
+      let prev = st.last.tunnels.get(&t.id).cloned().unwrap_or_default();
+      let cur = Acc {
+        egress: t.bytes_egress,
+        ingress: t.bytes_ingress,
+        flows: t.total_flows,
+        errors: t.errors,
+      };
+      let delta = acc_delta(&cur, &prev);
+      if !delta.is_zero() {
+        rec.tunnels.insert(t.id.clone(), delta);
+      }
+      st.last.tunnels.insert(t.id.clone(), cur);
+    }
+    for c in &snap.clients {
+      let prev = st.last.clients.get(&c.id).cloned().unwrap_or_default();
+      let cur = Acc {
+        egress: c.bytes_egress,
+        ingress: c.bytes_ingress,
+        flows: c.total_flows,
+        errors: c.errors,
+      };
+      let delta = acc_delta(&cur, &prev);
+      if !delta.is_zero() {
+        rec.clients.insert(c.id.clone(), delta);
+      }
+      st.last.clients.insert(c.id.clone(), cur);
+    }
+
+    st.last.updated_at = now;
+    st.last_flush_at = now;
+
+    if !rec.tunnels.is_empty() || !rec.clients.is_empty() {
+      let line = serde_json::to_string(&rec)?;
+      let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(day_path(&self.dir, now))?;
+      writeln!(f, "{line}")?;
+    }
+    write_totals_atomic(&self.dir, &st.last)?;
+    Ok(())
+  }
 }
 
 #[cfg(test)]
@@ -281,5 +338,48 @@ mod tests {
     let t = snap.tunnels.iter().find(|t| t.id == "tcp:2222").unwrap();
     assert_eq!(t.bytes_egress, 100);
     assert_eq!(t.active_flows, 0);
+  }
+
+  fn acc(egress: u64) -> Acc {
+    Acc {
+      egress,
+      ingress: 0,
+      flows: 1,
+      errors: 0,
+    }
+  }
+
+  #[test]
+  fn flush_appends_delta_and_updates_totals() {
+    use std::sync::atomic::Ordering;
+
+    let dir = temp_dir("flush");
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    reg.register_client("session-1");
+    let c = reg.tunnel("tcp:2222").unwrap();
+    c.bytes_egress.fetch_add(100, Ordering::Relaxed);
+    c.flow_started();
+    let cc = reg.client("session-1").unwrap();
+    cc.bytes_egress.fetch_add(100, Ordering::Relaxed);
+
+    let ledger = Ledger::open(&dir).unwrap();
+    ledger.flush(&reg, 1_000).unwrap();
+
+    // 当日 JSONL 有一行且 delta 正确
+    let text = fs::read_to_string(day_path(&dir, 1_000)).unwrap();
+    let rec: Record = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(rec.tunnels["tcp:2222"], acc(100));
+    assert_eq!(rec.clients["session-1"].egress, 100);
+
+    // totals.json 已更新
+    let totals = read_totals(&dir).unwrap().unwrap();
+    assert_eq!(totals.updated_at, 1_000);
+    assert_eq!(totals.tunnels["tcp:2222"].egress, 100);
+
+    // 第二次 flush：无新增 → 不再追加行
+    ledger.flush(&reg, 1_060).unwrap();
+    let text2 = fs::read_to_string(day_path(&dir, 1_000)).unwrap();
+    assert_eq!(text2.lines().count(), 1);
   }
 }
