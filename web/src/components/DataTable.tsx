@@ -1,0 +1,61 @@
+import type { ReactNode } from "react";
+import { Empty } from "@/components/Empty";
+import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/table";
+
+export interface Column<T> {
+  key: string;
+  header: string;
+  sortable?: boolean;
+  render: (row: T) => ReactNode;
+  sortValue?: (row: T) => number | string;
+}
+
+function compare(a: number | string, b: number | string) {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a).localeCompare(String(b));
+}
+
+export function DataTable<T extends { id: string }>({
+  rows,
+  columns,
+  sort,
+  onSort,
+  emptyTitle,
+}: {
+  rows: T[];
+  columns: Column<T>[];
+  sort?: { key: string; dir: "asc" | "desc" };
+  onSort?: (key: string) => void;
+  emptyTitle?: string;
+}) {
+  if (rows.length === 0) return <Empty title={emptyTitle ?? "暂无数据"} />;
+  return (
+    <Table>
+      <THead>
+        <TR>
+          {columns.map((c) => (
+            <TH
+              key={c.key}
+              className={c.sortable ? "cursor-pointer select-none" : undefined}
+              onClick={c.sortable ? () => onSort?.(c.key) : undefined}
+            >
+              {c.header}
+              {sort?.key === c.key ? (sort.dir === "asc" ? " ↑" : " ↓") : null}
+            </TH>
+          ))}
+        </TR>
+      </THead>
+      <TBody>
+        {rows.map((row) => (
+          <TR key={row.id}>
+            {columns.map((c) => (
+              <TD key={c.key}>{c.render(row)}</TD>
+            ))}
+          </TR>
+        ))}
+      </TBody>
+    </Table>
+  );
+}
+
+export { compare };
