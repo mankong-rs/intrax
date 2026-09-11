@@ -1,12 +1,17 @@
 //! 配额与限流：按隧道维护每日 egress 用量与令牌桶。
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde::Serialize;
 
 use intrax_core::config::LimitSpec;
+
+use crate::error::IoError;
+use crate::transport::DataRead;
 
 /// 当前 unix 秒。
 pub fn now_unix() -> u64 {
@@ -230,6 +235,50 @@ impl Limiter {
   }
 }
 
+/// egress 方向装饰器：计数 + 配额越线关流 + 令牌桶背压。
+pub struct LimitedRead {
+  inner: Box<dyn DataRead>,
+  handle: Arc<TunnelHandle>,
+  targets: Vec<Arc<AtomicU64>>,
+}
+
+impl LimitedRead {
+  pub fn new(
+    inner: Box<dyn DataRead>,
+    handle: Arc<TunnelHandle>,
+    targets: Vec<Arc<AtomicU64>>,
+  ) -> Self {
+    Self {
+      inner,
+      handle,
+      targets,
+    }
+  }
+}
+
+#[async_trait]
+impl DataRead for LimitedRead {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    let now = now_unix();
+    if self.handle.over_quota(now) {
+      return Err(IoError::Closed);
+    }
+    let n = self.inner.read(buf).await?;
+    if n == 0 {
+      return Ok(0);
+    }
+    for t in &self.targets {
+      t.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    let wait = self.handle.acquire_delay(n as u64);
+    if !wait.is_zero() {
+      tokio::time::sleep(wait).await;
+    }
+    self.handle.record_egress(n as u64, now);
+    Ok(n)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -319,5 +368,46 @@ mod tests {
     );
     let h = lim.handle("tcp:1", 0);
     assert_eq!(h.acquire_delay(2000), Duration::ZERO);
+  }
+
+  use crate::transport::DataRead;
+  use std::sync::atomic::{AtomicU64, Ordering as AtomOrd};
+
+  struct FixedRead {
+    data: Vec<u8>,
+    pos: usize,
+  }
+
+  #[async_trait::async_trait]
+  impl DataRead for FixedRead {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::error::IoError> {
+      if self.pos >= self.data.len() {
+        return Ok(0);
+      }
+      let n = (self.data.len() - self.pos).min(buf.len());
+      buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+      self.pos += n;
+      Ok(n)
+    }
+  }
+
+  #[tokio::test]
+  async fn limited_read_counts_and_closes_on_quota() {
+    let counter = Arc::new(AtomicU64::new(0));
+    let lim = Limiter::new(spec(8), BTreeMap::new());
+    let h = lim.handle("tcp:1", now_unix());
+    let mut r = LimitedRead::new(
+      Box::new(FixedRead {
+        data: vec![7u8; 8],
+        pos: 0,
+      }),
+      h,
+      vec![counter.clone()],
+    );
+    let mut buf = [0u8; 8];
+    assert_eq!(r.read(&mut buf).await.unwrap(), 8);
+    assert_eq!(counter.load(AtomOrd::Relaxed), 8);
+    // used=8 >= quota=8 → 越线关流
+    assert!(r.read(&mut buf).await.is_err());
   }
 }
