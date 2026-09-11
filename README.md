@@ -67,6 +67,8 @@ intrax-server gencert ./certs
 | `https_cert_path` | string? | HTTPS 终结证书；缺省复用 `tls_cert_path` |
 | `https_key_path`  | string? | HTTPS 终结私钥；缺省复用 `tls_key_path`  |
 | `dashboard_port`  | u16?    | metrics 仪表盘端口                       |
+| `ledger_dir`      | string? | 流量账本目录；缺省则仅进程内计量（不持久化） |
+| `ledger_flush_secs` | u64?  | 账本 flush 周期（秒），默认 60             |
 
 示例：
 
@@ -83,6 +85,10 @@ transport = "tcp"
 # http_port = 8080
 # https_port = 8443
 # dashboard_port = 9000
+
+# 可选：流量账本（跨重启持久化、可导出报表）
+# ledger_dir = "/var/lib/intrax/ledger"
+# ledger_flush_secs = 60
 ```
 
 启动：
@@ -91,6 +97,14 @@ transport = "tcp"
 intrax-server server.toml
 # 期望输出：intrax-server control listening on 0.0.0.0:7000
 ```
+
+### 流量计量与报表
+
+服务端在 relay 点按 `egress`（服务端→访客，计费大头）/ `ingress` 方向统计每隧道、每客户端的字节数：
+
+- 实时：dashboard（`dashboard_port`）的 tunnels/clients 表显示累计与速率；`/metrics` 提供 Prometheus 序列。
+- 持久化：配置 `ledger_dir` 后，每 `ledger_flush_secs` 秒将增量写入 `YYYY-MM-DD.jsonl`，累计写入 `totals.json`；重启自动恢复。
+- 报表：`intrax-server report <ledger_dir> [from] [to]`（`from`/`to` 为 unix 秒或 `YYYY-MM-DD`，缺省为当日起始至今）。
 
 ---
 

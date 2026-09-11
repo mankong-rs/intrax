@@ -364,8 +364,10 @@ mod tests {
   #[test]
   fn totals_round_trip_and_restore() {
     let dir = temp_dir("totals");
-    let mut totals = Totals::default();
-    totals.updated_at = 42;
+    let mut totals = Totals {
+      updated_at: 42,
+      ..Default::default()
+    };
     totals.tunnels.insert(
       "tcp:2222".into(),
       Acc {
