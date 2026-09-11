@@ -40,10 +40,7 @@ fn metrics_id(key: &TunnelKey) -> String {
 fn count_targets(
   tunnel: Option<&intrax_metrics::Counters>,
   client: Option<&intrax_metrics::Counters>,
-) -> (
-  Vec<Arc<AtomicU64>>,
-  Vec<Arc<AtomicU64>>,
-) {
+) -> (Vec<Arc<AtomicU64>>, Vec<Arc<AtomicU64>>) {
   let mut egress = Vec::new();
   let mut ingress = Vec::new();
   for c in [tunnel, client].into_iter().flatten() {

@@ -95,6 +95,9 @@ mod tests {
     use std::os::fd::AsRawFd;
     let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let r = try_enable_ktls_ulp(s.as_raw_fd());
-    assert!(r.is_ok(), "try_enable_ktls_ulp 不应在 Linux 上返回错误: {r:?}");
+    assert!(
+      r.is_ok(),
+      "try_enable_ktls_ulp 不应在 Linux 上返回错误: {r:?}"
+    );
   }
 }
