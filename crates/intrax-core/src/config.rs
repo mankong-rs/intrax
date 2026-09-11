@@ -1,6 +1,24 @@
+use std::collections::BTreeMap;
+
 use crate::capability::Transport;
 use crate::error::IntraxError;
 use crate::tunnel::TunnelSpec;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LimitSpec {
+  /// 每日 egress 配额（字节）；0 = 不限。
+  pub daily_egress_bytes: u64,
+  /// egress 速率上限（字节/秒）；0 = 不限。
+  pub egress_bps: u64,
+  /// 令牌桶突发容量（字节）；0 = 取 egress_bps（1 秒量）。
+  pub burst_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LimitsConfig {
+  pub default: LimitSpec,
+  pub tunnels: BTreeMap<String, LimitSpec>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -22,6 +40,8 @@ pub struct ServerConfig {
   pub ledger_dir: Option<String>,
   /// 账本 flush 周期（秒）。
   pub ledger_flush_secs: u64,
+  /// 配额与限速（per-tunnel + 全局默认）。
+  pub limits: LimitsConfig,
 }
 
 impl Default for ServerConfig {
@@ -42,6 +62,7 @@ impl Default for ServerConfig {
       max_connections_per_client: 10_000,
       ledger_dir: None,
       ledger_flush_secs: 60,
+      limits: LimitsConfig::default(),
     }
   }
 }

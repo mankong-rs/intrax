@@ -31,6 +31,38 @@ pub struct ServerToml {
   pub ledger_dir: Option<String>,
   #[serde(default)]
   pub ledger_flush_secs: Option<u64>,
+  #[serde(default)]
+  pub limits: LimitsToml,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsToml {
+  #[serde(default)]
+  pub default: LimitToml,
+  #[serde(default)]
+  pub tunnels: std::collections::BTreeMap<String, LimitToml>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LimitToml {
+  #[serde(default)]
+  pub daily_egress_bytes: u64,
+  #[serde(default)]
+  pub egress_bps: u64,
+  #[serde(default)]
+  pub burst_bytes: u64,
+}
+
+impl From<LimitToml> for intrax_core::config::LimitSpec {
+  fn from(t: LimitToml) -> Self {
+    Self {
+      daily_egress_bytes: t.daily_egress_bytes,
+      egress_bps: t.egress_bps,
+      burst_bytes: t.burst_bytes,
+    }
+  }
 }
 
 #[derive(Deserialize)]
@@ -111,6 +143,15 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_port: t.dashboard_port,
     ledger_dir: t.ledger_dir,
     ledger_flush_secs: t.ledger_flush_secs.unwrap_or(60),
+    limits: intrax_core::config::LimitsConfig {
+      default: t.limits.default.into(),
+      tunnels: t
+        .limits
+        .tunnels
+        .into_iter()
+        .map(|(k, v)| (k, v.into()))
+        .collect(),
+    },
     ..ServerConfig::default()
   };
   config.validate().map_err(|e| e.to_string())?;
@@ -181,6 +222,34 @@ token = "secret"
 ledger_dir = "/var/lib/intrax/ledger"
 ledger_flush_secs = 30
 "#;
+
+  const SERVER_TOML_WITH_LIMITS: &str = r#"
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "certs/server.crt"
+tls_key_path = "certs/server.key"
+ca_cert_path = "certs/ca.crt"
+token = "secret"
+
+[limits.default]
+daily_egress_bytes = 1000
+egress_bps = 200
+
+[limits.tunnels."tcp:2222"]
+daily_egress_bytes = 5000
+"#;
+
+  #[test]
+  fn parse_server_limits() {
+    let (cfg, _) = parse_server_toml(SERVER_TOML_WITH_LIMITS).unwrap();
+    assert_eq!(cfg.limits.default.daily_egress_bytes, 1000);
+    assert_eq!(cfg.limits.default.egress_bps, 200);
+    assert_eq!(cfg.limits.tunnels["tcp:2222"].daily_egress_bytes, 5000);
+    assert_eq!(cfg.limits.tunnels["tcp:2222"].egress_bps, 0);
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert_eq!(def.limits.default.daily_egress_bytes, 0);
+    assert!(def.limits.tunnels.is_empty());
+  }
 
   #[test]
   fn parse_server_ledger_fields() {
