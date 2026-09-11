@@ -391,7 +391,11 @@ impl ServerCore {
         Box::new(CountingRead::new(dr, egress_targets)) as Box<dyn DataRead>,
         Box::new(CountingWrite::new(dw, ingress_targets)) as Box<dyn DataWrite>,
       );
-      let res = udp_tunnel_server(udp, dr, dw).await;
+      let handle = core
+        .limiter
+        .as_ref()
+        .map(|l| l.handle(&metrics_id(&key), now_unix()));
+      let res = udp_tunnel_server(udp, dr, dw, handle).await;
       if let Some(c) = &tcounters {
         c.flow_ended(res.is_err());
       }

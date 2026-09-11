@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use intrax_io::error::IoError;
+use intrax_io::limiter::{TunnelHandle, now_unix};
 use intrax_io::transport::{DataRead, DataWrite};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
@@ -55,11 +56,30 @@ struct ServerSession {
   last_active: Instant,
 }
 
+/// 判定一个 egress 数据报是否应丢弃，以及限速需等待的时长。
+pub(crate) fn udp_egress_gate(
+  handle: Option<&TunnelHandle>,
+  len: u64,
+  now_secs: u64,
+) -> (bool, Duration) {
+  match handle {
+    None => (false, Duration::ZERO),
+    Some(h) => {
+      if h.over_quota(now_secs) {
+        (true, Duration::ZERO)
+      } else {
+        (false, h.acquire_delay(len))
+      }
+    }
+  }
+}
+
 /// 服务端 UDP 隧道桥：公网 UDP socket ↔ 持久数据流。
 pub async fn udp_tunnel_server(
   udp: UdpSocket,
   mut dr: Box<dyn DataRead>,
   mut dw: Box<dyn DataWrite>,
+  handle: Option<Arc<TunnelHandle>>,
 ) -> Result<(), IoError> {
   let sessions = Arc::new(Mutex::new(HashMap::<u32, ServerSession>::new()));
   let ext_map = Arc::new(Mutex::new(HashMap::<SocketAddr, u32>::new()));
@@ -100,6 +120,16 @@ pub async fn udp_tunnel_server(
         };
         if let Some(s) = sessions.lock().await.get_mut(&sid) {
           s.last_active = Instant::now();
+        }
+        let (drop, wait) = udp_egress_gate(handle.as_deref(), payload.len() as u64, now_unix());
+        if drop {
+          continue;
+        }
+        if !wait.is_zero() {
+          tokio::time::sleep(wait).await;
+        }
+        if let Some(h) = handle.as_deref() {
+          h.record_egress(payload.len() as u64, now_unix());
         }
         if udp.send_to(&payload, ext).await.is_err() {
           break;
@@ -262,5 +292,32 @@ mod tests {
     });
     let mut dr = DuplexRead { r: ra };
     assert!(read_frame_data(&mut dr).await.is_err());
+  }
+
+  use intrax_core::config::LimitSpec;
+  use intrax_io::limiter::Limiter;
+
+  #[test]
+  fn udp_egress_gate_drops_over_quota() {
+    let lim = Limiter::new(
+      LimitSpec {
+        daily_egress_bytes: 10,
+        ..Default::default()
+      },
+      std::collections::BTreeMap::new(),
+    );
+    let now = now_unix();
+    let h = lim.handle("udp:1", now);
+    h.record_egress(10, now);
+    let (drop, wait) = udp_egress_gate(Some(&h), 4, now);
+    assert!(drop);
+    assert_eq!(wait, Duration::ZERO);
+  }
+
+  #[test]
+  fn udp_egress_gate_passes_without_limit() {
+    let (drop, wait) = udp_egress_gate(None, 4, now_unix());
+    assert!(!drop);
+    assert_eq!(wait, Duration::ZERO);
   }
 }
