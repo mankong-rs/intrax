@@ -20,6 +20,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("token: {token}");
     return Ok(());
   }
+  if args.len() >= 2 && args[1] == "report" {
+    let dir = args
+      .get(2)
+      .ok_or("usage: intrax-server report <dir> [from] [to]")?;
+    let ledger = intrax_metrics::ledger::Ledger::open(dir)?;
+    let now = now_unix();
+    let from = match args.get(3) {
+      Some(s) => parse_ts(s)?,
+      None => intrax_metrics::ledger::day_start_utc(now),
+    };
+    let to = match args.get(4) {
+      Some(s) => parse_ts(s)?,
+      None => now,
+    };
+    let report = ledger.aggregate(from, to)?;
+    print_report(&report);
+    return Ok(());
+  }
   let config_path = args.get(1).cloned().unwrap_or_else(|| "server.toml".into());
   let rt = tokio::runtime::Runtime::new()?;
   rt.block_on(run(&config_path))
@@ -30,6 +48,27 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let (config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let dashboard_port = config.dashboard_port;
+
+  let ledger = if let Some(dir) = &config.ledger_dir {
+    let ledger = Arc::new(intrax_metrics::ledger::Ledger::open(dir)?);
+    ledger.restore_into(&metrics)?;
+    let l = ledger.clone();
+    let m = metrics.clone();
+    let flush_secs = config.ledger_flush_secs.max(1);
+    tokio::spawn(async move {
+      let mut tick = tokio::time::interval(std::time::Duration::from_secs(flush_secs));
+      loop {
+        tick.tick().await;
+        if let Err(e) = l.flush(&m, now_unix()) {
+          eprintln!("ledger flush error: {e}");
+        }
+      }
+    });
+    println!("intrax ledger at {dir}");
+    Some(ledger)
+  } else {
+    None
+  };
 
   let (control_acc, data_acc, addr) = match transport {
     Transport::Tcp => {
@@ -63,8 +102,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   };
   if let Some(port) = dashboard_port {
     let m = metrics.clone();
+    let l = ledger.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_dashboard::serve(port, m).await {
+      if let Err(e) = intrax_dashboard::serve(port, m, l).await {
         eprintln!("dashboard error: {e}");
       }
     });
@@ -84,4 +124,46 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   }
   server.run(control_acc, data_acc).await?;
   Ok(())
+}
+
+fn now_unix() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+/// 接受 unix 秒或 `YYYY-MM-DD`（UTC 日界线）。
+fn parse_ts(s: &str) -> Result<u64, Box<dyn std::error::Error>> {
+  if s.contains('-') {
+    let mut it = s.split('-');
+    let y: i64 = it.next().ok_or("bad date")?.parse()?;
+    let m: u32 = it.next().ok_or("bad date")?.parse()?;
+    let d: u32 = it.next().ok_or("bad date")?.parse()?;
+    let days = intrax_metrics::ledger::days_from_civil(y, m, d);
+    Ok((days.max(0) as u64) * 86_400)
+  } else {
+    Ok(s.parse()?)
+  }
+}
+
+fn print_report(r: &intrax_metrics::ledger::Report) {
+  println!("range [{}, {})", r.from, r.to);
+  println!(
+    "{:<24} {:>14} {:>14} {:>10} {:>8}",
+    "tunnel", "egress", "ingress", "flows", "errors"
+  );
+  for (id, a) in &r.tunnels {
+    println!(
+      "{:<24} {:>14} {:>14} {:>10} {:>8}",
+      id, a.egress, a.ingress, a.flows, a.errors
+    );
+  }
+  println!("--- clients ---");
+  for (id, a) in &r.clients {
+    println!(
+      "{:<24} {:>14} {:>14} {:>10} {:>8}",
+      id, a.egress, a.ingress, a.flows, a.errors
+    );
+  }
 }
