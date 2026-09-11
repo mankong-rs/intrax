@@ -107,14 +107,14 @@ async fn tcp_tunnel_records_metrics() {
   assert!(t.id.starts_with("tcp:"), "unexpected tunnel id {}", t.id);
   assert!(t.total_flows >= 1, "total_flows={}", t.total_flows);
   assert!(
-    t.bytes_out >= PAYLOAD.len() as u64,
-    "bytes_out={}",
-    t.bytes_out
+    t.bytes_egress >= PAYLOAD.len() as u64,
+    "bytes_egress={}",
+    t.bytes_egress
   );
   assert!(
-    t.bytes_in >= PAYLOAD.len() as u64,
-    "bytes_in={}",
-    t.bytes_in
+    t.bytes_ingress >= PAYLOAD.len() as u64,
+    "bytes_ingress={}",
+    t.bytes_ingress
   );
 
   let text = intrax_metrics::prometheus::render(&registry);

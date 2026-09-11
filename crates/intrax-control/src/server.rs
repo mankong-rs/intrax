@@ -136,8 +136,8 @@ impl ServerCore {
     let (dr, dw) = stream.split();
     let (dr, dw) = match &tcounters {
       Some(c) => (
-        Box::new(CountingRead::new(dr, vec![c.bytes_in.clone()])) as Box<dyn DataRead>,
-        Box::new(CountingWrite::new(dw, vec![c.bytes_out.clone()])) as Box<dyn DataWrite>,
+        Box::new(CountingRead::new(dr, vec![c.bytes_egress.clone()])) as Box<dyn DataRead>,
+        Box::new(CountingWrite::new(dw, vec![c.bytes_ingress.clone()])) as Box<dyn DataWrite>,
       ),
       None => (dr, dw),
     };
@@ -322,8 +322,8 @@ impl ServerCore {
         .and_then(|m| m.tunnel(&metrics_id(&key)));
       let (dr, dw) = match &tcounters {
         Some(c) => (
-          Box::new(CountingRead::new(dr, vec![c.bytes_in.clone()])) as Box<dyn DataRead>,
-          Box::new(CountingWrite::new(dw, vec![c.bytes_out.clone()])) as Box<dyn DataWrite>,
+          Box::new(CountingRead::new(dr, vec![c.bytes_egress.clone()])) as Box<dyn DataRead>,
+          Box::new(CountingWrite::new(dw, vec![c.bytes_ingress.clone()])) as Box<dyn DataWrite>,
         ),
         None => (dr, dw),
       };

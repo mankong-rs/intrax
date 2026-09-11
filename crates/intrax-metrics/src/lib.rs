@@ -12,7 +12,7 @@ use intrax_io::transport::{DataRead, DataStream, DataWrite};
 
 pub use registry::{ClientSnap, Counters, MetricsRegistry, Snapshot, TunnelSnap};
 
-/// 读半部字节计数装饰器（bytes_in 方向）。
+/// 读半部字节计数装饰器（egress 方向：从隧道读到、写向访客）。
 pub struct CountingRead {
   inner: Box<dyn DataRead>,
   targets: Vec<Arc<AtomicU64>>,
@@ -35,7 +35,7 @@ impl DataRead for CountingRead {
   }
 }
 
-/// 写半部字节计数装饰器（bytes_out 方向）。
+/// 写半部字节计数装饰器（ingress 方向：从访客读到、写向隧道）。
 pub struct CountingWrite {
   inner: Box<dyn DataWrite>,
   targets: Vec<Arc<AtomicU64>>,
@@ -62,16 +62,16 @@ impl DataWrite for CountingWrite {
   }
 }
 
-/// split 后按方向包装计数（bytes_in=读流，bytes_out=写流）。
+/// split 后按方向包装计数（egress=读流，ingress=写流）。
 pub fn counted_split(
   stream: Box<dyn DataStream>,
-  bytes_in: Vec<Arc<AtomicU64>>,
-  bytes_out: Vec<Arc<AtomicU64>>,
+  egress: Vec<Arc<AtomicU64>>,
+  ingress: Vec<Arc<AtomicU64>>,
 ) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
   let (dr, dw) = stream.split();
   (
-    Box::new(CountingRead::new(dr, bytes_in)),
-    Box::new(CountingWrite::new(dw, bytes_out)),
+    Box::new(CountingRead::new(dr, egress)),
+    Box::new(CountingWrite::new(dw, ingress)),
   )
 }
 

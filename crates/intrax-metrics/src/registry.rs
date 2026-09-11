@@ -10,8 +10,10 @@ use serde::Serialize;
 pub struct Counters {
   pub active_flows: Arc<AtomicU64>,
   pub total_flows: Arc<AtomicU64>,
-  pub bytes_in: Arc<AtomicU64>,
-  pub bytes_out: Arc<AtomicU64>,
+  /// 服务端 → 外部访客（从隧道读到、写向访客 socket）= 计费 egress。
+  pub bytes_egress: Arc<AtomicU64>,
+  /// 外部访客 → 服务端（从访客 socket 读到、写向隧道）= ingress。
+  pub bytes_ingress: Arc<AtomicU64>,
   pub errors: Arc<AtomicU64>,
 }
 
@@ -32,8 +34,8 @@ impl Counters {
     (
       self.active_flows.load(Ordering::Relaxed),
       self.total_flows.load(Ordering::Relaxed),
-      self.bytes_in.load(Ordering::Relaxed),
-      self.bytes_out.load(Ordering::Relaxed),
+      self.bytes_egress.load(Ordering::Relaxed),
+      self.bytes_ingress.load(Ordering::Relaxed),
       self.errors.load(Ordering::Relaxed),
     )
   }
@@ -44,8 +46,8 @@ pub struct TunnelSnap {
   pub id: String,
   pub active_flows: u64,
   pub total_flows: u64,
-  pub bytes_in: u64,
-  pub bytes_out: u64,
+  pub bytes_egress: u64,
+  pub bytes_ingress: u64,
   pub errors: u64,
 }
 
@@ -54,8 +56,8 @@ pub struct ClientSnap {
   pub id: String,
   pub active_flows: u64,
   pub total_flows: u64,
-  pub bytes_in: u64,
-  pub bytes_out: u64,
+  pub bytes_egress: u64,
+  pub bytes_ingress: u64,
   pub errors: u64,
 }
 
@@ -63,8 +65,8 @@ pub struct ClientSnap {
 pub struct Snapshot {
   pub uptime_secs: u64,
   pub total_active_flows: u64,
-  pub total_bytes_in: u64,
-  pub total_bytes_out: u64,
+  pub total_bytes_egress: u64,
+  pub total_bytes_ingress: u64,
   pub tunnels: Vec<TunnelSnap>,
   pub clients: Vec<ClientSnap>,
 }
@@ -120,38 +122,38 @@ impl MetricsRegistry {
     let tunnels = self.tunnels.read().unwrap();
     let clients = self.clients.read().unwrap();
     let mut tsnaps = Vec::new();
-    let (mut ta, mut ti, mut to) = (0u64, 0u64, 0u64);
+    let (mut ta, mut te, mut ti) = (0u64, 0u64, 0u64);
     for (id, c) in tunnels.iter() {
-      let (a, tf, bi, bo, er) = c.load();
+      let (a, tf, eg, ing, er) = c.load();
       ta += a;
-      ti += bi;
-      to += bo;
+      te += eg;
+      ti += ing;
       tsnaps.push(TunnelSnap {
         id: id.clone(),
         active_flows: a,
         total_flows: tf,
-        bytes_in: bi,
-        bytes_out: bo,
+        bytes_egress: eg,
+        bytes_ingress: ing,
         errors: er,
       });
     }
     let mut csnaps = Vec::new();
     for (id, c) in clients.iter() {
-      let (a, tf, bi, bo, er) = c.load();
+      let (a, tf, eg, ing, er) = c.load();
       csnaps.push(ClientSnap {
         id: id.clone(),
         active_flows: a,
         total_flows: tf,
-        bytes_in: bi,
-        bytes_out: bo,
+        bytes_egress: eg,
+        bytes_ingress: ing,
         errors: er,
       });
     }
     Snapshot {
       uptime_secs: self.started_at.elapsed().as_secs(),
       total_active_flows: ta,
-      total_bytes_in: ti,
-      total_bytes_out: to,
+      total_bytes_egress: te,
+      total_bytes_ingress: ti,
       tunnels: tsnaps,
       clients: csnaps,
     }
@@ -168,12 +170,12 @@ mod tests {
     reg.register_tunnel("tcp:2222");
     let c = reg.tunnel("tcp:2222").unwrap();
     c.flow_started();
-    c.bytes_out.fetch_add(5, Ordering::Relaxed);
+    c.bytes_egress.fetch_add(5, Ordering::Relaxed);
 
     let snap = reg.snapshot();
     assert_eq!(snap.tunnels.len(), 1);
     assert_eq!(snap.total_active_flows, 1);
-    assert_eq!(snap.total_bytes_out, 5);
+    assert_eq!(snap.total_bytes_egress, 5);
 
     reg.unregister_tunnel("tcp:2222");
     let snap = reg.snapshot();

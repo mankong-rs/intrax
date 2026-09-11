@@ -14,11 +14,11 @@ pub fn render(registry: &MetricsRegistry) -> String {
   out.push_str("# TYPE intrax_total_bytes counter\n");
   out.push_str(&format!(
     "intrax_total_bytes{{direction=\"in\"}} {}\n",
-    snap.total_bytes_in
+    snap.total_bytes_egress
   ));
   out.push_str(&format!(
     "intrax_total_bytes{{direction=\"out\"}} {}\n",
-    snap.total_bytes_out
+    snap.total_bytes_ingress
   ));
 
   out.push_str("# TYPE intrax_tunnel_active_flows gauge\n");
@@ -39,11 +39,11 @@ pub fn render(registry: &MetricsRegistry) -> String {
   for t in &snap.tunnels {
     out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"in\"}} {}\n",
-      t.id, t.bytes_in
+      t.id, t.bytes_egress
     ));
     out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"out\"}} {}\n",
-      t.id, t.bytes_out
+      t.id, t.bytes_ingress
     ));
   }
   out.push_str("# TYPE intrax_tunnel_errors counter\n");
@@ -74,7 +74,7 @@ mod tests {
     reg.register_tunnel("tcp:2222");
     let c = reg.tunnel("tcp:2222").unwrap();
     c.flow_started();
-    c.bytes_in.fetch_add(10, Ordering::Relaxed);
+    c.bytes_egress.fetch_add(10, Ordering::Relaxed);
     reg.register_client("session-1");
 
     let text = render(&reg);

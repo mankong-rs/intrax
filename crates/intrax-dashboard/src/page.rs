@@ -23,8 +23,8 @@ function fill(id,items,keys){const tb=document.querySelector('#'+id+' tbody');tb
   tb.appendChild(tr);}}
 function drawChart(hist){const cv=document.getElementById('chart'),ctx=cv.getContext('2d');
  ctx.clearRect(0,0,cv.width,cv.height);if(hist.length<2)return;
- const max=Math.max(1,...hist.map(p=>p.bytes_in+p.bytes_out));
- for(const pair of [['bytes_in','#4ad'],['bytes_out','#fa6']]){
+ const max=Math.max(1,...hist.map(p=>p.bytes_egress+p.bytes_ingress));
+ for(const pair of [['bytes_egress','#4ad'],['bytes_ingress','#fa6']]){
   ctx.strokeStyle=pair[1];ctx.beginPath();
   hist.forEach((p,i)=>{const x=i/(hist.length-1)*cv.width;
    const y=cv.height-p[pair[0]]/max*(cv.height-12)-6;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
@@ -35,8 +35,8 @@ fetch('/api/v1/history').then(r=>r.json()).then(drawChart);
 setInterval(()=>fetch('/api/v1/history').then(r=>r.json()).then(drawChart),5000);
 const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
 ws.onmessage=e=>{const s=JSON.parse(e.data);
- fill('tunnels',s.tunnels,['id','active_flows','total_flows','bytes_in','bytes_out','errors']);
- fill('clients',s.clients,['id','active_flows','total_flows','bytes_in','bytes_out']);
+ fill('tunnels',s.tunnels,['id','active_flows','total_flows','bytes_egress','bytes_ingress','errors']);
+ fill('clients',s.clients,['id','active_flows','total_flows','bytes_egress','bytes_ingress']);
  document.getElementById('flows').textContent='— active flows '+s.total_active_flows;};
 ws.onerror=()=>document.getElementById('flows').textContent='— ws error';
 </script></body></html>"#;

@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 #[derive(Serialize, Clone)]
 pub struct HistoryPoint {
   pub ts: u64,
-  pub bytes_in: u64,
-  pub bytes_out: u64,
+  pub bytes_egress: u64,
+  pub bytes_ingress: u64,
   pub active_flows: u64,
 }
 
@@ -57,8 +57,8 @@ pub async fn serve(port: u16, registry: Arc<MetricsRegistry>) -> std::io::Result
       let mut h = hs.history.lock().await;
       h.push_back(HistoryPoint {
         ts: now_ts(),
-        bytes_in: snap.total_bytes_in,
-        bytes_out: snap.total_bytes_out,
+        bytes_egress: snap.total_bytes_egress,
+        bytes_ingress: snap.total_bytes_ingress,
         active_flows: snap.total_active_flows,
       });
       while h.len() > HISTORY_MAX {
