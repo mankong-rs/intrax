@@ -108,9 +108,8 @@ impl MetricsRegistry {
     c.errors.store(errors, Ordering::Relaxed);
   }
 
-  pub fn unregister_tunnel(&self, id: &str) {
-    self.tunnels.write().unwrap().remove(id);
-  }
+  /// 标记隧道不再活跃。**不删除累计计数**，以保留跨重连的成本归因数据。
+  pub fn unregister_tunnel(&self, _id: &str) {}
 
   pub fn tunnel(&self, id: &str) -> Option<Arc<Counters>> {
     self.tunnels.read().unwrap().get(id).cloned()
@@ -130,9 +129,8 @@ impl MetricsRegistry {
     c.errors.store(errors, Ordering::Relaxed);
   }
 
-  pub fn unregister_client(&self, id: &str) {
-    self.clients.write().unwrap().remove(id);
-  }
+  /// 标记客户端不再活跃。**不删除累计计数**。
+  pub fn unregister_client(&self, _id: &str) {}
 
   pub fn client(&self, id: &str) -> Option<Arc<Counters>> {
     self.clients.read().unwrap().get(id).cloned()
@@ -199,7 +197,10 @@ mod tests {
 
     reg.unregister_tunnel("tcp:2222");
     let snap = reg.snapshot();
-    assert!(snap.tunnels.is_empty());
+    // 断连后累计保留（用于成本归因），仅活跃流随流生命周期归零。
+    let t = snap.tunnels.iter().find(|t| t.id == "tcp:2222").unwrap();
+    assert_eq!(t.total_flows, 1);
+    assert_eq!(t.bytes_egress, 5);
   }
 
   #[test]
