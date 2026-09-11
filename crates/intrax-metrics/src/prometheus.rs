@@ -13,6 +13,14 @@ pub fn render(registry: &MetricsRegistry) -> String {
   ));
   out.push_str("# TYPE intrax_total_bytes counter\n");
   out.push_str(&format!(
+    "intrax_total_bytes{{direction=\"egress\"}} {}\n",
+    snap.total_bytes_egress
+  ));
+  out.push_str(&format!(
+    "intrax_total_bytes{{direction=\"ingress\"}} {}\n",
+    snap.total_bytes_ingress
+  ));
+  out.push_str(&format!(
     "intrax_total_bytes{{direction=\"in\"}} {}\n",
     snap.total_bytes_egress
   ));
@@ -38,6 +46,14 @@ pub fn render(registry: &MetricsRegistry) -> String {
   out.push_str("# TYPE intrax_tunnel_bytes counter\n");
   for t in &snap.tunnels {
     out.push_str(&format!(
+      "intrax_tunnel_bytes{{id=\"{}\",direction=\"egress\"}} {}\n",
+      t.id, t.bytes_egress
+    ));
+    out.push_str(&format!(
+      "intrax_tunnel_bytes{{id=\"{}\",direction=\"ingress\"}} {}\n",
+      t.id, t.bytes_ingress
+    ));
+    out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"in\"}} {}\n",
       t.id, t.bytes_egress
     ));
@@ -58,6 +74,17 @@ pub fn render(registry: &MetricsRegistry) -> String {
     out.push_str(&format!(
       "intrax_client_active_flows{{id=\"{}\"}} {}\n",
       c.id, c.active_flows
+    ));
+  }
+  out.push_str("# TYPE intrax_client_bytes counter\n");
+  for c in &snap.clients {
+    out.push_str(&format!(
+      "intrax_client_bytes{{id=\"{}\",direction=\"egress\"}} {}\n",
+      c.id, c.bytes_egress
+    ));
+    out.push_str(&format!(
+      "intrax_client_bytes{{id=\"{}\",direction=\"ingress\"}} {}\n",
+      c.id, c.bytes_ingress
     ));
   }
   out
@@ -82,5 +109,23 @@ mod tests {
     assert!(text.contains("intrax_tunnel_bytes{id=\"tcp:2222\",direction=\"in\"} 10"));
     assert!(text.contains("intrax_total_active_flows 1"));
     assert!(text.contains("intrax_client_active_flows{id=\"session-1\"}"));
+  }
+
+  #[test]
+  fn render_has_egress_ingress_and_legacy_alias() {
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    reg.register_client("session-1");
+    let t = reg.tunnel("tcp:2222").unwrap();
+    t.bytes_egress.fetch_add(10, Ordering::Relaxed);
+    t.bytes_ingress.fetch_add(3, Ordering::Relaxed);
+    let c = reg.client("session-1").unwrap();
+    c.bytes_egress.fetch_add(7, Ordering::Relaxed);
+
+    let text = render(&reg);
+    assert!(text.contains("intrax_tunnel_bytes{id=\"tcp:2222\",direction=\"egress\"} 10"));
+    assert!(text.contains("intrax_tunnel_bytes{id=\"tcp:2222\",direction=\"ingress\"} 3"));
+    assert!(text.contains("intrax_tunnel_bytes{id=\"tcp:2222\",direction=\"in\"} 10"));
+    assert!(text.contains("intrax_client_bytes{id=\"session-1\",direction=\"egress\"} 7"));
   }
 }
