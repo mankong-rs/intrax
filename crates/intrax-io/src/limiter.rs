@@ -1,0 +1,260 @@
+//! 配额与限流：按隧道维护每日 egress 用量与令牌桶。
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+
+use intrax_core::config::LimitSpec;
+
+/// 当前 unix 秒。
+pub fn now_unix() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+  Allow,
+  DenyQuota,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LimitStatus {
+  pub daily_quota: u64,
+  pub used_today: u64,
+  pub remaining: u64,
+  pub egress_bps: u64,
+  pub limited: bool,
+}
+
+struct TunnelState {
+  day: u64,
+  used_egress: u64,
+  tokens: f64,
+  last_refill: tokio::time::Instant,
+}
+
+/// 单隧道限额句柄：独立锁，避免热路径争用全局表。
+pub struct TunnelHandle {
+  id: String,
+  spec: LimitSpec,
+  burst: f64,
+  state: Mutex<TunnelState>,
+}
+
+impl TunnelHandle {
+  fn new(id: String, spec: LimitSpec, now_secs: u64) -> Self {
+    let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
+    Self {
+      id,
+      spec,
+      burst,
+      state: Mutex::new(TunnelState {
+        day: now_secs / 86_400,
+        used_egress: 0,
+        tokens: burst,
+        last_refill: tokio::time::Instant::now(),
+      }),
+    }
+  }
+
+  pub fn id(&self) -> &str {
+    &self.id
+  }
+
+  fn roll_day(&self, st: &mut TunnelState, now_secs: u64) {
+    let day = now_secs / 86_400;
+    if st.day != day {
+      st.day = day;
+      st.used_egress = 0;
+    }
+  }
+
+  /// 是否已超当日配额（无限额恒 false，免加锁）。
+  pub fn over_quota(&self, now_secs: u64) -> bool {
+    if self.spec.daily_egress_bytes == 0 {
+      return false;
+    }
+    let mut st = self.state.lock().unwrap();
+    self.roll_day(&mut st, now_secs);
+    st.used_egress >= self.spec.daily_egress_bytes
+  }
+
+  /// 记录 egress 字节（无限额时免加锁）。
+  pub fn record_egress(&self, n: u64, now_secs: u64) {
+    if self.spec.daily_egress_bytes == 0 {
+      return;
+    }
+    let mut st = self.state.lock().unwrap();
+    self.roll_day(&mut st, now_secs);
+    st.used_egress = st.used_egress.saturating_add(n);
+  }
+
+  /// 用账本当日累计做种子。
+  pub fn seed_today(&self, used: u64, now_secs: u64) {
+    if self.spec.daily_egress_bytes == 0 {
+      return;
+    }
+    let mut st = self.state.lock().unwrap();
+    st.day = now_secs / 86_400;
+    st.used_egress = used;
+  }
+
+  pub fn status(&self, now_secs: u64) -> LimitStatus {
+    let mut st = self.state.lock().unwrap();
+    self.roll_day(&mut st, now_secs);
+    let quota = self.spec.daily_egress_bytes;
+    LimitStatus {
+      daily_quota: quota,
+      used_today: st.used_egress,
+      remaining: if quota == 0 {
+        0
+      } else {
+        quota.saturating_sub(st.used_egress)
+      },
+      egress_bps: self.spec.egress_bps,
+      limited: quota > 0 && st.used_egress >= quota,
+    }
+  }
+}
+
+/// 限额器：解析规格、按 id 分发 `TunnelHandle`。
+pub struct Limiter {
+  default: LimitSpec,
+  tunnels: BTreeMap<String, LimitSpec>,
+  handles: Mutex<HashMap<String, Arc<TunnelHandle>>>,
+}
+
+impl Limiter {
+  pub fn new(default: LimitSpec, tunnels: BTreeMap<String, LimitSpec>) -> Self {
+    Self {
+      default,
+      tunnels,
+      handles: Mutex::new(HashMap::new()),
+    }
+  }
+
+  pub fn handle(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
+    let mut m = self.handles.lock().unwrap();
+    m.entry(id.to_string())
+      .or_insert_with(|| {
+        let spec = self
+          .tunnels
+          .get(id)
+          .cloned()
+          .unwrap_or_else(|| self.default.clone());
+        Arc::new(TunnelHandle::new(id.to_string(), spec, now_secs))
+      })
+      .clone()
+  }
+
+  pub fn check_admission(&self, id: &str, now_secs: u64) -> Admission {
+    if self.handle(id, now_secs).over_quota(now_secs) {
+      Admission::DenyQuota
+    } else {
+      Admission::Allow
+    }
+  }
+
+  pub fn seed_today(&self, id: &str, used: u64, now_secs: u64) {
+    self.handle(id, now_secs).seed_today(used, now_secs);
+  }
+
+  pub fn status_for(&self, id: &str, now_secs: u64) -> LimitStatus {
+    self.handle(id, now_secs).status(now_secs)
+  }
+
+  pub fn all_status(&self, now_secs: u64) -> Vec<(String, LimitStatus)> {
+    let m = self.handles.lock().unwrap();
+    m.values()
+      .map(|h| (h.id().to_string(), h.status(now_secs)))
+      .collect()
+  }
+
+  /// 输出 Prometheus gauge（仅限有配额的隧道）。
+  pub fn render_prometheus(&self, now_secs: u64) -> String {
+    let mut out = String::new();
+    let items = self.all_status(now_secs);
+    let has_any = items.iter().any(|(_, s)| s.daily_quota > 0);
+    if !has_any {
+      return out;
+    }
+    out.push_str("# TYPE intrax_tunnel_quota_used_bytes gauge\n");
+    for (id, s) in &items {
+      if s.daily_quota > 0 {
+        out.push_str(&format!(
+          "intrax_tunnel_quota_used_bytes{{id=\"{id}\"}} {}\n",
+          s.used_today
+        ));
+      }
+    }
+    out.push_str("# TYPE intrax_tunnel_quota_limit_bytes gauge\n");
+    for (id, s) in &items {
+      if s.daily_quota > 0 {
+        out.push_str(&format!(
+          "intrax_tunnel_quota_limit_bytes{{id=\"{id}\"}} {}\n",
+          s.daily_quota
+        ));
+      }
+    }
+    out
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn spec(quota: u64) -> LimitSpec {
+    LimitSpec {
+      daily_egress_bytes: quota,
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn admission_and_quota() {
+    let lim = Limiter::new(spec(100), BTreeMap::new());
+    let now = 1_000_000;
+    assert_eq!(lim.check_admission("tcp:1", now), Admission::Allow);
+    let h = lim.handle("tcp:1", now);
+    h.record_egress(60, now);
+    assert_eq!(lim.check_admission("tcp:1", now), Admission::Allow);
+    h.record_egress(40, now);
+    assert_eq!(lim.check_admission("tcp:1", now), Admission::DenyQuota);
+  }
+
+  #[test]
+  fn day_reset() {
+    let lim = Limiter::new(spec(100), BTreeMap::new());
+    let day1 = 86_400 * 10;
+    let h = lim.handle("tcp:1", day1);
+    h.record_egress(100, day1);
+    assert!(h.over_quota(day1));
+    assert!(!h.over_quota(day1 + 86_400));
+    assert_eq!(lim.check_admission("tcp:1", day1 + 86_400), Admission::Allow);
+  }
+
+  #[test]
+  fn per_tunnel_override() {
+    let mut m = BTreeMap::new();
+    m.insert("tcp:9".to_string(), spec(1));
+    let lim = Limiter::new(spec(1000), m);
+    let now = 5;
+    lim.handle("tcp:9", now).record_egress(1, now);
+    assert_eq!(lim.check_admission("tcp:9", now), Admission::DenyQuota);
+    assert_eq!(lim.check_admission("tcp:1", now), Admission::Allow);
+  }
+
+  #[test]
+  fn unlimited_never_denies() {
+    let lim = Limiter::new(LimitSpec::default(), BTreeMap::new());
+    let now = 5;
+    lim.handle("tcp:1", now).record_egress(u64::MAX / 2, now);
+    assert_eq!(lim.check_admission("tcp:1", now), Admission::Allow);
+  }
+}

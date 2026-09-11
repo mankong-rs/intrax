@@ -783,6 +783,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "tokio",
  "tokio-rustls",
  "tracing",
