@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -33,6 +33,13 @@ fn acc_delta(cur: &Acc, prev: &Acc) -> Acc {
     flows: cur.flows.saturating_sub(prev.flows),
     errors: cur.errors.saturating_sub(prev.errors),
   }
+}
+
+fn acc_add(dst: &mut Acc, src: &Acc) {
+  dst.egress = dst.egress.saturating_add(src.egress);
+  dst.ingress = dst.ingress.saturating_add(src.ingress);
+  dst.flows = dst.flows.saturating_add(src.flows);
+  dst.errors = dst.errors.saturating_add(src.errors);
 }
 
 /// 从天数（自 1970-01-01 UTC）换算公历日期（Howard Hinnant 算法）。
@@ -263,6 +270,48 @@ impl Ledger {
     write_totals_atomic(&self.dir, &st.last)?;
     Ok(())
   }
+
+  fn jsonl_files(&self) -> Result<Vec<PathBuf>, LedgerError> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&self.dir)? {
+      let path = entry?.path();
+      if path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        out.push(path);
+      }
+    }
+    out.sort();
+    Ok(out)
+  }
+
+  /// 聚合半开区间 `[from, to)` 内的增量总和。
+  pub fn aggregate(&self, from: u64, to: u64) -> Result<Report, LedgerError> {
+    let mut report = Report {
+      from,
+      to,
+      tunnels: BTreeMap::new(),
+      clients: BTreeMap::new(),
+    };
+    for path in self.jsonl_files()? {
+      let file = fs::File::open(&path)?;
+      for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+          continue;
+        }
+        let rec: Record = serde_json::from_str(&line)?;
+        if rec.ts < from || rec.ts >= to {
+          continue;
+        }
+        for (id, a) in rec.tunnels {
+          acc_add(report.tunnels.entry(id).or_default(), &a);
+        }
+        for (id, a) in rec.clients {
+          acc_add(report.clients.entry(id).or_default(), &a);
+        }
+      }
+    }
+    Ok(report)
+  }
 }
 
 #[cfg(test)]
@@ -381,5 +430,57 @@ mod tests {
     ledger.flush(&reg, 1_060).unwrap();
     let text2 = fs::read_to_string(day_path(&dir, 1_000)).unwrap();
     assert_eq!(text2.lines().count(), 1);
+  }
+
+  #[test]
+  fn aggregate_half_open_interval() {
+    let dir = temp_dir("aggregate");
+    let mut r1 = Record {
+      ts: 100,
+      interval_secs: 60,
+      tunnels: BTreeMap::new(),
+      clients: BTreeMap::new(),
+    };
+    r1.tunnels.insert(
+      "tcp:2222".into(),
+      Acc {
+        egress: 10,
+        ingress: 1,
+        flows: 1,
+        errors: 0,
+      },
+    );
+    let mut r2 = Record {
+      ts: 90_000,
+      interval_secs: 60,
+      tunnels: BTreeMap::new(),
+      clients: BTreeMap::new(),
+    };
+    r2.tunnels.insert(
+      "tcp:2222".into(),
+      Acc {
+        egress: 5,
+        ingress: 0,
+        flows: 1,
+        errors: 0,
+      },
+    );
+    fs::create_dir_all(&dir).unwrap();
+    {
+      let mut f = fs::File::create(day_path(&dir, 100)).unwrap();
+      writeln!(f, "{}", serde_json::to_string(&r1).unwrap()).unwrap();
+      let mut f2 = fs::File::create(day_path(&dir, 90_000)).unwrap();
+      writeln!(f2, "{}", serde_json::to_string(&r2).unwrap()).unwrap();
+    }
+
+    let ledger = Ledger::open(&dir).unwrap();
+    // [100, 90000)：含 ts=100，不含 ts=90000
+    let rep = ledger.aggregate(100, 90_000).unwrap();
+    assert_eq!(rep.tunnels["tcp:2222"].egress, 10);
+    // [90000, ...) 含第二条
+    let rep2 = ledger.aggregate(90_000, 90_001).unwrap();
+    assert_eq!(rep2.tunnels["tcp:2222"].egress, 5);
+    // 空区间
+    assert!(ledger.aggregate(200, 300).unwrap().tunnels.is_empty());
   }
 }
