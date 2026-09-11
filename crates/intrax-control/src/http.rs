@@ -46,6 +46,12 @@ pub async fn http_router(port: u16, core: ServerCore) {
           return;
         }
       };
+      if core.admission_denied(&key) {
+        let _ = socket
+          .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+          .await;
+        return;
+      }
       let mut prefix = inject_forwarded(&head, &peer.ip().to_string(), "http");
       prefix.extend_from_slice(&rest);
       core.handle_flow(key, socket, prefix).await;

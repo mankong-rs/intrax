@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use intrax_io::error::IoError;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::http::{inject_forwarded, read_head};
@@ -57,11 +57,20 @@ pub async fn https_router(port: u16, core: ServerCore) {
           Ok(v) => v,
           Err(_) => return,
         };
+        if core.admission_denied(&key) {
+          let _ = tls
+            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+            .await;
+          return;
+        }
         let mut prefix = inject_forwarded(&head, &ip, "https");
         prefix.extend_from_slice(&rest);
         core.handle_flow(key, tls, prefix).await;
       } else {
         // 透传模式：整段 TLS 字节原样转发
+        if core.admission_denied(&key) {
+          return;
+        }
         core.handle_flow(key, socket, buf).await;
       }
     });
