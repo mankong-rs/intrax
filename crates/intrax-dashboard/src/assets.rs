@@ -10,6 +10,9 @@ mod tests {
 
   #[test]
   fn embedded_index_exists() {
-    assert!(Assets::get("index.html").is_some(), "web/dist/index.html 未嵌入");
+    assert!(
+      Assets::get("index.html").is_some(),
+      "web/dist/index.html 未嵌入"
+    );
   }
 }

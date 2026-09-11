@@ -382,3 +382,18 @@ CI（`.github/workflows/ci.yml`）在每次 PR/推送到 `main` 时跑 `fmt` / `
 Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和。
 
 > **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 `kTLS`（Phase A）与 `io_uring` splice 为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。
+
+---
+
+## 7. Dashboard 前端
+
+前端工程在 `web/`，技术栈：React 19 + TypeScript + **Vite+**（`vp`，Vite 8 / Rolldown）+ Tailwind CSS v4 + Zustand + React Router + Recharts。构建产物 `web/dist` 由 `intrax-dashboard` 的 `build.rs` 按需自动构建，并由 `rust-embed` 嵌入二进制，axum 提供静态资源与 SPA fallback。
+
+- **开发**：
+  - 终端 A：`cargo run -p intrax-server server.toml`（提供 API/WS）
+  - 终端 B：`cd web && npm install && npm run dev`（`vp dev`，proxy `/api`、`/ws`、`/metrics` 到 `dashboard_port`，默认 7500）
+- **构建**：`cd web && npm run build`。之后 `cargo build` 会通过 `build.rs` 自动构建前端（需要 `vp` 或 Node+包管理器）。
+- **检查/测试**：`cd web && npm run check`（`vp check`：Oxlint + Oxfmt + tsgo）、`npm run test`（`vp test`，Vitest）。
+- **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`（页面：Overview / Tunnels / Clients / Traffic）。
+
+> 安装 Vite+（可选，若已有 Node+包管理器可跳过）：`curl -fsSL https://vite.plus | bash`，或使用 `web/` 内 `node_modules/.bin/vp`（`npm run` 会自动使用它）。

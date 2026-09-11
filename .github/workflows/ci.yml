@@ -63,3 +63,25 @@ jobs:
 
       - name: Build
         run: cargo build --workspace --verbose
+
+  web:
+    name: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install
+        working-directory: web
+        run: npm ci
+      - name: Check
+        working-directory: web
+        run: npm run check
+      - name: Test
+        working-directory: web
+        run: npm run test
+      - name: Build
+        working-directory: web
+        run: npm run build

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use assets::Assets;
 use axum::body::Body;
 use axum::extract::ws::Message;
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
@@ -13,7 +14,6 @@ use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use assets::Assets;
 use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{MetricsRegistry, Snapshot};
