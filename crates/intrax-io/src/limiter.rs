@@ -120,6 +120,31 @@ impl TunnelHandle {
       limited: quota > 0 && st.used_egress >= quota,
     }
   }
+
+  /// 令牌桶取 `n` 字节应等待的时长；`egress_bps==0` 恒为 0。
+  pub fn acquire_delay(&self, n: u64) -> Duration {
+    let rate = self.spec.egress_bps as f64;
+    if rate == 0.0 {
+      return Duration::ZERO;
+    }
+    let now = tokio::time::Instant::now();
+    let mut st = self.state.lock().unwrap();
+    let elapsed = now.duration_since(st.last_refill).as_secs_f64();
+    st.tokens = (st.tokens + elapsed * rate).min(self.burst);
+    st.last_refill = now;
+
+    let need = n as f64;
+    if st.tokens >= need {
+      st.tokens -= need;
+      Duration::ZERO
+    } else {
+      let deficit = need - st.tokens;
+      let wait = Duration::from_secs_f64(deficit / rate);
+      st.tokens = 0.0;
+      st.last_refill = now + wait;
+      wait
+    }
+  }
 }
 
 /// 限额器：解析规格、按 id 分发 `TunnelHandle`。
@@ -256,5 +281,43 @@ mod tests {
     let now = 5;
     lim.handle("tcp:1", now).record_egress(u64::MAX / 2, now);
     assert_eq!(lim.check_admission("tcp:1", now), Admission::Allow);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn token_bucket_throttles() {
+    let lim = Limiter::new(
+      LimitSpec {
+        egress_bps: 1000,
+        ..Default::default()
+      },
+      BTreeMap::new(),
+    );
+    let h = lim.handle("tcp:1", 0);
+    // 初始桶容量 = egress_bps（burst 缺省），1000 字节免费
+    assert_eq!(h.acquire_delay(1000), Duration::ZERO);
+    // 用尽后取 500 需约 0.5s
+    let wait = h.acquire_delay(500);
+    assert!((490..=510).contains(&wait.as_millis()), "wait={wait:?}");
+  }
+
+  #[test]
+  fn rate_zero_is_free() {
+    let lim = Limiter::new(LimitSpec::default(), BTreeMap::new());
+    let h = lim.handle("tcp:1", 0);
+    assert_eq!(h.acquire_delay(1_000_000), Duration::ZERO);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn burst_override() {
+    let lim = Limiter::new(
+      LimitSpec {
+        egress_bps: 1000,
+        burst_bytes: 2000,
+        ..Default::default()
+      },
+      BTreeMap::new(),
+    );
+    let h = lim.handle("tcp:1", 0);
+    assert_eq!(h.acquire_delay(2000), Duration::ZERO);
   }
 }
