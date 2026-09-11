@@ -70,6 +70,19 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     None
   };
 
+  let limiter = Arc::new(intrax_io::limiter::Limiter::new(
+    config.limits.default.clone(),
+    config.limits.tunnels.clone(),
+  ));
+  if let Some(ledger) = &ledger {
+    let now = now_unix();
+    if let Ok(rep) = ledger.aggregate(intrax_metrics::ledger::day_start_utc(now), now) {
+      for (id, acc) in rep.tunnels {
+        limiter.seed_today(&id, acc.egress, now);
+      }
+    }
+  }
+
   let (control_acc, data_acc, addr) = match transport {
     Transport::Tcp => {
       let cfg = intrax_io::cert::server_tls_config_from_pem(
@@ -103,14 +116,17 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   if let Some(port) = dashboard_port {
     let m = metrics.clone();
     let l = ledger.clone();
+    let lim = limiter.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_dashboard::serve(port, m, l).await {
+      if let Err(e) = intrax_dashboard::serve(port, m, l, Some(lim)).await {
         eprintln!("dashboard error: {e}");
       }
     });
   }
   println!("intrax-server control listening on {addr}");
-  let mut server = intrax_control::server::Server::new(config).with_metrics(metrics);
+  let mut server = intrax_control::server::Server::new(config)
+    .with_metrics(metrics)
+    .with_limiter(limiter.clone());
   // HTTPS 终结模式：面向公网访客的 TLS 接受器（不要求客户端证书）
   let (https_port, https_cert, https_key) = server.https_termination_params();
   if let Some(port) = https_port {
