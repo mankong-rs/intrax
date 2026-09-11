@@ -117,6 +117,19 @@ async fn tcp_tunnel_records_metrics() {
     t.bytes_ingress
   );
 
+  let c = &snap.clients[0];
+  assert!(
+    c.bytes_egress >= PAYLOAD.len() as u64,
+    "client bytes_egress={}",
+    c.bytes_egress
+  );
+  assert!(
+    c.bytes_ingress >= PAYLOAD.len() as u64,
+    "client bytes_ingress={}",
+    c.bytes_ingress
+  );
+  assert!(c.total_flows >= 1, "client total_flows={}", c.total_flows);
+
   let text = intrax_metrics::prometheus::render(&registry);
   assert!(text.contains("intrax_tunnel_bytes"));
   assert!(text.contains("intrax_total_active_flows"));

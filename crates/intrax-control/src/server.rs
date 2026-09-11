@@ -36,6 +36,23 @@ fn metrics_id(key: &TunnelKey) -> String {
   }
 }
 
+/// 收集一条流需要累加计数的目标（隧道 + 客户端）。
+fn count_targets(
+  tunnel: Option<&intrax_metrics::Counters>,
+  client: Option<&intrax_metrics::Counters>,
+) -> (
+  Vec<Arc<AtomicU64>>,
+  Vec<Arc<AtomicU64>>,
+) {
+  let mut egress = Vec::new();
+  let mut ingress = Vec::new();
+  for c in [tunnel, client].into_iter().flatten() {
+    egress.push(c.bytes_egress.clone());
+    ingress.push(c.bytes_ingress.clone());
+  }
+  (egress, ingress)
+}
+
 type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
 type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
 type Clients = Arc<RwLock<HashMap<String, mpsc::UnboundedSender<Message>>>>;
@@ -117,11 +134,23 @@ impl ServerCore {
         return;
       }
     };
-    let tcounters = self
-      .metrics
-      .as_ref()
-      .and_then(|m| m.tunnel(&metrics_id(&key)));
+    let owner = self
+      .registry
+      .read()
+      .await
+      .get(&key)
+      .map(|s| s.owner.clone());
+    let (tcounters, ccounters) = match self.metrics.as_ref() {
+      Some(m) => (
+        m.tunnel(&metrics_id(&key)),
+        owner.as_deref().and_then(|o| m.client(o)),
+      ),
+      None => (None, None),
+    };
     if let Some(c) = &tcounters {
+      c.flow_started();
+    }
+    if let Some(c) = &ccounters {
       c.flow_started();
     }
     let stream = match rx.await {
@@ -130,19 +159,24 @@ impl ServerCore {
         if let Some(c) = &tcounters {
           c.flow_ended(true);
         }
+        if let Some(c) = &ccounters {
+          c.flow_ended(true);
+        }
         return;
       }
     };
     let (dr, dw) = stream.split();
-    let (dr, dw) = match &tcounters {
-      Some(c) => (
-        Box::new(CountingRead::new(dr, vec![c.bytes_egress.clone()])) as Box<dyn DataRead>,
-        Box::new(CountingWrite::new(dw, vec![c.bytes_ingress.clone()])) as Box<dyn DataWrite>,
-      ),
-      None => (dr, dw),
-    };
+    let (egress_targets, ingress_targets) =
+      count_targets(tcounters.as_deref(), ccounters.as_deref());
+    let (dr, dw) = (
+      Box::new(CountingRead::new(dr, egress_targets)) as Box<dyn DataRead>,
+      Box::new(CountingWrite::new(dw, ingress_targets)) as Box<dyn DataWrite>,
+    );
     let res = relay_halves(dr, dw, socket, prefix).await;
     if let Some(c) = &tcounters {
+      c.flow_ended(res.is_err());
+    }
+    if let Some(c) = &ccounters {
       c.flow_ended(res.is_err());
     }
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
@@ -311,23 +345,43 @@ impl ServerCore {
           return;
         }
       };
+      let owner = core
+        .registry
+        .read()
+        .await
+        .get(&key)
+        .map(|s| s.owner.clone());
+      let (tcounters, ccounters) = match core.metrics.as_ref() {
+        Some(m) => (
+          m.tunnel(&metrics_id(&key)),
+          owner.as_deref().and_then(|o| m.client(o)),
+        ),
+        None => (None, None),
+      };
+      if let Some(c) = &tcounters {
+        c.flow_started();
+      }
+      if let Some(c) = &ccounters {
+        c.flow_started();
+      }
       let stream = match rx.await {
         Ok(s) => s,
         Err(_) => return,
       };
       let (dr, dw) = stream.split();
-      let tcounters = core
-        .metrics
-        .as_ref()
-        .and_then(|m| m.tunnel(&metrics_id(&key)));
-      let (dr, dw) = match &tcounters {
-        Some(c) => (
-          Box::new(CountingRead::new(dr, vec![c.bytes_egress.clone()])) as Box<dyn DataRead>,
-          Box::new(CountingWrite::new(dw, vec![c.bytes_ingress.clone()])) as Box<dyn DataWrite>,
-        ),
-        None => (dr, dw),
-      };
-      let _ = udp_tunnel_server(udp, dr, dw).await;
+      let (egress_targets, ingress_targets) =
+        count_targets(tcounters.as_deref(), ccounters.as_deref());
+      let (dr, dw) = (
+        Box::new(CountingRead::new(dr, egress_targets)) as Box<dyn DataRead>,
+        Box::new(CountingWrite::new(dw, ingress_targets)) as Box<dyn DataWrite>,
+      );
+      let res = udp_tunnel_server(udp, dr, dw).await;
+      if let Some(c) = &tcounters {
+        c.flow_ended(res.is_err());
+      }
+      if let Some(c) = &ccounters {
+        c.flow_ended(res.is_err());
+      }
       let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
     });
   }
