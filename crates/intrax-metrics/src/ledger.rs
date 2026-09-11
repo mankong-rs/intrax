@@ -1,6 +1,15 @@
 //! 持久化流量账本：累计快照 + append-only JSONL 增量 + 区间聚合。
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
+
+use crate::registry::MetricsRegistry;
 
 /// 一个计量单元（隧道或客户端）的累计值。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +71,143 @@ pub fn day_start_utc(ts: u64) -> u64 {
   ts - ts % 86_400
 }
 
+/// 持久化累计快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+  #[serde(default)]
+  pub updated_at: u64,
+  #[serde(default)]
+  pub tunnels: BTreeMap<String, Acc>,
+  #[serde(default)]
+  pub clients: BTreeMap<String, Acc>,
+}
+
+/// 一次 flush 的增量记录（JSONL 每行）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+  pub ts: u64,
+  pub interval_secs: u64,
+  pub tunnels: BTreeMap<String, Acc>,
+  pub clients: BTreeMap<String, Acc>,
+}
+
+/// 区间聚合结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Report {
+  pub from: u64,
+  pub to: u64,
+  pub tunnels: BTreeMap<String, Acc>,
+  pub clients: BTreeMap<String, Acc>,
+}
+
+#[derive(Debug)]
+pub enum LedgerError {
+  Io(std::io::Error),
+  Json(serde_json::Error),
+}
+
+impl fmt::Display for LedgerError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      LedgerError::Io(e) => write!(f, "ledger io: {e}"),
+      LedgerError::Json(e) => write!(f, "ledger json: {e}"),
+    }
+  }
+}
+
+impl std::error::Error for LedgerError {}
+
+impl From<std::io::Error> for LedgerError {
+  fn from(e: std::io::Error) -> Self {
+    LedgerError::Io(e)
+  }
+}
+
+impl From<serde_json::Error> for LedgerError {
+  fn from(e: serde_json::Error) -> Self {
+    LedgerError::Json(e)
+  }
+}
+
+struct LedgerState {
+  last: Totals,
+  last_flush_at: u64,
+}
+
+/// 文件账本：`totals.json`（累计）+ `YYYY-MM-DD.jsonl`（增量）。
+pub struct Ledger {
+  dir: PathBuf,
+  state: Mutex<LedgerState>,
+}
+
+fn totals_path(dir: &Path) -> PathBuf {
+  dir.join("totals.json")
+}
+
+fn day_path(dir: &Path, ts: u64) -> PathBuf {
+  dir.join(format!("{}.jsonl", day_str(ts)))
+}
+
+fn read_totals(dir: &Path) -> Result<Option<Totals>, LedgerError> {
+  match fs::read(totals_path(dir)) {
+    Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(e) => Err(e.into()),
+  }
+}
+
+fn write_totals_atomic(dir: &Path, totals: &Totals) -> Result<(), LedgerError> {
+  fs::create_dir_all(dir)?;
+  let tmp = dir.join("totals.json.tmp");
+  let data = serde_json::to_vec(totals)?;
+  {
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(&data)?;
+    f.sync_all()?;
+  }
+  fs::rename(&tmp, totals_path(dir))?;
+  Ok(())
+}
+
+impl Ledger {
+  /// 打开（或创建）账本目录，并载入已有累计。
+  pub fn open(dir: impl Into<PathBuf>) -> Result<Self, LedgerError> {
+    let dir = dir.into();
+    fs::create_dir_all(&dir)?;
+    let last = read_totals(&dir)?.unwrap_or_default();
+    let now = last.updated_at;
+    Ok(Self {
+      dir,
+      state: Mutex::new(LedgerState {
+        last,
+        last_flush_at: now,
+      }),
+    })
+  }
+
+  /// 当前持久化累计（快照）。
+  pub fn totals(&self) -> Totals {
+    self.state.lock().unwrap().last.clone()
+  }
+
+  /// 账本目录。
+  pub fn dir(&self) -> &Path {
+    &self.dir
+  }
+
+  /// 把持久化累计恢复到 registry（active_flows 保持 0）。
+  pub fn restore_into(&self, registry: &MetricsRegistry) -> Result<(), LedgerError> {
+    let st = self.state.lock().unwrap();
+    for (id, a) in &st.last.tunnels {
+      registry.restore_tunnel(id, a.egress, a.ingress, a.flows, a.errors);
+    }
+    for (id, a) in &st.last.clients {
+      registry.restore_client(id, a.egress, a.ingress, a.flows, a.errors);
+    }
+    Ok(())
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -101,5 +247,39 @@ mod tests {
     assert_eq!(d.egress, 0); // 重置按 0
     assert_eq!(d.ingress, 0);
     assert_eq!(d.flows, 0);
+  }
+
+  fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("intrax-ledger-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    d
+  }
+
+  #[test]
+  fn totals_round_trip_and_restore() {
+    let dir = temp_dir("totals");
+    let mut totals = Totals::default();
+    totals.updated_at = 42;
+    totals.tunnels.insert(
+      "tcp:2222".into(),
+      Acc {
+        egress: 100,
+        ingress: 20,
+        flows: 1,
+        errors: 0,
+      },
+    );
+    write_totals_atomic(&dir, &totals).unwrap();
+
+    let loaded = read_totals(&dir).unwrap().unwrap();
+    assert_eq!(loaded, totals);
+
+    let reg = MetricsRegistry::new();
+    let ledger = Ledger::open(&dir).unwrap();
+    ledger.restore_into(&reg).unwrap();
+    let snap = reg.snapshot();
+    let t = snap.tunnels.iter().find(|t| t.id == "tcp:2222").unwrap();
+    assert_eq!(t.bytes_egress, 100);
+    assert_eq!(t.active_flows, 0);
   }
 }
