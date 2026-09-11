@@ -98,6 +98,16 @@ impl MetricsRegistry {
     self.tunnels.write().unwrap().entry(id.into()).or_default();
   }
 
+  /// 从持久化账本恢复某隧道累计（active_flows 由流生命周期管理，保持 0）。
+  pub fn restore_tunnel(&self, id: &str, egress: u64, ingress: u64, flows: u64, errors: u64) {
+    let mut map = self.tunnels.write().unwrap();
+    let c = map.entry(id.to_string()).or_default();
+    c.bytes_egress.store(egress, Ordering::Relaxed);
+    c.bytes_ingress.store(ingress, Ordering::Relaxed);
+    c.total_flows.store(flows, Ordering::Relaxed);
+    c.errors.store(errors, Ordering::Relaxed);
+  }
+
   pub fn unregister_tunnel(&self, id: &str) {
     self.tunnels.write().unwrap().remove(id);
   }
@@ -108,6 +118,16 @@ impl MetricsRegistry {
 
   pub fn register_client(&self, id: impl Into<String>) {
     self.clients.write().unwrap().entry(id.into()).or_default();
+  }
+
+  /// 从持久化账本恢复某客户端累计。
+  pub fn restore_client(&self, id: &str, egress: u64, ingress: u64, flows: u64, errors: u64) {
+    let mut map = self.clients.write().unwrap();
+    let c = map.entry(id.to_string()).or_default();
+    c.bytes_egress.store(egress, Ordering::Relaxed);
+    c.bytes_ingress.store(ingress, Ordering::Relaxed);
+    c.total_flows.store(flows, Ordering::Relaxed);
+    c.errors.store(errors, Ordering::Relaxed);
   }
 
   pub fn unregister_client(&self, id: &str) {
@@ -180,5 +200,22 @@ mod tests {
     reg.unregister_tunnel("tcp:2222");
     let snap = reg.snapshot();
     assert!(snap.tunnels.is_empty());
+  }
+
+  #[test]
+  fn restore_sets_cumulative_and_zero_active() {
+    let reg = MetricsRegistry::new();
+    reg.restore_tunnel("tcp:2222", 1000, 200, 7, 1);
+    reg.restore_client("session-1", 900, 100, 7, 0);
+
+    let snap = reg.snapshot();
+    let t = snap.tunnels.iter().find(|t| t.id == "tcp:2222").unwrap();
+    assert_eq!(t.bytes_egress, 1000);
+    assert_eq!(t.bytes_ingress, 200);
+    assert_eq!(t.total_flows, 7);
+    assert_eq!(t.errors, 1);
+    assert_eq!(t.active_flows, 0);
+    let c = snap.clients.iter().find(|c| c.id == "session-1").unwrap();
+    assert_eq!(c.bytes_egress, 900);
   }
 }
