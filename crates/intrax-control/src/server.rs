@@ -156,10 +156,7 @@ impl ServerCore {
       .get(&key)
       .map(|s| s.owner.clone());
     let (tcounters, ccounters) = match self.metrics.as_ref() {
-      Some(m) => (
-        m.tunnel(&id),
-        owner.as_deref().and_then(|o| m.client(o)),
-      ),
+      Some(m) => (m.tunnel(&id), owner.as_deref().and_then(|o| m.client(o))),
       None => (None, None),
     };
     if let Some(c) = &tcounters {
@@ -184,7 +181,11 @@ impl ServerCore {
     let (egress_targets, ingress_targets) =
       count_targets(tcounters.as_deref(), ccounters.as_deref());
     let dr: Box<dyn DataRead> = match &self.limiter {
-      Some(l) => Box::new(LimitedRead::new(dr, l.handle(&id, now_unix()), egress_targets)),
+      Some(l) => Box::new(LimitedRead::new(
+        dr,
+        l.handle(&id, now_unix()),
+        egress_targets,
+      )),
       None => Box::new(CountingRead::new(dr, egress_targets)),
     };
     let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));

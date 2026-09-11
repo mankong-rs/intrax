@@ -89,6 +89,15 @@ transport = "tcp"
 # 可选：流量账本（跨重启持久化、可导出报表）
 # ledger_dir = "/var/lib/intrax/ledger"
 # ledger_flush_secs = 60
+
+# 可选：配额与限速（per-tunnel + 全局默认）
+# [limits.default]
+# daily_egress_bytes = 0   # 字节/日；0 = 不限
+# egress_bps = 0           # 字节/秒；0 = 不限
+#
+# [limits.tunnels."tcp:2222"]
+# daily_egress_bytes = 1073741824
+# egress_bps = 10485760
 ```
 
 启动：
@@ -105,6 +114,13 @@ intrax-server server.toml
 - 实时：dashboard（`dashboard_port`）的 tunnels/clients 表显示累计与速率；`/metrics` 提供 Prometheus 序列。
 - 持久化：配置 `ledger_dir` 后，每 `ledger_flush_secs` 秒将增量写入 `YYYY-MM-DD.jsonl`，累计写入 `totals.json`；重启自动恢复。
 - 报表：`intrax-server report <ledger_dir> [from] [to]`（`from`/`to` 为 unix 秒或 `YYYY-MM-DD`，缺省为当日起始至今）。
+
+### 配额与限速
+
+- 每隧道每日 **egress 字节配额**：用尽后拒绝新流（HTTP/HTTPS 返回 429，TCP 直接关闭，UDP 丢弃数据报），UTC 次日自动恢复。
+- 每隧道 **egress 速率上限**（令牌桶）：超限对 TCP 背压延迟（不丢数据），UDP 丢弃。
+- 未单独配置的隧道套用 `[limits.default]`；启用 `ledger_dir` 时当日已用量跨重启继承。
+- dashboard 的 tunnels 表显示 `quota / used / remaining / limited`；`/api/v1/limits` 提供 JSON；`/metrics` 输出 `intrax_tunnel_quota_used_bytes` / `intrax_tunnel_quota_limit_bytes`。
 
 ---
 

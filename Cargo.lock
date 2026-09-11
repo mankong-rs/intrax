@@ -762,6 +762,7 @@ name = "intrax-dashboard"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "intrax-io",
  "intrax-metrics",
  "serde",
  "serde_json",

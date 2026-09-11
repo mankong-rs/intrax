@@ -310,7 +310,10 @@ mod tests {
     h.record_egress(100, day1);
     assert!(h.over_quota(day1));
     assert!(!h.over_quota(day1 + 86_400));
-    assert_eq!(lim.check_admission("tcp:1", day1 + 86_400), Admission::Allow);
+    assert_eq!(
+      lim.check_admission("tcp:1", day1 + 86_400),
+      Admission::Allow
+    );
   }
 
   #[test]
