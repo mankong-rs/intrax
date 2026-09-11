@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::Message;
-use axum::extract::{State, WebSocketUpgrade};
+use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{MetricsRegistry, Snapshot};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 /// 历史采样点。
@@ -32,6 +34,7 @@ const WS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 struct AppState {
   registry: Arc<MetricsRegistry>,
   history: Arc<Mutex<VecDeque<HistoryPoint>>>,
+  ledger: Option<Arc<Ledger>>,
 }
 
 fn now_ts() -> u64 {
@@ -42,10 +45,15 @@ fn now_ts() -> u64 {
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
-pub async fn serve(port: u16, registry: Arc<MetricsRegistry>) -> std::io::Result<()> {
+pub async fn serve(
+  port: u16,
+  registry: Arc<MetricsRegistry>,
+  ledger: Option<Arc<Ledger>>,
+) -> std::io::Result<()> {
   let state = AppState {
     registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
+    ledger,
   };
 
   let hs = state.clone();
@@ -72,6 +80,7 @@ pub async fn serve(port: u16, registry: Arc<MetricsRegistry>) -> std::io::Result
     .route("/metrics", get(metrics_handler))
     .route("/api/v1/snapshot", get(snapshot_handler))
     .route("/api/v1/history", get(history_handler))
+    .route("/api/v1/ledger/report", get(report_handler))
     .route("/ws", get(ws_handler))
     .with_state(state);
 
@@ -94,18 +103,141 @@ async fn history_handler(State(state): State<AppState>) -> Json<Vec<HistoryPoint
   Json(state.history.lock().await.iter().cloned().collect())
 }
 
+#[derive(Serialize)]
+struct TunnelView {
+  id: String,
+  active_flows: u64,
+  total_flows: u64,
+  bytes_egress: u64,
+  bytes_ingress: u64,
+  errors: u64,
+  egress_bps: u64,
+  ingress_bps: u64,
+}
+
+#[derive(Serialize)]
+struct ClientView {
+  id: String,
+  active_flows: u64,
+  total_flows: u64,
+  bytes_egress: u64,
+  bytes_ingress: u64,
+  errors: u64,
+  egress_bps: u64,
+  ingress_bps: u64,
+}
+
+#[derive(Serialize)]
+struct LiveView {
+  total_active_flows: u64,
+  total_bytes_egress: u64,
+  total_bytes_ingress: u64,
+  tunnels: Vec<TunnelView>,
+  clients: Vec<ClientView>,
+}
+
+fn bps(cur: u64, prev: u64, dt: f64) -> u64 {
+  (cur.saturating_sub(prev) as f64 / dt) as u64
+}
+
+fn live_view(cur: &Snapshot, prev: &Snapshot, dt: f64) -> LiveView {
+  use std::collections::HashMap;
+  let prev_t: HashMap<&str, (u64, u64)> = prev
+    .tunnels
+    .iter()
+    .map(|t| (t.id.as_str(), (t.bytes_egress, t.bytes_ingress)))
+    .collect();
+  let tunnels = cur
+    .tunnels
+    .iter()
+    .map(|t| {
+      let (pe, pi) = prev_t
+        .get(t.id.as_str())
+        .copied()
+        .unwrap_or((t.bytes_egress, t.bytes_ingress));
+      TunnelView {
+        id: t.id.clone(),
+        active_flows: t.active_flows,
+        total_flows: t.total_flows,
+        bytes_egress: t.bytes_egress,
+        bytes_ingress: t.bytes_ingress,
+        errors: t.errors,
+        egress_bps: bps(t.bytes_egress, pe, dt),
+        ingress_bps: bps(t.bytes_ingress, pi, dt),
+      }
+    })
+    .collect();
+  let prev_c: HashMap<&str, (u64, u64)> = prev
+    .clients
+    .iter()
+    .map(|c| (c.id.as_str(), (c.bytes_egress, c.bytes_ingress)))
+    .collect();
+  let clients = cur
+    .clients
+    .iter()
+    .map(|c| {
+      let (pe, pi) = prev_c
+        .get(c.id.as_str())
+        .copied()
+        .unwrap_or((c.bytes_egress, c.bytes_ingress));
+      ClientView {
+        id: c.id.clone(),
+        active_flows: c.active_flows,
+        total_flows: c.total_flows,
+        bytes_egress: c.bytes_egress,
+        bytes_ingress: c.bytes_ingress,
+        errors: c.errors,
+        egress_bps: bps(c.bytes_egress, pe, dt),
+        ingress_bps: bps(c.bytes_ingress, pi, dt),
+      }
+    })
+    .collect();
+  LiveView {
+    total_active_flows: cur.total_active_flows,
+    total_bytes_egress: cur.total_bytes_egress,
+    total_bytes_ingress: cur.total_bytes_ingress,
+    tunnels,
+    clients,
+  }
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-  ws.on_upgrade(move |socket| async move {
-    let mut socket = socket;
+  ws.on_upgrade(move |mut socket| async move {
+    let mut last = state.registry.snapshot();
+    let mut last_at = std::time::Instant::now();
     loop {
-      let snap = state.registry.snapshot();
-      let Ok(text) = serde_json::to_string(&snap) else {
+      tokio::time::sleep(WS_PUSH_INTERVAL).await;
+      let cur = state.registry.snapshot();
+      let now = std::time::Instant::now();
+      let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
+      let view = live_view(&cur, &last, dt);
+      last = cur;
+      last_at = now;
+      let Ok(text) = serde_json::to_string(&view) else {
         break;
       };
       if socket.send(Message::Text(text.into())).await.is_err() {
         break;
       }
-      tokio::time::sleep(WS_PUSH_INTERVAL).await;
     }
   })
+}
+
+#[derive(Deserialize)]
+struct ReportQuery {
+  from: Option<u64>,
+  to: Option<u64>,
+}
+
+async fn report_handler(State(state): State<AppState>, Query(q): Query<ReportQuery>) -> Response {
+  let Some(ledger) = state.ledger.clone() else {
+    return (StatusCode::NOT_IMPLEMENTED, "ledger not enabled").into_response();
+  };
+  let now = now_ts();
+  let from = q.from.unwrap_or_else(|| now - now % 86_400);
+  let to = q.to.unwrap_or(now);
+  match ledger.aggregate(from, to) {
+    Ok(report) => Json(report).into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+  }
 }
