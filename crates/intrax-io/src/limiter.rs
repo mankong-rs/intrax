@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -46,8 +46,7 @@ struct TunnelState {
 /// 单隧道限额句柄：独立锁，避免热路径争用全局表。
 pub struct TunnelHandle {
   id: String,
-  spec: LimitSpec,
-  burst: f64,
+  spec: RwLock<LimitSpec>,
   state: Mutex<TunnelState>,
 }
 
@@ -56,8 +55,7 @@ impl TunnelHandle {
     let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
     Self {
       id,
-      spec,
-      burst,
+      spec: RwLock::new(spec),
       state: Mutex::new(TunnelState {
         day: now_secs / 86_400,
         used_egress: 0,
@@ -65,6 +63,18 @@ impl TunnelHandle {
         last_refill: tokio::time::Instant::now(),
       }),
     }
+  }
+
+  fn spec(&self) -> LimitSpec {
+    self.spec.read().unwrap().clone()
+  }
+
+  /// 运行时更新规格（热应用）。
+  pub fn set_spec(&self, spec: LimitSpec) {
+    let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
+    *self.spec.write().unwrap() = spec;
+    let mut st = self.state.lock().unwrap();
+    st.tokens = st.tokens.min(burst);
   }
 
   pub fn id(&self) -> &str {
@@ -81,17 +91,18 @@ impl TunnelHandle {
 
   /// 是否已超当日配额（无限额恒 false，免加锁）。
   pub fn over_quota(&self, now_secs: u64) -> bool {
-    if self.spec.daily_egress_bytes == 0 {
+    let spec = self.spec();
+    if spec.daily_egress_bytes == 0 {
       return false;
     }
     let mut st = self.state.lock().unwrap();
     self.roll_day(&mut st, now_secs);
-    st.used_egress >= self.spec.daily_egress_bytes
+    st.used_egress >= spec.daily_egress_bytes
   }
 
   /// 记录 egress 字节（无限额时免加锁）。
   pub fn record_egress(&self, n: u64, now_secs: u64) {
-    if self.spec.daily_egress_bytes == 0 {
+    if self.spec().daily_egress_bytes == 0 {
       return;
     }
     let mut st = self.state.lock().unwrap();
@@ -101,7 +112,7 @@ impl TunnelHandle {
 
   /// 用账本当日累计做种子。
   pub fn seed_today(&self, used: u64, now_secs: u64) {
-    if self.spec.daily_egress_bytes == 0 {
+    if self.spec().daily_egress_bytes == 0 {
       return;
     }
     let mut st = self.state.lock().unwrap();
@@ -110,9 +121,10 @@ impl TunnelHandle {
   }
 
   pub fn status(&self, now_secs: u64) -> LimitStatus {
+    let spec = self.spec();
     let mut st = self.state.lock().unwrap();
     self.roll_day(&mut st, now_secs);
-    let quota = self.spec.daily_egress_bytes;
+    let quota = spec.daily_egress_bytes;
     LimitStatus {
       daily_quota: quota,
       used_today: st.used_egress,
@@ -121,21 +133,23 @@ impl TunnelHandle {
       } else {
         quota.saturating_sub(st.used_egress)
       },
-      egress_bps: self.spec.egress_bps,
+      egress_bps: spec.egress_bps,
       limited: quota > 0 && st.used_egress >= quota,
     }
   }
 
   /// 令牌桶取 `n` 字节应等待的时长；`egress_bps==0` 恒为 0。
   pub fn acquire_delay(&self, n: u64) -> Duration {
-    let rate = self.spec.egress_bps as f64;
+    let spec = self.spec();
+    let rate = spec.egress_bps as f64;
     if rate == 0.0 {
       return Duration::ZERO;
     }
+    let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
     let now = tokio::time::Instant::now();
     let mut st = self.state.lock().unwrap();
     let elapsed = now.duration_since(st.last_refill).as_secs_f64();
-    st.tokens = (st.tokens + elapsed * rate).min(self.burst);
+    st.tokens = (st.tokens + elapsed * rate).min(burst);
     st.last_refill = now;
 
     let need = n as f64;
@@ -154,16 +168,16 @@ impl TunnelHandle {
 
 /// 限额器：解析规格、按 id 分发 `TunnelHandle`。
 pub struct Limiter {
-  default: LimitSpec,
-  tunnels: BTreeMap<String, LimitSpec>,
+  default: RwLock<LimitSpec>,
+  tunnels: RwLock<BTreeMap<String, LimitSpec>>,
   handles: Mutex<HashMap<String, Arc<TunnelHandle>>>,
 }
 
 impl Limiter {
   pub fn new(default: LimitSpec, tunnels: BTreeMap<String, LimitSpec>) -> Self {
     Self {
-      default,
-      tunnels,
+      default: RwLock::new(default),
+      tunnels: RwLock::new(tunnels),
       handles: Mutex::new(HashMap::new()),
     }
   }
@@ -174,12 +188,39 @@ impl Limiter {
       .or_insert_with(|| {
         let spec = self
           .tunnels
+          .read()
+          .unwrap()
           .get(id)
           .cloned()
-          .unwrap_or_else(|| self.default.clone());
+          .unwrap_or_else(|| self.default.read().unwrap().clone());
         Arc::new(TunnelHandle::new(id.to_string(), spec, now_secs))
       })
       .clone()
+  }
+
+  /// 运行时更新全局默认规格。
+  pub fn set_default(&self, spec: LimitSpec) {
+    *self.default.write().unwrap() = spec;
+  }
+
+  /// 运行时更新某隧道规格并热应用到已存在句柄。
+  pub fn set_tunnel(&self, id: &str, spec: LimitSpec) {
+    self
+      .tunnels
+      .write()
+      .unwrap()
+      .insert(id.to_string(), spec.clone());
+    if let Some(h) = self.handles.lock().unwrap().get(id).cloned() {
+      h.set_spec(spec);
+    }
+  }
+
+  /// 当前限额配置快照。
+  pub fn limits_config(&self) -> intrax_core::config::LimitsConfig {
+    intrax_core::config::LimitsConfig {
+      default: self.default.read().unwrap().clone(),
+      tunnels: self.tunnels.read().unwrap().clone(),
+    }
   }
 
   pub fn check_admission(&self, id: &str, now_secs: u64) -> Admission {
@@ -412,5 +453,34 @@ mod tests {
     assert_eq!(counter.load(AtomOrd::Relaxed), 8);
     // used=8 >= quota=8 → 越线关流
     assert!(r.read(&mut buf).await.is_err());
+  }
+
+  #[test]
+  fn set_tunnel_and_default_hot_apply() {
+    let lim = Limiter::new(
+      LimitSpec {
+        daily_egress_bytes: 100,
+        ..Default::default()
+      },
+      BTreeMap::new(),
+    );
+    let h = lim.handle("tcp:1", 0);
+    h.record_egress(100, 0);
+    assert_eq!(lim.check_admission("tcp:1", 0), Admission::DenyQuota);
+    lim.set_tunnel(
+      "tcp:1",
+      LimitSpec {
+        daily_egress_bytes: 1000,
+        ..Default::default()
+      },
+    );
+    assert_eq!(lim.check_admission("tcp:1", 0), Admission::Allow);
+    lim.set_default(LimitSpec {
+      daily_egress_bytes: 5,
+      ..Default::default()
+    });
+    let h2 = lim.handle("tcp:2", 0);
+    h2.record_egress(5, 0);
+    assert_eq!(lim.check_admission("tcp:2", 0), Admission::DenyQuota);
   }
 }
