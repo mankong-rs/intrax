@@ -1,4 +1,7 @@
-//! 客户端只读面板：/api/v1/meta|status|tunnels|logs 与 /ws。
+//! 客户端面板：/api/v1/meta|status|tunnels|logs 与 /ws（含隧道增删改/重连）。
+
+mod manager;
+pub use manager::ClientManager;
 
 use std::sync::Arc;
 

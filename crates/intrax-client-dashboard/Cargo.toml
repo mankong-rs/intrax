@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 intrax-control = { path = "../intrax-control" }
+intrax-core = { path = "../intrax-core" }
 intrax-dashboard-web = { path = "../intrax-dashboard-web" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
