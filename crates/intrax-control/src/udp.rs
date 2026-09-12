@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use intrax_io::error::IoError;
@@ -74,6 +73,20 @@ pub(crate) fn udp_egress_gate(
   }
 }
 
+/// 每隧道 UDP 会话上限（防伪造源地址耗尽内存/任务）。
+pub const MAX_UDP_SESSIONS: usize = 4096;
+
+pub(crate) fn udp_accept_new(sessions_len: usize) -> bool {
+  sessions_len < MAX_UDP_SESSIONS
+}
+
+/// 单一状态，避免 `ext_map`/`sessions` 双锁反序死锁。
+struct ServerUdp {
+  sessions: HashMap<u32, ServerSession>,
+  ext_map: HashMap<SocketAddr, u32>,
+  next: u32,
+}
+
 /// 服务端 UDP 隧道桥：公网 UDP socket ↔ 持久数据流。
 pub async fn udp_tunnel_server(
   udp: UdpSocket,
@@ -81,9 +94,11 @@ pub async fn udp_tunnel_server(
   mut dw: Box<dyn DataWrite>,
   handle: Option<Arc<TunnelHandle>>,
 ) -> Result<(), IoError> {
-  let sessions = Arc::new(Mutex::new(HashMap::<u32, ServerSession>::new()));
-  let ext_map = Arc::new(Mutex::new(HashMap::<SocketAddr, u32>::new()));
-  let next = Arc::new(AtomicU32::new(1));
+  let state = Arc::new(Mutex::new(ServerUdp {
+    sessions: HashMap::new(),
+    ext_map: HashMap::new(),
+    next: 1,
+  }));
   let mut sweep = tokio::time::interval(SESSION_SWEEP);
   sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -93,18 +108,22 @@ pub async fn udp_tunnel_server(
       r = udp.recv_from(&mut buf) => {
         let (n, ext) = match r { Ok(v) => v, Err(_) => break };
         let sid = {
-          let mut m = ext_map.lock().await;
-          match m.get(&ext) {
+          let mut st = state.lock().await;
+          match st.ext_map.get(&ext) {
             Some(&s) => s,
             None => {
-              let s = next.fetch_add(1, Ordering::Relaxed);
-              m.insert(ext, s);
-              sessions.lock().await.insert(s, ServerSession { ext, last_active: Instant::now() });
+              if !udp_accept_new(st.sessions.len()) {
+                continue;
+              }
+              let s = st.next;
+              st.next = st.next.wrapping_add(1).max(1);
+              st.ext_map.insert(ext, s);
+              st.sessions.insert(s, ServerSession { ext, last_active: Instant::now() });
               s
             }
           }
         };
-        if let Some(s) = sessions.lock().await.get_mut(&sid) {
+        if let Some(s) = state.lock().await.sessions.get_mut(&sid) {
           s.last_active = Instant::now();
         }
         let frame = encode_frame(sid, &buf[..n]);
@@ -114,11 +133,11 @@ pub async fn udp_tunnel_server(
       }
       r = read_frame_data(&mut *dr) => {
         let (sid, payload) = match r { Ok(v) => v, Err(_) => break };
-        let ext = match sessions.lock().await.get(&sid).map(|s| s.ext) {
+        let ext = match state.lock().await.sessions.get(&sid).map(|s| s.ext) {
           Some(e) => e,
           None => continue,
         };
-        if let Some(s) = sessions.lock().await.get_mut(&sid) {
+        if let Some(s) = state.lock().await.sessions.get_mut(&sid) {
           s.last_active = Instant::now();
         }
         let (drop, wait) = udp_egress_gate(handle.as_deref(), payload.len() as u64, now_unix());
@@ -137,15 +156,16 @@ pub async fn udp_tunnel_server(
       }
       _ = sweep.tick() => {
         let now = Instant::now();
-        let mut m = sessions.lock().await;
-        let expired: Vec<u32> = m
+        let mut st = state.lock().await;
+        let expired: Vec<u32> = st
+          .sessions
           .iter()
           .filter(|(_, v)| now.duration_since(v.last_active) > SESSION_TTL)
           .map(|(k, _)| *k)
           .collect();
         for sid in expired {
-          if let Some(v) = m.remove(&sid) {
-            ext_map.lock().await.remove(&v.ext);
+          if let Some(v) = st.sessions.remove(&sid) {
+            st.ext_map.remove(&v.ext);
           }
         }
       }
@@ -177,7 +197,7 @@ pub async fn udp_client_bridge(
     )))
   })?;
   let sessions: ClientSessions = Arc::new(Mutex::new(HashMap::new()));
-  let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Vec<u8>)>();
+  let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(u32, Vec<u8>)>(1024);
   let mut sweep = tokio::time::interval(SESSION_SWEEP);
   sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -206,6 +226,9 @@ pub async fn udp_client_bridge(
             let _ = s.send_to(&payload, local_addr).await;
           }
           None => {
+            if !udp_accept_new(m.len()) {
+              continue;
+            }
             let sock = UdpSocket::bind("0.0.0.0:0").await.map_err(IoError::Io)?;
             let (send_sock, reader_sock) = udp_clone(sock).map_err(IoError::Io)?;
             let tx = reply_tx.clone();
@@ -217,8 +240,9 @@ pub async fn udp_client_bridge(
                   Ok(v) => v,
                   Err(_) => break,
                 };
-                if tx.send((sid2, buf[..n].to_vec())).is_err() {
-                  break;
+                // 有界队列：满则丢包（UDP 语义）
+                if tx.try_send((sid2, buf[..n].to_vec())).is_err() {
+                  continue;
                 }
               }
             });
@@ -296,6 +320,12 @@ mod tests {
 
   use intrax_core::config::LimitSpec;
   use intrax_io::limiter::Limiter;
+
+  #[test]
+  fn udp_session_cap() {
+    assert!(udp_accept_new(MAX_UDP_SESSIONS - 1));
+    assert!(!udp_accept_new(MAX_UDP_SESSIONS));
+  }
 
   #[test]
   fn udp_egress_gate_drops_over_quota() {
