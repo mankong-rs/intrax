@@ -8,15 +8,17 @@
 mod sys {
   use io_uring::{IoUring, opcode, types::Fd};
   use std::io;
-  use std::os::unix::io::RawFd;
+  use std::os::fd::OwnedFd;
+  use std::os::unix::io::{AsRawFd, RawFd};
 
   const BUF: u32 = 64 * 1024;
   const SPLICE_FLAGS: u32 = (libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK) as u32;
 
   /// 在两个 fd 之间用 io_uring splice 循环搬运，直到对端关闭。返回搬运字节数。
   pub fn splice_relay(rfd: RawFd, wfd: RawFd) -> io::Result<u64> {
-    // 需要一个 pipe 作为 splice 中转（splice 要求一端是 pipe）
-    let (pr, pw) = make_pipe()?;
+    // 需要一个 pipe 作为 splice 中转（splice 要求一端是 pipe）；OwnedFd 存活到函数结束，避免悬空。
+    let pipe = make_pipe()?;
+    let (pr, pw) = (pipe.0.as_raw_fd(), pipe.1.as_raw_fd());
     let mut ring = IoUring::new(16).map_err(|e| io::Error::other(e))?;
     let mut total: u64 = 0;
     let mut eof = false;
@@ -57,18 +59,14 @@ mod sys {
     Ok(total)
   }
 
-  fn make_pipe() -> io::Result<(RawFd, RawFd)> {
-    use std::fs::File;
-    use std::os::unix::io::FromRawFd;
+  fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    use std::os::fd::FromRawFd;
     let mut fds = [0 as RawFd; 2];
     let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
     if ret != 0 {
       return Err(io::Error::last_os_error());
     }
-    // 确保 Drop 时关闭
-    let _pr = unsafe { File::from_raw_fd(fds[0]) };
-    let _pw = unsafe { File::from_raw_fd(fds[1]) };
-    Ok((fds[0], fds[1]))
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
   }
 }
 
