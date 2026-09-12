@@ -186,3 +186,35 @@ export async function disconnectSession(owner: string): Promise<void> {
     headers: authHeaders(),
   });
 }
+
+async function sendJson(method: string, path: string, body?: unknown): Promise<void> {
+  const res = await fetch(path, {
+    method,
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}`);
+}
+
+export interface TunnelInput {
+  type: string;
+  local_host: string;
+  local_port: number;
+  public_port?: number | null;
+  domain?: string | null;
+  tls_terminate: boolean;
+}
+
+export function addTunnel(t: TunnelInput): Promise<void> {
+  return sendJson("POST", "/api/v1/tunnels", t);
+}
+export function updateTunnel(id: string, t: TunnelInput): Promise<void> {
+  return sendJson("PUT", `/api/v1/tunnels/${encodeURIComponent(id)}`, t);
+}
+export function removeTunnel(id: string): Promise<void> {
+  return sendJson("DELETE", `/api/v1/tunnels/${encodeURIComponent(id)}`);
+}
+export function reconnectClient(): Promise<void> {
+  return sendJson("POST", "/api/v1/reconnect", {});
+}
