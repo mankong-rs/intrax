@@ -54,14 +54,17 @@ impl ClientHandle {
   pub fn new(tx: mpsc::UnboundedSender<ClientCommand>) -> Self {
     Self { tx }
   }
-  pub fn add_tunnel(&self, spec: TunnelSpec) -> Result<(), ()> {
-    self.tx.send(ClientCommand::AddTunnel(spec)).map_err(|_| ())
+  pub fn add_tunnel(&self, spec: TunnelSpec) -> Result<(), String> {
+    self
+      .tx
+      .send(ClientCommand::AddTunnel(spec))
+      .map_err(|_| "client not running".to_string())
   }
-  pub fn remove_tunnel(&self, key: TunnelKey) -> Result<(), ()> {
+  pub fn remove_tunnel(&self, key: TunnelKey) -> Result<(), String> {
     self
       .tx
       .send(ClientCommand::RemoveTunnel(key))
-      .map_err(|_| ())
+      .map_err(|_| "client not running".to_string())
   }
   pub fn reconnect(&self) {
     let _ = self.tx.send(ClientCommand::Reconnect);
@@ -109,11 +112,12 @@ impl Client {
   /// 永不放弃的运行循环：会话失败后指数退避重连（1s→2s→…→30s 封顶），握手成功即重置。
   pub async fn run(mut self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
     let mut backoff = Duration::from_secs(1);
+    let mut cmd_rx = self.cmd_rx.take();
     loop {
       if let Some(s) = &self.state {
         s.set_connection(ConnectionState::Connecting);
       }
-      match self.session(dialer.as_ref()).await {
+      match self.session(dialer.as_ref(), &mut cmd_rx).await {
         Ok(()) => backoff = Duration::from_secs(1),
         Err(e) => tracing::warn!("session ended: {e}; reconnecting in {backoff:?}"),
       }
@@ -130,7 +134,11 @@ impl Client {
     }
   }
 
-  async fn session(&mut self, dialer: &dyn Dialer) -> Result<(), IoError> {
+  async fn session(
+    &self,
+    dialer: &dyn Dialer,
+    cmd_rx: &mut Option<mpsc::UnboundedReceiver<ClientCommand>>,
+  ) -> Result<(), IoError> {
     let mut control = dialer.connect_control().await?;
     let hello = Message::Hello(Hello {
       version: ProtocolVersion::CURRENT,
@@ -213,7 +221,6 @@ impl Client {
     let mut last_seen = tokio::time::Instant::now();
     let mut seq = 0u64;
     let mut ping_at: Option<tokio::time::Instant> = None;
-    let mut cmd_rx = self.cmd_rx.take();
     let mut pending_specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
 
     loop {

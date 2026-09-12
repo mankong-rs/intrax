@@ -410,6 +410,7 @@ dashboard_bind = "127.0.0.1"
 - 访问 `http://<host>:<dashboard_port>`：Overview（连接状态 / 实时流量 / 最近事件）、Tunnels（只读）、Logs（WARN/ERROR）。
 - 页面按角色渲染：服务端面板与客户端面板共用**同一前端产物**，由 `GET /api/v1/meta` 返回 `{role: "server"|"client"}` 区分。
 - `dashboard_bind` 非 loopback 时必须配置 `dashboard_token`，否则拒绝启动；鉴权已在阶段 2 生效（401 时前端提示输入 token）。
+- 面板支持**增删改隧道**（热应用 + 写回 `client.toml`）与**手动重连**。
 
 ### 服务端面板鉴权与在线管理
 

@@ -47,10 +47,7 @@ impl ClientManager {
     next.push(spec.clone());
     self.persist(&next)?;
     *self.tunnels.lock().unwrap() = next;
-    self
-      .handle
-      .add_tunnel(spec)
-      .map_err(|_| "client not running".to_string())
+    self.handle.add_tunnel(spec)
   }
 
   pub fn remove(&self, id: &str) -> Result<(), String> {
@@ -70,10 +67,7 @@ impl ClientManager {
     self.persist(&next)?;
     *self.tunnels.lock().unwrap() = next;
     if let Some(k) = removed_key {
-      self
-        .handle
-        .remove_tunnel(k)
-        .map_err(|_| "client not running".to_string())?;
+      self.handle.remove_tunnel(k)?;
     }
     Ok(())
   }

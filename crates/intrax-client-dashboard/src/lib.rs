@@ -117,8 +117,44 @@ async fn status_handler(State(s): State<AppState>) -> Json<ClientStatus> {
   Json(s.client.snapshot())
 }
 
+fn type_str(t: intrax_core::TunnelType) -> String {
+  match t {
+    intrax_core::TunnelType::Tcp => "tcp",
+    intrax_core::TunnelType::Udp => "udp",
+    intrax_core::TunnelType::Http => "http",
+    intrax_core::TunnelType::Https => "https",
+    intrax_core::TunnelType::Ext(_) => "ext",
+  }
+  .to_string()
+}
+
 async fn tunnels_handler(State(s): State<AppState>) -> Json<Vec<TunnelStatus>> {
-  Json(s.client.snapshot().tunnels)
+  let snap = s.client.snapshot();
+  let list = match &s.manager {
+    Some(m) => m
+      .list()
+      .into_iter()
+      .map(|(id, spec)| {
+        let met = snap.tunnels.iter().find(|t| t.id == id);
+        TunnelStatus {
+          id,
+          tunnel_type: type_str(spec.tunnel_type),
+          local_host: spec.local_host.clone(),
+          local_port: spec.local_port,
+          public_port: spec.public_port,
+          domain: spec.domain.clone(),
+          tls_terminate: spec.tls_terminate,
+          active_flows: met.map(|x| x.active_flows).unwrap_or(0),
+          total_flows: met.map(|x| x.total_flows).unwrap_or(0),
+          bytes_egress: met.map(|x| x.bytes_egress).unwrap_or(0),
+          bytes_ingress: met.map(|x| x.bytes_ingress).unwrap_or(0),
+          errors: met.map(|x| x.errors).unwrap_or(0),
+        }
+      })
+      .collect(),
+    None => snap.tunnels,
+  };
+  Json(list)
 }
 
 #[derive(Deserialize)]
