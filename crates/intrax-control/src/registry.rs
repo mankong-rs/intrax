@@ -15,7 +15,8 @@ pub struct TunnelState {
 
 pub struct TunnelRegistry {
   tunnels: HashMap<TunnelKey, TunnelState>,
-  ports: BTreeSet<u16>,
+  ports: BTreeSet<(TunnelType, u16)>,
+  alloc_cursor: u16,
 }
 
 impl TunnelRegistry {
@@ -23,6 +24,7 @@ impl TunnelRegistry {
     Self {
       tunnels: HashMap::new(),
       ports: BTreeSet::new(),
+      alloc_cursor: AUTO_PORT_START,
     }
   }
 
@@ -30,23 +32,24 @@ impl TunnelRegistry {
     spec.validate()?;
     match spec.tunnel_type {
       TunnelType::Tcp | TunnelType::Udp => {
+        let tt = spec.tunnel_type;
         let port = match spec.public_port {
           Some(p) => {
             if p == 0 {
               return Err(IntraxError::InvalidPort { port: p });
             }
-            if self.ports.contains(&p) {
+            if self.ports.contains(&(tt, p)) {
               return Err(IntraxError::PortConflict { port: p });
             }
             p
           }
-          None => self.alloc_port()?,
+          None => self.alloc_port(tt)?,
         };
         let key = TunnelKey {
           tunnel_type: spec.tunnel_type,
           selector: TunnelSelector::Port(port),
         };
-        self.ports.insert(port);
+        self.ports.insert((tt, port));
         self.tunnels.insert(
           key.clone(),
           TunnelState {
@@ -90,7 +93,7 @@ impl TunnelRegistry {
 
   pub fn unregister(&mut self, key: &TunnelKey) -> Option<TunnelState> {
     if let TunnelSelector::Port(p) = &key.selector {
-      self.ports.remove(p);
+      self.ports.remove(&(key.tunnel_type, *p));
     }
     self.tunnels.remove(key)
   }
@@ -126,9 +129,16 @@ impl TunnelRegistry {
     removed
   }
 
-  fn alloc_port(&mut self) -> Result<u16, IntraxError> {
-    for p in AUTO_PORT_START..=AUTO_PORT_END {
-      if !self.ports.contains(&p) {
+  fn alloc_port(&mut self, tt: TunnelType) -> Result<u16, IntraxError> {
+    let span = (AUTO_PORT_END - AUTO_PORT_START) as usize + 1;
+    for _ in 0..span {
+      let p = self.alloc_cursor;
+      self.alloc_cursor = if self.alloc_cursor >= AUTO_PORT_END {
+        AUTO_PORT_START
+      } else {
+        self.alloc_cursor + 1
+      };
+      if !self.ports.contains(&(tt, p)) {
         return Ok(p);
       }
     }
@@ -156,6 +166,23 @@ mod tests {
       tls_terminate: false,
       extra: vec![],
     }
+  }
+
+  #[test]
+  fn tcp_and_udp_can_share_port() {
+    let mut r = TunnelRegistry::new();
+    assert!(
+      r.register(&spec(TunnelType::Tcp, Some(53), None), "c")
+        .is_ok()
+    );
+    assert!(
+      r.register(&spec(TunnelType::Udp, Some(53), None), "c")
+        .is_ok()
+    );
+    assert!(
+      r.register(&spec(TunnelType::Tcp, Some(53), None), "c")
+        .is_err()
+    );
   }
 
   #[test]
