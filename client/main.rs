@@ -1,27 +1,62 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 
-use intrax_core::Transport;
+use intrax_control::state::ClientState;
+use intrax_core::{ClientConfig, Transport};
 use intrax_io::transport::Dialer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-  tracing_subscriber::fmt()
-    .with_env_filter(
-      tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-    )
-    .init();
   let args: Vec<String> = std::env::args().collect();
   let config_path = args.get(1).cloned().unwrap_or_else(|| "client.toml".into());
+  let input = std::fs::read_to_string(&config_path)?;
+  let (config, _) = intrax_control::config_file::parse_client_toml(&input)?;
+
+  let state = Arc::new(ClientState::new());
+  state.set_endpoint(
+    &config.server_addr,
+    config.server_port,
+    transport_str(&config.transport),
+  );
+
+  use tracing_subscriber::prelude::*;
+  let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+  tracing_subscriber::registry()
+    .with(filter)
+    .with(intrax_control::logbuf::EventLogLayer::new(state.clone()))
+    .with(tracing_subscriber::fmt::layer())
+    .init();
+
   let rt = tokio::runtime::Runtime::new()?;
-  rt.block_on(run(&config_path))
+  rt.block_on(run(config, state))
 }
 
-async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
-  let input = std::fs::read_to_string(config_path)?;
-  let (config, transport) = intrax_control::config_file::parse_client_toml(&input)?;
+fn transport_str(t: &Transport) -> &'static str {
+  match t {
+    Transport::Tcp => "tcp",
+    Transport::Quic => "quic",
+  }
+}
 
-  let dialer: Box<dyn Dialer> = match transport {
+async fn run(
+  config: ClientConfig,
+  state: Arc<ClientState>,
+) -> Result<(), Box<dyn std::error::Error>> {
+  if let Some(port) = config.dashboard_port {
+    let bind = config
+      .dashboard_bind
+      .clone()
+      .unwrap_or_else(|| "127.0.0.1".to_string());
+    let st = state.clone();
+    tokio::spawn(async move {
+      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st).await {
+        eprintln!("client dashboard error: {e}");
+      }
+    });
+  }
+
+  let dialer: Box<dyn Dialer> = match config.transport {
     Transport::Tcp => {
       let control_cfg = intrax_io::cert::client_tls_config_from_pem(
         Path::new(&config.ca_cert_path),
@@ -56,7 +91,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
   };
   println!("intrax-client connecting to {}", config.server_addr);
-  let client = intrax_control::client::Client::new(config);
+  let client = intrax_control::client::Client::new(config).with_state(state);
   client.run(dialer).await?;
   Ok(())
 }

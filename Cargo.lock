@@ -790,6 +790,7 @@ dependencies = [
 name = "intrax-client"
 version = "0.1.0"
 dependencies = [
+ "intrax-client-dashboard",
  "intrax-control",
  "intrax-core",
  "intrax-io",

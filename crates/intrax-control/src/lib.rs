@@ -5,6 +5,7 @@ pub mod config_file;
 pub mod handshake;
 pub mod http;
 pub mod https;
+pub mod logbuf;
 pub mod registry;
 pub mod server;
 pub mod state;
