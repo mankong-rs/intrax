@@ -2,8 +2,9 @@
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Path as AxumPath;
+use axum::extract::{Path as AxumPath, Request};
 use axum::http::{StatusCode, Uri, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::Embed;
@@ -54,6 +55,69 @@ where
     .fallback(spa_fallback)
 }
 
+/// 常量时间比较。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (x, y) in a.iter().zip(b.iter()) {
+    diff |= x ^ y;
+  }
+  diff == 0
+}
+
+/// 校验 header/query 提供的 token。
+pub fn token_ok(auth_header: Option<&str>, query: Option<&str>, expected: &str) -> bool {
+  if let Some(h) = auth_header
+    && let Some(t) = h.strip_prefix("Bearer ")
+    && constant_time_eq(t.as_bytes(), expected.as_bytes())
+  {
+    return true;
+  }
+  if let Some(q) = query
+    && constant_time_eq(q.as_bytes(), expected.as_bytes())
+  {
+    return true;
+  }
+  false
+}
+
+/// 给 Router 叠加 Bearer 鉴权（仅保护 `/api` 与 `/ws`；`token=None` 放行）。
+pub fn with_auth<S>(router: Router<S>, token: Option<String>) -> Router<S>
+where
+  S: Clone + Send + Sync + 'static,
+{
+  let Some(token) = token else {
+    return router;
+  };
+  router.layer(axum::middleware::from_fn(
+    move |req: Request, next: Next| {
+      let token = token.clone();
+      async move {
+        let path = req.uri().path();
+        let protected = path.starts_with("/api") || path.starts_with("/ws");
+        if !protected {
+          return next.run(req).await;
+        }
+        let header = req
+          .headers()
+          .get(header::AUTHORIZATION)
+          .and_then(|v| v.to_str().ok());
+        let query = req
+          .uri()
+          .query()
+          .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")));
+        if token_ok(header, query, &token) {
+          next.run(req).await
+        } else {
+          StatusCode::UNAUTHORIZED.into_response()
+        }
+      }
+    },
+  ))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -64,5 +128,20 @@ mod tests {
       Assets::get("index.html").is_some(),
       "web/dist/index.html 未嵌入"
     );
+  }
+
+  #[test]
+  fn constant_time_eq_basic() {
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(!constant_time_eq(b"abc", b"ab"));
+  }
+
+  #[test]
+  fn token_ok_accepts_header_and_query() {
+    assert!(token_ok(Some("Bearer s3cr3t"), None, "s3cr3t"));
+    assert!(token_ok(None, Some("s3cr3t"), "s3cr3t"));
+    assert!(!token_ok(Some("Bearer nope"), None, "s3cr3t"));
+    assert!(!token_ok(None, None, "s3cr3t"));
   }
 }
