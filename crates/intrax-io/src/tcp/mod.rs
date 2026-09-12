@@ -161,7 +161,7 @@ impl ControlChannel for TcpControlChannel {
       tunnel_key: key.clone(),
       tunnel_type: _tunnel_type,
     });
-    let bytes = Codec::encode(&open);
+    let bytes = Codec::encode(&open)?;
     tls.write_all(&bytes).await?;
     tls.flush().await?;
     let (r, w) = split_stream(tls);

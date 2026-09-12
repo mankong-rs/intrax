@@ -17,12 +17,12 @@ fn hello_msg() -> Message {
 fn bench_frame_encode_hello(c: &mut Criterion) {
   let msg = hello_msg();
   c.bench_function("frame_encode_hello", |b| {
-    b.iter(|| Codec::encode(black_box(&msg)))
+    b.iter(|| Codec::encode(black_box(&msg)).unwrap())
   });
 }
 
 fn bench_frame_decode_hello(c: &mut Criterion) {
-  let bytes = Codec::encode(&hello_msg());
+  let bytes = Codec::encode(&hello_msg()).unwrap();
   c.bench_function("frame_decode_hello", |b| {
     b.iter(|| {
       let (env, _) = Codec::decode(black_box(&bytes)).unwrap();
@@ -35,7 +35,7 @@ fn bench_round_trip_ping(c: &mut Criterion) {
   let ping = Message::Ping(Ping { seq: 1 });
   c.bench_function("frame_round_trip_ping", |b| {
     b.iter(|| {
-      let bytes = Codec::encode(black_box(&ping));
+      let bytes = Codec::encode(black_box(&ping)).unwrap();
       let (env, _) = Codec::decode(&bytes).unwrap();
       Message::from_envelope(env).unwrap()
     })

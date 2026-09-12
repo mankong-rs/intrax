@@ -245,7 +245,7 @@ impl ControlChannel for QuicControlChannel {
       tunnel_key: key.clone(),
       tunnel_type,
     });
-    let bytes = Codec::encode(&open);
+    let bytes = Codec::encode(&open)?;
     send
       .write_all(&bytes)
       .await

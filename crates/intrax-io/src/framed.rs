@@ -17,7 +17,7 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
   }
 
   pub async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
-    let bytes = Codec::encode(msg);
+    let bytes = Codec::encode(msg)?;
     self.w.write_all(&bytes).await?;
     self.w.flush().await?;
     Ok(())

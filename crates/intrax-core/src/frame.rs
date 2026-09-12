@@ -3,6 +3,8 @@ use crate::wire::{Reader, put_u16, put_u32};
 
 pub const FRAMING_VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 8;
+/// 帧体最大长度（防内存放大 DoS）。UDP 最大帧体 65513 < 64KiB。
+pub const MAX_FRAME_BODY: usize = 64 * 1024;
 
 pub const FLAG_ACK_REQUIRED: u8 = 1 << 0;
 pub const FLAG_ERROR: u8 = 1 << 1;
@@ -18,6 +20,10 @@ pub struct FrameHeader {
 
 impl FrameHeader {
   pub fn new(mtype: u16, body_len: usize) -> Self {
+    debug_assert!(
+      body_len <= MAX_FRAME_BODY,
+      "frame body exceeds MAX_FRAME_BODY"
+    );
     Self {
       len: body_len as u32,
       version: FRAMING_VERSION,
@@ -44,6 +50,9 @@ impl FrameHeader {
     let flags = r.read_u8()?;
     if version != FRAMING_VERSION {
       return Err(IntraxError::UnsupportedFramingVersion { version });
+    }
+    if len as usize > MAX_FRAME_BODY {
+      return Err(IntraxError::InvalidData("frame body too large".into()));
     }
     Ok(FrameHeader {
       len,

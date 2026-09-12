@@ -1,5 +1,5 @@
 use crate::error::IntraxError;
-use crate::frame::{FLAG_ERROR, FRAME_HEADER_LEN, FrameHeader};
+use crate::frame::{FLAG_ERROR, FRAME_HEADER_LEN, FrameHeader, MAX_FRAME_BODY};
 use crate::msg::Message;
 use crate::tlv::{Tlv, decode_tlvs, encode_tlvs};
 use crate::wire::Reader;
@@ -14,9 +14,12 @@ pub struct FrameEnvelope {
 pub struct Codec;
 
 impl Codec {
-  pub fn encode(msg: &Message) -> Vec<u8> {
+  pub fn encode(msg: &Message) -> Result<Vec<u8>, IntraxError> {
     let mut body = Vec::new();
     encode_tlvs(&msg.to_tlvs(), &mut body);
+    if body.len() > MAX_FRAME_BODY {
+      return Err(IntraxError::InvalidData("frame body too large".into()));
+    }
     let mut hdr = FrameHeader::new(msg.mtype(), body.len());
     if matches!(msg, Message::Error(_)) {
       hdr.flags |= FLAG_ERROR;
@@ -24,7 +27,7 @@ impl Codec {
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
     hdr.encode(&mut out);
     out.extend_from_slice(&body);
-    out
+    Ok(out)
   }
 
   pub fn decode(buf: &[u8]) -> Result<(FrameEnvelope, usize), IntraxError> {
@@ -135,7 +138,7 @@ mod tests {
       }),
     ];
     for m in msgs {
-      let bytes = Codec::encode(&m);
+      let bytes = Codec::encode(&m).unwrap();
       let (env, n) = Codec::decode(&bytes).unwrap();
       assert_eq!(n, bytes.len());
       assert_eq!(Message::from_envelope(env).unwrap(), m);
@@ -148,14 +151,14 @@ mod tests {
       code: 1,
       message: "x".into(),
     });
-    let bytes = Codec::encode(&m);
+    let bytes = Codec::encode(&m).unwrap();
     let (env, _) = Codec::decode(&bytes).unwrap();
     assert_ne!(env.flags & FLAG_ERROR, 0);
   }
 
   #[test]
   fn stream_decoder_assembles_byte_by_byte() {
-    let bytes = Codec::encode(&hello());
+    let bytes = Codec::encode(&hello()).unwrap();
     let mut dec = StreamDecoder::new();
     for &b in &bytes[..bytes.len() - 1] {
       dec.push(&[b]);
@@ -169,8 +172,8 @@ mod tests {
 
   #[test]
   fn stream_decoder_multiple_frames_in_one_chunk() {
-    let a = Codec::encode(&hello());
-    let b = Codec::encode(&Message::Ping(Ping { seq: 9 }));
+    let a = Codec::encode(&hello()).unwrap();
+    let b = Codec::encode(&Message::Ping(Ping { seq: 9 })).unwrap();
     let mut dec = StreamDecoder::new();
     dec.push(&a);
     dec.push(&b);
@@ -183,7 +186,7 @@ mod tests {
 
   #[test]
   fn decode_unknown_mtype_yields_unsupported_message() {
-    let mut bytes = Codec::encode(&hello());
+    let mut bytes = Codec::encode(&hello()).unwrap();
     bytes[5] = 0x01;
     bytes[6] = 0xFF;
     let (env, _) = Codec::decode(&bytes).unwrap();
@@ -195,7 +198,7 @@ mod tests {
 
   #[test]
   fn decode_truncated_body_is_error() {
-    let bytes = Codec::encode(&hello());
+    let bytes = Codec::encode(&hello()).unwrap();
     assert_eq!(
       Codec::decode(&bytes[..bytes.len() - 1]),
       Err(IntraxError::Truncated)
@@ -204,12 +207,22 @@ mod tests {
 
   #[test]
   fn drain_buffered_takes_leftover() {
-    let bytes = Codec::encode(&hello());
+    let bytes = Codec::encode(&hello()).unwrap();
     let mut dec = StreamDecoder::new();
     dec.push(&bytes);
     assert!(dec.try_next().unwrap().is_some());
     assert!(dec.drain_buffered().is_empty());
     dec.push(b"junk");
     assert_eq!(dec.drain_buffered(), b"junk");
+  }
+
+  #[test]
+  fn decode_rejects_oversized_frame() {
+    use crate::frame::{FRAME_HEADER_LEN, MAX_FRAME_BODY};
+    let mut bytes = vec![0u8; FRAME_HEADER_LEN];
+    let oversize = (MAX_FRAME_BODY as u32) + 1;
+    bytes[0..4].copy_from_slice(&oversize.to_be_bytes());
+    bytes[4] = 1; // framing version
+    assert!(Codec::decode(&bytes).is_err());
   }
 }
