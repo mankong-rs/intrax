@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong};
@@ -6,11 +7,14 @@ use intrax_core::{
   ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSpec, TunnelType,
 };
 use intrax_io::error::IoError;
-use intrax_io::forward::relay;
-use intrax_io::transport::Dialer;
+use intrax_io::forward::relay_halves;
+use intrax_io::transport::{DataRead, DataWrite, Dialer};
+use intrax_metrics::{CountingRead, CountingWrite};
 use tokio::net::TcpStream;
 
 use crate::handshake::client_capabilities;
+use crate::server::metrics_id;
+use crate::state::{ClientState, ConnectionState, now_unix};
 use crate::udp::udp_client_bridge;
 
 const REGISTER_RETRIES: u32 = 10;
@@ -22,6 +26,7 @@ pub struct Client {
   config: ClientConfig,
   heartbeat_interval: Duration,
   heartbeat_timeout: Duration,
+  state: Option<Arc<ClientState>>,
 }
 
 impl Client {
@@ -30,7 +35,14 @@ impl Client {
       config,
       heartbeat_interval: Duration::from_secs(30),
       heartbeat_timeout: Duration::from_secs(90),
+      state: None,
     }
+  }
+
+  /// 挂载共享客户端状态（面板可读）。
+  pub fn with_state(mut self, state: Arc<ClientState>) -> Self {
+    self.state = Some(state);
+    self
   }
 
   /// 心跳参数：每 interval 发一次 Ping；timeout 内未收到对端任何消息则断线重连。
@@ -44,9 +56,20 @@ impl Client {
   pub async fn run(self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
     let mut backoff = Duration::from_secs(1);
     loop {
+      if let Some(s) = &self.state {
+        s.set_connection(ConnectionState::Connecting);
+      }
       match self.session(dialer.as_ref()).await {
         Ok(()) => backoff = Duration::from_secs(1),
         Err(e) => tracing::warn!("session ended: {e}; reconnecting in {backoff:?}"),
+      }
+      if let Some(s) = &self.state {
+        s.clear_tunnels();
+        s.inc_reconnect();
+        s.set_connection(ConnectionState::Reconnecting {
+          attempt: 0,
+          next_in: backoff.as_secs(),
+        });
       }
       tokio::time::sleep(backoff).await;
       backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -69,6 +92,7 @@ impl Client {
         )));
       }
     };
+    let session_id = resp.session_id;
     if let Some(e) = resp.error {
       return Err(IoError::Protocol(IntraxError::InvalidData(format!(
         "handshake rejected: code={} msg={}",
@@ -76,6 +100,13 @@ impl Client {
       ))));
     }
     tracing::info!("session established");
+    if let Some(s) = &self.state {
+      s.clear_tunnels();
+      s.set_connection(ConnectionState::Connected {
+        session_id,
+        since: now_unix(),
+      });
+    }
 
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     for spec in &self.config.tunnels {
@@ -113,6 +144,11 @@ impl Client {
       }
       if let Some(key) = key_opt {
         specs.insert(key.clone(), spec.clone());
+        if let Some(s) = &self.state {
+          let id = metrics_id(&key);
+          s.metrics().register_tunnel(&id);
+          s.add_tunnel(&id, spec.clone());
+        }
         tracing::info!("tunnel registered: {key:?}");
       }
     }
@@ -122,6 +158,7 @@ impl Client {
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_seen = tokio::time::Instant::now();
     let mut seq = 0u64;
+    let mut ping_at: Option<tokio::time::Instant> = None;
 
     loop {
       tokio::select! {
@@ -131,6 +168,7 @@ impl Client {
             return Err(IoError::Closed);
           }
           seq += 1;
+          ping_at = Some(tokio::time::Instant::now());
           control.send(&Message::Ping(Ping { seq })).await?;
         }
         incoming = control.recv() => {
@@ -139,6 +177,10 @@ impl Client {
           match msg {
             Message::OpenFlow(OpenFlow { stream_id, tunnel_key }) => {
               if let Some(spec) = specs.get(&tunnel_key) {
+                let counters = self
+                  .state
+                  .as_ref()
+                  .and_then(|s| s.metrics().tunnel(&metrics_id(&tunnel_key)));
                 match control
                   .open_data(stream_id, &tunnel_key, spec.tunnel_type)
                   .await
@@ -146,16 +188,25 @@ impl Client {
                   Ok(stream) => {
                     let host = spec.local_host.clone();
                     let port = spec.local_port;
+                    let (dr, dw) = stream.split();
+                    let (dr, dw) = match &counters {
+                      Some(c) => (
+                        Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()]))
+                          as Box<dyn DataRead>,
+                        Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()]))
+                          as Box<dyn DataWrite>,
+                      ),
+                      None => (dr, dw),
+                    };
                     if spec.tunnel_type == TunnelType::Udp {
                       tokio::spawn(async move {
-                        let (dr, dw) = stream.split();
                         let _ = udp_client_bridge(dr, dw, (host.as_str(), port)).await;
                       });
                     } else {
                       tokio::spawn(async move {
                         match TcpStream::connect((host.as_str(), port)).await {
                           Ok(socket) => {
-                            let _ = relay(stream, socket).await;
+                            let _ = relay_halves(dr, dw, socket, Vec::new()).await;
                           }
                           Err(e) => tracing::warn!("connect local {host}:{port} failed: {e}"),
                         }
@@ -168,7 +219,13 @@ impl Client {
                 tracing::warn!("OpenFlow for unknown tunnel: {tunnel_key:?}");
               }
             }
-            Message::Pong(_) => {}
+            Message::Pong(_) => {
+              if let Some(t) = ping_at.take()
+                && let Some(s) = &self.state
+              {
+                s.set_heartbeat_rtt(t.elapsed().as_millis() as u64);
+              }
+            }
             Message::Ping(ping) => {
               control.send(&Message::Pong(Pong { seq: ping.seq })).await?;
             }

@@ -23,7 +23,7 @@ use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
 use crate::udp::udp_tunnel_server;
 
-fn metrics_id(key: &TunnelKey) -> String {
+pub fn metrics_id(key: &TunnelKey) -> String {
   let t = match key.tunnel_type {
     TunnelType::Tcp => "tcp",
     TunnelType::Udp => "udp",
