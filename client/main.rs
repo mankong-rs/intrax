@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .init();
 
   let rt = tokio::runtime::Runtime::new()?;
-  rt.block_on(run(config, state))
+  rt.block_on(run(config, state, config_path))
 }
 
 fn transport_str(t: &Transport) -> &'static str {
@@ -42,15 +42,25 @@ fn transport_str(t: &Transport) -> &'static str {
 async fn run(
   config: ClientConfig,
   state: Arc<ClientState>,
+  config_path: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+  let handle = intrax_control::client::ClientHandle::new(cmd_tx);
+
   if let Some(port) = config.dashboard_port {
     let bind = config
       .dashboard_bind
       .clone()
       .unwrap_or_else(|| "127.0.0.1".to_string());
+    let token = config.dashboard_token.clone();
     let st = state.clone();
+    let mgr = Arc::new(intrax_client_dashboard::ClientManager::new(
+      std::path::PathBuf::from(&config_path),
+      config.tunnels.clone(),
+      handle.clone(),
+    ));
     tokio::spawn(async move {
-      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st).await {
+      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, token, Some(mgr)).await {
         eprintln!("client dashboard error: {e}");
       }
     });
@@ -91,7 +101,9 @@ async fn run(
     }
   };
   println!("intrax-client connecting to {}", config.server_addr);
-  let client = intrax_control::client::Client::new(config).with_state(state);
+  let client = intrax_control::client::Client::new(config)
+    .with_state(state)
+    .with_commands(cmd_rx);
   client.run(dialer).await?;
   Ok(())
 }
