@@ -1,0 +1,12 @@
+[package]
+name = "intrax-client-dashboard"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+intrax-control = { path = "../intrax-control" }
+intrax-dashboard-web = { path = "../intrax-dashboard-web" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

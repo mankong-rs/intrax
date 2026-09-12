@@ -6,6 +6,7 @@ members = [
   "crates/intrax-metrics",
   "crates/intrax-dashboard-web",
   "crates/intrax-dashboard",
+  "crates/intrax-client-dashboard",
   "server",
   "client",
 ]

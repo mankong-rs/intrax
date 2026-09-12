@@ -798,6 +798,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "intrax-client-dashboard"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "intrax-control",
+ "intrax-dashboard-web",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "intrax-control"
 version = "0.1.0"
 dependencies = [
@@ -812,6 +824,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
