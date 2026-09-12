@@ -33,6 +33,10 @@ pub struct ServerToml {
   pub ledger_flush_secs: Option<u64>,
   #[serde(default)]
   pub limits: LimitsToml,
+  #[serde(default)]
+  pub dashboard_bind: Option<String>,
+  #[serde(default)]
+  pub dashboard_token: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -149,6 +153,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_port: t.dashboard_port,
     ledger_dir: t.ledger_dir,
     ledger_flush_secs: t.ledger_flush_secs.unwrap_or(60),
+    dashboard_bind: t.dashboard_bind,
+    dashboard_token: t.dashboard_token,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -247,6 +253,36 @@ egress_bps = 200
 [limits.tunnels."tcp:2222"]
 daily_egress_bytes = 5000
 "#;
+
+  const SERVER_TOML_WITH_AUTH: &str = r#"
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "certs/server.crt"
+tls_key_path = "certs/server.key"
+ca_cert_path = "certs/ca.crt"
+token = "secret"
+dashboard_port = 7500
+dashboard_bind = "0.0.0.0"
+dashboard_token = "panel-secret"
+"#;
+  const SERVER_TOML_NO_TOKEN: &str = r#"
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "certs/server.crt"
+tls_key_path = "certs/server.key"
+ca_cert_path = "certs/ca.crt"
+token = "secret"
+dashboard_port = 7500
+dashboard_bind = "0.0.0.0"
+"#;
+
+  #[test]
+  fn parse_server_dashboard_auth() {
+    let (cfg, _) = parse_server_toml(SERVER_TOML_WITH_AUTH).unwrap();
+    assert_eq!(cfg.dashboard_bind.as_deref(), Some("0.0.0.0"));
+    assert_eq!(cfg.dashboard_token.as_deref(), Some("panel-secret"));
+    assert!(parse_server_toml(SERVER_TOML_NO_TOKEN).is_err());
+  }
 
   #[test]
   fn parse_server_limits() {

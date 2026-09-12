@@ -42,6 +42,10 @@ pub struct ServerConfig {
   pub ledger_flush_secs: u64,
   /// 配额与限速（per-tunnel + 全局默认）。
   pub limits: LimitsConfig,
+  /// 面板绑定地址；缺省 `127.0.0.1`。
+  pub dashboard_bind: Option<String>,
+  /// 面板鉴权 Token；绑定非 loopback 时必填。
+  pub dashboard_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -63,6 +67,8 @@ impl Default for ServerConfig {
       ledger_dir: None,
       ledger_flush_secs: 60,
       limits: LimitsConfig::default(),
+      dashboard_bind: None,
+      dashboard_token: None,
     }
   }
 }
@@ -100,6 +106,14 @@ impl ServerConfig {
     }
     if self.https_port == Some(0) {
       return Err(IntraxError::InvalidPort { port: 0 });
+    }
+    if let Some(bind) = &self.dashboard_bind {
+      let is_loopback = bind == "127.0.0.1" || bind == "::1" || bind == "localhost";
+      if !is_loopback && self.dashboard_token.as_deref().unwrap_or("").is_empty() {
+        return Err(IntraxError::InvalidData(
+          "server: dashboard_token required when dashboard_bind is non-loopback".into(),
+        ));
+      }
     }
     Ok(())
   }
