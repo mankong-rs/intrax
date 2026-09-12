@@ -416,5 +416,7 @@ dashboard_bind = "127.0.0.1"
 
 - `dashboard_bind`（默认 `127.0.0.1`）与 `dashboard_token`：绑定非 loopback 时必须配置 token，否则拒绝启动。
 - 面板（server 角色）支持：编辑 `[limits]`（写回 `server.toml` 并热应用）、查看在线会话并断开。
+- 配置了 token 时，`/metrics`、`/api/*`、`/ws` 均需 `Authorization: Bearer`；面板 **Settings** 页可设置 token（存于浏览器，刷新生效）。
+- 进程支持 SIGINT/SIGTERM 优雅关闭（含账本最终 flush）。
 
 > **行为变更**：服务端 dashboard 默认绑定由 `0.0.0.0` 改为 `127.0.0.1`。远程访问请显式设置 `dashboard_bind = "0.0.0.0"` 且配置 `dashboard_token`。
