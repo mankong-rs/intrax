@@ -99,6 +99,16 @@ impl TunnelRegistry {
     self.tunnels.get(key)
   }
 
+  /// 某 owner 当前注册的隧道键。
+  pub fn tunnels_of(&self, owner: &str) -> Vec<TunnelKey> {
+    self
+      .tunnels
+      .values()
+      .filter(|s| s.owner == owner)
+      .map(|s| s.key.clone())
+      .collect()
+  }
+
   /// 移除某 owner 的全部隧道，返回被移除的键。
   pub fn unregister_owner(&mut self, owner: &str) -> Vec<TunnelKey> {
     let keys: Vec<TunnelKey> = self

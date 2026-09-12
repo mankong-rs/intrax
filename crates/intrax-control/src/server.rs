@@ -53,7 +53,24 @@ fn count_targets(
 
 type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
 type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
-type Clients = Arc<RwLock<HashMap<String, mpsc::UnboundedSender<Message>>>>;
+
+/// 一个在线客户端会话。
+pub struct Session {
+  pub session_id: u64,
+  pub connected_since: u64,
+  pub outbound: mpsc::UnboundedSender<Message>,
+  pub kick: Arc<tokio::sync::Notify>,
+}
+type Clients = Arc<RwLock<HashMap<String, Arc<Session>>>>;
+
+/// 会话快照（面板用）。
+#[derive(serde::Serialize)]
+pub struct SessionInfo {
+  pub owner: String,
+  pub session_id: u64,
+  pub connected_since: u64,
+  pub tunnels: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct ServerCore {
@@ -120,7 +137,7 @@ impl ServerCore {
       .read()
       .await
       .get(&owner)
-      .cloned()
+      .map(|s| s.outbound.clone())
       .ok_or(IoError::Closed)?;
     let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
     let (tx, rx) = oneshot::channel();
@@ -235,11 +252,16 @@ impl ServerCore {
 
     let owner = format!("session-{session_id}");
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
-    self
-      .clients
-      .write()
-      .await
-      .insert(owner.clone(), outbound_tx.clone());
+    let kick = Arc::new(tokio::sync::Notify::new());
+    self.clients.write().await.insert(
+      owner.clone(),
+      Arc::new(Session {
+        session_id,
+        connected_since: crate::state::now_unix(),
+        outbound: outbound_tx.clone(),
+        kick: kick.clone(),
+      }),
+    );
     if let Some(m) = &self.metrics {
       m.register_client(owner.clone());
     }
@@ -297,9 +319,14 @@ impl ServerCore {
           }
         }
         outbound = outbound_rx.recv() => {
-          if let Some(msg) = outbound {
-            control.send(&msg).await?;
+          match outbound {
+            Some(msg) => control.send(&msg).await?,
+            None => break,
           }
+        }
+        _ = kick.notified() => {
+          tracing::info!("session {owner} kicked by admin");
+          break;
         }
       }
     }
@@ -319,6 +346,28 @@ impl ServerCore {
       m.unregister_client(&owner);
     }
     Ok(())
+  }
+
+  /// 在线会话快照。
+  pub async fn sessions(&self) -> Vec<SessionInfo> {
+    let clients = self.clients.read().await;
+    let registry = self.registry.read().await;
+    clients
+      .iter()
+      .map(|(owner, s)| SessionInfo {
+        owner: owner.clone(),
+        session_id: s.session_id,
+        connected_since: s.connected_since,
+        tunnels: registry.tunnels_of(owner).iter().map(metrics_id).collect(),
+      })
+      .collect()
+  }
+
+  /// 通知某会话断开（由会话循环清理）。
+  pub async fn disconnect_session(&self, owner: &str) {
+    if let Some(s) = self.clients.read().await.get(owner) {
+      s.kick.notify_one();
+    }
   }
 
   fn spawn_tcp_listener(&self, key: TunnelKey, port: u16) {
@@ -446,6 +495,11 @@ impl Server {
     self
   }
 
+  /// 暴露核心句柄（供面板读取/操作会话）。
+  pub fn core_handle(&self) -> ServerCore {
+    self.core.clone()
+  }
+
   /// 挂载 HTTPS 终结模式的 TLS 接受器（面向公网访客，不要求客户端证书）。
   pub fn with_tls_terminator(mut self, acceptor: TlsAcceptor) -> Self {
     self.core.terminator = Some(Arc::new(acceptor));
@@ -499,6 +553,58 @@ impl Server {
       };
       let core = self.core.clone();
       tokio::spawn(core.handle_control(control));
+    }
+  }
+}
+
+#[cfg(test)]
+mod session_tests {
+  use super::*;
+  use tokio::sync::mpsc;
+
+  fn test_core() -> ServerCore {
+    ServerCore {
+      token: "t".into(),
+      registry: Arc::new(RwLock::new(TunnelRegistry::new())),
+      pending: Arc::new(Mutex::new(HashMap::new())),
+      stream_id: Arc::new(AtomicU64::new(1)),
+      session_id: Arc::new(AtomicU64::new(1)),
+      clients: Arc::new(RwLock::new(HashMap::new())),
+      routes: Arc::new(RwLock::new(HashMap::new())),
+      http_port: None,
+      https_port: None,
+      https_cert_path: String::new(),
+      https_key_path: String::new(),
+      metrics: None,
+      terminator: None,
+      limiter: None,
+    }
+  }
+
+  #[tokio::test]
+  async fn sessions_list_and_disconnect_notifies() {
+    let core = test_core();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let kick = Arc::new(tokio::sync::Notify::new());
+    core.clients.write().await.insert(
+      "session-1".into(),
+      Arc::new(Session {
+        session_id: 1,
+        connected_since: 0,
+        outbound: tx,
+        kick: kick.clone(),
+      }),
+    );
+    let list = core.sessions().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].owner, "session-1");
+
+    let notified = kick.notified();
+    tokio::pin!(notified);
+    core.disconnect_session("session-1").await;
+    tokio::select! {
+      _ = &mut notified => {}
+      _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => panic!("kick not notified"),
     }
   }
 }
