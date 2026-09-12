@@ -192,6 +192,7 @@ pub async fn serve(
   state: Arc<ClientState>,
   token: Option<String>,
   manager: Option<Arc<ClientManager>>,
+  mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
   let app_state = AppState {
     client: state,
@@ -221,7 +222,11 @@ pub async fn serve(
   let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
   println!("intrax-client dashboard listening on http://{addr}");
-  axum::serve(listener, app).await
+  axum::serve(listener, app)
+    .with_graceful_shutdown(async move {
+      let _ = shutdown_rx.changed().await;
+    })
+    .await
 }
 
 #[cfg(test)]

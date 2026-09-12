@@ -795,6 +795,7 @@ dependencies = [
  "intrax-core",
  "intrax-io",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 

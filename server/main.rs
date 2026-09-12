@@ -54,18 +54,46 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .unwrap_or_else(|| "127.0.0.1".to_string());
   let dashboard_token = config.dashboard_token.clone();
 
+  let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+  tokio::spawn(async move {
+    #[cfg(unix)]
+    {
+      use tokio::signal::unix::{SignalKind, signal};
+      let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+      tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+      }
+    }
+    #[cfg(not(unix))]
+    {
+      let _ = tokio::signal::ctrl_c().await;
+    }
+    let _ = shutdown_tx.send(true);
+  });
+
   let ledger = if let Some(dir) = &config.ledger_dir {
     let ledger = Arc::new(intrax_metrics::ledger::Ledger::open(dir)?);
     ledger.restore_into(&metrics)?;
     let l = ledger.clone();
     let m = metrics.clone();
+    let mut sr = shutdown_rx.clone();
     let flush_secs = config.ledger_flush_secs.max(1);
     tokio::spawn(async move {
       let mut tick = tokio::time::interval(std::time::Duration::from_secs(flush_secs));
       loop {
-        tick.tick().await;
-        if let Err(e) = l.flush(&m, now_unix()) {
-          eprintln!("ledger flush error: {e}");
+        tokio::select! {
+          _ = tick.tick() => {
+            if let Err(e) = l.flush(&m, now_unix()) {
+              eprintln!("ledger flush error: {e}");
+            }
+          }
+          _ = sr.changed() => {
+            if *sr.borrow() {
+              let _ = l.flush(&m, now_unix());
+              break;
+            }
+          }
         }
       }
     });
@@ -141,14 +169,18 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       config_path: Some(std::path::PathBuf::from(config_path)),
       core: Some(server.core_handle()),
     };
+    let sr = shutdown_rx.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, dashboard_token).await {
+      if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, dashboard_token, sr).await
+      {
         eprintln!("dashboard error: {e}");
       }
     });
   }
   println!("intrax-server control listening on {addr}");
-  server.run(control_acc, data_acc).await?;
+  server
+    .run_with_shutdown(control_acc, data_acc, shutdown_rx.clone())
+    .await?;
   Ok(())
 }
 

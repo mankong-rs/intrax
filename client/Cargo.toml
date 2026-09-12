@@ -14,5 +14,6 @@ intrax-core = { path = "../crates/intrax-core" }
 intrax-control = { path = "../crates/intrax-control" }
 intrax-io = { path = "../crates/intrax-io" }
 intrax-client-dashboard = { path = "../crates/intrax-client-dashboard" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "time", "signal"] }
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

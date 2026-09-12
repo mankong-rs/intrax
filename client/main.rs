@@ -47,6 +47,24 @@ async fn run(
   let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
   let handle = intrax_control::client::ClientHandle::new(cmd_tx);
 
+  let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+  tokio::spawn(async move {
+    #[cfg(unix)]
+    {
+      use tokio::signal::unix::{SignalKind, signal};
+      let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+      tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+      }
+    }
+    #[cfg(not(unix))]
+    {
+      let _ = tokio::signal::ctrl_c().await;
+    }
+    let _ = shutdown_tx.send(true);
+  });
+
   if let Some(port) = config.dashboard_port {
     let bind = config
       .dashboard_bind
@@ -59,8 +77,9 @@ async fn run(
       config.tunnels.clone(),
       handle.clone(),
     ));
+    let sr = shutdown_rx.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, token, Some(mgr)).await {
+      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, token, Some(mgr), sr).await {
         eprintln!("client dashboard error: {e}");
       }
     });
@@ -104,6 +123,10 @@ async fn run(
   let client = intrax_control::client::Client::new(config)
     .with_state(state)
     .with_commands(cmd_rx);
-  client.run(dialer).await?;
+  let mut sr = shutdown_rx.clone();
+  tokio::select! {
+    r = client.run(dialer) => { r?; }
+    _ = sr.changed() => { tracing::info!("client shutting down"); }
+  }
   Ok(())
 }
