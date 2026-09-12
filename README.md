@@ -397,3 +397,16 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 - **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`（页面：Overview / Tunnels / Clients / Traffic）。
 
 > 安装 Vite+（可选，若已有 Node+包管理器可跳过）：`curl -fsSL https://vite.plus | bash`，或使用 `web/` 内 `node_modules/.bin/vp`（`npm run` 会自动使用它）。
+
+### 客户端面板
+
+`intrax-client` 可开启本地只读面板（阶段 1）：在 `client.toml` 配置 `dashboard_port`（如 7600）与可选 `dashboard_bind`（默认 `127.0.0.1`）。
+
+```toml
+dashboard_port = 7600
+dashboard_bind = "127.0.0.1"
+```
+
+- 访问 `http://<host>:<dashboard_port>`：Overview（连接状态 / 实时流量 / 最近事件）、Tunnels（只读）、Logs（WARN/ERROR）。
+- 页面按角色渲染：服务端面板与客户端面板共用**同一前端产物**，由 `GET /api/v1/meta` 返回 `{role: "server"|"client"}` 区分。
+- `dashboard_bind` 非 loopback 时必须配置 `dashboard_token`（鉴权在阶段 2 启用；当前仅校验配置）。
