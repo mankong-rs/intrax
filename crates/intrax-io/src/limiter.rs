@@ -66,14 +66,14 @@ impl TunnelHandle {
   }
 
   fn spec(&self) -> LimitSpec {
-    self.spec.read().unwrap().clone()
+    self.spec.read().unwrap_or_else(|e| e.into_inner()).clone()
   }
 
   /// 运行时更新规格（热应用）。
   pub fn set_spec(&self, spec: LimitSpec) {
     let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
-    *self.spec.write().unwrap() = spec;
-    let mut st = self.state.lock().unwrap();
+    *self.spec.write().unwrap_or_else(|e| e.into_inner()) = spec;
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     st.tokens = st.tokens.min(burst);
   }
 
@@ -95,7 +95,7 @@ impl TunnelHandle {
     if spec.daily_egress_bytes == 0 {
       return false;
     }
-    let mut st = self.state.lock().unwrap();
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     self.roll_day(&mut st, now_secs);
     st.used_egress >= spec.daily_egress_bytes
   }
@@ -105,7 +105,7 @@ impl TunnelHandle {
     if self.spec().daily_egress_bytes == 0 {
       return;
     }
-    let mut st = self.state.lock().unwrap();
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     self.roll_day(&mut st, now_secs);
     st.used_egress = st.used_egress.saturating_add(n);
   }
@@ -115,14 +115,14 @@ impl TunnelHandle {
     if self.spec().daily_egress_bytes == 0 {
       return;
     }
-    let mut st = self.state.lock().unwrap();
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     st.day = now_secs / 86_400;
     st.used_egress = used;
   }
 
   pub fn status(&self, now_secs: u64) -> LimitStatus {
     let spec = self.spec();
-    let mut st = self.state.lock().unwrap();
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     self.roll_day(&mut st, now_secs);
     let quota = spec.daily_egress_bytes;
     LimitStatus {
@@ -147,7 +147,7 @@ impl TunnelHandle {
     }
     let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
     let now = tokio::time::Instant::now();
-    let mut st = self.state.lock().unwrap();
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     let elapsed = now.duration_since(st.last_refill).as_secs_f64();
     st.tokens = (st.tokens + elapsed * rate).min(burst);
     st.last_refill = now;
@@ -183,7 +183,7 @@ impl Limiter {
   }
 
   pub fn handle(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
-    let mut m = self.handles.lock().unwrap();
+    let mut m = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     m.entry(id.to_string())
       .or_insert_with(|| {
         let spec = self
@@ -192,7 +192,13 @@ impl Limiter {
           .unwrap()
           .get(id)
           .cloned()
-          .unwrap_or_else(|| self.default.read().unwrap().clone());
+          .unwrap_or_else(|| {
+            self
+              .default
+              .read()
+              .unwrap_or_else(|e| e.into_inner())
+              .clone()
+          });
         Arc::new(TunnelHandle::new(id.to_string(), spec, now_secs))
       })
       .clone()
@@ -200,7 +206,7 @@ impl Limiter {
 
   /// 运行时更新全局默认规格。
   pub fn set_default(&self, spec: LimitSpec) {
-    *self.default.write().unwrap() = spec;
+    *self.default.write().unwrap_or_else(|e| e.into_inner()) = spec;
   }
 
   /// 运行时更新某隧道规格并热应用到已存在句柄。
@@ -210,7 +216,30 @@ impl Limiter {
       .write()
       .unwrap()
       .insert(id.to_string(), spec.clone());
-    if let Some(h) = self.handles.lock().unwrap().get(id).cloned() {
+    if let Some(h) = self
+      .handles
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(id)
+      .cloned()
+    {
+      h.set_spec(spec);
+    }
+  }
+
+  /// 整体热应用限额配置：更新 default/overrides，并同步所有已存在句柄
+  /// （被删除的 override 回落到新的 default）。
+  pub fn apply_limits(&self, cfg: intrax_core::config::LimitsConfig) {
+    let default = cfg.default.clone();
+    *self.default.write().unwrap_or_else(|e| e.into_inner()) = default.clone();
+    *self.tunnels.write().unwrap_or_else(|e| e.into_inner()) = cfg.tunnels.clone();
+    let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, h) in handles.iter() {
+      let spec = cfg
+        .tunnels
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| default.clone());
       h.set_spec(spec);
     }
   }
@@ -218,8 +247,16 @@ impl Limiter {
   /// 当前限额配置快照。
   pub fn limits_config(&self) -> intrax_core::config::LimitsConfig {
     intrax_core::config::LimitsConfig {
-      default: self.default.read().unwrap().clone(),
-      tunnels: self.tunnels.read().unwrap().clone(),
+      default: self
+        .default
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      tunnels: self
+        .tunnels
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
     }
   }
 
@@ -240,7 +277,7 @@ impl Limiter {
   }
 
   pub fn all_status(&self, now_secs: u64) -> Vec<(String, LimitStatus)> {
-    let m = self.handles.lock().unwrap();
+    let m = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     m.values()
       .map(|h| (h.id().to_string(), h.status(now_secs)))
       .collect()
@@ -482,5 +519,35 @@ mod tests {
     let h2 = lim.handle("tcp:2", 0);
     h2.record_egress(5, 0);
     assert_eq!(lim.check_admission("tcp:2", 0), Admission::DenyQuota);
+  }
+
+  #[test]
+  fn removed_override_resets_to_default() {
+    let mut m = BTreeMap::new();
+    m.insert(
+      "tcp:1".to_string(),
+      LimitSpec {
+        daily_egress_bytes: 5,
+        ..Default::default()
+      },
+    );
+    let lim = Limiter::new(
+      LimitSpec {
+        daily_egress_bytes: 100,
+        ..Default::default()
+      },
+      m,
+    );
+    let h = lim.handle("tcp:1", 0);
+    h.record_egress(50, 0);
+    assert_eq!(lim.check_admission("tcp:1", 0), Admission::DenyQuota);
+    lim.apply_limits(intrax_core::config::LimitsConfig {
+      default: LimitSpec {
+        daily_egress_bytes: 100,
+        ..Default::default()
+      },
+      tunnels: BTreeMap::new(),
+    });
+    assert_eq!(lim.check_admission("tcp:1", 0), Admission::Allow);
   }
 }

@@ -100,13 +100,13 @@ impl ClientState {
   }
 
   pub fn set_endpoint(&self, addr: &str, port: u16, transport: &str) {
-    *self.server_addr.write().unwrap() = addr.to_string();
-    *self.server_port.write().unwrap() = port;
-    *self.transport.write().unwrap() = transport.to_string();
+    *self.server_addr.write().unwrap_or_else(|e| e.into_inner()) = addr.to_string();
+    *self.server_port.write().unwrap_or_else(|e| e.into_inner()) = port;
+    *self.transport.write().unwrap_or_else(|e| e.into_inner()) = transport.to_string();
   }
 
   pub fn set_connection(&self, state: ConnectionState) {
-    *self.connection.write().unwrap() = state;
+    *self.connection.write().unwrap_or_else(|e| e.into_inner()) = state;
   }
 
   pub fn inc_reconnect(&self) {
@@ -118,19 +118,31 @@ impl ClientState {
   }
 
   pub fn add_tunnel(&self, id: &str, spec: TunnelSpec) {
-    self.specs.write().unwrap().insert(id.to_string(), spec);
+    self
+      .specs
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(id.to_string(), spec);
   }
 
   pub fn remove_tunnel(&self, id: &str) {
-    self.specs.write().unwrap().remove(id);
+    self
+      .specs
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(id);
   }
 
   pub fn clear_tunnels(&self) {
-    self.specs.write().unwrap().clear();
+    self
+      .specs
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .clear();
   }
 
   pub fn push_event(&self, level: &str, target: &str, message: String) {
-    let mut e = self.events.lock().unwrap();
+    let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
     e.push_back(LogEntry {
       ts: now_unix(),
       level: level.to_string(),
@@ -143,7 +155,7 @@ impl ClientState {
   }
 
   pub fn events(&self, level: Option<&str>, limit: usize) -> Vec<LogEntry> {
-    let e = self.events.lock().unwrap();
+    let e = self.events.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<LogEntry> = e
       .iter()
       .filter(|x| level.is_none_or(|l| x.level == l))
@@ -156,7 +168,7 @@ impl ClientState {
   }
 
   pub fn snapshot(&self) -> ClientStatus {
-    let specs = self.specs.read().unwrap();
+    let specs = self.specs.read().unwrap_or_else(|e| e.into_inner());
     let metrics = self.metrics.snapshot();
     let tunnels = specs
       .iter()
@@ -187,12 +199,24 @@ impl ClientState {
       .collect();
     let rtt = self.heartbeat_rtt_ms.load(Ordering::Relaxed);
     ClientStatus {
-      connection: self.connection.read().unwrap().clone(),
+      connection: self
+        .connection
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
       heartbeat_rtt_ms: if rtt == 0 { None } else { Some(rtt) },
       reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
-      server_addr: self.server_addr.read().unwrap().clone(),
-      server_port: *self.server_port.read().unwrap(),
-      transport: self.transport.read().unwrap().clone(),
+      server_addr: self
+        .server_addr
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      server_port: *self.server_port.read().unwrap_or_else(|e| e.into_inner()),
+      transport: self
+        .transport
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
       tunnels,
       events: self.events(None, 100),
     }
