@@ -85,6 +85,7 @@ pub async fn serve(
       .route("/api/v1/history", get(history_handler))
       .route("/api/v1/ledger/report", get(report_handler))
       .route("/api/v1/limits", get(limits_handler))
+      .route("/api/v1/meta", get(meta_handler))
       .route("/ws", get(ws_handler)),
   )
   .with_state(state);
@@ -269,5 +270,33 @@ async fn limits_handler(State(state): State<AppState>) -> Response {
   match &state.limiter {
     Some(l) => Json(l.all_status(now_unix())).into_response(),
     None => (StatusCode::NOT_IMPLEMENTED, "limits not enabled").into_response(),
+  }
+}
+
+#[derive(serde::Serialize)]
+pub struct Meta {
+  pub role: &'static str,
+  pub version: &'static str,
+}
+
+pub fn meta_json() -> Meta {
+  Meta {
+    role: "server",
+    version: env!("CARGO_PKG_VERSION"),
+  }
+}
+
+async fn meta_handler() -> Json<Meta> {
+  Json(meta_json())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn meta_declares_server_role() {
+    let v = meta_json();
+    assert_eq!(v.role, "server");
   }
 }
