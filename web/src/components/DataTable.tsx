@@ -33,16 +33,27 @@ export function DataTable<T extends { id: string }>({
     <Table>
       <THead>
         <TR>
-          {columns.map((c) => (
-            <TH
-              key={c.key}
-              className={c.sortable ? "cursor-pointer select-none" : undefined}
-              onClick={c.sortable ? () => onSort?.(c.key) : undefined}
-            >
-              {c.header}
-              {sort?.key === c.key ? (sort.dir === "asc" ? " ↑" : " ↓") : null}
-            </TH>
-          ))}
+          {columns.map((c) => {
+            const active = sort?.key === c.key;
+            const ariaSort =
+              active && sort ? (sort.dir === "asc" ? "ascending" : "descending") : undefined;
+            return (
+              <TH key={c.key} aria-sort={ariaSort}>
+                {c.sortable ? (
+                  <button
+                    type="button"
+                    className="inline-flex select-none items-center gap-1"
+                    onClick={() => onSort?.(c.key)}
+                  >
+                    {c.header}
+                    {active && sort ? (sort.dir === "asc" ? "↑" : "↓") : null}
+                  </button>
+                ) : (
+                  c.header
+                )}
+              </TH>
+            );
+          })}
         </TR>
       </THead>
       <TBody>

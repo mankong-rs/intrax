@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Empty } from "@/components/Empty";
+import { ErrorState } from "@/components/ErrorState";
 import { Button } from "@/components/ui/button";
 import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/table";
 import { disconnectSession, fetchSessions, type SessionInfo } from "@/lib/api";
@@ -7,11 +8,15 @@ import { formatDuration } from "@/lib/format";
 
 export function Clients() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
   const refresh = () =>
     fetchSessions()
-      .then(setSessions)
-      .catch(() => {});
+      .then((s) => {
+        setSessions(s);
+        setError(null);
+      })
+      .catch((e: unknown) => setError(String(e)));
 
   useEffect(() => {
     refresh();
@@ -24,6 +29,7 @@ export function Clients() {
     refresh();
   };
 
+  if (error) return <ErrorState message={error} />;
   if (sessions.length === 0) return <Empty title="暂无在线会话" />;
 
   const now = Math.floor(Date.now() / 1000);

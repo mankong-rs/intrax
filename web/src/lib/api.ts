@@ -78,7 +78,7 @@ export async function fetchReport(from: number, to: number): Promise<Report | nu
   return (await res.json()) as Report;
 }
 
-export type Role = "server" | "client";
+export type Role = "server" | "client" | "unknown";
 
 export interface Meta {
   role: Role;

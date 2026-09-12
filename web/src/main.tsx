@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { fetchMeta } from "./lib/api";
 import { connectLive } from "./lib/ws";
 import { useAppStore } from "./store/app";
@@ -13,12 +14,14 @@ fetchMeta()
     if (m.role === "server") connectLive();
   })
   .catch(() => {
-    useAppStore.getState().setRole("server");
-    connectLive();
+    // 无法确定角色：明确提示，不误判为 server。
+    useAppStore.getState().setRole("unknown");
   });
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

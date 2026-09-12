@@ -16,6 +16,13 @@ export function App() {
   if (!role) {
     return <div className="p-6 text-[var(--muted)]">loading…</div>;
   }
+  if (role === "unknown") {
+    return (
+      <div className="m-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+        无法连接面板 API（`/api/v1/meta`），请在 Settings 检查地址与 token。
+      </div>
+    );
+  }
   return (
     <BrowserRouter>
       <Routes>

@@ -77,6 +77,7 @@ export function Tunnels() {
   return (
     <div className="flex flex-col gap-3">
       <input
+        aria-label="按 id 过滤隧道"
         className="w-64 rounded-lg border border-[var(--border)] bg-white px-3 py-1.5 text-sm"
         placeholder="按 id 过滤…"
         value={filter}
