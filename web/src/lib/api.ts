@@ -54,8 +54,13 @@ export interface Report {
   clients: Record<string, Acc>;
 }
 
+export function authHeaders(): Record<string, string> {
+  const t = localStorage.getItem("intrax_token");
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+
 async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path);
+  const res = await fetch(path, { headers: authHeaders() });
   if (!res.ok) throw new Error(`GET ${path} -> ${res.status}`);
   return (await res.json()) as T;
 }
@@ -65,7 +70,9 @@ export function fetchLimits(): Promise<[string, LimitStatus][]> {
 }
 
 export async function fetchReport(from: number, to: number): Promise<Report | null> {
-  const res = await fetch(`/api/v1/ledger/report?from=${from}&to=${to}`);
+  const res = await fetch(`/api/v1/ledger/report?from=${from}&to=${to}`, {
+    headers: authHeaders(),
+  });
   if (res.status === 501) return null;
   if (!res.ok) throw new Error(`report -> ${res.status}`);
   return (await res.json()) as Report;
@@ -134,4 +141,48 @@ export function fetchClientLogs(level?: string, limit = 100): Promise<LogEntry[]
   if (level) q.set("level", level);
   q.set("limit", String(limit));
   return getJson(`/api/v1/logs?${q.toString()}`);
+}
+
+export interface LimitSpec {
+  daily_egress_bytes: number;
+  egress_bps: number;
+  burst_bytes: number;
+}
+
+export interface LimitsConfig {
+  default: LimitSpec;
+  tunnels: Record<string, LimitSpec>;
+}
+
+export function fetchLimitsConfig(): Promise<LimitsConfig> {
+  return getJson("/api/v1/limits/config");
+}
+
+export async function saveLimitsConfig(cfg: LimitsConfig): Promise<LimitsConfig> {
+  const res = await fetch("/api/v1/limits/config", {
+    method: "PUT",
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: JSON.stringify(cfg),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`save limits -> ${res.status}`);
+  return (await res.json()) as LimitsConfig;
+}
+
+export interface SessionInfo {
+  owner: string;
+  session_id: number;
+  connected_since: number;
+  tunnels: string[];
+}
+
+export function fetchSessions(): Promise<SessionInfo[]> {
+  return getJson("/api/v1/sessions");
+}
+
+export async function disconnectSession(owner: string): Promise<void> {
+  await fetch(`/api/v1/sessions/${encodeURIComponent(owner)}/disconnect`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
 }

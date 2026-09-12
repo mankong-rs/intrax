@@ -4,6 +4,7 @@ import { Clients } from "@/pages/Clients";
 import { ClientLogs } from "@/pages/client/ClientLogs";
 import { ClientOverview } from "@/pages/client/ClientOverview";
 import { ClientTunnels } from "@/pages/client/ClientTunnels";
+import { Limits } from "@/pages/Limits";
 import { Overview } from "@/pages/Overview";
 import { Traffic } from "@/pages/Traffic";
 import { Tunnels } from "@/pages/Tunnels";
@@ -24,6 +25,7 @@ export function App() {
               <Route path="tunnels" element={<Tunnels />} />
               <Route path="clients" element={<Clients />} />
               <Route path="traffic" element={<Traffic />} />
+              <Route path="limits" element={<Limits />} />
             </>
           ) : (
             <>

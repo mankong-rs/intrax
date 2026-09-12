@@ -1,4 +1,4 @@
-import { Activity, Boxes, Network, ScrollText, Server } from "lucide-react";
+import { Activity, Boxes, Gauge, Network, ScrollText, Server } from "lucide-react";
 import { NavLink } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -8,6 +8,7 @@ const serverItems = [
   { to: "/tunnels", label: "Tunnels", icon: Boxes, end: false },
   { to: "/clients", label: "Clients", icon: Server, end: false },
   { to: "/traffic", label: "Traffic", icon: Network, end: false },
+  { to: "/limits", label: "Limits", icon: Gauge, end: false },
 ];
 
 const clientItems = [

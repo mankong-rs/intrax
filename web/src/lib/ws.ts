@@ -12,7 +12,9 @@ export function connectLive(): () => void {
 
   const open = () => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    socket = new WebSocket(`${proto}//${location.host}/ws`);
+    const token = localStorage.getItem("intrax_token");
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    socket = new WebSocket(`${proto}//${location.host}/ws${qs}`);
     socket.onopen = () => {
       backoff = 1_000;
       useConnectionStore.getState().setConnected(true);
