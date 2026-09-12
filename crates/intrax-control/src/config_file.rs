@@ -198,6 +198,42 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
 
 use intrax_core::config::{LimitSpec, LimitsConfig};
 
+/// 原子写：唯一临时名、继承原文件权限（缺省 0600）、fsync 文件与父目录。
+fn write_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
+  use std::io::Write;
+  let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+  let tmp = dir.join(format!(
+    ".{}.{}.{}.tmp",
+    path.file_name().and_then(|s| s.to_str()).unwrap_or("cfg"),
+    std::process::id(),
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_nanos())
+      .unwrap_or(0)
+  ));
+  {
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mode = std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+      std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| e.to_string())?;
+    }
+    f.write_all(contents.as_bytes())
+      .map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+  }
+  std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+  #[cfg(unix)]
+  if let Ok(d) = std::fs::File::open(dir) {
+    let _ = d.sync_all();
+  }
+  Ok(())
+}
+
 /// 仅更新 server.toml 的 `[limits]` 段，保留其它内容与注释；原子写。
 pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Result<(), String> {
   let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -212,10 +248,7 @@ pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Res
   }
   limits_tbl.insert("tunnels", toml_edit::Item::Table(tunnels));
   doc["limits"] = toml_edit::Item::Table(limits_tbl);
-  let tmp = path.with_extension("toml.tmp");
-  std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
-  std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-  Ok(())
+  write_atomic(path, &doc.to_string())
 }
 
 fn limit_inline(spec: &LimitSpec) -> toml_edit::InlineTable {
@@ -263,10 +296,7 @@ pub fn write_client_tunnels(path: &std::path::Path, tunnels: &[TunnelSpec]) -> R
   }
   doc.remove("tunnels");
   doc.insert("tunnels", toml_edit::Item::ArrayOfTables(aot));
-  let tmp = path.with_extension("toml.tmp");
-  std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
-  std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-  Ok(())
+  write_atomic(path, &doc.to_string())
 }
 
 #[cfg(test)]
@@ -457,6 +487,21 @@ dashboard_bind = "0.0.0.0"
     assert!(text.contains("# tail"));
     assert!(text.contains("[[tunnels]]"), "text={text}");
     assert!(text.contains("public_port = 2222"), "text={text}");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn write_preserves_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("intrax-perm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("client.toml");
+    std::fs::write(&path, "tunnels = []\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_client_tunnels(&path, &[]).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
   }
 
   #[test]
