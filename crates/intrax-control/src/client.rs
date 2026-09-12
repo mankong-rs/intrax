@@ -2,15 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong};
+use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
 use intrax_core::{
-  ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSpec, TunnelType,
+  ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelSpec,
+  TunnelType,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
 use intrax_io::transport::{DataRead, DataWrite, Dialer};
 use intrax_metrics::{CountingRead, CountingWrite};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 use crate::handshake::client_capabilities;
 use crate::server::metrics_id;
@@ -22,11 +24,56 @@ const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// 与 IntraxError::PortConflict 对应的控制面错误码。
 const PORT_CONFLICT_CODE: u16 = 4;
 
+/// 由 spec 预计算隧道键（与 server 的 metrics_id 对齐）。
+pub fn spec_id(spec: &TunnelSpec) -> Option<TunnelKey> {
+  let selector = match spec.tunnel_type {
+    TunnelType::Tcp | TunnelType::Udp => TunnelSelector::Port(spec.public_port?),
+    TunnelType::Http | TunnelType::Https => TunnelSelector::Domain(spec.domain.clone()?),
+    TunnelType::Ext(_) => return None,
+  };
+  Some(TunnelKey {
+    tunnel_type: spec.tunnel_type,
+    selector,
+  })
+}
+
+/// 面板下发给客户端运行时的命令。
+pub enum ClientCommand {
+  AddTunnel(TunnelSpec),
+  RemoveTunnel(TunnelKey),
+  Reconnect,
+}
+
+/// 命令发送句柄。
+#[derive(Clone)]
+pub struct ClientHandle {
+  tx: mpsc::UnboundedSender<ClientCommand>,
+}
+
+impl ClientHandle {
+  pub fn new(tx: mpsc::UnboundedSender<ClientCommand>) -> Self {
+    Self { tx }
+  }
+  pub fn add_tunnel(&self, spec: TunnelSpec) -> Result<(), ()> {
+    self.tx.send(ClientCommand::AddTunnel(spec)).map_err(|_| ())
+  }
+  pub fn remove_tunnel(&self, key: TunnelKey) -> Result<(), ()> {
+    self
+      .tx
+      .send(ClientCommand::RemoveTunnel(key))
+      .map_err(|_| ())
+  }
+  pub fn reconnect(&self) {
+    let _ = self.tx.send(ClientCommand::Reconnect);
+  }
+}
+
 pub struct Client {
   config: ClientConfig,
   heartbeat_interval: Duration,
   heartbeat_timeout: Duration,
   state: Option<Arc<ClientState>>,
+  cmd_rx: Option<mpsc::UnboundedReceiver<ClientCommand>>,
 }
 
 impl Client {
@@ -36,12 +83,19 @@ impl Client {
       heartbeat_interval: Duration::from_secs(30),
       heartbeat_timeout: Duration::from_secs(90),
       state: None,
+      cmd_rx: None,
     }
   }
 
   /// 挂载共享客户端状态（面板可读）。
   pub fn with_state(mut self, state: Arc<ClientState>) -> Self {
     self.state = Some(state);
+    self
+  }
+
+  /// 挂载命令通道（面板可管理隧道/重连）。
+  pub fn with_commands(mut self, rx: mpsc::UnboundedReceiver<ClientCommand>) -> Self {
+    self.cmd_rx = Some(rx);
     self
   }
 
@@ -53,7 +107,7 @@ impl Client {
   }
 
   /// 永不放弃的运行循环：会话失败后指数退避重连（1s→2s→…→30s 封顶），握手成功即重置。
-  pub async fn run(self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
+  pub async fn run(mut self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
     let mut backoff = Duration::from_secs(1);
     loop {
       if let Some(s) = &self.state {
@@ -76,7 +130,7 @@ impl Client {
     }
   }
 
-  async fn session(&self, dialer: &dyn Dialer) -> Result<(), IoError> {
+  async fn session(&mut self, dialer: &dyn Dialer) -> Result<(), IoError> {
     let mut control = dialer.connect_control().await?;
     let hello = Message::Hello(Hello {
       version: ProtocolVersion::CURRENT,
@@ -159,8 +213,16 @@ impl Client {
     let mut last_seen = tokio::time::Instant::now();
     let mut seq = 0u64;
     let mut ping_at: Option<tokio::time::Instant> = None;
+    let mut cmd_rx = self.cmd_rx.take();
+    let mut pending_specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
 
     loop {
+      let cmd_fut = async {
+        match cmd_rx.as_mut() {
+          Some(rx) => rx.recv().await,
+          None => std::future::pending().await,
+        }
+      };
       tokio::select! {
         _ = hb.tick() => {
           if last_seen.elapsed() > self.heartbeat_timeout {
@@ -226,13 +288,87 @@ impl Client {
                 s.set_heartbeat_rtt(t.elapsed().as_millis() as u64);
               }
             }
+            Message::TunnelOpened(t) => match (t.tunnel_key, t.error) {
+              (Some(key), None) => {
+                if let Some(spec) = pending_specs
+                  .remove(&key)
+                  .or_else(|| specs.get(&key).cloned())
+                {
+                  specs.insert(key.clone(), spec.clone());
+                  if let Some(s) = &self.state {
+                    let id = metrics_id(&key);
+                    s.metrics().register_tunnel(&id);
+                    s.add_tunnel(&id, spec);
+                  }
+                }
+                tracing::info!("tunnel registered: {key:?}");
+              }
+              (_, Some(e)) => {
+                tracing::warn!("tunnel open rejected: code={} msg={}", e.code, e.message);
+              }
+              _ => {}
+            },
             Message::Ping(ping) => {
               control.send(&Message::Pong(Pong { seq: ping.seq })).await?;
             }
             _ => {}
           }
         }
+        maybe = cmd_fut => {
+          match maybe {
+            Some(ClientCommand::Reconnect) => {
+              tracing::info!("reconnect requested by panel");
+              return Err(IoError::Closed);
+            }
+            Some(ClientCommand::AddTunnel(spec)) => {
+              if let Some(k) = spec_id(&spec) {
+                pending_specs.insert(k, spec.clone());
+              }
+              control.send(&Message::OpenTunnel(OpenTunnel { spec })).await?;
+            }
+            Some(ClientCommand::RemoveTunnel(key)) => {
+              control
+                .send(&Message::TunnelClosed(TunnelClosed {
+                  tunnel_key: key.clone(),
+                }))
+                .await?;
+              specs.remove(&key);
+              if let Some(s) = &self.state {
+                s.remove_tunnel(&metrics_id(&key));
+              }
+            }
+            None => return Err(IoError::Closed),
+          }
+        }
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod cmd_tests {
+  use super::*;
+
+  #[test]
+  fn spec_id_matches_metrics_id() {
+    let tcp = TunnelSpec {
+      tunnel_type: TunnelType::Tcp,
+      local_host: "127.0.0.1".into(),
+      local_port: 22,
+      public_port: Some(2222),
+      domain: None,
+      tls_terminate: false,
+      extra: vec![],
+    };
+    let k = spec_id(&tcp).unwrap();
+    assert_eq!(metrics_id(&k), "tcp:2222");
+  }
+
+  #[test]
+  fn handle_sends_commands() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let h = ClientHandle::new(tx);
+    h.reconnect();
+    assert!(matches!(rx.try_recv(), Ok(ClientCommand::Reconnect)));
   }
 }
