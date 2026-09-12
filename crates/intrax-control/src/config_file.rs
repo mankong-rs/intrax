@@ -233,6 +233,42 @@ fn limit_to_inline(spec: &LimitSpec) -> toml_edit::Item {
   toml_edit::Item::Value(toml_edit::Value::InlineTable(limit_inline(spec)))
 }
 
+/// 仅重写 client.toml 的 `[[tunnels]]`，保留其它内容与注释；原子写。
+pub fn write_client_tunnels(path: &std::path::Path, tunnels: &[TunnelSpec]) -> Result<(), String> {
+  let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+  let mut doc = text
+    .parse::<toml_edit::DocumentMut>()
+    .map_err(|e| e.to_string())?;
+  let mut aot = toml_edit::ArrayOfTables::new();
+  for spec in tunnels {
+    let mut t = toml_edit::Table::new();
+    let ty = match spec.tunnel_type {
+      TunnelType::Tcp => "tcp",
+      TunnelType::Udp => "udp",
+      TunnelType::Http => "http",
+      TunnelType::Https => "https",
+      TunnelType::Ext(_) => "tcp",
+    };
+    t.insert("type", toml_edit::value(ty));
+    t.insert("local_host", toml_edit::value(spec.local_host.as_str()));
+    t.insert("local_port", toml_edit::value(spec.local_port as i64));
+    if let Some(p) = spec.public_port {
+      t.insert("public_port", toml_edit::value(p as i64));
+    }
+    if let Some(d) = &spec.domain {
+      t.insert("domain", toml_edit::value(d.as_str()));
+    }
+    t.insert("tls_terminate", toml_edit::value(spec.tls_terminate));
+    aot.push(t);
+  }
+  doc.remove("tunnels");
+  doc.insert("tunnels", toml_edit::Item::ArrayOfTables(aot));
+  let tmp = path.with_extension("toml.tmp");
+  std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+  std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -393,6 +429,34 @@ dashboard_bind = "0.0.0.0"
     assert!(text.contains("# keep me"));
     assert!(text.contains("daily_egress_bytes = 1234"));
     assert!(text.contains("egress_bps = 999"));
+  }
+
+  #[test]
+  fn write_client_tunnels_preserves_comments() {
+    let dir = std::env::temp_dir().join(format!("intrax-ctun-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("client.toml");
+    std::fs::write(
+      &path,
+      "# client\nserver_addr = \"s\"\ntunnels = []\n# tail\n",
+    )
+    .unwrap();
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Tcp,
+      local_host: "127.0.0.1".into(),
+      local_port: 22,
+      public_port: Some(2222),
+      domain: None,
+      tls_terminate: false,
+      extra: vec![],
+    };
+    write_client_tunnels(&path, &[spec]).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# client"));
+    assert!(text.contains("# tail"));
+    assert!(text.contains("[[tunnels]]"), "text={text}");
+    assert!(text.contains("public_port = 2222"), "text={text}");
   }
 
   #[test]
