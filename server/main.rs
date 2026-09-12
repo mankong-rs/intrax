@@ -48,6 +48,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let (config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let dashboard_port = config.dashboard_port;
+  let dashboard_bind = config
+    .dashboard_bind
+    .clone()
+    .unwrap_or_else(|| "127.0.0.1".to_string());
+  let dashboard_token = config.dashboard_token.clone();
 
   let ledger = if let Some(dir) = &config.ledger_dir {
     let ledger = Arc::new(intrax_metrics::ledger::Ledger::open(dir)?);
@@ -113,19 +118,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )
     }
   };
-  if let Some(port) = dashboard_port {
-    let m = metrics.clone();
-    let l = ledger.clone();
-    let lim = limiter.clone();
-    tokio::spawn(async move {
-      if let Err(e) = intrax_dashboard::serve(port, m, l, Some(lim)).await {
-        eprintln!("dashboard error: {e}");
-      }
-    });
-  }
-  println!("intrax-server control listening on {addr}");
   let mut server = intrax_control::server::Server::new(config)
-    .with_metrics(metrics)
+    .with_metrics(metrics.clone())
     .with_limiter(limiter.clone());
   // HTTPS 终结模式：面向公网访客的 TLS 接受器（不要求客户端证书）
   let (https_port, https_cert, https_key) = server.https_termination_params();
@@ -138,6 +132,31 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     server = server.with_tls_terminator(acceptor);
     println!("intrax-server https termination listening on :{port}");
   }
+
+  if let Some(port) = dashboard_port {
+    let m = metrics.clone();
+    let l = ledger.clone();
+    let lim = limiter.clone();
+    let core = server.core_handle();
+    let cp = Some(std::path::PathBuf::from(config_path));
+    tokio::spawn(async move {
+      if let Err(e) = intrax_dashboard::serve(
+        &dashboard_bind,
+        port,
+        m,
+        l,
+        Some(lim),
+        cp,
+        Some(core),
+        dashboard_token,
+      )
+      .await
+      {
+        eprintln!("dashboard error: {e}");
+      }
+    });
+  }
+  println!("intrax-server control listening on {addr}");
   server.run(control_acc, data_acc).await?;
   Ok(())
 }

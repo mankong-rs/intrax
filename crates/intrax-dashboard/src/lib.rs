@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use intrax_dashboard_web::with_assets;
+use intrax_dashboard_web::{with_assets, with_auth};
 use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{MetricsRegistry, Snapshot};
@@ -37,6 +37,7 @@ struct AppState {
   ledger: Option<Arc<Ledger>>,
   limiter: Option<Arc<Limiter>>,
   config_path: Option<std::path::PathBuf>,
+  core: Option<intrax_control::server::ServerCore>,
 }
 
 fn now_ts() -> u64 {
@@ -48,11 +49,14 @@ fn now_ts() -> u64 {
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
 pub async fn serve(
+  bind: &str,
   port: u16,
   registry: Arc<MetricsRegistry>,
   ledger: Option<Arc<Ledger>>,
   limiter: Option<Arc<Limiter>>,
   config_path: Option<std::path::PathBuf>,
+  core: Option<intrax_control::server::ServerCore>,
+  token: Option<String>,
 ) -> std::io::Result<()> {
   let state = AppState {
     registry,
@@ -60,6 +64,7 @@ pub async fn serve(
     ledger,
     limiter,
     config_path,
+    core,
   };
 
   let hs = state.clone();
@@ -93,11 +98,16 @@ pub async fn serve(
         get(get_limits_config).put(put_limits_config),
       )
       .route("/api/v1/meta", get(meta_handler))
+      .route("/api/v1/sessions", get(sessions_handler))
+      .route(
+        "/api/v1/sessions/{owner}/disconnect",
+        axum::routing::post(disconnect_handler),
+      )
       .route("/ws", get(ws_handler)),
-  )
-  .with_state(state);
+  );
+  let app = with_auth(app, token).with_state(state);
 
-  let addr = format!("0.0.0.0:{port}");
+  let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
   println!("intrax-dashboard listening on http://{addr}");
   axum::serve(listener, app).await
@@ -376,6 +386,26 @@ pub fn meta_json() -> Meta {
   Meta {
     role: "server",
     version: env!("CARGO_PKG_VERSION"),
+  }
+}
+
+async fn sessions_handler(State(state): State<AppState>) -> Response {
+  match &state.core {
+    Some(core) => Json(core.sessions().await).into_response(),
+    None => (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response(),
+  }
+}
+
+async fn disconnect_handler(
+  State(state): State<AppState>,
+  axum::extract::Path(owner): axum::extract::Path<String>,
+) -> Response {
+  match &state.core {
+    Some(core) => {
+      core.disconnect_session(&owner).await;
+      StatusCode::NO_CONTENT.into_response()
+    }
+    None => (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response(),
   }
 }
 
