@@ -21,3 +21,28 @@ pub use msg::{FromTlvs, Message, ToTlvs};
 pub use tlv::Tlv;
 pub use tunnel::{TunnelKey, TunnelSelector, TunnelSpec};
 pub use version::ProtocolVersion;
+
+/// 常量时间字节比较（避免 token 计时侧信道）。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (x, y) in a.iter().zip(b.iter()) {
+    diff |= x ^ y;
+  }
+  diff == 0
+}
+
+#[cfg(test)]
+mod ct_tests {
+  use super::*;
+
+  #[test]
+  fn constant_time_eq_basic() {
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(!constant_time_eq(b"abc", b"ab"));
+    assert!(!constant_time_eq(b"", b"x"));
+  }
+}

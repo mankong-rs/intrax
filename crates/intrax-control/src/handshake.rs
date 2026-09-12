@@ -1,6 +1,6 @@
 use intrax_core::capability::{Capabilities, Transport, TunnelType, negotiate};
 use intrax_core::msg::Hello;
-use intrax_core::{IntraxError, ProtocolVersion};
+use intrax_core::{IntraxError, ProtocolVersion, constant_time_eq};
 
 pub fn server_capabilities() -> Capabilities {
   let mut caps = Capabilities::default();
@@ -28,7 +28,7 @@ pub struct HandshakeResult {
 
 /// 校验 Token、协商版本与能力交集。
 pub fn negotiate_hello(server_token: &str, hello: &Hello) -> Result<HandshakeResult, IntraxError> {
-  if hello.token != server_token {
+  if !constant_time_eq(hello.token.as_bytes(), server_token.as_bytes()) {
     return Err(IntraxError::AuthFailed);
   }
   let negotiation = negotiate(
