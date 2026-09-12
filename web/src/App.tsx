@@ -6,6 +6,7 @@ import { ClientOverview } from "@/pages/client/ClientOverview";
 import { ClientTunnels } from "@/pages/client/ClientTunnels";
 import { Limits } from "@/pages/Limits";
 import { Overview } from "@/pages/Overview";
+import { Settings } from "@/pages/Settings";
 import { Traffic } from "@/pages/Traffic";
 import { Tunnels } from "@/pages/Tunnels";
 import { useAppStore } from "@/store/app";
@@ -26,12 +27,14 @@ export function App() {
               <Route path="clients" element={<Clients />} />
               <Route path="traffic" element={<Traffic />} />
               <Route path="limits" element={<Limits />} />
+              <Route path="settings" element={<Settings />} />
             </>
           ) : (
             <>
               <Route index element={<ClientOverview />} />
               <Route path="tunnels" element={<ClientTunnels />} />
               <Route path="logs" element={<ClientLogs />} />
+              <Route path="settings" element={<Settings />} />
             </>
           )}
         </Route>
