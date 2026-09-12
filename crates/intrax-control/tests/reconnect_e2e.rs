@@ -59,6 +59,7 @@ async fn client_reconnects_after_server_drop() {
     ca_cert_path: "ca.pem".into(),
     transport: Transport::Tcp,
     tunnels: vec![],
+    ..Default::default()
   };
   tokio::spawn(async move {
     Client::new(client_cfg)

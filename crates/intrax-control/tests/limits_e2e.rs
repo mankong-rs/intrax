@@ -85,6 +85,7 @@ async fn tcp_quota_rejects_after_exhausted() {
       tls_terminate: false,
       extra: vec![],
     }],
+    ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(Box::new(TcpDialer {
     server_addr: ctrl_addr,
@@ -196,6 +197,7 @@ async fn http_quota_returns_429() {
       tls_terminate: false,
       extra: vec![],
     }],
+    ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(Box::new(TcpDialer {
     server_addr: ctrl_addr,

@@ -77,6 +77,12 @@ pub struct ClientToml {
   #[serde(default = "default_transport")]
   pub transport: String,
   pub tunnels: Vec<TunnelToml>,
+  #[serde(default)]
+  pub dashboard_port: Option<u16>,
+  #[serde(default)]
+  pub dashboard_bind: Option<String>,
+  #[serde(default)]
+  pub dashboard_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +182,9 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     ca_cert_path: t.ca_cert_path,
     transport,
     tunnels,
+    dashboard_port: t.dashboard_port,
+    dashboard_bind: t.dashboard_bind,
+    dashboard_token: t.dashboard_token,
   };
   config.validate().map_err(|e| e.to_string())?;
   Ok((config, transport))
@@ -283,5 +292,28 @@ daily_egress_bytes = 5000
   fn parse_bad_transport_fails() {
     let bad = CLIENT_TOML.replace("transport = \"tcp\"", "transport = \"weird\"");
     assert!(parse_client_toml(&bad).is_err());
+  }
+
+  const CLIENT_TOML_WITH_DASH: &str = r#"
+server_addr = "127.0.0.1"
+server_port = 7000
+token = "secret"
+client_cert_path = "certs/client.crt"
+client_key_path = "certs/client.key"
+ca_cert_path = "certs/ca.crt"
+tunnels = []
+dashboard_port = 7600
+dashboard_bind = "0.0.0.0"
+dashboard_token = "panel-secret"
+"#;
+
+  #[test]
+  fn parse_client_dashboard_fields() {
+    let (cfg, _) = parse_client_toml(CLIENT_TOML_WITH_DASH).unwrap();
+    assert_eq!(cfg.dashboard_port, Some(7600));
+    assert_eq!(cfg.dashboard_bind.as_deref(), Some("0.0.0.0"));
+    assert_eq!(cfg.dashboard_token.as_deref(), Some("panel-secret"));
+    let (def, _) = parse_client_toml(CLIENT_TOML).unwrap();
+    assert!(def.dashboard_port.is_none());
   }
 }

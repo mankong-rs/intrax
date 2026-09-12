@@ -62,6 +62,7 @@ async fn e2e(
       tls_terminate: false,
       extra: vec![],
     }],
+    ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(dialer));
 

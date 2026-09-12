@@ -74,6 +74,7 @@ async fn tcp_tunnel_records_metrics() {
       tls_terminate: false,
       extra: vec![],
     }],
+    ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(Box::new(TcpDialer {
     server_addr: ctrl_addr,

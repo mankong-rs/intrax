@@ -83,6 +83,7 @@ async fn http_tunnel_routes_by_host() {
       tls_terminate: false,
       extra: vec![],
     }],
+    ..Default::default()
   };
   spawn_tunnel(server_cfg, client_cfg).await;
 
@@ -133,6 +134,7 @@ async fn http_unknown_host_returns_404() {
     ca_cert_path: "ca.pem".into(),
     transport: Transport::Tcp,
     tunnels: vec![],
+    ..Default::default()
   };
   spawn_tunnel(server_cfg, client_cfg).await;
 
@@ -214,6 +216,7 @@ async fn https_pass_through_tunnel() {
       tls_terminate: false,
       extra: vec![],
     }],
+    ..Default::default()
   };
   spawn_tunnel(server_cfg, client_cfg).await;
 
@@ -312,6 +315,7 @@ async fn https_terminate_tunnel() {
       tls_terminate: true,
       extra: vec![],
     }],
+    ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
 

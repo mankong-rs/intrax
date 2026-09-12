@@ -1,11 +1,11 @@
 //! 共享：前端产物嵌入、SPA 静态资源与 fallback。
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::Path as AxumPath;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use rust_embed::Embed;
 
 #[derive(Embed)]
@@ -60,6 +60,9 @@ mod tests {
 
   #[test]
   fn embedded_index_exists() {
-    assert!(Assets::get("index.html").is_some(), "web/dist/index.html 未嵌入");
+    assert!(
+      Assets::get("index.html").is_some(),
+      "web/dist/index.html 未嵌入"
+    );
   }
 }

@@ -72,6 +72,7 @@ async fn e2e(
     ca_cert_path: "ca.pem".into(),
     transport,
     tunnels: vec![spec],
+    ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(dialer));
 

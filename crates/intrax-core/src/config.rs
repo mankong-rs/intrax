@@ -115,6 +115,30 @@ pub struct ClientConfig {
   pub ca_cert_path: String,
   pub transport: Transport,
   pub tunnels: Vec<TunnelSpec>,
+  /// 本地面板端口；`None` 表示不启用面板。
+  pub dashboard_port: Option<u16>,
+  /// 面板绑定地址；缺省 `127.0.0.1`。
+  pub dashboard_bind: Option<String>,
+  /// 面板鉴权 Token；绑定非 loopback 时必填。
+  pub dashboard_token: Option<String>,
+}
+
+impl Default for ClientConfig {
+  fn default() -> Self {
+    Self {
+      server_addr: String::new(),
+      server_port: 0,
+      token: String::new(),
+      client_cert_path: String::new(),
+      client_key_path: String::new(),
+      ca_cert_path: String::new(),
+      transport: Transport::Tcp,
+      tunnels: Vec::new(),
+      dashboard_port: None,
+      dashboard_bind: None,
+      dashboard_token: None,
+    }
+  }
 }
 
 impl ClientConfig {
@@ -156,6 +180,14 @@ impl ClientConfig {
           return Err(IntraxError::DomainConflict { domain: d.clone() });
         }
         domains.push(lower);
+      }
+    }
+    if let Some(bind) = &self.dashboard_bind {
+      let is_loopback = bind == "127.0.0.1" || bind == "::1" || bind == "localhost";
+      if !is_loopback && self.dashboard_token.as_deref().unwrap_or("").is_empty() {
+        return Err(IntraxError::InvalidData(
+          "client: dashboard_token required when dashboard_bind is non-loopback".into(),
+        ));
       }
     }
     Ok(())
@@ -220,6 +252,7 @@ mod tests {
       ca_cert_path: "ca.pem".into(),
       transport: Transport::Tcp,
       tunnels: vec![tcp_spec()],
+      ..Default::default()
     };
     assert!(c.validate().is_ok());
   }
@@ -235,6 +268,7 @@ mod tests {
       ca_cert_path: "ca.pem".into(),
       transport: Transport::Tcp,
       tunnels: vec![tcp_spec()],
+      ..Default::default()
     };
     assert!(c.validate().is_err());
   }
@@ -259,6 +293,7 @@ mod tests {
       ca_cert_path: "ca.pem".into(),
       transport: Transport::Tcp,
       tunnels: vec![make("A.example.com"), make("a.example.com")],
+      ..Default::default()
     };
     assert_eq!(
       c.validate(),

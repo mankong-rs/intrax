@@ -74,8 +74,7 @@ fn main() {
   } else if web.join("pnpm-lock.yaml").exists() && has("pnpm") {
     run(&web, "pnpm", &["install", "--frozen-lockfile"]) && run(&web, "pnpm", &["run", "build"])
   } else if has("npm") {
-    run(&web, "npm", &["install", "--no-audit", "--no-fund"])
-      && run(&web, "npm", &["run", "build"])
+    run(&web, "npm", &["install", "--no-audit", "--no-fund"]) && run(&web, "npm", &["run", "build"])
   } else if has("corepack") {
     run(&web, "corepack", &["pnpm", "install", "--frozen-lockfile"])
       && run(&web, "corepack", &["pnpm", "run", "build"])
