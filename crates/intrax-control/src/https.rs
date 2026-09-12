@@ -29,10 +29,12 @@ pub async fn https_router(port: u16, core: ServerCore) {
     };
     let core = core.clone();
     tokio::spawn(async move {
-      let (buf, sni) = match read_sni(&mut socket).await {
-        Ok(v) => v,
-        Err(_) => return,
-      };
+      let (buf, sni) =
+        match tokio::time::timeout(std::time::Duration::from_secs(10), read_sni(&mut socket)).await
+        {
+          Ok(Ok(v)) => v,
+          _ => return,
+        };
       let host = sni.to_ascii_lowercase();
       let (key, terminate) = match core.route_for(&host).await {
         Some(v) => v,
@@ -53,10 +55,12 @@ pub async fn https_router(port: u16, core: ServerCore) {
           }
         };
         let ip = peer.ip().to_string();
-        let (head, rest) = match read_head(&mut tls).await {
-          Ok(v) => v,
-          Err(_) => return,
-        };
+        let (head, rest) =
+          match tokio::time::timeout(std::time::Duration::from_secs(10), read_head(&mut tls)).await
+          {
+            Ok(Ok(v)) => v,
+            _ => return,
+          };
         if core.admission_denied(&key) {
           let _ = tls
             .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")

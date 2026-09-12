@@ -24,9 +24,14 @@ pub async fn http_router(port: u16, core: ServerCore) {
     };
     let core = core.clone();
     tokio::spawn(async move {
-      let (head, rest) = match read_head(&mut socket).await {
-        Ok(v) => v,
-        Err(_) => return,
+      let (head, rest) = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        read_head(&mut socket),
+      )
+      .await
+      {
+        Ok(Ok(v)) => v,
+        _ => return,
       };
       let host = match parse_host(&head) {
         Some(h) => h.to_ascii_lowercase(),

@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use intrax_core::msg::DataOpen;
@@ -20,6 +21,16 @@ use crate::transport::{
 };
 
 pub mod handshake;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn timeout_err(what: &str) -> IoError {
+  IoError::Io(std::io::Error::new(
+    std::io::ErrorKind::TimedOut,
+    format!("{what} timeout"),
+  ))
+}
 
 /// 数据面/控制面 socket 统一调优：小包低延迟优先（隧道场景默认收益）。
 pub fn tune_socket(sock: &TcpStream) {
@@ -148,13 +159,15 @@ impl ControlChannel for TcpControlChannel {
   ) -> Result<Box<dyn DataStream>, IoError> {
     let addr = self.server_addr.ok_or(IoError::Unsupported)?;
     let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+      .await
+      .map_err(|_| timeout_err("connect"))??;
     tune_socket(&tcp);
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
-    let mut tls = connector
-      .connect(name, tcp)
+    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
       .await
+      .map_err(|_| IoError::Tls("handshake timeout".into()))?
       .map_err(|e| IoError::Tls(e.to_string()))?;
     let open = Message::DataOpen(DataOpen {
       stream_id,
@@ -185,13 +198,15 @@ pub struct TcpDialer {
 #[async_trait]
 impl Dialer for TcpDialer {
   async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError> {
-    let tcp = TcpStream::connect(self.server_addr).await?;
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.server_addr))
+      .await
+      .map_err(|_| timeout_err("connect"))??;
     tune_socket(&tcp);
     let connector = TlsConnector::from(self.control_config.clone());
     let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
-    let tls = connector
-      .connect(name, tcp)
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
       .await
+      .map_err(|_| IoError::Tls("handshake timeout".into()))?
       .map_err(|e| IoError::Tls(e.to_string()))?;
     Ok(Box::new(TcpControlChannel::client(
       tls,
@@ -245,13 +260,20 @@ impl TcpAcceptor {
         let control_tx = control_tx.clone();
         let data_tx = data_tx.clone();
         tokio::spawn(async move {
-          let tls = match TlsAcceptor::from(config).accept(tcp).await {
-            Ok(s) => s,
-            Err(e) => {
-              let _ = control_tx.send(Err(IoError::Tls(e.to_string())));
-              return;
-            }
-          };
+          let tls =
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(config).accept(tcp))
+              .await
+            {
+              Ok(Ok(s)) => s,
+              Ok(Err(e)) => {
+                let _ = control_tx.send(Err(IoError::Tls(e.to_string())));
+                return;
+              }
+              Err(_) => {
+                let _ = control_tx.send(Err(IoError::Tls("handshake timeout".into())));
+                return;
+              }
+            };
           let alpn = tls.get_ref().1.alpn_protocol();
           match alpn {
             Some(a) if a == ALPN_CONTROL => {

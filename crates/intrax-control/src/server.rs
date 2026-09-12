@@ -622,8 +622,20 @@ impl Server {
 
   pub async fn run(
     self,
+    control_accept: Box<dyn ControlAcceptor>,
+    data_accept: Box<dyn DataAcceptor>,
+  ) -> Result<(), IoError> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    self
+      .run_with_shutdown(control_accept, data_accept, rx)
+      .await
+  }
+
+  pub async fn run_with_shutdown(
+    self,
     mut control_accept: Box<dyn ControlAcceptor>,
     mut data_accept: Box<dyn DataAcceptor>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
   ) -> Result<(), IoError> {
     let core = self.core.clone();
     tokio::spawn(async move {
@@ -664,13 +676,22 @@ impl Server {
     }
 
     loop {
-      let control = match control_accept.accept_control().await {
-        Ok(c) => c,
-        Err(_) => continue,
-      };
-      let core = self.core.clone();
-      tokio::spawn(core.handle_control(control));
+      tokio::select! {
+        _ = shutdown_rx.changed() => {
+          tracing::info!("server shutting down");
+          break;
+        }
+        res = control_accept.accept_control() => {
+          let control = match res {
+            Ok(c) => c,
+            Err(_) => continue,
+          };
+          let core = self.core.clone();
+          tokio::spawn(core.handle_control(control));
+        }
+      }
     }
+    Ok(())
   }
 }
 
