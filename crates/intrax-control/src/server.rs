@@ -51,7 +51,7 @@ fn count_targets(
   (egress, ingress)
 }
 
-type PendingFlows = Arc<Mutex<HashMap<u32, oneshot::Sender<Box<dyn DataStream>>>>>;
+type PendingFlows = Arc<Mutex<HashMap<u32, (String, oneshot::Sender<Box<dyn DataStream>>)>>>;
 type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
 
 /// 一个在线客户端会话。
@@ -141,7 +141,7 @@ impl ServerCore {
       .ok_or(IoError::Closed)?;
     let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
     let (tx, rx) = oneshot::channel();
-    self.pending.lock().await.insert(sid, tx);
+    self.pending.lock().await.insert(sid, (owner.clone(), tx));
     let _ = outbound.send(Message::OpenFlow(OpenFlow {
       stream_id: sid,
       tunnel_key: key.clone(),
@@ -182,15 +182,17 @@ impl ServerCore {
     if let Some(c) = &ccounters {
       c.flow_started();
     }
-    let stream = match rx.await {
-      Ok(s) => s,
-      Err(_) => {
+    let stream = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+      Ok(Ok(s)) => s,
+      _ => {
         if let Some(c) = &tcounters {
           c.flow_ended(true);
         }
         if let Some(c) = &ccounters {
           c.flow_ended(true);
         }
+        self.pending.lock().await.remove(&sid);
+        tracing::warn!("flow {sid} timed out waiting data stream");
         return;
       }
     };
@@ -304,12 +306,23 @@ impl ServerCore {
               }
             }
             Message::TunnelClosed(TunnelClosed { tunnel_key }) => {
-              if let TunnelSelector::Domain(d) = &tunnel_key.selector {
-                self.routes.write().await.remove(&d.to_ascii_lowercase());
-              }
-              self.registry.write().await.unregister(&tunnel_key);
-              if let Some(m) = &self.metrics {
-                m.unregister_tunnel(&metrics_id(&tunnel_key));
+              let owns = self
+                .registry
+                .read()
+                .await
+                .get(&tunnel_key)
+                .map(|s| s.owner == owner)
+                .unwrap_or(false);
+              if !owns {
+                tracing::warn!("tunnel close ignored: owner mismatch {tunnel_key:?}");
+              } else {
+                if let TunnelSelector::Domain(d) = &tunnel_key.selector {
+                  self.routes.write().await.remove(&d.to_ascii_lowercase());
+                }
+                self.registry.write().await.unregister(&tunnel_key);
+                if let Some(m) = &self.metrics {
+                  m.unregister_tunnel(&metrics_id(&tunnel_key));
+                }
               }
             }
             Message::Ping(Ping { seq }) => {
@@ -331,12 +344,19 @@ impl ServerCore {
       }
     }
 
-    // 会话断连：清理 clients / 注册表 / 路由表
+    // 会话断连：清理 clients / pending / 注册表 / 路由表
     self.clients.write().await.remove(&owner);
+    self.pending.lock().await.retain(|_, (o, _)| o != &owner);
     let removed = self.registry.write().await.unregister_owner(&owner);
     for key in removed {
       if let TunnelSelector::Domain(d) = &key.selector {
-        self.routes.write().await.remove(&d.to_ascii_lowercase());
+        let lower = d.to_ascii_lowercase();
+        let mut routes = self.routes.write().await;
+        if let Some((k, _)) = routes.get(&lower)
+          && k == &key
+        {
+          routes.remove(&lower);
+        }
       }
       if let Some(m) = &self.metrics {
         m.unregister_tunnel(&metrics_id(&key));
@@ -520,15 +540,27 @@ impl Server {
     mut control_accept: Box<dyn ControlAcceptor>,
     mut data_accept: Box<dyn DataAcceptor>,
   ) -> Result<(), IoError> {
-    let pending = self.core.pending.clone();
+    let core = self.core.clone();
     tokio::spawn(async move {
       loop {
-        let (sid, _key, stream) = match data_accept.accept_data().await {
+        let (sid, key, stream) = match data_accept.accept_data().await {
           Ok(v) => v,
           Err(_) => continue,
         };
-        if let Some(tx) = pending.lock().await.remove(&sid) {
-          let _ = tx.send(stream);
+        let entry = core.pending.lock().await.remove(&sid);
+        if let Some((owner, tx)) = entry {
+          let owned = core
+            .registry
+            .read()
+            .await
+            .get(&key)
+            .map(|s| s.owner == owner)
+            .unwrap_or(false);
+          if owned {
+            let _ = tx.send(stream);
+          } else {
+            tracing::warn!("data stream {sid} owner mismatch; dropped");
+          }
         }
       }
     });
