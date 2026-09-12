@@ -89,6 +89,7 @@ pub struct ServerCore {
   /// HTTPS 终结模式的 TLS 接受器（公网访客无客户端证书，独立于控制面配置）。
   terminator: Option<Arc<TlsAcceptor>>,
   limiter: Option<Arc<Limiter>>,
+  listeners: Arc<Mutex<HashMap<TunnelKey, tokio::task::AbortHandle>>>,
 }
 
 impl ServerCore {
@@ -276,12 +277,12 @@ impl ServerCore {
             Message::OpenTunnel(OpenTunnel { spec }) => {
               match self.registry.write().await.register(&spec, &owner) {
                 Ok(key) => {
-                  match &key.selector {
+                  let spawn: Result<(), IoError> = match &key.selector {
                     TunnelSelector::Port(port) => {
                       if spec.tunnel_type == TunnelType::Udp {
-                        self.spawn_udp_listener(key.clone(), *port);
+                        self.spawn_udp_listener(key.clone(), *port).await
                       } else {
-                        self.spawn_tcp_listener(key.clone(), *port);
+                        self.spawn_tcp_listener(key.clone(), *port).await
                       }
                     }
                     TunnelSelector::Domain(d) => {
@@ -290,12 +291,37 @@ impl ServerCore {
                         .write()
                         .await
                         .insert(d.to_ascii_lowercase(), (key.clone(), spec.tls_terminate));
+                      Ok(())
+                    }
+                  };
+                  match spawn {
+                    Ok(()) => {
+                      if let Some(m) = &self.metrics {
+                        m.register_tunnel(metrics_id(&key));
+                      }
+                      control
+                        .send(&Message::TunnelOpened(TunnelOpened {
+                          tunnel_key: Some(key),
+                          error: None,
+                        }))
+                        .await?;
+                    }
+                    Err(e) => {
+                      if let TunnelSelector::Domain(d) = &key.selector {
+                        self.routes.write().await.remove(&d.to_ascii_lowercase());
+                      }
+                      self.registry.write().await.unregister(&key);
+                      control
+                        .send(&Message::TunnelOpened(TunnelOpened {
+                          tunnel_key: None,
+                          error: Some(OpError {
+                            code: 5,
+                            message: e.to_string(),
+                          }),
+                        }))
+                        .await?;
                     }
                   }
-                  if let Some(m) = &self.metrics {
-                    m.register_tunnel(metrics_id(&key));
-                  }
-                  control.send(&Message::TunnelOpened(TunnelOpened { tunnel_key: Some(key), error: None })).await?;
                 }
                 Err(e) => {
                   control.send(&Message::TunnelOpened(TunnelOpened {
@@ -319,6 +345,7 @@ impl ServerCore {
                 if let TunnelSelector::Domain(d) = &tunnel_key.selector {
                   self.routes.write().await.remove(&d.to_ascii_lowercase());
                 }
+                self.abort_listener(&tunnel_key).await;
                 self.registry.write().await.unregister(&tunnel_key);
                 if let Some(m) = &self.metrics {
                   m.unregister_tunnel(&metrics_id(&tunnel_key));
@@ -358,6 +385,7 @@ impl ServerCore {
           routes.remove(&lower);
         }
       }
+      self.abort_listener(&key).await;
       if let Some(m) = &self.metrics {
         m.unregister_tunnel(&metrics_id(&key));
       }
@@ -390,56 +418,56 @@ impl ServerCore {
     }
   }
 
-  fn spawn_tcp_listener(&self, key: TunnelKey, port: u16) {
+  async fn abort_listener(&self, key: &TunnelKey) {
+    if let Some(h) = self.listeners.lock().await.remove(key) {
+      h.abort();
+    }
+  }
+
+  async fn spawn_tcp_listener(&self, key: TunnelKey, port: u16) -> Result<(), IoError> {
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| {
+      tracing::warn!("bind tunnel port {port} failed: {e}");
+      IoError::Io(e)
+    })?;
     let core = self.clone();
-    tokio::spawn(async move {
-      let listener = match TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => {
-          tracing::warn!("bind tunnel port {port} failed: {e}");
-          return;
-        }
-      };
+    let k = key.clone();
+    let handle = tokio::spawn(async move {
       loop {
         let (socket, _) = match listener.accept().await {
           Ok(v) => v,
           Err(_) => continue,
         };
         let core = core.clone();
-        let key = key.clone();
+        let key = k.clone();
         tokio::spawn(async move {
           core.handle_flow(key, socket, Vec::new()).await;
         });
       }
-    });
+    })
+    .abort_handle();
+    self.listeners.lock().await.insert(key, handle);
+    Ok(())
   }
 
-  fn spawn_udp_listener(&self, key: TunnelKey, port: u16) {
+  async fn spawn_udp_listener(&self, key: TunnelKey, port: u16) -> Result<(), IoError> {
+    let udp = UdpSocket::bind(("0.0.0.0", port)).await.map_err(|e| {
+      tracing::warn!("bind udp port {port} failed: {e}");
+      IoError::Io(e)
+    })?;
     let core = self.clone();
-    tokio::spawn(async move {
-      let udp = match UdpSocket::bind(("0.0.0.0", port)).await {
-        Ok(s) => s,
-        Err(e) => {
-          tracing::warn!("bind udp port {port} failed: {e}");
-          return;
-        }
-      };
-      let (sid, outbound, rx) = match core.begin_flow(&key).await {
+    let k = key.clone();
+    let join = tokio::spawn(async move {
+      let (sid, outbound, rx) = match core.begin_flow(&k).await {
         Ok(v) => v,
         Err(e) => {
-          tracing::warn!("begin flow for {key:?} failed: {e}");
+          tracing::warn!("begin flow for {k:?} failed: {e}");
           return;
         }
       };
-      let owner = core
-        .registry
-        .read()
-        .await
-        .get(&key)
-        .map(|s| s.owner.clone());
+      let owner = core.registry.read().await.get(&k).map(|s| s.owner.clone());
       let (tcounters, ccounters) = match core.metrics.as_ref() {
         Some(m) => (
-          m.tunnel(&metrics_id(&key)),
+          m.tunnel(&metrics_id(&k)),
           owner.as_deref().and_then(|o| m.client(o)),
         ),
         None => (None, None),
@@ -461,11 +489,11 @@ impl ServerCore {
         Box::new(CountingRead::new(dr, egress_targets)) as Box<dyn DataRead>,
         Box::new(CountingWrite::new(dw, ingress_targets)) as Box<dyn DataWrite>,
       );
-      let handle = core
+      let limit_handle = core
         .limiter
         .as_ref()
-        .map(|l| l.handle(&metrics_id(&key), now_unix()));
-      let res = udp_tunnel_server(udp, dr, dw, handle).await;
+        .map(|l| l.handle(&metrics_id(&k), now_unix()));
+      let res = udp_tunnel_server(udp, dr, dw, limit_handle).await;
       if let Some(c) = &tcounters {
         c.flow_ended(res.is_err());
       }
@@ -474,6 +502,8 @@ impl ServerCore {
       }
       let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
     });
+    self.listeners.lock().await.insert(key, join.abort_handle());
+    Ok(())
   }
 }
 
@@ -499,6 +529,7 @@ impl Server {
         metrics: None,
         terminator: None,
         limiter: None,
+        listeners: Arc::new(Mutex::new(HashMap::new())),
       },
     }
   }
@@ -610,6 +641,7 @@ mod session_tests {
       metrics: None,
       terminator: None,
       limiter: None,
+      listeners: Arc::new(Mutex::new(HashMap::new())),
     }
   }
 
