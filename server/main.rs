@@ -75,6 +75,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let ledger = if let Some(dir) = &config.ledger_dir {
     let ledger = Arc::new(intrax_metrics::ledger::Ledger::open(dir)?);
     ledger.restore_into(&metrics)?;
+    if let Some(days) = config.ledger_retain_days {
+      let _ = ledger.prune(days, now_unix());
+    }
     let l = ledger.clone();
     let m = metrics.clone();
     let mut sr = shutdown_rx.clone();

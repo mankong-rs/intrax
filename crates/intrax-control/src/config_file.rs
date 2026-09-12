@@ -32,6 +32,8 @@ pub struct ServerToml {
   #[serde(default)]
   pub ledger_flush_secs: Option<u64>,
   #[serde(default)]
+  pub ledger_retain_days: Option<u32>,
+  #[serde(default)]
   pub limits: LimitsToml,
   #[serde(default)]
   pub dashboard_bind: Option<String>,
@@ -153,6 +155,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_port: t.dashboard_port,
     ledger_dir: t.ledger_dir,
     ledger_flush_secs: t.ledger_flush_secs.unwrap_or(60),
+    ledger_retain_days: t.ledger_retain_days,
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
     limits: intrax_core::config::LimitsConfig {

@@ -257,18 +257,41 @@ impl Ledger {
     }
 
     st.last.updated_at = now;
+    let prev_flush = st.last_flush_at;
     st.last_flush_at = now;
+    let total_secs = now.saturating_sub(prev_flush);
 
     if !rec.tunnels.is_empty() || !rec.clients.is_empty() {
-      let line = serde_json::to_string(&rec)?;
-      let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(day_path(&self.dir, now))?;
-      writeln!(f, "{line}")?;
+      if total_secs > 0 && day_str(prev_flush) != day_str(now) {
+        // 跨 UTC 日：按时间比例把增量拆到前一日与新一日，避免整段记到新日。
+        let midnight = (prev_flush / 86_400 + 1) * 86_400;
+        let before = midnight.saturating_sub(prev_flush).min(total_secs);
+        let ratio = before as f64 / total_secs as f64;
+        let (r1, r2) = split_record(&rec, ratio, prev_flush, midnight);
+        append_record(&self.dir, &r1)?;
+        append_record(&self.dir, &r2)?;
+      } else {
+        append_record(&self.dir, &rec)?;
+      }
     }
     write_totals_atomic(&self.dir, &st.last)?;
     Ok(())
+  }
+
+  /// 删除早于 `now - retain_days*86400` 的日文件，返回删除数量。
+  pub fn prune(&self, retain_days: u32, now: u64) -> Result<u32, LedgerError> {
+    let cutoff = day_start_utc(now).saturating_sub(retain_days as u64 * 86_400);
+    let mut removed = 0u32;
+    for path in self.jsonl_files()? {
+      if let Some(name) = path.file_stem().and_then(|s| s.to_str())
+        && let Some(day_start) = parse_day(name)
+        && day_start < cutoff
+      {
+        fs::remove_file(&path)?;
+        removed += 1;
+      }
+    }
+    Ok(removed)
   }
 
   fn jsonl_files(&self) -> Result<Vec<PathBuf>, LedgerError> {
@@ -283,7 +306,23 @@ impl Ledger {
     Ok(out)
   }
 
-  /// 聚合半开区间 `[from, to)` 内的增量总和。
+  /// 仅返回日期范围可能覆盖 `[from, to)` 的文件。
+  fn jsonl_files_in(&self, from: u64, to: u64) -> Result<Vec<PathBuf>, LedgerError> {
+    let mut out = Vec::new();
+    for path in self.jsonl_files()? {
+      if let Some(name) = path.file_stem().and_then(|s| s.to_str())
+        && let Some(day_start) = parse_day(name)
+      {
+        let day_end = day_start + 86_400;
+        if day_end > from && day_start < to.max(from + 1) {
+          out.push(path);
+        }
+      }
+    }
+    Ok(out)
+  }
+
+  /// 聚合半开区间 `[from, to)` 内的增量总和；跳过损坏行。
   pub fn aggregate(&self, from: u64, to: u64) -> Result<Report, LedgerError> {
     let mut report = Report {
       from,
@@ -291,14 +330,16 @@ impl Ledger {
       tunnels: BTreeMap::new(),
       clients: BTreeMap::new(),
     };
-    for path in self.jsonl_files()? {
+    for path in self.jsonl_files_in(from, to)? {
       let file = fs::File::open(&path)?;
       for line in BufReader::new(file).lines() {
         let line = line?;
         if line.trim().is_empty() {
           continue;
         }
-        let rec: Record = serde_json::from_str(&line)?;
+        let Ok(rec) = serde_json::from_str::<Record>(&line) else {
+          continue; // 损坏/半写行：跳过
+        };
         if rec.ts < from || rec.ts >= to {
           continue;
         }
@@ -312,6 +353,73 @@ impl Ledger {
     }
     Ok(report)
   }
+}
+
+fn append_record(dir: &Path, rec: &Record) -> Result<(), LedgerError> {
+  let line = serde_json::to_string(rec)?;
+  let mut f = fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(day_path(dir, rec.ts))?;
+  writeln!(f, "{line}")?;
+  Ok(())
+}
+
+fn scale_acc(a: &Acc, ratio: f64) -> Acc {
+  Acc {
+    egress: (a.egress as f64 * ratio) as u64,
+    ingress: (a.ingress as f64 * ratio) as u64,
+    flows: (a.flows as f64 * ratio) as u64,
+    errors: (a.errors as f64 * ratio) as u64,
+  }
+}
+
+fn sub_acc(a: &Acc, b: &Acc) -> Acc {
+  Acc {
+    egress: a.egress.saturating_sub(b.egress),
+    ingress: a.ingress.saturating_sub(b.ingress),
+    flows: a.flows.saturating_sub(b.flows),
+    errors: a.errors.saturating_sub(b.errors),
+  }
+}
+
+fn split_record(rec: &Record, ratio: f64, prev_ts: u64, next_ts: u64) -> (Record, Record) {
+  let mut r1 = Record {
+    ts: prev_ts,
+    interval_secs: 0,
+    tunnels: BTreeMap::new(),
+    clients: BTreeMap::new(),
+  };
+  let mut r2 = Record {
+    ts: next_ts,
+    interval_secs: 0,
+    tunnels: BTreeMap::new(),
+    clients: BTreeMap::new(),
+  };
+  for (id, a) in &rec.tunnels {
+    let first = scale_acc(a, ratio);
+    r2.tunnels.insert(id.clone(), sub_acc(a, &first));
+    if !first.is_zero() {
+      r1.tunnels.insert(id.clone(), first);
+    }
+  }
+  for (id, a) in &rec.clients {
+    let first = scale_acc(a, ratio);
+    r2.clients.insert(id.clone(), sub_acc(a, &first));
+    if !first.is_zero() {
+      r1.clients.insert(id.clone(), first);
+    }
+  }
+  (r1, r2)
+}
+
+/// 解析 `YYYY-MM-DD` 为当日 UTC 起点。
+fn parse_day(name: &str) -> Option<u64> {
+  let mut it = name.split('-');
+  let y: i64 = it.next()?.parse().ok()?;
+  let m: u32 = it.next()?.parse().ok()?;
+  let d: u32 = it.next()?.parse().ok()?;
+  Some((days_from_civil(y, m, d).max(0) as u64) * 86_400)
 }
 
 #[cfg(test)]
@@ -432,6 +540,54 @@ mod tests {
     ledger.flush(&reg, 1_060).unwrap();
     let text2 = fs::read_to_string(day_path(&dir, 1_000)).unwrap();
     assert_eq!(text2.lines().count(), 1);
+  }
+
+  #[test]
+  fn flush_splits_at_midnight() {
+    use std::sync::atomic::Ordering;
+    let dir = temp_dir("midnight");
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:1");
+    let ledger = Ledger::open(&dir).unwrap();
+    ledger.flush(&reg, 86_000).unwrap();
+    reg
+      .tunnel("tcp:1")
+      .unwrap()
+      .bytes_egress
+      .fetch_add(1000, Ordering::Relaxed);
+    ledger.flush(&reg, 86_800).unwrap();
+    let prev = fs::read_to_string(day_path(&dir, 86_000)).unwrap();
+    let rec: Record = serde_json::from_str(prev.lines().last().unwrap()).unwrap();
+    let e = rec.tunnels.get("tcp:1").map(|a| a.egress).unwrap_or(0);
+    assert!(e > 0 && e < 1000, "split egress={e}");
+  }
+
+  #[test]
+  fn aggregate_skips_bad_lines() {
+    let dir = temp_dir("badline");
+    fs::create_dir_all(&dir).unwrap();
+    let mut good = Record {
+      ts: 100,
+      interval_secs: 60,
+      tunnels: BTreeMap::new(),
+      clients: BTreeMap::new(),
+    };
+    good.tunnels.insert(
+      "tcp:1".into(),
+      Acc {
+        egress: 7,
+        ingress: 0,
+        flows: 1,
+        errors: 0,
+      },
+    );
+    let mut text = String::from("{not valid json\n");
+    text.push_str(&serde_json::to_string(&good).unwrap());
+    text.push('\n');
+    fs::write(day_path(&dir, 100), text).unwrap();
+    let ledger = Ledger::open(&dir).unwrap();
+    let rep = ledger.aggregate(0, 200).unwrap();
+    assert_eq!(rep.tunnels["tcp:1"].egress, 7);
   }
 
   #[test]

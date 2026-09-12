@@ -40,6 +40,8 @@ pub struct ServerConfig {
   pub ledger_dir: Option<String>,
   /// 账本 flush 周期（秒）。
   pub ledger_flush_secs: u64,
+  /// 账本保留天数；`None` 表示不自动清理。
+  pub ledger_retain_days: Option<u32>,
   /// 配额与限速（per-tunnel + 全局默认）。
   pub limits: LimitsConfig,
   /// 面板绑定地址；缺省 `127.0.0.1`。
@@ -66,6 +68,7 @@ impl Default for ServerConfig {
       max_connections_per_client: 10_000,
       ledger_dir: None,
       ledger_flush_secs: 60,
+      ledger_retain_days: None,
       limits: LimitsConfig::default(),
       dashboard_bind: None,
       dashboard_token: None,
