@@ -90,6 +90,25 @@ pub struct ServerCore {
   terminator: Option<Arc<TlsAcceptor>>,
   limiter: Option<Arc<Limiter>>,
   listeners: Arc<Mutex<HashMap<TunnelKey, tokio::task::AbortHandle>>>,
+  max_clients: usize,
+  max_flows_per_client: usize,
+  active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+}
+
+/// 会话活跃流计数守卫：Drop 时递减。
+struct FlowGuard {
+  map: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+  owner: String,
+}
+
+impl Drop for FlowGuard {
+  fn drop(&mut self) {
+    if let Ok(mut m) = self.map.lock()
+      && let Some(n) = m.get_mut(&self.owner)
+    {
+      *n = n.saturating_sub(1);
+    }
+  }
 }
 
 impl ServerCore {
@@ -160,6 +179,29 @@ impl ServerCore {
       tracing::warn!("admission denied (quota) for {id}");
       return;
     }
+    let owner = self
+      .registry
+      .read()
+      .await
+      .get(&key)
+      .map(|s| s.owner.clone());
+    let Some(owner) = owner else {
+      tracing::warn!("flow for unregistered tunnel {id}");
+      return;
+    };
+    {
+      let mut a = self.active_flows.lock().unwrap();
+      let n = a.entry(owner.clone()).or_insert(0);
+      if *n as usize >= self.max_flows_per_client {
+        tracing::warn!("flow cap reached for {owner}");
+        return;
+      }
+      *n += 1;
+    }
+    let _guard = FlowGuard {
+      map: self.active_flows.clone(),
+      owner: owner.clone(),
+    };
     let (sid, outbound, rx) = match self.begin_flow(&key).await {
       Ok(v) => v,
       Err(e) => {
@@ -167,14 +209,8 @@ impl ServerCore {
         return;
       }
     };
-    let owner = self
-      .registry
-      .read()
-      .await
-      .get(&key)
-      .map(|s| s.owner.clone());
     let (tcounters, ccounters) = match self.metrics.as_ref() {
-      Some(m) => (m.tunnel(&id), owner.as_deref().and_then(|o| m.client(o))),
+      Some(m) => (m.tunnel(&id), m.client(&owner)),
       None => (None, None),
     };
     if let Some(c) = &tcounters {
@@ -245,6 +281,19 @@ impl ServerCore {
       }
     };
     let session_id = self.session_id.fetch_add(1, Ordering::Relaxed);
+    if self.clients.read().await.len() >= self.max_clients {
+      let _ = control
+        .send(&Message::HelloResponse(HelloResponse {
+          negotiated_version: ProtocolVersion::CURRENT,
+          session_id: 0,
+          error: Some(OpError {
+            code: 6,
+            message: "too many clients".into(),
+          }),
+        }))
+        .await;
+      return Ok(());
+    }
     control
       .send(&Message::HelloResponse(HelloResponse {
         negotiated_version: version,
@@ -513,6 +562,8 @@ pub struct Server {
 
 impl Server {
   pub fn new(config: ServerConfig) -> Self {
+    let config_max_clients = config.max_clients;
+    let config_max_flows = config.max_connections_per_client;
     Self {
       core: ServerCore {
         token: config.token,
@@ -530,6 +581,9 @@ impl Server {
         terminator: None,
         limiter: None,
         listeners: Arc::new(Mutex::new(HashMap::new())),
+        max_clients: config_max_clients,
+        max_flows_per_client: config_max_flows,
+        active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
       },
     }
   }
@@ -642,6 +696,9 @@ mod session_tests {
       terminator: None,
       limiter: None,
       listeners: Arc::new(Mutex::new(HashMap::new())),
+      max_clients: 1000,
+      max_flows_per_client: 10_000,
+      active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
     }
   }
 
