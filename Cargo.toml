@@ -13,6 +13,13 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
+intrax-core = { path = "crates/intrax-core" }
+intrax-io = { path = "crates/intrax-io" }
+intrax-control = { path = "crates/intrax-control" }
+intrax-metrics = { path = "crates/intrax-metrics" }
+intrax-dashboard = { path = "crates/intrax-dashboard" }
+intrax-dashboard-web = { path = "crates/intrax-dashboard-web" }
+intrax-client-dashboard = { path = "crates/intrax-client-dashboard" }
 
 # The profile that 'dist' will build with
 [profile.dist]

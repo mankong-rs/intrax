@@ -2,6 +2,7 @@
 name = "intrax-server"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 repository = "https://github.com/mankong-rs/intrax"
 license = "MIT"
 
@@ -10,11 +11,11 @@ name = "intrax-server"
 path = "main.rs"
 
 [dependencies]
-intrax-core = { path = "../crates/intrax-core" }
-intrax-control = { path = "../crates/intrax-control" }
-intrax-dashboard = { path = "../crates/intrax-dashboard" }
-intrax-io = { path = "../crates/intrax-io" }
-intrax-metrics = { path = "../crates/intrax-metrics" }
+intrax-core = { workspace = true }
+intrax-control = { workspace = true }
+intrax-dashboard = { workspace = true }
+intrax-io = { workspace = true }
+intrax-metrics = { workspace = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "time", "signal"] }
 tokio-rustls = "0.26"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
