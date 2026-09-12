@@ -33,10 +33,11 @@ where
   S: AsyncRead + AsyncWrite + Unpin,
 {
   let (mut sr, mut sw) = tokio::io::split(socket);
-  tokio::select! {
-    r = stream_to_socket(&mut *dr, &mut sw) => r,
-    r = socket_to_stream_with_prefix(&mut sr, &mut *dw, prefix) => r,
-  }
+  // 双向驱动至各自结束（join），避免单向 FIN 提前丢弃另一向（half-close）。
+  let a = stream_to_socket(&mut *dr, &mut sw);
+  let b = socket_to_stream_with_prefix(&mut sr, &mut *dw, prefix);
+  let (r1, r2) = tokio::join!(a, b);
+  r1.and(r2)
 }
 
 async fn stream_to_socket<W>(reader: &mut dyn DataRead, socket: &mut W) -> Result<(), IoError>
@@ -167,6 +168,28 @@ mod tests {
     let mut buf2 = [0u8; 4];
     b.read_exact(&mut buf2).await.unwrap();
     assert_eq!(&buf2, b"pong");
+  }
+
+  #[tokio::test]
+  async fn relay_half_close_keeps_other_direction() {
+    let (a, mut b) = duplex(64 * 1024);
+    let (ra, wa) = tokio::io::split(a);
+    let ds = DuplexDataStream {
+      read: ra,
+      write: wa,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut external = TcpStream::connect(addr).await.unwrap();
+    let (server_sock, _) = listener.accept().await.unwrap();
+    tokio::spawn(relay(Box::new(ds), server_sock));
+
+    // external 关闭写方向（FIN），另一向仍应送达本地数据
+    external.shutdown().await.unwrap();
+    b.write_all(b"late").await.unwrap();
+    let mut buf = [0u8; 4];
+    external.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"late");
   }
 
   #[tokio::test]
