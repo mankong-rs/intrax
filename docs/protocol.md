@@ -1,0 +1,89 @@
+# intrax 线路协议参考
+
+本文件描述 intrax 控制面/数据面的线路格式。实现以 `crates/intrax-core` 为准。
+
+## 1. 帧
+
+每个消息编码为一帧：
+
+```
++--------+---------+---------+-------+
+| len u32| ver u8  | mtype   | flags |
+|  (BE)  |         | u16(BE) |  u8   |
++--------+---------+---------+-------+
+|            body (len bytes)        |
++------------------------------------+
+```
+
+- 头长固定 8 字节；`FRAME_HEADER_LEN = 8`。
+- `FRAMING_VERSION = 1`；版本不符返回 `UnsupportedFramingVersion`。
+- `MAX_FRAME_BODY = 64 KiB`；超过即拒绝（防内存放大 DoS）。UDP 最大帧体 65513 < 64 KiB。
+- `flags`：bit0 `ACK_REQUIRED`、bit1 `ERROR`（`Error` 消息置位）、bit2 `EXTENSION`。
+- body 为 TLV 序列。
+
+## 2. TLV
+
+```
++--------+--------+----------+---------+
+| tag u16| flags  | len u16  | value   |
+|  (BE)  |  u8    |  (BE)    | len 字节 |
++--------+--------+----------+---------+
+```
+
+- `flags` 的 critical 位：未知 **critical** tag → `UnsupportedField`；未知非 critical tag → 忽略。
+- 字符串/字节向量以 `u16` 长度前缀（`put_str`/`read_str`）。
+- 嵌套 TLV（如 `OT_SPEC`、`TO_KEY`）的值本身是编码后的 TLV 序列。
+
+## 3. 消息类型（mtype）
+
+| mtype | 名称 | 方向 | 说明 |
+|-------|------|------|------|
+| 0x0001 | `Hello` | C→S | version、token、capabilities |
+| 0x0002 | `HelloResponse` | S→C | 协商版本、session id、可选 error |
+| 0x0003 | `OpenTunnel` | C→S | 隧道规格 `spec` |
+| 0x0004 | `TunnelOpened` | S→C | `tunnel_key` 或 error（如端口冲突 code=4） |
+| 0x0005 | `TunnelClosed` | C→S | 关闭隧道（服务端校验 owner） |
+| 0x0006 | `OpenFlow` | S→C | 请求客户端为 `stream_id` 开数据流 |
+| 0x0007 | `FlowClosed` | 双向 | 流结束 |
+| 0x0008 | `Heartbeat` | C→S | 保留 |
+| 0x0009 | `Ping` | 双向 | 保活 |
+| 0x000A | `Pong` | 双向 | 保活应答 |
+| 0x000B | `Error` | 双向 | `code` + `message` |
+| 0x000C | `DataOpen` | C→S | 数据连接首帧：`stream_id`、`tunnel_key`、`tunnel_type` |
+
+关键 TLV tag 见 `crates/intrax-core/src/tags.rs`。
+
+## 4. 隧道键与选择器
+
+- `TunnelType`：1 `tcp`、2 `udp`、3 `http`、4 `https`。
+- `TunnelSelector`：`Port(u16)` 或 `Domain(String)`（域名为小写）。
+- 规则：`tcp`/`udp` 用 `Port`（`public_port`）；`http`/`https` 用 `Domain`。
+- 键字符串（指标/面板 id）：`{type}:{port|domain}`，如 `tcp:2222`、`http:a.example.com`。
+
+## 5. 版本与能力协商
+
+- `Hello.version`（major.minor）与服务端取：major 必须相等，minor 取较小值；否则 `VersionMismatch`。
+- `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
+
+## 6. ALPN
+
+- 控制连接：`intrax-ctl`
+- 数据连接：`intrax-data`
+
+TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 校验客户端证书）。
+
+## 7. 流生命周期
+
+1. 访客连接服务端公网端口 → 服务端 `begin_flow`：登记 `pending[stream_id] = (owner, tx)`，经控制通道发 `OpenFlow`。
+2. 客户端连本地服务并回开数据连接，发 `DataOpen`（首帧）。
+3. 服务端数据 accept：按 `stream_id` 取 pending，**校验 `DataOpen.tunnel_key` 的 owner 与会话一致**，匹配则转发（`relay`，双向至各自结束，支持 half-close），否则丢弃。
+4. 结束发 `FlowClosed`。
+
+`stream_id` 等待有 10s 超时；会话结束清理其 `pending`。
+
+## 8. 计量方向
+
+- `egress`：服务端 → 访客（从隧道读到、写向访客 socket）= 计费方向。
+- `ingress`：访客 → 服务端。
+
+面板与 Prometheus 均按此命名（`bytes_egress`/`bytes_ingress`），旧 `in`/`out` 作为别名保留。
