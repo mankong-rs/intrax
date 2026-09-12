@@ -11,8 +11,8 @@ use crate::server::ServerCore;
 
 pub const MAX_HELLO_SIZE: usize = 16 * 1024;
 
-pub async fn https_router(port: u16, core: ServerCore) {
-  let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+pub async fn https_router(port: u16, bind: String, core: ServerCore) {
+  let listener = match TcpListener::bind((bind.as_str(), port)).await {
     Ok(l) => l,
     Err(e) => {
       tracing::warn!("bind https port {port} failed: {e}");

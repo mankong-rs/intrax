@@ -6,8 +6,8 @@ use crate::server::ServerCore;
 
 pub const MAX_HEAD_SIZE: usize = 16 * 1024;
 
-pub async fn http_router(port: u16, core: ServerCore) {
-  let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+pub async fn http_router(port: u16, bind: String, core: ServerCore) {
+  let listener = match TcpListener::bind((bind.as_str(), port)).await {
     Ok(l) => l,
     Err(e) => {
       tracing::warn!("bind http port {port} failed: {e}");
@@ -103,7 +103,12 @@ fn parse_host(head: &[u8]) -> Option<&str> {
     if let Some((k, v)) = line.split_once(':')
       && k.trim().eq_ignore_ascii_case("host")
     {
-      return Some(v.trim());
+      let v = v.trim();
+      // 去掉可选端口：`example.com:8080` → `example.com`（IPv6 字面量不动）。
+      return Some(match v.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => v,
+      });
     }
   }
   None
@@ -112,8 +117,19 @@ fn parse_host(head: &[u8]) -> Option<&str> {
 pub(crate) fn inject_forwarded(head: &[u8], client_ip: &str, proto: &str) -> Vec<u8> {
   let text = std::str::from_utf8(head).unwrap_or("");
   if let Some(pos) = text.find("\r\n\r\n") {
-    let mut out = text[..pos].to_string();
-    out.push_str("\r\n");
+    let mut out = String::new();
+    // 剥离访客自带的转发头，避免伪造。
+    for line in text[..pos].split("\r\n") {
+      let lower = line.to_ascii_lowercase();
+      if lower.starts_with("x-forwarded-for:")
+        || lower.starts_with("x-real-ip:")
+        || lower.starts_with("x-forwarded-proto:")
+      {
+        continue;
+      }
+      out.push_str(line);
+      out.push_str("\r\n");
+    }
     out.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
     out.push_str(&format!("X-Real-IP: {client_ip}\r\n"));
     out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
@@ -132,6 +148,20 @@ mod tests {
   fn find_double_crlf_works() {
     assert_eq!(find_double_crlf(b"GET / HTTP/1.1\r\n\r\n"), Some(14));
     assert_eq!(find_double_crlf(b"abc"), None);
+  }
+
+  #[test]
+  fn parse_host_strips_port() {
+    let head = b"GET / HTTP/1.1\r\nHost: a.example.com:8080\r\n\r\n";
+    assert_eq!(parse_host(head), Some("a.example.com"));
+  }
+
+  #[test]
+  fn inject_forwarded_strips_inbound() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 9.9.9.9\r\n\r\n";
+    let out = String::from_utf8(inject_forwarded(head, "1.2.3.4", "http")).unwrap();
+    assert!(!out.contains("9.9.9.9"));
+    assert!(out.contains("X-Forwarded-For: 1.2.3.4"));
   }
 
   #[test]

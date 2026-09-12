@@ -90,6 +90,7 @@ pub struct ServerCore {
   terminator: Option<Arc<TlsAcceptor>>,
   limiter: Option<Arc<Limiter>>,
   listeners: Arc<Mutex<HashMap<TunnelKey, tokio::task::AbortHandle>>>,
+  bind: String,
   max_clients: usize,
   max_flows_per_client: usize,
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
@@ -581,6 +582,7 @@ impl Server {
         terminator: None,
         limiter: None,
         listeners: Arc::new(Mutex::new(HashMap::new())),
+        bind: config.bind.clone(),
         max_clients: config_max_clients,
         max_flows_per_client: config_max_flows,
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -664,14 +666,16 @@ impl Server {
 
     if let Some(port) = self.core.http_port {
       let core = self.core.clone();
+      let bind = self.core.bind.clone();
       tokio::spawn(async move {
-        crate::http::http_router(port, core).await;
+        crate::http::http_router(port, bind, core).await;
       });
     }
     if let Some(port) = self.core.https_port {
       let core = self.core.clone();
+      let bind = self.core.bind.clone();
       tokio::spawn(async move {
-        crate::https::https_router(port, core).await;
+        crate::https::https_router(port, bind, core).await;
       });
     }
 
@@ -717,6 +721,7 @@ mod session_tests {
       terminator: None,
       limiter: None,
       listeners: Arc::new(Mutex::new(HashMap::new())),
+      bind: "0.0.0.0".into(),
       max_clients: 1000,
       max_flows_per_client: 10_000,
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
