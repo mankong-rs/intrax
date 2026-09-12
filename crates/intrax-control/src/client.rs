@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
@@ -77,6 +78,8 @@ pub struct Client {
   heartbeat_timeout: Duration,
   state: Option<Arc<ClientState>>,
   cmd_rx: Option<mpsc::UnboundedReceiver<ClientCommand>>,
+  /// 运行时新增（面板）的隧道，重连后需重新注册。
+  extra_specs: std::sync::Mutex<HashMap<TunnelKey, TunnelSpec>>,
 }
 
 impl Client {
@@ -87,6 +90,7 @@ impl Client {
       heartbeat_timeout: Duration::from_secs(90),
       state: None,
       cmd_rx: None,
+      extra_specs: std::sync::Mutex::new(HashMap::new()),
     }
   }
 
@@ -113,19 +117,28 @@ impl Client {
   pub async fn run(mut self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
     let mut backoff = Duration::from_secs(1);
     let mut cmd_rx = self.cmd_rx.take();
+    let connected = Arc::new(AtomicBool::new(false));
+    let mut attempt: u32 = 0;
     loop {
       if let Some(s) = &self.state {
         s.set_connection(ConnectionState::Connecting);
       }
-      match self.session(dialer.as_ref(), &mut cmd_rx).await {
+      match self.session(dialer.as_ref(), &mut cmd_rx, &connected).await {
         Ok(()) => backoff = Duration::from_secs(1),
         Err(e) => tracing::warn!("session ended: {e}; reconnecting in {backoff:?}"),
+      }
+      // 握手成功过则重置退避与尝试计数（退避只反映“连不上”）。
+      if connected.swap(false, Ordering::Relaxed) {
+        backoff = Duration::from_secs(1);
+        attempt = 0;
+      } else {
+        attempt = attempt.saturating_add(1);
       }
       if let Some(s) = &self.state {
         s.clear_tunnels();
         s.inc_reconnect();
         s.set_connection(ConnectionState::Reconnecting {
-          attempt: 0,
+          attempt,
           next_in: backoff.as_secs(),
         });
       }
@@ -138,6 +151,7 @@ impl Client {
     &self,
     dialer: &dyn Dialer,
     cmd_rx: &mut Option<mpsc::UnboundedReceiver<ClientCommand>>,
+    connected: &AtomicBool,
   ) -> Result<(), IoError> {
     let mut control = dialer.connect_control().await?;
     let hello = Message::Hello(Hello {
@@ -162,6 +176,7 @@ impl Client {
       ))));
     }
     tracing::info!("session established");
+    connected.store(true, Ordering::Relaxed);
     if let Some(s) = &self.state {
       s.clear_tunnels();
       s.set_connection(ConnectionState::Connected {
@@ -171,7 +186,9 @@ impl Client {
     }
 
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
-    for spec in &self.config.tunnels {
+    let mut all_specs = self.config.tunnels.clone();
+    all_specs.extend(self.extra_specs.lock().unwrap().values().cloned());
+    for spec in &all_specs {
       control
         .send(&Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
         .await?;
@@ -329,7 +346,8 @@ impl Client {
             }
             Some(ClientCommand::AddTunnel(spec)) => {
               if let Some(k) = spec_id(&spec) {
-                pending_specs.insert(k, spec.clone());
+                pending_specs.insert(k.clone(), spec.clone());
+                self.extra_specs.lock().unwrap().insert(k, spec.clone());
               }
               control.send(&Message::OpenTunnel(OpenTunnel { spec })).await?;
             }
@@ -340,6 +358,8 @@ impl Client {
                 }))
                 .await?;
               specs.remove(&key);
+              pending_specs.remove(&key);
+              self.extra_specs.lock().unwrap().remove(&key);
               if let Some(s) = &self.state {
                 s.remove_tunnel(&metrics_id(&key));
               }
