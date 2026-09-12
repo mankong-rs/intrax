@@ -47,24 +47,29 @@ fn now_ts() -> u64 {
     .unwrap_or(0)
 }
 
+/// 面板依赖上下文。
+pub struct DashboardCtx {
+  pub registry: Arc<MetricsRegistry>,
+  pub ledger: Option<Arc<Ledger>>,
+  pub limiter: Option<Arc<Limiter>>,
+  pub config_path: Option<std::path::PathBuf>,
+  pub core: Option<intrax_control::server::ServerCore>,
+}
+
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
 pub async fn serve(
   bind: &str,
   port: u16,
-  registry: Arc<MetricsRegistry>,
-  ledger: Option<Arc<Ledger>>,
-  limiter: Option<Arc<Limiter>>,
-  config_path: Option<std::path::PathBuf>,
-  core: Option<intrax_control::server::ServerCore>,
+  ctx: DashboardCtx,
   token: Option<String>,
 ) -> std::io::Result<()> {
   let state = AppState {
-    registry,
+    registry: ctx.registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
-    ledger,
-    limiter,
-    config_path,
-    core,
+    ledger: ctx.ledger,
+    limiter: ctx.limiter,
+    config_path: ctx.config_path,
+    core: ctx.core,
   };
 
   let hs = state.clone();

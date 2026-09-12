@@ -409,4 +409,11 @@ dashboard_bind = "127.0.0.1"
 
 - 访问 `http://<host>:<dashboard_port>`：Overview（连接状态 / 实时流量 / 最近事件）、Tunnels（只读）、Logs（WARN/ERROR）。
 - 页面按角色渲染：服务端面板与客户端面板共用**同一前端产物**，由 `GET /api/v1/meta` 返回 `{role: "server"|"client"}` 区分。
-- `dashboard_bind` 非 loopback 时必须配置 `dashboard_token`（鉴权在阶段 2 启用；当前仅校验配置）。
+- `dashboard_bind` 非 loopback 时必须配置 `dashboard_token`，否则拒绝启动；鉴权已在阶段 2 生效（401 时前端提示输入 token）。
+
+### 服务端面板鉴权与在线管理
+
+- `dashboard_bind`（默认 `127.0.0.1`）与 `dashboard_token`：绑定非 loopback 时必须配置 token，否则拒绝启动。
+- 面板（server 角色）支持：编辑 `[limits]`（写回 `server.toml` 并热应用）、查看在线会话并断开。
+
+> **行为变更**：服务端 dashboard 默认绑定由 `0.0.0.0` 改为 `127.0.0.1`。远程访问请显式设置 `dashboard_bind = "0.0.0.0"` 且配置 `dashboard_token`。

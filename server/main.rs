@@ -134,24 +134,15 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   }
 
   if let Some(port) = dashboard_port {
-    let m = metrics.clone();
-    let l = ledger.clone();
-    let lim = limiter.clone();
-    let core = server.core_handle();
-    let cp = Some(std::path::PathBuf::from(config_path));
+    let ctx = intrax_dashboard::DashboardCtx {
+      registry: metrics.clone(),
+      ledger: ledger.clone(),
+      limiter: Some(limiter.clone()),
+      config_path: Some(std::path::PathBuf::from(config_path)),
+      core: Some(server.core_handle()),
+    };
     tokio::spawn(async move {
-      if let Err(e) = intrax_dashboard::serve(
-        &dashboard_bind,
-        port,
-        m,
-        l,
-        Some(lim),
-        cp,
-        Some(core),
-        dashboard_token,
-      )
-      .await
-      {
+      if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, dashboard_token).await {
         eprintln!("dashboard error: {e}");
       }
     });
