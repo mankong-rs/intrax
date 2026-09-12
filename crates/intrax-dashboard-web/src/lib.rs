@@ -83,7 +83,12 @@ pub fn token_ok(auth_header: Option<&str>, query: Option<&str>, expected: &str) 
   false
 }
 
-/// 给 Router 叠加 Bearer 鉴权（仅保护 `/api` 与 `/ws`；`token=None` 放行）。
+/// 需要鉴权的路径前缀。
+pub fn is_protected(path: &str) -> bool {
+  path.starts_with("/api") || path.starts_with("/ws") || path.starts_with("/metrics")
+}
+
+/// 给 Router 叠加 Bearer 鉴权（保护 `/api`、`/ws`、`/metrics`；`token=None` 放行）。
 pub fn with_auth<S>(router: Router<S>, token: Option<String>) -> Router<S>
 where
   S: Clone + Send + Sync + 'static,
@@ -96,8 +101,7 @@ where
       let token = token.clone();
       async move {
         let path = req.uri().path();
-        let protected = path.starts_with("/api") || path.starts_with("/ws");
-        if !protected {
+        if !is_protected(path) {
           return next.run(req).await;
         }
         let header = req
@@ -143,5 +147,14 @@ mod tests {
     assert!(token_ok(None, Some("s3cr3t"), "s3cr3t"));
     assert!(!token_ok(Some("Bearer nope"), None, "s3cr3t"));
     assert!(!token_ok(None, None, "s3cr3t"));
+  }
+
+  #[test]
+  fn metrics_is_protected() {
+    assert!(is_protected("/metrics"));
+    assert!(is_protected("/api/v1/status"));
+    assert!(is_protected("/ws"));
+    assert!(!is_protected("/assets/x.js"));
+    assert!(!is_protected("/"));
   }
 }
