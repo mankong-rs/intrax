@@ -1,5 +1,11 @@
 use crate::registry::MetricsRegistry;
 
+fn esc(s: &str) -> String {
+  s.replace('\\', "\\\\")
+    .replace('"', "\\\"")
+    .replace('\n', "\\n")
+}
+
 /// 渲染 Prometheus 文本格式。
 pub fn render(registry: &MetricsRegistry) -> String {
   let snap = registry.snapshot();
@@ -33,58 +39,68 @@ pub fn render(registry: &MetricsRegistry) -> String {
   for t in &snap.tunnels {
     out.push_str(&format!(
       "intrax_tunnel_active_flows{{id=\"{}\"}} {}\n",
-      t.id, t.active_flows
+      esc(&t.id),
+      t.active_flows
     ));
   }
   out.push_str("# TYPE intrax_tunnel_total_flows counter\n");
   for t in &snap.tunnels {
     out.push_str(&format!(
       "intrax_tunnel_total_flows{{id=\"{}\"}} {}\n",
-      t.id, t.total_flows
+      esc(&t.id),
+      t.total_flows
     ));
   }
   out.push_str("# TYPE intrax_tunnel_bytes counter\n");
   for t in &snap.tunnels {
     out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"egress\"}} {}\n",
-      t.id, t.bytes_egress
+      esc(&t.id),
+      t.bytes_egress
     ));
     out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"ingress\"}} {}\n",
-      t.id, t.bytes_ingress
+      esc(&t.id),
+      t.bytes_ingress
     ));
     out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"in\"}} {}\n",
-      t.id, t.bytes_egress
+      esc(&t.id),
+      t.bytes_egress
     ));
     out.push_str(&format!(
       "intrax_tunnel_bytes{{id=\"{}\",direction=\"out\"}} {}\n",
-      t.id, t.bytes_ingress
+      esc(&t.id),
+      t.bytes_ingress
     ));
   }
   out.push_str("# TYPE intrax_tunnel_errors counter\n");
   for t in &snap.tunnels {
     out.push_str(&format!(
       "intrax_tunnel_errors{{id=\"{}\"}} {}\n",
-      t.id, t.errors
+      esc(&t.id),
+      t.errors
     ));
   }
   out.push_str("# TYPE intrax_client_active_flows gauge\n");
   for c in &snap.clients {
     out.push_str(&format!(
       "intrax_client_active_flows{{id=\"{}\"}} {}\n",
-      c.id, c.active_flows
+      esc(&c.id),
+      c.active_flows
     ));
   }
   out.push_str("# TYPE intrax_client_bytes counter\n");
   for c in &snap.clients {
     out.push_str(&format!(
       "intrax_client_bytes{{id=\"{}\",direction=\"egress\"}} {}\n",
-      c.id, c.bytes_egress
+      esc(&c.id),
+      c.bytes_egress
     ));
     out.push_str(&format!(
       "intrax_client_bytes{{id=\"{}\",direction=\"ingress\"}} {}\n",
-      c.id, c.bytes_ingress
+      esc(&c.id),
+      c.bytes_ingress
     ));
   }
   out
@@ -109,6 +125,16 @@ mod tests {
     assert!(text.contains("intrax_tunnel_bytes{id=\"tcp:2222\",direction=\"in\"} 10"));
     assert!(text.contains("intrax_total_active_flows 1"));
     assert!(text.contains("intrax_client_active_flows{id=\"session-1\"}"));
+  }
+
+  #[test]
+  fn escapes_label_values() {
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:bad\"x");
+    let t = reg.tunnel("tcp:bad\"x").unwrap();
+    t.bytes_egress.fetch_add(1, Ordering::Relaxed);
+    let text = render(&reg);
+    assert!(text.contains("id=\"tcp:bad\\\"x\""), "text={text}");
   }
 
   #[test]
