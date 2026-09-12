@@ -256,6 +256,14 @@ impl Ledger {
       st.last.clients.insert(c.id.clone(), cur);
     }
 
+    // 回收已消失的 id，避免 last 与 totals 无限增长。
+    st.last
+      .tunnels
+      .retain(|id, _| snap.tunnels.iter().any(|t| &t.id == id));
+    st.last
+      .clients
+      .retain(|id, _| snap.clients.iter().any(|c| &c.id == id));
+
     st.last.updated_at = now;
     let prev_flush = st.last_flush_at;
     st.last_flush_at = now;
