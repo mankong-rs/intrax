@@ -861,8 +861,11 @@ name = "intrax-dashboard-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-body-util",
  "mime_guess",
  "rust-embed",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

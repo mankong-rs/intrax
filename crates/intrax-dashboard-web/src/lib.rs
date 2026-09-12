@@ -149,6 +149,43 @@ mod tests {
     assert!(!token_ok(None, None, "s3cr3t"));
   }
 
+  #[tokio::test]
+  async fn auth_gates_metrics_route() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    let app = with_auth(
+      Router::new().route("/metrics", get(|| async { "ok" })),
+      Some("t".into()),
+    );
+
+    let resp = app
+      .clone()
+      .oneshot(
+        Request::builder()
+          .uri("/metrics")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+      .oneshot(
+        Request::builder()
+          .uri("/metrics")
+          .header("authorization", "Bearer t")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+  }
+
   #[test]
   fn metrics_is_protected() {
     assert!(is_protected("/metrics"));
