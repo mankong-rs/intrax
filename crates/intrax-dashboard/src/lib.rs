@@ -1,19 +1,16 @@
 //! intrax-dashboard：axum 服务——/metrics、/api/v1/*、/ws 实时推送、内嵌 SPA。
 
-mod assets;
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use assets::Assets;
-use axum::body::Body;
 use axum::extract::ws::Message;
-use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
-use axum::http::{StatusCode, Uri, header};
+use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use intrax_dashboard_web::with_assets;
 use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{MetricsRegistry, Snapshot};
@@ -81,53 +78,21 @@ pub async fn serve(
     }
   });
 
-  let app = Router::new()
-    .route("/", get(index_handler))
-    .route("/assets/{*path}", get(asset_handler))
-    .route("/metrics", get(metrics_handler))
-    .route("/api/v1/snapshot", get(snapshot_handler))
-    .route("/api/v1/history", get(history_handler))
-    .route("/api/v1/ledger/report", get(report_handler))
-    .route("/api/v1/limits", get(limits_handler))
-    .route("/ws", get(ws_handler))
-    .fallback(spa_fallback)
-    .with_state(state);
+  let app = with_assets(
+    Router::new()
+      .route("/metrics", get(metrics_handler))
+      .route("/api/v1/snapshot", get(snapshot_handler))
+      .route("/api/v1/history", get(history_handler))
+      .route("/api/v1/ledger/report", get(report_handler))
+      .route("/api/v1/limits", get(limits_handler))
+      .route("/ws", get(ws_handler)),
+  )
+  .with_state(state);
 
   let addr = format!("0.0.0.0:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
   println!("intrax-dashboard listening on http://{addr}");
   axum::serve(listener, app).await
-}
-
-fn serve_asset(path: &str) -> Option<Response> {
-  let file = Assets::get(path)?;
-  let mime = mime_guess::from_path(path).first_or_octet_stream();
-  let cache = if path == "index.html" {
-    "no-cache"
-  } else {
-    "public, max-age=31536000, immutable"
-  };
-  Response::builder()
-    .header(header::CONTENT_TYPE, mime.as_ref())
-    .header(header::CACHE_CONTROL, cache)
-    .body(Body::from(file.data.into_owned()))
-    .ok()
-}
-
-async fn index_handler() -> Response {
-  serve_asset("index.html").unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
-}
-
-async fn asset_handler(AxumPath(path): AxumPath<String>) -> Response {
-  serve_asset(&format!("assets/{path}")).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
-}
-
-async fn spa_fallback(uri: Uri) -> Response {
-  let p = uri.path();
-  if p.starts_with("/api") || p.starts_with("/ws") || p.starts_with("/metrics") {
-    return StatusCode::NOT_FOUND.into_response();
-  }
-  serve_asset("index.html").unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {

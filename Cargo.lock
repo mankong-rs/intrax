@@ -827,13 +827,21 @@ name = "intrax-dashboard"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "intrax-dashboard-web",
  "intrax-io",
  "intrax-metrics",
- "mime_guess",
- "rust-embed",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "intrax-dashboard-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "mime_guess",
+ "rust-embed",
 ]
 
 [[package]]
