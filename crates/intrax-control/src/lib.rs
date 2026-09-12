@@ -7,4 +7,5 @@ pub mod http;
 pub mod https;
 pub mod registry;
 pub mod server;
+pub mod state;
 pub mod udp;
