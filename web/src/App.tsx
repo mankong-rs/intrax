@@ -1,19 +1,37 @@
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Layout } from "@/app/Layout";
 import { Clients } from "@/pages/Clients";
+import { ClientLogs } from "@/pages/client/ClientLogs";
+import { ClientOverview } from "@/pages/client/ClientOverview";
+import { ClientTunnels } from "@/pages/client/ClientTunnels";
 import { Overview } from "@/pages/Overview";
 import { Traffic } from "@/pages/Traffic";
 import { Tunnels } from "@/pages/Tunnels";
+import { useAppStore } from "@/store/app";
 
 export function App() {
+  const role = useAppStore((s) => s.role);
+  if (!role) {
+    return <div className="p-6 text-[var(--muted)]">loading…</div>;
+  }
   return (
     <BrowserRouter>
       <Routes>
         <Route element={<Layout />}>
-          <Route index element={<Overview />} />
-          <Route path="tunnels" element={<Tunnels />} />
-          <Route path="clients" element={<Clients />} />
-          <Route path="traffic" element={<Traffic />} />
+          {role === "server" ? (
+            <>
+              <Route index element={<Overview />} />
+              <Route path="tunnels" element={<Tunnels />} />
+              <Route path="clients" element={<Clients />} />
+              <Route path="traffic" element={<Traffic />} />
+            </>
+          ) : (
+            <>
+              <Route index element={<ClientOverview />} />
+              <Route path="tunnels" element={<ClientTunnels />} />
+              <Route path="logs" element={<ClientLogs />} />
+            </>
+          )}
         </Route>
       </Routes>
     </BrowserRouter>

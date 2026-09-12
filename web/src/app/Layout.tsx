@@ -8,6 +8,7 @@ const titles: Record<string, string> = {
   "/tunnels": "Tunnels",
   "/clients": "Clients",
   "/traffic": "Traffic",
+  "/logs": "Logs",
 };
 
 export function Layout() {

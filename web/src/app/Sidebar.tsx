@@ -1,15 +1,24 @@
-import { Activity, Boxes, Network, Server } from "lucide-react";
+import { Activity, Boxes, Network, ScrollText, Server } from "lucide-react";
 import { NavLink } from "react-router-dom";
 import { cn } from "@/lib/utils";
+import { useAppStore } from "@/store/app";
 
-const items = [
+const serverItems = [
   { to: "/", label: "Overview", icon: Activity, end: true },
   { to: "/tunnels", label: "Tunnels", icon: Boxes, end: false },
   { to: "/clients", label: "Clients", icon: Server, end: false },
   { to: "/traffic", label: "Traffic", icon: Network, end: false },
 ];
 
+const clientItems = [
+  { to: "/", label: "Overview", icon: Activity, end: true },
+  { to: "/tunnels", label: "Tunnels", icon: Boxes, end: false },
+  { to: "/logs", label: "Logs", icon: ScrollText, end: false },
+];
+
 export function Sidebar() {
+  const role = useAppStore((s) => s.role);
+  const items = role === "client" ? clientItems : serverItems;
   return (
     <aside className="w-56 shrink-0 border-r border-[var(--border)] bg-[var(--surface)] px-3 py-4">
       <div className="px-2 pb-4 text-lg font-bold tracking-tight">intrax</div>

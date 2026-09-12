@@ -70,3 +70,68 @@ export async function fetchReport(from: number, to: number): Promise<Report | nu
   if (!res.ok) throw new Error(`report -> ${res.status}`);
   return (await res.json()) as Report;
 }
+
+export type Role = "server" | "client";
+
+export interface Meta {
+  role: Role;
+  version: string;
+}
+
+export function fetchMeta(): Promise<Meta> {
+  return getJson("/api/v1/meta");
+}
+
+export interface ClientConnection {
+  state: "connecting" | "connected" | "reconnecting";
+  session_id?: number;
+  since?: number;
+  attempt?: number;
+  next_in?: number;
+}
+
+export interface ClientTunnel {
+  id: string;
+  tunnel_type: string;
+  local_host: string;
+  local_port: number;
+  public_port: number | null;
+  domain: string | null;
+  tls_terminate: boolean;
+  active_flows: number;
+  total_flows: number;
+  bytes_egress: number;
+  bytes_ingress: number;
+  errors: number;
+}
+
+export interface LogEntry {
+  ts: number;
+  level: string;
+  target: string;
+  message: string;
+}
+
+export interface ClientStatus {
+  connection: ClientConnection;
+  heartbeat_rtt_ms: number | null;
+  reconnect_count: number;
+  server_addr: string;
+  server_port: number;
+  transport: string;
+  tunnels: ClientTunnel[];
+  events: LogEntry[];
+}
+
+export function fetchClientStatus(): Promise<ClientStatus> {
+  return getJson("/api/v1/status");
+}
+export function fetchClientTunnels(): Promise<ClientTunnel[]> {
+  return getJson("/api/v1/tunnels");
+}
+export function fetchClientLogs(level?: string, limit = 100): Promise<LogEntry[]> {
+  const q = new URLSearchParams();
+  if (level) q.set("level", level);
+  q.set("limit", String(limit));
+  return getJson(`/api/v1/logs?${q.toString()}`);
+}
