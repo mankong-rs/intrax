@@ -17,8 +17,8 @@ cargo build --release -p intrax-server -p intrax-client
 
 # macOS → Linux 交叉编译（需 zig + cargo-zigbuild）
 cargo zigbuild --release --target x86_64-unknown-linux-gnu -p intrax-server -p intrax-client
-# 启用 io_uring splice 卸载
-cargo zigbuild --release --target x86_64-unknown-linux-gnu -p intrax-server --features io-uring
+# 启用 io_uring splice 卸载（feature 定义在 intrax-io）
+cargo zigbuild --release --target x86_64-unknown-linux-gnu -p intrax-server --features intrax-io/io-uring
 
 # 发布（cargo-dist，见第 6 节）
 cargo dist build --tag=v0.1.0
@@ -69,6 +69,9 @@ intrax-server gencert ./certs
 | `dashboard_port`  | u16?    | metrics 仪表盘端口                       |
 | `ledger_dir`      | string? | 流量账本目录；缺省则仅进程内计量（不持久化） |
 | `ledger_flush_secs` | u64?  | 账本 flush 周期（秒），默认 60             |
+| `ledger_retain_days` | u32? | 账本保留天数；缺省不自动清理               |
+| `dashboard_bind`  | string? | 面板绑定地址，默认 `127.0.0.1`            |
+| `dashboard_token` | string? | 面板鉴权 Token；非 loopback 绑定时必填      |
 
 示例：
 
@@ -420,3 +423,9 @@ dashboard_bind = "127.0.0.1"
 - 进程支持 SIGINT/SIGTERM 优雅关闭（含账本最终 flush）。
 
 > **行为变更**：服务端 dashboard 默认绑定由 `0.0.0.0` 改为 `127.0.0.1`。远程访问请显式设置 `dashboard_bind = "0.0.0.0"` 且配置 `dashboard_token`。
+
+---
+
+## License
+
+MIT — 见 [LICENSE](LICENSE)。

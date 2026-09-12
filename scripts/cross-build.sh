@@ -4,13 +4,18 @@
 set -euo pipefail
 
 TARGETS=("x86_64-unknown-linux-gnu" "aarch64-unknown-linux-gnu")
-FEATURES="${FEATURES:-io-uring}"   # 可关闭：FEATURES= cargo zigbuild ...
+# feature 定义在 intrax-io；用 `pkg/feature` 语法在选择二进制时启用。
+FEATURES="${FEATURES:-intrax-io/io-uring}"   # 可关闭：FEATURES= scripts/cross-build.sh
 
 for t in "${TARGETS[@]}"; do
   echo "==> zigbuild release for $t (features: ${FEATURES})"
-  cargo zigbuild --release --target "$t" \
-    -p intrax-server -p intrax-client \
-    --features "$FEATURES"
+  if [ -n "$FEATURES" ]; then
+    cargo zigbuild --release --target "$t" \
+      -p intrax-server -p intrax-client \
+      --features "$FEATURES"
+  else
+    cargo zigbuild --release --target "$t" -p intrax-server -p intrax-client
+  fi
 done
 
 echo "==> 产物："
