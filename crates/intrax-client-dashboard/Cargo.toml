@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
+tracing = "0.1"
 intrax-control = { workspace = true }
 intrax-core = { workspace = true }
 intrax-dashboard-web = { workspace = true }

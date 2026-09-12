@@ -202,6 +202,8 @@ pub async fn serve(
     with_assets(
       Router::new()
         .route("/api/v1/meta", get(meta_handler))
+        .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/readyz", get(|| async { StatusCode::OK }))
         .route("/api/v1/status", get(status_handler))
         .route(
           "/api/v1/tunnels",
@@ -221,7 +223,7 @@ pub async fn serve(
 
   let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
-  println!("intrax-client dashboard listening on http://{addr}");
+  tracing::info!("intrax-client dashboard listening on http://{addr}");
   axum::serve(listener, app)
     .with_graceful_shutdown(async move {
       let _ = shutdown_rx.changed().await;

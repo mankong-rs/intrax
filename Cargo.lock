@@ -810,6 +810,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -852,6 +853,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -907,6 +909,7 @@ dependencies = [
  "intrax-metrics",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "tracing-subscriber",
 ]
 

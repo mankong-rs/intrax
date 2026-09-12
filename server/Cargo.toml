@@ -11,6 +11,7 @@ name = "intrax-server"
 path = "main.rs"
 
 [dependencies]
+tracing = "0.1"
 intrax-core = { workspace = true }
 intrax-control = { workspace = true }
 intrax-dashboard = { workspace = true }

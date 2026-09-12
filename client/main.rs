@@ -80,7 +80,7 @@ async fn run(
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {
       if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, token, Some(mgr), sr).await {
-        eprintln!("client dashboard error: {e}");
+        tracing::error!("client dashboard error: {e}");
       }
     });
   }
@@ -119,7 +119,7 @@ async fn run(
       })
     }
   };
-  println!("intrax-client connecting to {}", config.server_addr);
+  tracing::info!("intrax-client connecting to {}", config.server_addr);
   let client = intrax_control::client::Client::new(config)
     .with_state(state)
     .with_commands(cmd_rx);

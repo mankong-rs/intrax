@@ -88,7 +88,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
           _ = tick.tick() => {
             if let Err(e) = l.flush(&m, now_unix()) {
-              eprintln!("ledger flush error: {e}");
+              tracing::error!("ledger flush error: {e}");
             }
           }
           _ = sr.changed() => {
@@ -100,7 +100,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         }
       }
     });
-    println!("intrax ledger at {dir}");
+    tracing::info!("intrax ledger at {dir}");
     Some(ledger)
   } else {
     None
@@ -161,7 +161,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let acceptor = tokio_rustls::TlsAcceptor::from(cert);
     server = server.with_tls_terminator(acceptor);
-    println!("intrax-server https termination listening on :{port}");
+    tracing::info!("intrax-server https termination listening on :{port}");
   }
 
   if let Some(port) = dashboard_port {
@@ -176,11 +176,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
       if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, dashboard_token, sr).await
       {
-        eprintln!("dashboard error: {e}");
+        tracing::error!("dashboard error: {e}");
       }
     });
   }
-  println!("intrax-server control listening on {addr}");
+  tracing::info!("intrax-server control listening on {addr}");
   server
     .run_with_shutdown(control_acc, data_acc, shutdown_rx.clone())
     .await?;

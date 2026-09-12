@@ -104,6 +104,8 @@ pub async fn serve(
         get(get_limits_config).put(put_limits_config),
       )
       .route("/api/v1/meta", get(meta_handler))
+      .route("/healthz", get(|| async { StatusCode::OK }))
+      .route("/readyz", get(|| async { StatusCode::OK }))
       .route("/api/v1/sessions", get(sessions_handler))
       .route(
         "/api/v1/sessions/{owner}/disconnect",
@@ -115,7 +117,7 @@ pub async fn serve(
 
   let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
-  println!("intrax-dashboard listening on http://{addr}");
+  tracing::info!("intrax-dashboard listening on http://{addr}");
   axum::serve(listener, app)
     .with_graceful_shutdown(async move {
       let _ = shutdown_rx.changed().await;
