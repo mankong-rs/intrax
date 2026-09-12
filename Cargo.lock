@@ -824,6 +824,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
@@ -841,6 +842,8 @@ name = "intrax-dashboard"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "intrax-control",
+ "intrax-core",
  "intrax-dashboard-web",
  "intrax-io",
  "intrax-metrics",

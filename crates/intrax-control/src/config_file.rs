@@ -196,6 +196,43 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
   Ok((config, transport))
 }
 
+use intrax_core::config::{LimitSpec, LimitsConfig};
+
+/// 仅更新 server.toml 的 `[limits]` 段，保留其它内容与注释；原子写。
+pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Result<(), String> {
+  let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+  let mut doc = text
+    .parse::<toml_edit::DocumentMut>()
+    .map_err(|e| e.to_string())?;
+  let mut limits_tbl = toml_edit::Table::new();
+  limits_tbl.insert("default", limit_to_inline(&limits.default));
+  let mut tunnels = toml_edit::Table::new();
+  for (id, spec) in &limits.tunnels {
+    tunnels.insert(id, limit_to_inline(spec));
+  }
+  limits_tbl.insert("tunnels", toml_edit::Item::Table(tunnels));
+  doc["limits"] = toml_edit::Item::Table(limits_tbl);
+  let tmp = path.with_extension("toml.tmp");
+  std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+  std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+  Ok(())
+}
+
+fn limit_inline(spec: &LimitSpec) -> toml_edit::InlineTable {
+  let mut t = toml_edit::InlineTable::new();
+  t.insert(
+    "daily_egress_bytes",
+    (spec.daily_egress_bytes as i64).into(),
+  );
+  t.insert("egress_bps", (spec.egress_bps as i64).into());
+  t.insert("burst_bytes", (spec.burst_bytes as i64).into());
+  t
+}
+
+fn limit_to_inline(spec: &LimitSpec) -> toml_edit::Item {
+  toml_edit::Item::Value(toml_edit::Value::InlineTable(limit_inline(spec)))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -322,6 +359,40 @@ dashboard_bind = "0.0.0.0"
     assert_eq!(transport, Transport::Tcp);
     assert_eq!(cfg.tunnels.len(), 1);
     assert_eq!(cfg.tunnels[0].public_port, Some(2222));
+  }
+
+  #[test]
+  fn write_server_limits_preserves_comments() {
+    let dir = std::env::temp_dir().join(format!("intrax-limits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("server.toml");
+    std::fs::write(
+      &path,
+      "# top comment\nbind = \"0.0.0.0\"\ncontrol_port = 7000\n# keep me\ntoken = \"x\"\n",
+    )
+    .unwrap();
+    let limits = intrax_core::config::LimitsConfig {
+      default: intrax_core::config::LimitSpec {
+        daily_egress_bytes: 1234,
+        ..Default::default()
+      },
+      tunnels: [(
+        "tcp:2222".to_string(),
+        intrax_core::config::LimitSpec {
+          egress_bps: 999,
+          ..Default::default()
+        },
+      )]
+      .into_iter()
+      .collect(),
+    };
+    write_server_limits(&path, &limits).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# top comment"));
+    assert!(text.contains("# keep me"));
+    assert!(text.contains("daily_egress_bytes = 1234"));
+    assert!(text.contains("egress_bps = 999"));
   }
 
   #[test]

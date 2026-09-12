@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+intrax-control = { path = "../intrax-control" }
+intrax-core = { path = "../intrax-core" }
 intrax-dashboard-web = { path = "../intrax-dashboard-web" }
 intrax-io = { path = "../intrax-io" }
 intrax-metrics = { path = "../intrax-metrics" }

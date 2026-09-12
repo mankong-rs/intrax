@@ -36,6 +36,7 @@ struct AppState {
   history: Arc<Mutex<VecDeque<HistoryPoint>>>,
   ledger: Option<Arc<Ledger>>,
   limiter: Option<Arc<Limiter>>,
+  config_path: Option<std::path::PathBuf>,
 }
 
 fn now_ts() -> u64 {
@@ -51,12 +52,14 @@ pub async fn serve(
   registry: Arc<MetricsRegistry>,
   ledger: Option<Arc<Ledger>>,
   limiter: Option<Arc<Limiter>>,
+  config_path: Option<std::path::PathBuf>,
 ) -> std::io::Result<()> {
   let state = AppState {
     registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
     ledger,
     limiter,
+    config_path,
   };
 
   let hs = state.clone();
@@ -85,6 +88,10 @@ pub async fn serve(
       .route("/api/v1/history", get(history_handler))
       .route("/api/v1/ledger/report", get(report_handler))
       .route("/api/v1/limits", get(limits_handler))
+      .route(
+        "/api/v1/limits/config",
+        get(get_limits_config).put(put_limits_config),
+      )
       .route("/api/v1/meta", get(meta_handler))
       .route("/ws", get(ws_handler)),
   )
@@ -271,6 +278,92 @@ async fn limits_handler(State(state): State<AppState>) -> Response {
     Some(l) => Json(l.all_status(now_unix())).into_response(),
     None => (StatusCode::NOT_IMPLEMENTED, "limits not enabled").into_response(),
   }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct LimitDto {
+  #[serde(default)]
+  daily_egress_bytes: u64,
+  #[serde(default)]
+  egress_bps: u64,
+  #[serde(default)]
+  burst_bytes: u64,
+}
+
+impl From<intrax_core::config::LimitSpec> for LimitDto {
+  fn from(s: intrax_core::config::LimitSpec) -> Self {
+    Self {
+      daily_egress_bytes: s.daily_egress_bytes,
+      egress_bps: s.egress_bps,
+      burst_bytes: s.burst_bytes,
+    }
+  }
+}
+
+impl From<LimitDto> for intrax_core::config::LimitSpec {
+  fn from(d: LimitDto) -> Self {
+    Self {
+      daily_egress_bytes: d.daily_egress_bytes,
+      egress_bps: d.egress_bps,
+      burst_bytes: d.burst_bytes,
+    }
+  }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct LimitsDto {
+  #[serde(default)]
+  default: LimitDto,
+  #[serde(default)]
+  tunnels: std::collections::BTreeMap<String, LimitDto>,
+}
+
+async fn get_limits_config(State(state): State<AppState>) -> Response {
+  match &state.limiter {
+    Some(l) => {
+      let cfg = l.limits_config();
+      let dto = LimitsDto {
+        default: cfg.default.into(),
+        tunnels: cfg
+          .tunnels
+          .into_iter()
+          .map(|(k, v)| (k, v.into()))
+          .collect(),
+      };
+      Json(dto).into_response()
+    }
+    None => (StatusCode::NOT_IMPLEMENTED, "limits not enabled").into_response(),
+  }
+}
+
+async fn put_limits_config(State(state): State<AppState>, Json(body): Json<LimitsDto>) -> Response {
+  let (Some(l), Some(path)) = (&state.limiter, &state.config_path) else {
+    return (StatusCode::NOT_IMPLEMENTED, "limits not enabled").into_response();
+  };
+  let cfg = intrax_core::config::LimitsConfig {
+    default: body.default.into(),
+    tunnels: body
+      .tunnels
+      .into_iter()
+      .map(|(k, v)| (k, v.into()))
+      .collect(),
+  };
+  if let Err(e) = intrax_control::config_file::write_server_limits(path, &cfg) {
+    return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+  }
+  l.set_default(cfg.default.clone());
+  for (id, spec) in &cfg.tunnels {
+    l.set_tunnel(id, spec.clone());
+  }
+  Json(LimitsDto {
+    default: cfg.default.into(),
+    tunnels: cfg
+      .tunnels
+      .into_iter()
+      .map(|(k, v)| (k, v.into()))
+      .collect(),
+  })
+  .into_response()
 }
 
 #[derive(serde::Serialize)]
