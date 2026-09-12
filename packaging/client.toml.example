@@ -1,0 +1,29 @@
+# intrax 客户端配置示例。复制为 client.toml 并按需修改。
+
+server_addr = "your-server.example.com"
+server_port = 7000
+token = "change-me"          # 与服务端一致
+
+ca_cert_path = "/etc/intrax/certs/ca.crt"
+client_cert_path = "/etc/intrax/certs/client.crt"
+client_key_path = "/etc/intrax/certs/client.key"
+
+transport = "tcp"            # tcp 或 quic
+
+# 本地面板（可选；阶段 2 支持增删改隧道）。
+# dashboard_port = 7600
+# dashboard_bind = "127.0.0.1"   # 非 loopback 时必须配置 dashboard_token
+# dashboard_token = "change-me-too"
+
+[[tunnels]]
+type = "tcp"                 # tcp | udp | http | https
+local_host = "127.0.0.1"
+local_port = 22
+public_port = 2222
+
+# [[tunnels]]
+# type = "https"
+# domain = "app.example.com"
+# local_host = "127.0.0.1"
+# local_port = 8443
+# tls_terminate = true

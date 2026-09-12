@@ -1,0 +1,26 @@
+[Unit]
+Description=intrax server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/intrax-server /etc/intrax/server.toml
+WorkingDirectory=/etc/intrax
+User=intrax
+Group=intrax
+Restart=on-failure
+RestartSec=3
+
+# 加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/intrax
+
+[Install]
+WantedBy=multi-user.target
