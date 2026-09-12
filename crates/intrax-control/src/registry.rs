@@ -133,7 +133,7 @@ impl TunnelRegistry {
     let span = (AUTO_PORT_END - AUTO_PORT_START) as usize + 1;
     for _ in 0..span {
       let p = self.alloc_cursor;
-      self.alloc_cursor = if self.alloc_cursor >= AUTO_PORT_END {
+      self.alloc_cursor = if self.alloc_cursor == AUTO_PORT_END {
         AUTO_PORT_START
       } else {
         self.alloc_cursor + 1

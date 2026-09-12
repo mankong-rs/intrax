@@ -371,10 +371,7 @@ async fn put_limits_config(State(state): State<AppState>, Json(body): Json<Limit
   if let Err(e) = intrax_control::config_file::write_server_limits(path, &cfg) {
     return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
   }
-  l.set_default(cfg.default.clone());
-  for (id, spec) in &cfg.tunnels {
-    l.set_tunnel(id, spec.clone());
-  }
+  l.apply_limits(cfg.clone());
   Json(LimitsDto {
     default: cfg.default.into(),
     tunnels: cfg
