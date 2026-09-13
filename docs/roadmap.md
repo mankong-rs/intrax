@@ -1,0 +1,151 @@
+# intrax 设计评审与演进路线图
+
+- 日期：2026-09-11
+- 定位回顾：**把内网服务安全地暴露给外部访客**的反向隧道（ngrok/frp 类），**不做 P2P**（对端是任意公网访客，无法打洞）。
+- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md`
+
+---
+
+## 1. 现状架构
+
+### 1.1 Crate 分层
+
+| Crate | 职责 |
+|-------|------|
+| `intrax-core` | 协议层（零 I/O）：帧/TLV/消息/隧道键/能力协商/版本/配置类型/错误 |
+| `intrax-io` | 传输层：`transport` trait、TCP+TLS、QUIC（原生 datagram）、帧读写、转发（half-close）、证书、kTLS(Phase A)、io_uring splice、限额器 |
+| `intrax-control` | 控制面：握手鉴权、隧道注册表、服务端会话/监听/准入、客户端重连与命令通道、HTTP/HTTPS 路由、UDP 桥、客户端状态/日志、配置解析与写回 |
+| `intrax-metrics` | 计量：per-tunnel/client 计数、Prometheus、账本（totals + JSONL，跨日切分/保留/报表） |
+| `intrax-dashboard-web` | 共享：嵌入前端产物、SPA fallback、Bearer 鉴权中间件 |
+| `intrax-dashboard` | 服务端面板后端：snapshot/ledger/limits/sessions/meta/health |
+| `intrax-client-dashboard` | 客户端面板后端：status/tunnels CRUD/logs/meta/health |
+| `server` / `client` | 二进制：配置加载、信号与优雅关闭、账本 flush、面板启动 |
+| `web/` | 单 SPA（React 19 + Vite+ + Tailwind v4 + Zustand + Router + Recharts），按 `/api/v1/meta` 角色渲染 |
+
+### 1.2 数据流与控制流
+
+```
+访客 ──(TLS/明文)──► server:public_port / http_port / https_port
+        │路由：Port(public_port) 或 Domain(Host)
+        ▼
+   server 发 OpenFlow(stream_id) ──控制通道(mTLS, ALPN=intrax-ctl)──► client
+        ▲                                                                │
+        └────── 数据连接(ALPN=intrax-data, DataOpen 首帧) ◄──────────────┘
+                                    │
+                             client ──► local_host:local_port
+访客 ◄── server 双向 relay（join，支持 half-close）◄── 隧道 ◄── client
+```
+
+- **认证**：mTLS（CA 校验客户端/服务端证书）+ 注册 token（常量时间比较）。
+- **多路复用**：控制与数据复用同一条 TLS 连接，按 ALPN 区分；QUIC 下数据走 `bi` 流、UDP 走原生 datagram。
+- **可靠性**：客户端永不放弃重连（指数退避，握手成功重置）；心跳/Ping-Pong；服务端准入上限（`max_clients`、每会话流上限）；流等待超时。
+- **计量与治理**：egress（服务端→访客，计费方向）/ingress 计数；账本跨重启；per-tunnel 每日配额 + 令牌桶限速（热应用）。
+
+### 1.3 已具备能力
+
+- 隧道类型：TCP、UDP、HTTP、HTTPS（域名路由 + 服务端 TLS 终结/透传）。
+- 传输：TCP+TLS、QUIC。
+- 双端 Web 面板（服务端：实时/报表/限额/会话管理；客户端：状态/隧道增删改/日志）。
+- 服务端面板：在线编辑 `[limits]`（写回 `server.toml` 并热应用）、断开会话。
+- 客户端面板：增删改隧道（热应用 + 写回 `client.toml`）、手动重连。
+- 可观测：Prometheus（含配额 gauge）、`/healthz`/`/readyz`、账本报表 CLI/API、tracing 日志。
+- 工程：三 OS CI、cargo-deny、Linux `--all-features`、cargo-dist 发布（Linux/macOS/Windows）、交叉编译脚本、LICENSE/协议/使用文档。
+
+---
+
+## 2. 设计评估
+
+### 2.1 优点
+
+- 协议自描述（TLV + 版本/能力协商），扩展位为后续演进留了口子。
+- trait 边界清晰（`transport`），TCP/QUIC 可替换；加固后新增 Linux 快速路径不影响上层。
+- 安全默认（mTLS + token、面板默认 loopback、写盘 0600、常量时间比较）。
+- 计量 → 账本 → 配额/限速 形成成本治理闭环。
+- 单 SPA 双角色，维护成本低。
+
+### 2.2 主要约束（与定位相关）
+
+- **单服务端**：无多边缘/就近接入；单点带宽与故障。
+- **无稳定客户端身份**：一个 CA 下客户端证书可能共享；计量/配额以 `session-N` 与会话绑定，跨重连不连续，无法做 per-client 策略。
+- **认证单一**：面板一个静态 token，无 RBAC/多用户/审计。
+- **配置半热**：`[limits]` 可热应用，其余（端口、证书、传输）需重启。
+- **账本为单机文件**：无跨节点聚合。
+
+### 2.3 技术债 / 风险（本轮加固后仍存）
+
+- kTLS 仅 Phase A（ULP 激活），**无真正内核卸载**；io_uring 仅在 Linux + feature 下启用。
+- 无压缩；无 TLS 会话复用/0-RTT 调优。
+- 前端无 e2e；dashboard HTTP 覆盖有限。
+- Linux 内核特性（kTLS 卸载、io_uring）**未在实机验证**，仅交叉编译通过。
+- 无告警、无速率公平性、无 per-client 额度。
+- 协议尚无“线协议稳定版”与变更策略文档化。
+
+---
+
+## 3. 演进路线图
+
+### P0 · 稳定化与验证（收尾本轮）
+**目标**：把已实现能力在真实环境验证并补齐测试。
+
+- Linux 实机验证 kTLS(ULP)/io_uring：探针 → 基准 → 回落链。
+- 真实负载压测（单隧道吞吐/并发流/内存），产出性能基线。
+- dashboard HTTP 集成测试补齐（limits 往返、sessions、report）。
+- 前端关键流程测试（token、隧道 CRUD、错误态）。
+- 验收：压测报告 + 覆盖率提升 + 无回归。
+
+### P1 · 可运营性与多租户基础
+**目标**：从“能用”到“可运营”。
+
+- **每客户端稳定身份**：独立客户端证书或 client-id，贯穿注册/计量/配额/面板。
+- **管理 API + 审计日志**：会话/隧道/限额变更可审计；面板多用户/token 轮换。
+- **配置热加载**：除连接参数外尽量免重启；面板触发 reload。
+- **可观测增强**：连接客户端数、握手失败、限流丢弃、dashboard 请求指标；告警钩子（webhook）。
+- 验收：可按客户端出账单级用量；所有管理操作有审计。
+
+### P2 · 性能与成本
+**目标**：加密前提下逼近无加密吞吐，降低单位成本。
+
+- **kTLS Phase B**：从 rustls 导出记录层密钥并安装 TX/RX（Linux）。
+- **io_uring splice 全链路**：两端 kTLS socket 直通零拷贝。
+- **多边缘节点 / 就近接入**：客户端选择最近边缘；边缘间或集中式控制面。
+- **可选压缩**（按隧道，zstd）、QUIC 优先 / 0-RTT、TLS 会话复用。
+- 验收：单加密隧道 ≥1 Gbps、CPU 下降 ≥30%（对比用户态）。
+
+### P3 · 平台化
+**目标**：从单机工具到平台。
+
+- **集群控制面**：多边缘统一注册/路由/配额；服务发现与健康。
+- **策略中心**：配额/限流/访问策略由中心下发，边缘执行。
+- **计费/额度**：按客户端/隧道的用量账单与阈值。
+- **插件化隧道类型**：利用 `TunnelType::Ext` / 能力扩展。
+- 验收：水平扩展（多边缘）不掉线；策略一致下发。
+
+### P4 · 生态
+- 客户端桌面 GUI（托盘/一键隧道）；K8s Operator / Helm；Terraform Provider；SDK（Rust/Go）。
+- 验收：一条命令把服务在 K8s 中暴露并可观测。
+
+---
+
+## 4. 近期三个迭代（建议优先级）
+
+1. **P0 验证**：Linux 实机跑通 kTLS/io_uring + 压测，锁定性能与回落行为。
+2. **P1 身份与审计**：引入稳定客户端身份，改造计量/配额/面板；补管理审计。
+3. **P2 首刀**：多边缘节点骨架（边缘注册 + 就近路由），为成本/规模铺路。
+
+## 5. 明确不做 / 暂缓
+
+- **P2P 打洞**：已决策不做（对端是任意访客）；若未来转向“设备组网”，需单独立项（TUN/overlay）。
+- **通用计费/复杂多租户**：随 P3 视需求引入，避免过早复杂化。
+- **服务端强制关闭客户端隧道**：需扩协议，按需求再评估（当前仅在服务端侧断开会话）。
+
+---
+
+## 6. 关键指标（用于衡量演进）
+
+| 维度 | 指标 |
+|------|------|
+| 性能 | 单加密隧道吞吐、CPU/字节、P99 延迟 |
+| 可靠性 | 重连成功率、会话存活时长、隧道注册成功率 |
+| 成本 | 每隧道 egress 字节、边缘带宽利用率 |
+| 安全 | mTLS+token 失败率、面板未授权尝试、证书有效期余量 |
+| 运营 | 在线客户端数、配额/限流触发次数、告警数 |
