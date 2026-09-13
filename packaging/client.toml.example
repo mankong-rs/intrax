@@ -1,4 +1,6 @@
 # intrax 客户端配置示例。复制为 client.toml 并按需修改。
+# 路径可为绝对或相对（相对进程运行目录）；私钥文件建议 chmod 600。
+# 完整使用说明见 docs/usage.md。
 
 server_addr = "your-server.example.com"
 server_port = 7000
@@ -22,8 +24,20 @@ local_port = 22
 public_port = 2222
 
 # [[tunnels]]
+# type = "udp"
+# local_host = "127.0.0.1"
+# local_port = 53
+# public_port = 5353
+
+# [[tunnels]]
+# type = "http"
+# domain = "web.example.com"
+# local_host = "127.0.0.1"
+# local_port = 3000
+
+# [[tunnels]]
 # type = "https"
 # domain = "app.example.com"
 # local_host = "127.0.0.1"
 # local_port = 8443
-# tls_terminate = true
+# tls_terminate = true   # true: 服务端终结 TLS；false: 透传给本地服务终结

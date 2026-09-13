@@ -1,5 +1,7 @@
 # intrax 服务端配置示例。复制为 server.toml 并按需修改。
 # 严格模式（deny_unknown_fields）：只能出现下列键。
+# 路径可为绝对或相对（相对进程运行目录）；私钥与 token 文件建议 chmod 600。
+# 完整使用说明见 docs/usage.md。
 
 bind = "0.0.0.0"
 control_port = 7000

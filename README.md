@@ -7,6 +7,8 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 增强：kTLS Phase A（内核 TLS ULP 激活）、可选 io_uring splice 零拷贝
 
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+
 ---
 
 ## 1. 构建
@@ -103,6 +105,8 @@ transport = "tcp"
 # egress_bps = 10485760
 ```
 
+> 完整带注释示例：`packaging/server.toml.example`；使用流程见 [docs/usage.md](docs/usage.md)。
+
 启动：
 
 ```bash
@@ -154,6 +158,8 @@ intrax-server server.toml
 ```bash
 intrax-client client.toml
 ```
+
+> 完整带注释示例：`packaging/client.toml.example`；使用流程见 [docs/usage.md](docs/usage.md)。
 
 ### 示例 1：TCP 端口转发（暴露本地 SSH）
 
@@ -397,13 +403,17 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
   - 终端 B：`cd web && npm install && npm run dev`（`vp dev`，proxy `/api`、`/ws`、`/metrics` 到 `dashboard_port`，默认 7500）
 - **构建**：`cd web && npm run build`。之后 `cargo build` 会通过 `build.rs` 自动构建前端（需要 `vp` 或 Node+包管理器）。
 - **检查/测试**：`cd web && npm run check`（`vp check`：Oxlint + Oxfmt + tsgo）、`npm run test`（`vp test`，Vitest）。
-- **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`（页面：Overview / Tunnels / Clients / Traffic）。
+- **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`。两端共用同一前端，按角色渲染：
+  - **服务端**：Overview（KPI/实时吞吐）· Tunnels（排序/过滤/配额）· Clients（在线会话，可断开）· Traffic（区间报表）· Limits（在线编辑并热应用）· Settings（token）。
+  - **客户端**：Overview（连接状态/流量/事件）· Tunnels（增删改隧道、重连）· Logs（WARN/ERROR）· Settings（token）。
+
+> 完整的服务端/客户端/Web 面板使用说明见 **[docs/usage.md](docs/usage.md)**。
 
 > 安装 Vite+（可选，若已有 Node+包管理器可跳过）：`curl -fsSL https://vite.plus | bash`，或使用 `web/` 内 `node_modules/.bin/vp`（`npm run` 会自动使用它）。
 
 ### 客户端面板
 
-`intrax-client` 可开启本地只读面板（阶段 1）：在 `client.toml` 配置 `dashboard_port`（如 7600）与可选 `dashboard_bind`（默认 `127.0.0.1`）。
+`intrax-client` 可开启本地面板：在 `client.toml` 配置 `dashboard_port`（如 7600）与可选 `dashboard_bind`（默认 `127.0.0.1`）。
 
 ```toml
 dashboard_port = 7600

@@ -1,0 +1,253 @@
+# intrax 使用指南
+
+本文覆盖 **服务端 / 客户端 / Web 面板** 的完整使用方法。配置字段的逐项说明见
+`packaging/server.toml.example` 与 `packaging/client.toml.example`。
+
+## 0. 角色与拓扑
+
+```
+访客 ──► server（公网）──► 隧道 ──► client（内网）──► local_host:local_port
+```
+
+- **server**：部署在有公网地址的机器，负责在 `public_port` / `http_port` / `https_port`
+  接受访客连接，并把流量经隧道转给 client。
+- **client**：部署在要暴露服务的内网机器，主动连 server（无需公网 IP），把本机
+  `local_host:local_port` 暴露出去。
+- 控制与数据复用同一条 TLS 连接（ALPN 区分）；两端强制 mTLS。
+
+## 1. 准备：证书与 Token
+
+在任意机器执行一次即可：
+
+```bash
+intrax-server gencert ./certs
+# 生成：
+#   ca.crt / server.crt / server.key   服务端用
+#   client.crt / client.key            客户端用
+#   token.txt                          注册 Token
+```
+
+分发：
+
+- 服务端需要 `ca.crt`、`server.crt`、`server.key`。
+- 客户端需要 `ca.crt`、`client.crt`、`client.key`。
+- 两端 `token` 必须相同（`token.txt` 的内容）。
+
+> 证书文件包含私钥，注意权限（建议 `chmod 600 *.key`）。生产环境请替换为受信任 CA 签发的证书。
+
+## 2. 服务端
+
+### 2.1 配置文件
+
+从示例开始：
+
+```bash
+cp packaging/server.toml.example server.toml
+```
+
+最小可用：
+
+```toml
+bind = "0.0.0.0"
+control_port = 7000
+ca_cert_path = "/etc/intrax/certs/ca.crt"
+tls_cert_path = "/etc/intrax/certs/server.crt"
+tls_key_path = "/etc/intrax/certs/server.key"
+token = "change-me"
+```
+
+按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
+`dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
+`[limits.*]`（配额与限速）。完整字段见示例文件。
+
+### 2.2 启动
+
+```bash
+intrax-server server.toml
+# 期望输出：
+#   2026-... INFO intrax-server control listening on 0.0.0.0:7000
+#   2026-... INFO intrax-dashboard listening on http://127.0.0.1:7500   （如启用面板）
+```
+
+后台方式：systemd 或 pm2，见 README 第 5 节。
+
+### 2.3 验证
+
+```bash
+curl -s http://127.0.0.1:7500/healthz          # 200
+curl -s http://127.0.0.1:7500/readyz           # 200
+curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/sessions
+```
+
+`SIGINT`/`SIGTERM` 会优雅关闭（含账本最终 flush）。
+
+## 3. 客户端
+
+### 3.1 配置文件
+
+```bash
+cp packaging/client.toml.example client.toml
+```
+
+最小可用：
+
+```toml
+server_addr = "your-server.example.com"
+server_port = 7000
+token = "change-me"
+ca_cert_path = "certs/ca.crt"
+client_cert_path = "certs/client.crt"
+client_key_path = "certs/client.key"
+
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 22
+public_port = 2222
+```
+
+### 3.2 启动
+
+```bash
+intrax-client client.toml
+# 2026-... INFO intrax-client connecting to your-server.example.com
+# 2026-... INFO session established
+# 2026-... INFO tunnel registered: Port(2222)
+```
+
+客户端会**永不放弃**地重连（指数退避 1s→30s，握手成功即重置）。
+
+### 3.3 隧道类型
+
+| type | 路由键 | 必填 | 说明 |
+|------|--------|------|------|
+| `tcp` | `public_port` | `public_port` | 服务端在 public_port 监听，转发到本地 |
+| `udp` | `public_port` | `public_port` | 同上；`transport="quic"` 走原生 datagram |
+| `http` | `domain` | `domain` | 服务端 `http_port` 按 Host 路由 |
+| `https` | `domain` | `domain` | 服务端 `https_port`；`tls_terminate` 决定是否服务端终结 TLS |
+
+多条隧道直接并列多个 `[[tunnels]]`。示例：
+
+```toml
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 5432
+public_port = 15432
+
+[[tunnels]]
+type = "https"
+domain = "app.example.com"
+local_host = "127.0.0.1"
+local_port = 8443
+tls_terminate = true
+```
+
+## 4. Web 面板使用
+
+两端共用同一套前端，访问后自动按角色渲染：服务端面板（server）与客户端面板（client）。
+角色由 `GET /api/v1/meta` 返回。
+
+### 4.1 通用
+
+- 地址：`http://<host>:<dashboard_port>`。
+- **鉴权**：`dashboard_bind` 为 loopback 时免登录；非 loopback 必须在配置里设置
+  `dashboard_token`，否则进程拒绝启动。配置了 token 时，`/api/*`、`/ws`、`/metrics`
+  都需要 `Authorization: Bearer <token>`。
+- 浏览器里设置 token：进入 **Settings** 页填写并保存（存于 `localStorage`，刷新后生效）。
+  未授权时接口返回 401，页面会提示。
+- 健康检查：`/healthz`、`/readyz`（公开，无需 token）。
+
+### 4.2 服务端面板（server）
+
+| 页面 | 内容 | 可做的操作 |
+|------|------|-----------|
+| **Overview** | 4 个 KPI（egress/s、ingress/s、活跃流、uptime）、实时吞吐曲线、Top 隧道、客户端 | 观察实时负载 |
+| **Tunnels** | 全部隧道：类型、流、上/下行字节与速率、配额进度、`limited` 状态 | 排序、按 id 过滤 |
+| **Clients** | 在线会话：session、连接时长、该会话的隧道 | **断开**某会话（踢下线） |
+| **Traffic** | 按区间的账本报表（需 `ledger_dir`）+ 图 + 表 | 选日期区间、查看汇总 |
+| **Limits** | `[limits]` 编辑：`default` 与 per-tunnel（daily_egress_bytes / egress_bps / burst_bytes） | 保存并**热应用**（同时写回 `server.toml`） |
+| **Settings** | dashboard token 设置 | 保存 |
+
+典型操作：
+
+- **限额调整**：Tunnels 里点进 Limits，改 `default` 或某隧道额度 → 保存 → Tunnels 立即反映。
+- **踢下线**：Clients → 目标会话 → 断开。该客户端控制通道关闭并走重连。
+- **报表**：Traffic 选区间（默认今日）→ 看各隧道/客户端 egress/ingress。
+
+### 4.3 客户端面板（client）
+
+在 `client.toml` 启用：
+
+```toml
+dashboard_port = 7600
+dashboard_bind = "127.0.0.1"
+```
+
+| 页面 | 内容 | 可做的操作 |
+|------|------|-----------|
+| **Overview** | 连接状态、服务端地址/传输、重连次数、RTT、上/下行速率、吞吐图、最近事件 | 观察连接与流量 |
+| **Tunnels** | 已配置隧道（本地映射、public/domain、tls、流量） | **新增 / 编辑 / 删除**隧道；**重连** |
+| **Logs** | 最近 WARN/ERROR 事件 | 级别过滤（all/warn/error） |
+| **Settings** | dashboard token 设置 | 保存 |
+
+- 增删改隧道会**热应用**（走现有控制通道，无需重启）并**写回 `client.toml`**，重启后仍生效。
+- 校验：`tcp`/`udp` 需 `public_port`；`http`/`https` 需 `domain`；端口/域名冲突会被拒绝。
+- 断开/重连：Tunnels 页「重连」立即结束当前会话并重连。
+
+## 5. 常见任务速查
+
+**暴露本地 SSH**
+
+```toml
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 22
+public_port = 2222
+```
+→ `ssh -p 2222 user@server`
+
+**暴露本地 Web（按域名）**：服务端设 `https_port`，客户端：
+
+```toml
+[[tunnels]]
+type = "https"
+domain = "app.example.com"
+local_host = "127.0.0.1"
+local_port = 3000
+tls_terminate = true
+```
+
+**每日 egress 配额 + 限速**（服务端 `server.toml` 或面板 Limits 页）：
+
+```toml
+[limits.default]
+daily_egress_bytes = 1073741824   # 1 GiB/日
+egress_bps = 10485760             # 10 MiB/s
+```
+
+**导出报表**
+
+```bash
+intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
+```
+
+## 6. 故障排查
+
+| 现象 | 排查 |
+|------|------|
+| 客户端一直重连 | 服务端 `control_port` 可达？token 一致？证书/CA 正确？ |
+| 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
+| 服务端拒绝启动（dashboard_token） | `dashboard_bind` 非 loopback 必须配 `dashboard_token` |
+| 端口冲突 / 隧道被拒 | 该 `public_port` 已被占用（含旧会话残留）；换端口或稍后重试 |
+| HTTP 隧道 404 | `domain` 与 `Host` 不匹配（注意 Host 端口的处理）或服务端未开 `http_port` |
+| 本地面板打不开 | 确认 `dashboard_port` 已设置、进程在跑、`dashboard_bind` 与访问地址一致 |
+| Windows/无 kTLS | 自动回退用户态 TLS / 普通拷贝，无需处理 |
+
+## 7. 安全建议
+
+- 面板绑定非 loopback 时务必设置强 `dashboard_token`，并用防火墙限制来源。
+- `*.key` 与 `token.txt` 权限 `600`。
+- 定期轮换证书与 token；`gencert` 生成的为自签名测试证书，生产请用正规 PKI。
+- 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。
