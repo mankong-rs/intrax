@@ -16,7 +16,7 @@ use tokio_rustls::TlsAcceptor;
 
 #[allow(dead_code)]
 async fn require_ktls() -> bool {
-  let probe = intrax_io::linux::probe::probe().await;
+  let probe = intrax_io::linux::probe::probe_basic().await;
   if !probe.ktls {
     eprintln!("skipping: kernel kTLS unavailable");
   }
@@ -25,7 +25,7 @@ async fn require_ktls() -> bool {
 
 #[allow(dead_code)]
 async fn require_ktls_splice() -> bool {
-  let probe = intrax_io::linux::probe::probe().await;
+  let probe = intrax_io::linux::probe::probe_basic().await;
   if !probe.ktls || !probe.splice {
     eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
   }
@@ -104,14 +104,15 @@ async fn stream_pair(suite: CipherSuite, tickets: usize) -> (KtlsTcpStream, Ktls
 
 #[tokio::test]
 async fn probe_reports_ktls_and_splice_support() {
-  let probe = intrax_io::linux::probe::probe().await;
-  eprintln!("linux probe={probe:?}");
-  if !probe.ktls {
+  let basic = intrax_io::linux::probe::probe_basic().await;
+  let full = intrax_io::linux::probe::probe().await;
+  eprintln!("linux probe basic={basic:?} full={full:?}");
+  if !basic.ktls {
     eprintln!("skipping: kernel kTLS unavailable");
     return;
   }
-  assert!(probe.ktls, "kTLS probe failed");
-  assert!(probe.splice, "splice probe failed");
+  assert!(basic.ktls, "kTLS basic probe failed");
+  assert!(basic.splice, "splice probe failed");
 }
 
 #[tokio::test]

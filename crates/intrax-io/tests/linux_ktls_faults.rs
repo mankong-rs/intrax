@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[allow(dead_code)]
 async fn require_ktls() -> bool {
-  let probe = intrax_io::linux::probe::probe().await;
+  let probe = intrax_io::linux::probe::probe_basic().await;
   if !probe.ktls {
     eprintln!("skipping: kernel kTLS unavailable");
   }
@@ -25,7 +25,7 @@ async fn require_ktls() -> bool {
 
 #[allow(dead_code)]
 async fn require_ktls_splice() -> bool {
-  let probe = intrax_io::linux::probe::probe().await;
+  let probe = intrax_io::linux::probe::probe_basic().await;
   if !probe.ktls || !probe.splice {
     eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
   }

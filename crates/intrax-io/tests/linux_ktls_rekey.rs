@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 async fn require_ktls() -> bool {
   let probe = intrax_io::linux::probe::probe().await;
   if !probe.ktls {
-    eprintln!("skipping: kernel kTLS unavailable");
+    eprintln!("skipping: kernel kTLS key-update support unavailable");
   }
   probe.ktls
 }

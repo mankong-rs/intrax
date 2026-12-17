@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 
 #[allow(dead_code)]
 async fn require_ktls() -> bool {
-  let probe = intrax_io::linux::probe::probe().await;
+  let probe = intrax_io::linux::probe::probe_basic().await;
   if !probe.ktls {
     eprintln!("skipping: kernel kTLS unavailable");
   }
@@ -37,11 +37,20 @@ async fn require_ktls() -> bool {
 
 #[allow(dead_code)]
 async fn require_ktls_splice() -> bool {
-  let probe = intrax_io::linux::probe::probe().await;
+  let probe = intrax_io::linux::probe::probe_basic().await;
   if !probe.ktls || !probe.splice {
     eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
   }
   probe.ktls && probe.splice
+}
+
+#[allow(dead_code)]
+async fn require_ktls_rekey() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS key-update support unavailable");
+  }
+  probe.ktls
 }
 
 fn build_configs(certs: &TestCerts, suite: CipherSuite) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
@@ -359,7 +368,7 @@ async fn ktls_splice_bidirectional_aes128_gcm() {
 
 #[tokio::test]
 async fn ktls_key_update_and_control_record() {
-  if !require_ktls().await {
+  if !require_ktls_rekey().await {
     return;
   }
   let (mut server_stream, mut server_kernel, mut client_stream, mut client_kernel) =
@@ -406,7 +415,7 @@ async fn ktls_key_update_and_control_record() {
 
 #[tokio::test]
 async fn ktls_key_update_requested_triggers_peer_response() {
-  if !require_ktls().await {
+  if !require_ktls_rekey().await {
     return;
   }
   let (mut server_stream, mut server_kernel, mut client_stream, mut client_kernel) =
@@ -684,7 +693,7 @@ fn splice_to_pipe(src: RawFd, pipe_w: RawFd, len: usize) -> usize {
 
 #[tokio::test]
 async fn ktls_splice_rx_control_record_returns_einval_and_recovers() {
-  if !require_ktls().await {
+  if !require_ktls_rekey().await {
     return;
   }
   let (mut server_stream, mut server_kernel, client_stream, mut client_kernel) =

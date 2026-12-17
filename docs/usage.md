@@ -283,7 +283,8 @@ ktls = "auto"       # off | auto，默认 off；需重启
 zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
 ```
 
-- 启动时对本机回环执行 kTLS TLS1.3 + 双向 `splice(2)` 探针，日志会打印
+- 启动时对本机回环执行 kTLS TLS1.3 + 双向 `splice(2)` 探针，并验证 TX/RX 在线换钥能力（不支持重复
+  `setsockopt(TLS_TX/TLS_RX)` 的旧内核会返回 `EBUSY`，探针判为不支持）；日志会打印
   `linux fastpath probe: ktls=... splice=...`；失败则自动禁用对应能力，连接继续使用用户态 TLS / 普通拷贝。
 - `ktls=auto` 仅用于 TLS1.3 AES-128-GCM / AES-256-GCM 数据连接；控制连接、HTTP/HTTPS 的 TLS 终结以及
   TLS1.2 不受影响。数据连接关闭会话票据与 0-RTT。内核 `rec_seq` 达到机密性预算一半时主动更新 TX 密钥，

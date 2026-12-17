@@ -559,6 +559,24 @@ impl KtlsTcpStream {
     self.shared.shutdown().await
   }
 
+  /// 探针使用：验证内核是否支持在已有连接上更新 TX/RX 流量密钥。
+  /// 旧内核会对重复 setsockopt(TLS_TX/TLS_RX) 返回 EBUSY（不支持 KeyUpdate）。
+  #[doc(hidden)]
+  pub fn probe_key_update_support(&self) -> bool {
+    let fd = self.shared.fd();
+    let mut kernel = self.shared.kernel.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok((seq, secret)) = kernel.update_tx_secret() else {
+      return false;
+    };
+    if install_tx(fd, &secret, seq).is_err() {
+      return false;
+    }
+    let Ok((seq, secret)) = kernel.update_rx_secret() else {
+      return false;
+    };
+    install_rx(fd, &secret, seq).is_ok()
+  }
+
   pub fn negotiated_suite(&self) -> (CipherSuite, u64) {
     self.shared.identity_info()
   }

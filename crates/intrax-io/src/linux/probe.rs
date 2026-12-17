@@ -50,7 +50,8 @@ async fn probe_pair() -> Result<(KtlsTcpStream, KtlsTcpStream), IoError> {
   Ok((server, client))
 }
 
-async fn probe_ktls() -> Result<(), IoError> {
+/// 返回 (basic_ok, rekey_supported)；basic_ok 为 false 时直接返回错误。
+async fn probe_ktls() -> Result<bool, IoError> {
   let (server, client) = probe_pair().await?;
   let data = vec![0x5au8; 1024];
   let expected = data.clone();
@@ -73,7 +74,8 @@ async fn probe_ktls() -> Result<(), IoError> {
     tokio::try_join!(server.write_all(&data), read_fut).map(|_| ())
   })
   .await
-  .map_err(|_| timeout())?
+  .map_err(|_| timeout())??;
+  Ok(server.probe_key_update_support())
 }
 
 async fn probe_splice() -> Result<(), IoError> {
@@ -128,12 +130,29 @@ async fn probe_splice() -> Result<(), IoError> {
   .map_err(|_| timeout())?
 }
 
-/// 启动探针：验证 kTLS 握手/移交与（可选）双向 splice 在当前内核与环境下可用。
-pub async fn probe() -> LinuxProbe {
-  let ktls = probe_ktls().await.is_ok();
-  if !ktls {
+/// 测试/基础能力探针：只验证 kTLS 握手/移交与双向 splice，不要求内核支持在线换钥。
+pub async fn probe_basic() -> LinuxProbe {
+  let basic = probe_ktls().await.is_ok();
+  if !basic {
     return LinuxProbe::default();
   }
   let splice = probe_splice().await.is_ok();
-  LinuxProbe { ktls, splice }
+  LinuxProbe {
+    ktls: basic,
+    splice,
+  }
+}
+
+/// 启动探针：kTLS 需同时通过握手/移交与在线 TX/RX 换钥能力验证（旧内核重复
+/// setsockopt 返回 EBUSY 时视为不支持，回退用户态 TLS），再验证双向 splice。
+pub async fn probe() -> LinuxProbe {
+  let rekey = match probe_ktls().await {
+    Ok(rekey) => rekey,
+    Err(_) => return LinuxProbe::default(),
+  };
+  if !rekey {
+    return LinuxProbe::default();
+  }
+  let splice = probe_splice().await.is_ok();
+  LinuxProbe { ktls: true, splice }
 }

@@ -38,7 +38,7 @@ cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
 # 或直接使用脚本：scripts/cross-build.sh
 
 # 发布（cargo-dist，见第 6 节）
-cargo dist build --tag=v0.3.0
+cargo dist build --tag=v0.3.1
 ```
 
 产物：`target/{debug,release}/intrax-server` 与 `target/{debug,release}/intrax-client`。
@@ -314,7 +314,7 @@ tls_terminate = true
   ktls = "auto"
   zero_copy = "auto"
   ```
-  启动时会在本机回环执行 kTLS + 双向 splice 探针，日志输出 `linux fastpath probe: ktls=... splice=...`。`ktls=auto` 仅对 TLS1.3 AES-128/256-GCM 数据连接启用内核 TLS，控制连接、HTTP/HTTPS TLS 终结与 TLS1.2 继续走用户态；探针或单连接握手失败会记录原因并回退用户态 TLS。`zero_copy=auto` 仅在 `ktls` 生效且流无速率限制的 TCP 数据面使用 `splice(2)` 零拷贝 relay；有速率限制或 `zero_copy=off` 时使用 kTLS copy 路径。
+  启动时会在本机回环执行 kTLS + 双向 splice 探针，并验证 TX/RX 在线换钥能力（旧内核重复 `setsockopt(TLS_TX/TLS_RX)` 返回 `EBUSY` 时判为不支持）；日志输出 `linux fastpath probe: ktls=... splice=...`。`ktls=auto` 仅对 TLS1.3 AES-128/256-GCM 数据连接启用内核 TLS，控制连接、HTTP/HTTPS TLS 终结与 TLS1.2 继续走用户态；探针或单连接握手失败会记录原因并回退用户态 TLS。`zero_copy=auto` 仅在 `ktls` 生效且流无速率限制的 TCP 数据面使用 `splice(2)` 零拷贝 relay；有速率限制或 `zero_copy=off` 时使用 kTLS copy 路径。
   - 需要内核 `tls` 模块（`sudo modprobe tls`）与 `splice(2)`；缺失时探针失败并安全回退。`[linux]` 变更需重启服务端/客户端，不能热加载。
   - 回退与安全边界：握手缓冲未清空或单连接 ULP 不可用时，在消费 rustls 连接对象前改用同一 unbuffered 连接继续用户态 TLS，不重新握手、不丢弃已收数据；密钥提取/安装失败（不可逆移交点之后）关闭该数据连接并记录阶段错误，客户端对新流做有界退避（1s→60s）后回退用户态 TLS。splice 运行期遇到已分类“不支持 splice”错误时排空 pipe 后在同一连接降级为 kTLS copy（不丢已读数据、不重复计量/扣额度）；热启用速率限制也会切到 copy+pacer 并唤醒校验。
   - 限制：仅 TLS1.3 AES-GCM、数据连接禁用会话票据/0-RTT；自动按内核 `rec_seq` 在 TLS 机密性预算一半时主动更新密钥，RX 达到上限即关闭连接；控制记录（KeyUpdate/NewSessionTicket/alert）做长度与消息数上限校验，裸 TCP FIN 不视为 close_notify；egress 配额按隧道+客户端双作用域原子预留（chunk 前预留、读后提交、取消 Drop 释放，按预留 UTC day 归属）；内核 `EKEYEXPIRED`（等待 RX KeyUpdate）会主动派生/安装 RX 密钥并保守回应 KeyUpdate 后继续传输。尚未完成跨平台性能基准与默认值决策；`[linux]` 需重启生效。
@@ -446,8 +446,8 @@ pm2 logs intrax-server   # 查看日志
 仓库已配置 cargo-dist（`dist-workspace.toml`）。推送版本 tag 即触发 GitHub Release 构建：
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
