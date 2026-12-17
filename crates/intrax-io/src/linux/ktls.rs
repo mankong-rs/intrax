@@ -236,6 +236,62 @@ pub fn install_rx(fd: RawFd, secrets: &ConnectionTrafficSecrets, seq: u64) -> Re
   install_one(fd, TLS_RX, secrets, seq)
 }
 
+/// 查询内核维护的当前 TLS record 序列号（`getsockopt(SOL_TLS, TLS_TX/TLS_RX)`）。
+///
+/// 内核在每次发送/接收 TLS record 后递增 `rec_seq`，可用于执行 `confidentiality_limit`
+/// 安全预算，而不必从 splice 字节数猜测 record 数。
+pub fn get_rec_seq(fd: RawFd, tx: bool) -> Result<u64, IoError> {
+  let opt = if tx { TLS_TX } else { TLS_RX };
+  let mut info = [0u8; 4];
+  let mut info_len = info.len() as libc::socklen_t;
+  // SAFETY: fd 由调用方保证有效；info_len 与缓冲区长度一致。
+  let rc = unsafe {
+    libc::getsockopt(
+      fd,
+      SOL_TLS,
+      opt,
+      info.as_mut_ptr() as *mut libc::c_void,
+      &mut info_len,
+    )
+  };
+  if rc != 0 {
+    return Err(IoError::Io(io::Error::last_os_error()));
+  }
+  let version = u16::from_ne_bytes([info[0], info[1]]);
+  if version != TLS_1_3_VERSION {
+    return Err(IoError::Tls(format!(
+      "unsupported kTLS version {version:#06x}"
+    )));
+  }
+  let cipher = u16::from_ne_bytes([info[2], info[3]]);
+  let size = match cipher {
+    TLS_CIPHER_AES_GCM_128 => std::mem::size_of::<Tls12CryptoInfoAesGcm128>(),
+    TLS_CIPHER_AES_GCM_256 => std::mem::size_of::<Tls12CryptoInfoAesGcm256>(),
+    TLS_CIPHER_CHACHA20_POLY1305 => std::mem::size_of::<Tls12CryptoInfoChacha20Poly1305>(),
+    _ => return Err(IoError::Unsupported),
+  };
+  let mut buf = [0u8; 64];
+  let mut len = size as libc::socklen_t;
+  // SAFETY: buf 足够容纳所有支持套件的 crypto_info；len 精确等于 UAPI 结构大小。
+  let rc = unsafe {
+    libc::getsockopt(
+      fd,
+      SOL_TLS,
+      opt,
+      buf.as_mut_ptr() as *mut libc::c_void,
+      &mut len,
+    )
+  };
+  if rc != 0 {
+    return Err(IoError::Io(io::Error::last_os_error()));
+  }
+  if (len as usize) < size || size < 8 {
+    return Err(IoError::Tls("short kTLS crypto_info".into()));
+  }
+  let seq: [u8; 8] = buf[size - 8..size].try_into().expect("8 bytes");
+  Ok(u64::from_be_bytes(seq))
+}
+
 /// 完成一次完整 kTLS 移交：ULP + TX + RX。失败时通过 stage 标明阶段。
 pub fn install_ktls(fd: RawFd, secrets: &ExtractedSecrets) -> Result<(), HandoffError> {
   match enable_ulp(fd) {

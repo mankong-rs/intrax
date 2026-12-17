@@ -12,7 +12,7 @@ use intrax_io::cert::{
   ALPN_CONTROL, ALPN_DATA, TestCerts, client_tls_config, generate_test_certs, server_tls_config,
 };
 use intrax_io::linux::handshake::{client_handshake, server_handshake, server_handshake_prefixed};
-use intrax_io::linux::ktls::{install_ktls, install_rx, install_tx};
+use intrax_io::linux::ktls::{get_rec_seq, install_ktls, install_rx, install_tx};
 use intrax_io::linux::record::{
   RECORD_TYPE_HANDSHAKE, ReceivedRecord, key_update_message, parse_key_update, recv_record,
   send_control_record,
@@ -500,6 +500,30 @@ async fn ktls_client_handles_legacy_peer_tickets_and_app_data() {
   };
 
   tokio::join!(server_fut, client_fut);
+}
+
+#[tokio::test]
+async fn ktls_rec_seq_exposes_record_budget_counter() {
+  let (mut server_stream, _server_kernel, mut client_stream, _client_kernel) =
+    ktls_pair(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
+  let server_fd = server_stream.as_raw_fd();
+  let client_fd = client_stream.as_raw_fd();
+  let tx0 = get_rec_seq(server_fd, true).unwrap();
+  let rx0 = get_rec_seq(client_fd, false).unwrap();
+
+  let payload = vec![0x5au8; 40 * 1024];
+  server_stream.write_all(&payload).await.unwrap();
+  server_stream.flush().await.unwrap();
+  let mut got = vec![0u8; payload.len()];
+  client_stream.read_exact(&mut got).await.unwrap();
+  assert_eq!(got, payload);
+
+  let tx1 = get_rec_seq(server_fd, true).unwrap();
+  let rx1 = get_rec_seq(client_fd, false).unwrap();
+  assert!(tx1 > tx0, "TX rec_seq must advance: {tx0} -> {tx1}");
+  assert!(rx1 > rx0, "RX rec_seq must advance: {rx0} -> {rx1}");
+  assert_eq!(tx1 - tx0, rx1 - rx0, "TX/RX record counts differ");
+  assert_eq!(tx1 - tx0, 3, "40 KiB should split into 3 TLS records");
 }
 
 #[tokio::test]
