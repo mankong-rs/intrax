@@ -155,3 +155,34 @@ mod tests {
     assert!(text.contains("intrax_client_bytes{id=\"session-1\",direction=\"egress\"} 7"));
   }
 }
+
+/// 渲染当前二进制构建信息指标（gauge=1，标签携带版本/协议/平台）。
+pub fn render_build_info() -> String {
+  let b = intrax_core::build_info::build_info();
+  let protocol = b.protocol_text();
+  let git_sha = b.git_sha.unwrap_or("unknown");
+  format!(
+    "# TYPE intrax_build_info gauge\nintrax_build_info{{version=\"{}\",protocol=\"{}\",os=\"{}\",arch=\"{}\",target=\"{}\",git_sha=\"{}\",profile=\"{}\"}} 1\n",
+    esc(b.version),
+    esc(&protocol),
+    esc(b.os),
+    esc(b.arch),
+    esc(b.target),
+    esc(git_sha),
+    esc(b.profile),
+  )
+}
+
+#[cfg(test)]
+mod build_info_tests {
+  use super::*;
+
+  #[test]
+  fn build_info_metric_contains_expected_labels() {
+    let text = render_build_info();
+    assert!(text.contains("intrax_build_info{"));
+    assert!(text.contains(&format!("version=\"{}\"", env!("CARGO_PKG_VERSION"))));
+    assert!(text.contains("profile=\""));
+    assert!(text.ends_with(" 1\n"));
+  }
+}

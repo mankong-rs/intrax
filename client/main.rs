@@ -47,6 +47,18 @@ async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
   #[allow(unused_mut)]
   let mut config = config;
+  state.set_config_path(&config_path);
+  state.set_dashboard(config.dashboard_bind.as_deref(), config.dashboard_port);
+  state.set_linux_config(config.linux);
+  #[cfg(target_os = "linux")]
+  let probe_report = intrax_io::linux::probe::probe_report().await;
+  #[cfg(not(target_os = "linux"))]
+  let probe_report = ();
+  state.set_linux_probe(build_linux_probe_detail(
+    probe_report,
+    config.transport,
+    config.linux,
+  ));
   let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
   let handle = intrax_control::client::ClientHandle::new(cmd_tx);
 
@@ -98,7 +110,7 @@ async fn run(
       )?;
       #[cfg(target_os = "linux")]
       let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
-        let probe = intrax_io::linux::probe::probe().await;
+        let probe = probe_report.startup_probe();
         tracing::info!(
           "linux fastpath probe: ktls={} splice={}",
           probe.ktls,
@@ -157,6 +169,7 @@ async fn run(
       })
     }
   };
+  state.set_linux_config(config.linux);
   tracing::info!("intrax-client connecting to {}", config.server_addr);
   let client = intrax_control::client::Client::new(config)
     .with_state(state)
@@ -167,4 +180,30 @@ async fn run(
     _ = sr.changed() => { tracing::info!("client shutting down"); }
   }
   Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_probe_detail(
+  report: intrax_io::linux::probe::LinuxProbeReport,
+  transport: Transport,
+  cfg: intrax_core::config::LinuxConfig,
+) -> intrax_control::state::LinuxProbeDetail {
+  use intrax_core::config::LinuxToggle;
+  intrax_control::state::LinuxProbeDetail::from_capabilities(
+    report.basic_ktls,
+    report.online_rekey,
+    report.splice,
+    matches!(transport, Transport::Tcp),
+    cfg.ktls == LinuxToggle::Auto,
+    cfg.zero_copy == LinuxToggle::Auto,
+  )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_linux_probe_detail(
+  _report: (),
+  _transport: Transport,
+  _cfg: intrax_core::config::LinuxConfig,
+) -> intrax_control::state::LinuxProbeDetail {
+  intrax_control::state::LinuxProbeDetail::not_applicable("not linux")
 }

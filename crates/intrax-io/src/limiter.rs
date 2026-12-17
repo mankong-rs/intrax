@@ -38,6 +38,8 @@ pub enum LimitScope {
 pub struct LimitStatus {
   pub daily_quota: u64,
   pub used_today: u64,
+  /// 已在途、尚未提交的 egress 预留字节。
+  pub reserved: u64,
   pub remaining: u64,
   pub egress_bps: u64,
   pub limited: bool,
@@ -145,6 +147,7 @@ impl TunnelHandle {
     LimitStatus {
       daily_quota: quota,
       used_today: st.used_egress,
+      reserved: st.reserved_egress,
       remaining: if quota == 0 {
         0
       } else {

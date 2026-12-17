@@ -863,6 +863,11 @@ impl ServerCore {
     result
   }
 
+  /// 当前已注册隧道元数据（供面板 /api/v1/tunnels 使用）。
+  pub async fn tunnels(&self) -> Vec<crate::registry::TunnelState> {
+    self.registry.read().await.states()
+  }
+
   /// 在线会话快照。
   pub async fn sessions(&self) -> Vec<SessionInfo> {
     let clients = self.clients.read().await;

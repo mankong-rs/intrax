@@ -13,10 +13,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use intrax_control::audit::{AuditEvent, AuditLog};
+use intrax_control::state::LinuxProbeDetail;
+use intrax_core::ServerConfig;
 use intrax_dashboard_web::{with_assets, with_auth};
 use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
-use intrax_metrics::{MetricsRegistry, RuntimeMetrics, Snapshot};
+use intrax_metrics::{
+  HostSnapshot, MetricsRegistry, RuntimeMetrics, RuntimeSnapshot, Snapshot, SystemSampler,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -48,6 +52,11 @@ struct AppState {
   audit: Option<AuditLog>,
   runtime: Option<Arc<RuntimeConfig>>,
   runtime_metrics: Arc<RuntimeMetrics>,
+  started_at: u64,
+  linux_probe: LinuxProbeDetail,
+  config: ServerConfig,
+  transport: String,
+  sampler: SystemSampler,
 }
 
 fn now_ts() -> u64 {
@@ -67,6 +76,10 @@ pub struct DashboardCtx {
   pub audit: Option<AuditLog>,
   pub runtime: Option<Arc<RuntimeConfig>>,
   pub runtime_metrics: Arc<RuntimeMetrics>,
+  pub started_at: u64,
+  pub linux_probe: LinuxProbeDetail,
+  pub config: ServerConfig,
+  pub transport: String,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -77,6 +90,9 @@ pub async fn serve(
   auth: AuthState,
   mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+  let sampler: SystemSampler = tokio::task::spawn_blocking(SystemSampler::new)
+    .await
+    .unwrap_or_default();
   let state = AppState {
     registry: ctx.registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
@@ -88,6 +104,11 @@ pub async fn serve(
     audit: ctx.audit,
     runtime: ctx.runtime,
     runtime_metrics: ctx.runtime_metrics,
+    started_at: ctx.started_at,
+    linux_probe: ctx.linux_probe,
+    config: ctx.config,
+    transport: ctx.transport,
+    sampler,
   };
 
   let hs = state.clone();
@@ -109,10 +130,23 @@ pub async fn serve(
     }
   });
 
+  let sampler_bg = state.sampler.clone();
+  tokio::spawn(async move {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.tick().await;
+    loop {
+      tick.tick().await;
+      let s = sampler_bg.clone();
+      let _ = tokio::task::spawn_blocking(move || s.refresh()).await;
+    }
+  });
+
   let app = with_assets(
     Router::new()
       .route("/metrics", get(metrics_handler))
       .route("/api/v1/snapshot", get(snapshot_handler))
+      .route("/api/v1/system", get(system_handler))
+      .route("/api/v1/tunnels", get(tunnels_handler))
       .route("/api/v1/history", get(history_handler))
       .route("/api/v1/ledger/report", get(report_handler))
       .route("/api/v1/limits", get(limits_handler))
@@ -150,6 +184,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     text.push_str(&l.render_prometheus(now_unix()));
   }
   text.push_str(&state.runtime_metrics.render_prometheus());
+  text.push_str(&intrax_metrics::prometheus::render_build_info());
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -189,11 +224,35 @@ struct ClientView {
   ingress_bps: u64,
 }
 
+#[derive(Serialize, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastpathFlows {
+  pub splice: u64,
+  pub ktls_copy: u64,
+  pub userspace: u64,
+}
+
+#[derive(Serialize, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastpathFallbacks {
+  pub rate_limited: u64,
+  pub zero_copy_off: u64,
+  pub splice_unsupported: u64,
+}
+
+#[derive(Serialize, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastpathLive {
+  pub flows: FastpathFlows,
+  pub fallbacks: FastpathFallbacks,
+}
+
 #[derive(Serialize)]
 struct LiveView {
   total_active_flows: u64,
   total_bytes_egress: u64,
   total_bytes_ingress: u64,
+  total_errors: u64,
+  sessions_online: i64,
+  uptime_secs: u64,
+  fastpath: FastpathLive,
   tunnels: Vec<TunnelView>,
   clients: Vec<ClientView>,
 }
@@ -208,6 +267,8 @@ fn live_view(
   dt: f64,
   limiter: Option<&Limiter>,
   now: u64,
+  started_at: u64,
+  runtime_metrics: &RuntimeMetrics,
 ) -> LiveView {
   use std::collections::HashMap;
   let prev_t: HashMap<&str, (u64, u64)> = prev
@@ -265,10 +326,28 @@ fn live_view(
       }
     })
     .collect();
+  let fp = runtime_metrics.fastpath_snapshot();
+  let rt = runtime_metrics.snapshot();
+  let total_errors = cur.tunnels.iter().map(|t| t.errors).sum();
   LiveView {
     total_active_flows: cur.total_active_flows,
     total_bytes_egress: cur.total_bytes_egress,
     total_bytes_ingress: cur.total_bytes_ingress,
+    total_errors,
+    sessions_online: rt.sessions_online,
+    uptime_secs: now.saturating_sub(started_at),
+    fastpath: FastpathLive {
+      flows: FastpathFlows {
+        splice: fp.splice_flows,
+        ktls_copy: fp.ktls_copy_flows,
+        userspace: fp.userspace_flows,
+      },
+      fallbacks: FastpathFallbacks {
+        rate_limited: fp.fallback_rate_limited,
+        zero_copy_off: fp.fallback_zero_copy_off,
+        splice_unsupported: fp.fallback_splice_unsupported,
+      },
+    },
     tunnels,
     clients,
   }
@@ -289,7 +368,15 @@ async fn ws_handler(
           let cur = state.registry.snapshot();
           let now = std::time::Instant::now();
           let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
-          let view = live_view(&cur, &last, dt, state.limiter.as_deref(), now_unix());
+          let view = live_view(
+            &cur,
+            &last,
+            dt,
+            state.limiter.as_deref(),
+            now_unix(),
+            state.started_at,
+            &state.runtime_metrics,
+          );
           last = cur;
           last_at = now;
           let Ok(text) = serde_json::to_string(&view) else {
@@ -468,17 +555,308 @@ async fn put_limits_config(State(state): State<AppState>, Json(body): Json<Limit
   .into_response()
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BuildDto {
+  pub version: String,
+  pub protocol_version: String,
+  pub git_sha: Option<String>,
+  pub target: String,
+  pub os: String,
+  pub arch: String,
+  pub profile: String,
+  pub features: Vec<String>,
+}
+
+impl BuildDto {
+  pub fn current() -> Self {
+    let mut info = intrax_core::build_info::build_info();
+    if intrax_io::IO_URING_COMPILED {
+      info.push_feature("io-uring");
+    }
+    Self {
+      version: info.version.to_string(),
+      protocol_version: info.protocol_text(),
+      git_sha: info.git_sha.map(str::to_string),
+      target: info.target.to_string(),
+      os: info.os.to_string(),
+      arch: info.arch.to_string(),
+      profile: info.profile.to_string(),
+      features: info.features.into_iter().map(str::to_string).collect(),
+    }
+  }
+}
+
 #[derive(serde::Serialize)]
 pub struct Meta {
   pub role: &'static str,
   pub version: &'static str,
+  pub protocol_version: String,
+  pub build: BuildDto,
+  pub started_at: u64,
+  pub uptime_secs: u64,
 }
 
-pub fn meta_json() -> Meta {
+fn meta_payload(started_at: u64) -> Meta {
+  let build = BuildDto::current();
   Meta {
     role: "server",
     version: env!("CARGO_PKG_VERSION"),
+    protocol_version: build.protocol_version.clone(),
+    build,
+    started_at,
+    uptime_secs: now_ts().saturating_sub(started_at),
   }
+}
+
+pub fn meta_json() -> Meta {
+  meta_payload(now_ts())
+}
+
+#[derive(Serialize)]
+struct LinuxConfigView {
+  ktls: String,
+  zero_copy: String,
+}
+
+#[derive(Serialize)]
+struct ServerConfigView {
+  config_path: Option<String>,
+  transport: String,
+  bind: String,
+  control_port: u16,
+  http_port: Option<u16>,
+  https_port: Option<u16>,
+  dashboard_bind: String,
+  dashboard_port: Option<u16>,
+  ledger_enabled: bool,
+  audit_enabled: bool,
+  limits_enabled: bool,
+  max_clients: usize,
+  max_connections_per_client: usize,
+  linux: LinuxConfigView,
+}
+
+#[derive(Serialize)]
+struct ProcessView {
+  pid: u32,
+  started_at: u64,
+  uptime_secs: u64,
+  rss_bytes: Option<u64>,
+  cpu_percent: Option<f32>,
+  open_fds: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct FastpathView {
+  probe: LinuxProbeDetail,
+  flows: FastpathFlows,
+  fallbacks: FastpathFallbacks,
+}
+
+#[derive(Serialize)]
+struct PeerGroupView {
+  version: String,
+  platform: String,
+  protocol: String,
+  count: u64,
+}
+
+#[derive(Serialize, Default)]
+struct PeersView {
+  total: u64,
+  by_version: Vec<PeerGroupView>,
+  unknown: u64,
+}
+
+#[derive(Serialize)]
+struct SystemView {
+  build: BuildDto,
+  host: HostSnapshot,
+  process: ProcessView,
+  config: ServerConfigView,
+  fastpath: FastpathView,
+  runtime: RuntimeSnapshot,
+  peers: PeersView,
+}
+
+async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
+  let sample = state.sampler.snapshot();
+  let now = now_ts();
+  let runtime = state.runtime_metrics.snapshot();
+  let fp = state.runtime_metrics.fastpath_snapshot();
+  let cfg = &state.config;
+  let config = ServerConfigView {
+    config_path: state.config_path.as_ref().map(|p| p.display().to_string()),
+    transport: state.transport.clone(),
+    bind: cfg.bind.clone(),
+    control_port: cfg.control_port,
+    http_port: cfg.http_port,
+    https_port: cfg.https_port,
+    dashboard_bind: cfg
+      .dashboard_bind
+      .clone()
+      .unwrap_or_else(|| "127.0.0.1".to_string()),
+    dashboard_port: cfg.dashboard_port,
+    ledger_enabled: cfg.ledger_dir.is_some(),
+    audit_enabled: cfg.audit_log.is_some(),
+    limits_enabled: true,
+    max_clients: cfg.max_clients,
+    max_connections_per_client: cfg.max_connections_per_client,
+    linux: LinuxConfigView {
+      ktls: cfg.linux.ktls.as_str().to_string(),
+      zero_copy: cfg.linux.zero_copy.as_str().to_string(),
+    },
+  };
+  let mut peers = PeersView::default();
+  if let Some(core) = &state.core {
+    let sessions = core.sessions().await;
+    peers.total = sessions.len() as u64;
+    let mut groups: std::collections::BTreeMap<(String, String, String), u64> =
+      std::collections::BTreeMap::new();
+    for s in sessions {
+      match s.client_version {
+        Some(version) => {
+          let key = (
+            version,
+            s.client_platform.unwrap_or_else(|| "unknown".into()),
+            s.protocol_version,
+          );
+          *groups.entry(key).or_default() += 1;
+        }
+        None => peers.unknown += 1,
+      }
+    }
+    let mut by_version: Vec<PeerGroupView> = groups
+      .into_iter()
+      .map(|((version, platform, protocol), count)| PeerGroupView {
+        version,
+        platform,
+        protocol,
+        count,
+      })
+      .collect();
+    by_version.sort_by(|a, b| {
+      b.count
+        .cmp(&a.count)
+        .then_with(|| a.version.cmp(&b.version))
+        .then_with(|| a.platform.cmp(&b.platform))
+    });
+    peers.by_version = by_version;
+  }
+  Json(SystemView {
+    build: BuildDto::current(),
+    host: sample.host,
+    process: ProcessView {
+      pid: sample.process.pid,
+      started_at: state.started_at,
+      uptime_secs: now.saturating_sub(state.started_at),
+      rss_bytes: sample.process.rss_bytes,
+      cpu_percent: sample.process.cpu_percent,
+      open_fds: sample.process.open_fds,
+    },
+    config,
+    fastpath: FastpathView {
+      probe: state.linux_probe.clone(),
+      flows: FastpathFlows {
+        splice: fp.splice_flows,
+        ktls_copy: fp.ktls_copy_flows,
+        userspace: fp.userspace_flows,
+      },
+      fallbacks: FastpathFallbacks {
+        rate_limited: fp.fallback_rate_limited,
+        zero_copy_off: fp.fallback_zero_copy_off,
+        splice_unsupported: fp.fallback_splice_unsupported,
+      },
+    },
+    runtime,
+    peers,
+  })
+}
+
+#[derive(Serialize)]
+struct ServerTunnelView {
+  id: String,
+  tunnel_type: String,
+  public_port: Option<u16>,
+  domain: Option<String>,
+  local_host: String,
+  local_port: u16,
+  tls_terminate: bool,
+  owner: String,
+  client_id: Option<String>,
+  client_version: Option<String>,
+  client_platform: Option<String>,
+  protocol_version: Option<String>,
+  client_transport: Option<String>,
+  active_flows: u64,
+  total_flows: u64,
+  bytes_egress: u64,
+  bytes_ingress: u64,
+  errors: u64,
+  daily_quota: u64,
+  used_today: u64,
+  reserved: u64,
+  remaining: u64,
+  limited: bool,
+}
+
+fn tunnel_type_str(t: intrax_core::TunnelType) -> &'static str {
+  match t {
+    intrax_core::TunnelType::Tcp => "tcp",
+    intrax_core::TunnelType::Udp => "udp",
+    intrax_core::TunnelType::Http => "http",
+    intrax_core::TunnelType::Https => "https",
+    intrax_core::TunnelType::Ext(_) => "ext",
+  }
+}
+
+async fn tunnels_handler(State(state): State<AppState>) -> Json<Vec<ServerTunnelView>> {
+  let Some(core) = &state.core else {
+    return Json(Vec::new());
+  };
+  let sessions = core.sessions().await;
+  let session_map: std::collections::HashMap<_, _> =
+    sessions.into_iter().map(|s| (s.owner.clone(), s)).collect();
+  let tunnels = core.tunnels().await;
+  let snap = state.registry.snapshot();
+  let now = now_unix();
+  let mut out = Vec::with_capacity(tunnels.len());
+  for t in tunnels {
+    let id = intrax_control::server::metrics_id(&t.key);
+    let m = snap.tunnels.iter().find(|x| x.id == id);
+    let ls = state.limiter.as_ref().map(|l| l.status_for(&id, now));
+    let session = session_map.get(&t.owner);
+    let (public_port, domain) = match &t.key.selector {
+      intrax_core::TunnelSelector::Port(p) => (Some(*p), None),
+      intrax_core::TunnelSelector::Domain(d) => (None, Some(d.clone())),
+    };
+    out.push(ServerTunnelView {
+      id,
+      tunnel_type: tunnel_type_str(t.spec.tunnel_type).to_string(),
+      public_port,
+      domain,
+      local_host: t.spec.local_host.clone(),
+      local_port: t.spec.local_port,
+      tls_terminate: t.spec.tls_terminate,
+      owner: t.owner.clone(),
+      client_id: t.client_id.clone(),
+      client_version: session.and_then(|s| s.client_version.clone()),
+      client_platform: session.and_then(|s| s.client_platform.clone()),
+      protocol_version: session.map(|s| s.protocol_version.clone()),
+      client_transport: session.and_then(|s| s.client_transport.clone()),
+      active_flows: m.map(|x| x.active_flows).unwrap_or(0),
+      total_flows: m.map(|x| x.total_flows).unwrap_or(0),
+      bytes_egress: m.map(|x| x.bytes_egress).unwrap_or(0),
+      bytes_ingress: m.map(|x| x.bytes_ingress).unwrap_or(0),
+      errors: m.map(|x| x.errors).unwrap_or(0),
+      daily_quota: ls.as_ref().map(|s| s.daily_quota).unwrap_or(0),
+      used_today: ls.as_ref().map(|s| s.used_today).unwrap_or(0),
+      reserved: ls.as_ref().map(|s| s.reserved).unwrap_or(0),
+      remaining: ls.map(|s| s.remaining).unwrap_or(0),
+      limited: ls.map(|s| s.limited).unwrap_or(false),
+    });
+  }
+  Json(out)
 }
 
 #[derive(Deserialize)]
@@ -538,8 +916,8 @@ async fn disconnect_handler(
   }
 }
 
-async fn meta_handler() -> Json<Meta> {
-  Json(meta_json())
+async fn meta_handler(State(state): State<AppState>) -> Json<Meta> {
+  Json(meta_payload(state.started_at))
 }
 
 #[cfg(test)]
@@ -550,6 +928,35 @@ mod tests {
   fn meta_declares_server_role() {
     let v = meta_json();
     assert_eq!(v.role, "server");
+  }
+
+  #[tokio::test]
+  async fn meta_and_system_include_build_info_without_leaking_secrets() {
+    let mut s = state(None, Some(std::path::PathBuf::from("/tmp/server.toml")));
+    s.started_at = now_ts();
+    s.config = ServerConfig {
+      token: "super-secret-token".into(),
+      tls_key_path: "/secret/server.key".into(),
+      ..ServerConfig::default()
+    };
+    let meta = meta_payload(s.started_at);
+    assert_eq!(meta.role, "server");
+    assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(meta.protocol_version, "1.2");
+    assert!(!meta.build.target.is_empty());
+    assert!(meta.build.features.contains(&"quic".to_string()));
+
+    let resp = system_handler(State(s)).await.into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("\"build\""));
+    assert!(text.contains("\"protocol_version\":\"1.2\""));
+    assert!(text.contains("\"probe\""));
+    assert!(text.contains("\"config_path\":\"/tmp/server.toml\""));
+    assert!(!text.contains("super-secret-token"));
+    assert!(!text.contains("/secret/server.key"));
   }
 
   #[tokio::test]
@@ -566,6 +973,11 @@ mod tests {
       audit: None,
       runtime: None,
       runtime_metrics: Arc::new(RuntimeMetrics::new()),
+      started_at: now_ts(),
+      linux_probe: LinuxProbeDetail::default(),
+      config: ServerConfig::default(),
+      transport: "tcp".into(),
+      sampler: SystemSampler::default(),
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -611,6 +1023,11 @@ mod tests {
       audit: None,
       runtime: None,
       runtime_metrics: Arc::new(RuntimeMetrics::new()),
+      started_at: now_ts(),
+      linux_probe: LinuxProbeDetail::default(),
+      config: ServerConfig::default(),
+      transport: "tcp".into(),
+      sampler: SystemSampler::default(),
     }
   }
 

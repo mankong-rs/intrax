@@ -10,6 +10,8 @@ license.workspace = true
 tracing = { workspace = true }
 intrax-control = { workspace = true }
 intrax-core = { workspace = true }
+intrax-io = { workspace = true }
+intrax-metrics = { workspace = true }
 intrax-dashboard-web = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros"] }

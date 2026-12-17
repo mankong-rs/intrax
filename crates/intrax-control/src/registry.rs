@@ -121,6 +121,17 @@ impl TunnelRegistry {
     self.tunnels.get(key)
   }
 
+  /// 当前所有已注册隧道（按 id 排序，供面板元数据展示）。
+  pub fn states(&self) -> Vec<TunnelState> {
+    let mut v: Vec<TunnelState> = self.tunnels.values().cloned().collect();
+    v.sort_by(|a, b| {
+      let ka = format!("{:?}", a.key);
+      let kb = format!("{:?}", b.key);
+      ka.cmp(&kb)
+    });
+    v
+  }
+
   /// 某 owner 当前注册的隧道键。
   pub fn tunnels_of(&self, owner: &str) -> Vec<TunnelKey> {
     self

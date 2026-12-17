@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use intrax_core::TunnelSpec;
+use intrax_core::config::LinuxConfig;
 use intrax_metrics::MetricsRegistry;
 use serde::Serialize;
 
@@ -23,6 +24,63 @@ pub enum ConnectionState {
     attempt: u32,
     next_in: u64,
   },
+}
+
+/// Linux 快路径探测与配置决策详情（仅用于观测展示，不参与启动安全判定）。
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct LinuxProbeDetail {
+  pub basic_ktls: bool,
+  pub online_rekey: bool,
+  pub splice: bool,
+  pub enabled_ktls: bool,
+  pub enabled_splice: bool,
+  pub disable_reason: Option<String>,
+}
+
+impl LinuxProbeDetail {
+  /// 非 Linux 平台或未探测。
+  pub fn not_applicable(reason: &str) -> Self {
+    Self {
+      disable_reason: Some(reason.to_string()),
+      ..Default::default()
+    }
+  }
+
+  /// 由探针报告 + 配置 + 传输方式推导展示状态。
+  pub fn from_capabilities(
+    basic_ktls: bool,
+    online_rekey: bool,
+    splice: bool,
+    transport_tcp: bool,
+    ktls_auto: bool,
+    zero_copy_auto: bool,
+  ) -> Self {
+    let enabled_ktls = transport_tcp && ktls_auto && basic_ktls && online_rekey;
+    let enabled_splice = enabled_ktls && zero_copy_auto && splice;
+    let disable_reason = if !transport_tcp {
+      Some("linux fastpath only applies to TCP data connections".into())
+    } else if !ktls_auto {
+      Some("disabled by config (linux.ktls=off)".into())
+    } else if !basic_ktls {
+      Some("kTLS basic handshake unsupported".into())
+    } else if !online_rekey {
+      Some("online key update unsupported (EBUSY/EKEYEXPIRED)".into())
+    } else if zero_copy_auto && !splice {
+      Some("splice unsupported; kTLS copy only".into())
+    } else if !zero_copy_auto {
+      Some("zero_copy off; kTLS copy only".into())
+    } else {
+      None
+    };
+    Self {
+      basic_ktls,
+      online_rekey,
+      splice,
+      enabled_ktls,
+      enabled_splice,
+      disable_reason,
+    }
+  }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +119,10 @@ pub struct ClientStatus {
   pub server_version: Option<String>,
   pub server_platform: Option<String>,
   pub protocol_version: Option<String>,
+  pub session_id: Option<u64>,
+  pub connected_since: Option<u64>,
+  pub uptime_secs: u64,
+  pub last_pong_at: Option<u64>,
   pub tunnels: Vec<TunnelStatus>,
   pub events: Vec<LogEntry>,
 }
@@ -83,6 +145,13 @@ pub struct ClientState {
   server_version: RwLock<Option<String>>,
   server_platform: RwLock<Option<String>>,
   protocol_version: RwLock<Option<String>>,
+  started_at: u64,
+  config_path: RwLock<Option<String>>,
+  dashboard_bind: RwLock<Option<String>>,
+  dashboard_port: RwLock<Option<u16>>,
+  linux_config: RwLock<LinuxConfig>,
+  linux_probe: RwLock<LinuxProbeDetail>,
+  last_pong_at: AtomicU64,
   specs: RwLock<BTreeMap<String, TunnelSpec>>,
   events: Mutex<VecDeque<LogEntry>>,
   metrics: Arc<MetricsRegistry>,
@@ -101,6 +170,13 @@ impl ClientState {
       server_version: RwLock::new(None),
       server_platform: RwLock::new(None),
       protocol_version: RwLock::new(None),
+      started_at: now_unix(),
+      config_path: RwLock::new(None),
+      dashboard_bind: RwLock::new(None),
+      dashboard_port: RwLock::new(None),
+      linux_config: RwLock::new(LinuxConfig::default()),
+      linux_probe: RwLock::new(LinuxProbeDetail::default()),
+      last_pong_at: AtomicU64::new(0),
       specs: RwLock::new(BTreeMap::new()),
       events: Mutex::new(VecDeque::new()),
       metrics: Arc::new(MetricsRegistry::new()),
@@ -151,6 +227,77 @@ impl ClientState {
 
   pub fn set_heartbeat_rtt(&self, ms: u64) {
     self.heartbeat_rtt_ms.store(ms, Ordering::Relaxed);
+  }
+
+  pub fn set_pong(&self, ms: u64) {
+    self.heartbeat_rtt_ms.store(ms, Ordering::Relaxed);
+    self.last_pong_at.store(now_unix(), Ordering::Relaxed);
+  }
+
+  pub fn started_at(&self) -> u64 {
+    self.started_at
+  }
+
+  pub fn uptime_secs(&self) -> u64 {
+    now_unix().saturating_sub(self.started_at)
+  }
+
+  pub fn set_config_path(&self, path: &str) {
+    *self.config_path.write().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+  }
+
+  pub fn config_path(&self) -> Option<String> {
+    self
+      .config_path
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub fn set_dashboard(&self, bind: Option<&str>, port: Option<u16>) {
+    *self
+      .dashboard_bind
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = bind.map(str::to_string);
+    *self
+      .dashboard_port
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = port;
+  }
+
+  pub fn dashboard_bind(&self) -> Option<String> {
+    self
+      .dashboard_bind
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub fn dashboard_port(&self) -> Option<u16> {
+    *self
+      .dashboard_port
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+  }
+
+  pub fn set_linux_config(&self, cfg: LinuxConfig) {
+    *self.linux_config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+  }
+
+  pub fn linux_config(&self) -> LinuxConfig {
+    *self.linux_config.read().unwrap_or_else(|e| e.into_inner())
+  }
+
+  pub fn set_linux_probe(&self, probe: LinuxProbeDetail) {
+    *self.linux_probe.write().unwrap_or_else(|e| e.into_inner()) = probe;
+  }
+
+  pub fn linux_probe(&self) -> LinuxProbeDetail {
+    self
+      .linux_probe
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
   }
 
   pub fn add_tunnel(&self, id: &str, spec: TunnelSpec) {
@@ -234,17 +381,23 @@ impl ClientState {
       })
       .collect();
     let rtt = self.heartbeat_rtt_ms.load(Ordering::Relaxed);
+    let connection = self
+      .connection
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+    let (session_id, connected_since) = match &connection {
+      ConnectionState::Connected { session_id, since } => (Some(*session_id), Some(*since)),
+      _ => (None, None),
+    };
+    let last_pong_at = self.last_pong_at.load(Ordering::Relaxed);
     ClientStatus {
       client_id: self
         .client_id
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone(),
-      connection: self
-        .connection
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone(),
+      connection,
       heartbeat_rtt_ms: if rtt == 0 { None } else { Some(rtt) },
       reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
       server_addr: self
@@ -273,6 +426,14 @@ impl ClientState {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone(),
+      session_id,
+      connected_since,
+      uptime_secs: self.uptime_secs(),
+      last_pong_at: if last_pong_at == 0 {
+        None
+      } else {
+        Some(last_pong_at)
+      },
       tunnels,
       events: self.events(None, 100),
     }
@@ -323,6 +484,21 @@ mod tests {
     assert_eq!(snap.tunnels.len(), 1);
     assert_eq!(snap.tunnels[0].bytes_egress, 5);
     assert_eq!(snap.events.last().unwrap().message, "boom");
+  }
+
+  #[test]
+  fn linux_probe_detail_explains_old_kernel_fallback() {
+    let d = LinuxProbeDetail::from_capabilities(true, false, true, true, true, true);
+    assert!(d.basic_ktls && d.splice);
+    assert!(!d.online_rekey && !d.enabled_ktls && !d.enabled_splice);
+    assert!(d.disable_reason.unwrap().contains("online key update"));
+    let off = LinuxProbeDetail::from_capabilities(true, true, true, true, false, false);
+    assert!(!off.enabled_ktls);
+    assert!(off.disable_reason.unwrap().contains("linux.ktls=off"));
+    let ok = LinuxProbeDetail::from_capabilities(true, true, true, true, true, true);
+    assert!(ok.enabled_ktls && ok.enabled_splice && ok.disable_reason.is_none());
+    let na = LinuxProbeDetail::not_applicable("not linux");
+    assert!(!na.enabled_ktls && na.disable_reason.as_deref() == Some("not linux"));
   }
 
   #[test]

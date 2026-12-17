@@ -57,6 +57,16 @@ struct Inner {
   linux_fallback_splice_unsupported: AtomicU64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+pub struct LinuxFastpathSnapshot {
+  pub splice_flows: u64,
+  pub ktls_copy_flows: u64,
+  pub userspace_flows: u64,
+  pub fallback_rate_limited: u64,
+  pub fallback_zero_copy_off: u64,
+  pub fallback_splice_unsupported: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
   pub sessions_online: i64,
@@ -157,6 +167,26 @@ impl RuntimeMetrics {
       LinuxFallbackReason::SpliceUnsupported => &self.inner.linux_fallback_splice_unsupported,
     };
     c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn fastpath_snapshot(&self) -> LinuxFastpathSnapshot {
+    LinuxFastpathSnapshot {
+      splice_flows: self.inner.linux_splice_flows.load(Ordering::Relaxed),
+      ktls_copy_flows: self.inner.linux_ktls_copy_flows.load(Ordering::Relaxed),
+      userspace_flows: self.inner.linux_userspace_flows.load(Ordering::Relaxed),
+      fallback_rate_limited: self
+        .inner
+        .linux_fallback_rate_limited
+        .load(Ordering::Relaxed),
+      fallback_zero_copy_off: self
+        .inner
+        .linux_fallback_zero_copy_off
+        .load(Ordering::Relaxed),
+      fallback_splice_unsupported: self
+        .inner
+        .linux_fallback_splice_unsupported
+        .load(Ordering::Relaxed),
+    }
   }
 
   pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -313,6 +343,13 @@ mod tests {
     assert_eq!(snap.config_reload_ok_total, 1);
     assert_eq!(snap.config_reload_error_total, 1);
     assert_eq!(snap.dashboard_auth_failures_total, 1);
+    let fast = m.fastpath_snapshot();
+    assert_eq!(fast.splice_flows, 1);
+    assert_eq!(fast.ktls_copy_flows, 1);
+    assert_eq!(fast.userspace_flows, 1);
+    assert_eq!(fast.fallback_rate_limited, 1);
+    assert_eq!(fast.fallback_zero_copy_off, 1);
+    assert_eq!(fast.fallback_splice_unsupported, 1);
 
     let text = m.render_prometheus();
     for needle in [

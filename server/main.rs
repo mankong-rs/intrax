@@ -47,6 +47,12 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let input = std::fs::read_to_string(config_path)?;
   #[allow(unused_mut)]
   let (mut config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
+  let started_at = now_unix();
+  #[cfg(target_os = "linux")]
+  let probe_report = intrax_io::linux::probe::probe_report().await;
+  #[cfg(not(target_os = "linux"))]
+  let probe_report = ();
+  let linux_probe = build_linux_probe_detail(probe_report, transport, config.linux);
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
   let audit = match &config.audit_log {
@@ -182,7 +188,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )?;
       #[cfg(target_os = "linux")]
       let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
-        let probe = intrax_io::linux::probe::probe().await;
+        let probe = probe_report.startup_probe();
         tracing::info!(
           "linux fastpath probe: ktls={} splice={}",
           probe.ktls,
@@ -230,6 +236,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )
     }
   };
+  let dashboard_config = config.clone();
+  let transport_name = match transport {
+    Transport::Tcp => "tcp",
+    Transport::Quic => "quic",
+  };
   let mut server = intrax_control::server::Server::new(config)
     .with_metrics(metrics.clone())
     .with_limiter(limiter.clone())
@@ -262,6 +273,10 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       audit: audit.clone(),
       runtime: Some(runtime.clone()),
       runtime_metrics: runtime_metrics.clone(),
+      started_at,
+      linux_probe,
+      config: dashboard_config,
+      transport: transport_name.to_string(),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -317,4 +332,30 @@ fn print_report(r: &intrax_metrics::ledger::Report) {
       id, a.egress, a.ingress, a.flows, a.errors
     );
   }
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_probe_detail(
+  report: intrax_io::linux::probe::LinuxProbeReport,
+  transport: Transport,
+  cfg: intrax_core::config::LinuxConfig,
+) -> intrax_control::state::LinuxProbeDetail {
+  use intrax_core::config::LinuxToggle;
+  intrax_control::state::LinuxProbeDetail::from_capabilities(
+    report.basic_ktls,
+    report.online_rekey,
+    report.splice,
+    matches!(transport, Transport::Tcp),
+    cfg.ktls == LinuxToggle::Auto,
+    cfg.zero_copy == LinuxToggle::Auto,
+  )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_linux_probe_detail(
+  _report: (),
+  _transport: Transport,
+  _cfg: intrax_core::config::LinuxConfig,
+) -> intrax_control::state::LinuxProbeDetail {
+  intrax_control::state::LinuxProbeDetail::not_applicable("not linux")
 }

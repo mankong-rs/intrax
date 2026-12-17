@@ -11,20 +11,57 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use intrax_control::state::{ClientState, ClientStatus, LogEntry, TunnelStatus};
+use intrax_control::state::{ClientState, ClientStatus, LinuxProbeDetail, LogEntry, TunnelStatus};
 use intrax_dashboard_web::{with_assets, with_auth};
+use intrax_metrics::{HostSnapshot, SystemSampler};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
 struct AppState {
   client: Arc<ClientState>,
   manager: Option<Arc<ClientManager>>,
+  sampler: SystemSampler,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct BuildDto {
+  version: String,
+  protocol_version: String,
+  git_sha: Option<String>,
+  target: String,
+  os: String,
+  arch: String,
+  profile: String,
+  features: Vec<String>,
+}
+
+impl BuildDto {
+  fn current() -> Self {
+    let mut info = intrax_core::build_info::build_info();
+    if intrax_io::IO_URING_COMPILED {
+      info.push_feature("io-uring");
+    }
+    Self {
+      version: info.version.to_string(),
+      protocol_version: info.protocol_text(),
+      git_sha: info.git_sha.map(str::to_string),
+      target: info.target.to_string(),
+      os: info.os.to_string(),
+      arch: info.arch.to_string(),
+      profile: info.profile.to_string(),
+      features: info.features.into_iter().map(str::to_string).collect(),
+    }
+  }
 }
 
 #[derive(Serialize)]
 struct Meta {
   role: &'static str,
   version: &'static str,
+  protocol_version: String,
+  build: BuildDto,
+  started_at: u64,
+  uptime_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -106,10 +143,138 @@ async fn reconnect_handler(State(s): State<AppState>) -> Response {
   }
 }
 
-async fn meta_handler() -> Json<Meta> {
-  Json(Meta {
+fn meta_payload(started_at: u64, uptime_secs: u64) -> Meta {
+  let build = BuildDto::current();
+  Meta {
     role: "client",
     version: env!("CARGO_PKG_VERSION"),
+    protocol_version: build.protocol_version.clone(),
+    build,
+    started_at,
+    uptime_secs,
+  }
+}
+
+async fn meta_handler(State(s): State<AppState>) -> Json<Meta> {
+  Json(meta_payload(s.client.started_at(), s.client.uptime_secs()))
+}
+
+#[derive(Serialize)]
+struct LinuxConfigView {
+  ktls: String,
+  zero_copy: String,
+}
+
+#[derive(Serialize)]
+struct ClientConfigView {
+  config_path: Option<String>,
+  client_id: Option<String>,
+  server_addr: String,
+  server_port: u16,
+  transport: String,
+  dashboard_bind: String,
+  dashboard_port: Option<u16>,
+  tunnels: usize,
+  linux: LinuxConfigView,
+}
+
+#[derive(Serialize)]
+struct ProcessView {
+  pid: u32,
+  started_at: u64,
+  uptime_secs: u64,
+  rss_bytes: Option<u64>,
+  cpu_percent: Option<f32>,
+  open_fds: Option<u32>,
+}
+
+#[derive(Serialize, Clone, Copy, Default)]
+struct FlowsView {
+  splice: u64,
+  ktls_copy: u64,
+  userspace: u64,
+}
+
+#[derive(Serialize, Clone, Copy, Default)]
+struct FallbacksView {
+  rate_limited: u64,
+  zero_copy_off: u64,
+  splice_unsupported: u64,
+}
+
+#[derive(Serialize)]
+struct FastpathView {
+  probe: LinuxProbeDetail,
+  flows: FlowsView,
+  fallbacks: FallbacksView,
+}
+
+#[derive(Serialize)]
+struct PeerView {
+  server_version: Option<String>,
+  server_platform: Option<String>,
+  protocol_version: Option<String>,
+  session_id: Option<u64>,
+  connected_since: Option<u64>,
+  last_pong_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SystemView {
+  build: BuildDto,
+  host: HostSnapshot,
+  process: ProcessView,
+  config: ClientConfigView,
+  fastpath: FastpathView,
+  peer: PeerView,
+}
+
+async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
+  let snap = s.client.snapshot();
+  let sample = s.sampler.snapshot();
+  let linux = s.client.linux_config();
+  let started_at = s.client.started_at();
+  Json(SystemView {
+    build: BuildDto::current(),
+    host: sample.host,
+    process: ProcessView {
+      pid: sample.process.pid,
+      started_at,
+      uptime_secs: s.client.uptime_secs(),
+      rss_bytes: sample.process.rss_bytes,
+      cpu_percent: sample.process.cpu_percent,
+      open_fds: sample.process.open_fds,
+    },
+    config: ClientConfigView {
+      config_path: s.client.config_path(),
+      client_id: snap.client_id.clone(),
+      server_addr: snap.server_addr.clone(),
+      server_port: snap.server_port,
+      transport: snap.transport.clone(),
+      dashboard_bind: s
+        .client
+        .dashboard_bind()
+        .unwrap_or_else(|| "127.0.0.1".to_string()),
+      dashboard_port: s.client.dashboard_port(),
+      tunnels: snap.tunnels.len(),
+      linux: LinuxConfigView {
+        ktls: linux.ktls.as_str().to_string(),
+        zero_copy: linux.zero_copy.as_str().to_string(),
+      },
+    },
+    fastpath: FastpathView {
+      probe: s.client.linux_probe(),
+      flows: FlowsView::default(),
+      fallbacks: FallbacksView::default(),
+    },
+    peer: PeerView {
+      server_version: snap.server_version,
+      server_platform: snap.server_platform,
+      protocol_version: snap.protocol_version,
+      session_id: snap.session_id,
+      connected_since: snap.connected_since,
+      last_pong_at: snap.last_pong_at,
+    },
   })
 }
 
@@ -170,6 +335,13 @@ async fn logs_handler(State(s): State<AppState>, Query(q): Query<LogQuery>) -> J
   )
 }
 
+async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
+  let metrics = s.client.metrics();
+  let mut text = intrax_metrics::prometheus::render(&metrics);
+  text.push_str(&intrax_metrics::prometheus::render_build_info());
+  ([("content-type", "text/plain; version=0.0.4")], text)
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response {
   ws.on_upgrade(move |mut socket| async move {
     loop {
@@ -194,14 +366,30 @@ pub async fn serve(
   manager: Option<Arc<ClientManager>>,
   mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+  let sampler: SystemSampler = tokio::task::spawn_blocking(SystemSampler::new)
+    .await
+    .unwrap_or_default();
+  let sampler_bg = sampler.clone();
+  tokio::spawn(async move {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.tick().await;
+    loop {
+      tick.tick().await;
+      let s = sampler_bg.clone();
+      let _ = tokio::task::spawn_blocking(move || s.refresh()).await;
+    }
+  });
   let app_state = AppState {
     client: state,
     manager,
+    sampler,
   };
   let app = with_auth(
     with_assets(
       Router::new()
         .route("/api/v1/meta", get(meta_handler))
+        .route("/api/v1/system", get(system_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/readyz", get(|| async { StatusCode::OK }))
         .route("/api/v1/status", get(status_handler))
@@ -237,10 +425,35 @@ mod tests {
 
   #[test]
   fn meta_declares_client_role() {
-    let m = Meta {
-      role: "client",
-      version: env!("CARGO_PKG_VERSION"),
-    };
+    let m = meta_payload(100, 5);
     assert_eq!(m.role, "client");
+    assert_eq!(m.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(m.protocol_version, "1.2");
+    assert_eq!(m.started_at, 100);
+    assert_eq!(m.uptime_secs, 5);
+  }
+
+  #[tokio::test]
+  async fn system_includes_build_config_and_peer() {
+    let state = Arc::new(ClientState::new());
+    state.set_endpoint("127.0.0.1", 7000, "tcp");
+    state.set_config_path("/tmp/client.toml");
+    state.set_dashboard(Some("127.0.0.1"), Some(7600));
+    state.set_peer_info(
+      Some("0.4.0".into()),
+      Some("linux/x86_64".into()),
+      Some("1.2".into()),
+    );
+    let app = AppState {
+      client: state,
+      manager: None,
+      sampler: SystemSampler::default(),
+    };
+    let Json(view) = system_handler(State(app)).await;
+    let text = serde_json::to_string(&view).unwrap();
+    assert!(text.contains("\"protocol_version\":\"1.2\""));
+    assert!(text.contains("\"/tmp/client.toml\""));
+    assert!(text.contains("\"server_version\":\"0.4.0\""));
+    assert!(text.contains("\"probe\""));
   }
 }

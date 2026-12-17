@@ -12,6 +12,7 @@ intrax-io = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sysinfo = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]

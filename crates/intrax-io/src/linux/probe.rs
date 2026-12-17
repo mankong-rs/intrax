@@ -130,29 +130,57 @@ async fn probe_splice() -> Result<(), IoError> {
   .map_err(|_| timeout())?
 }
 
-/// 测试/基础能力探针：只验证 kTLS 握手/移交与双向 splice，不要求内核支持在线换钥。
-pub async fn probe_basic() -> LinuxProbe {
-  let basic = probe_ktls().await.is_ok();
-  if !basic {
-    return LinuxProbe::default();
+/// 结构化探针结果：区分基础 kTLS、在线换钥与 splice，供启动门禁与面板展示共同使用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinuxProbeReport {
+  /// 基础 kTLS 握手/密钥移交/回环传输是否可用。
+  pub basic_ktls: bool,
+  /// 内核是否支持对已安装连接更新 TX/RX 流量密钥（KeyUpdate）。
+  pub online_rekey: bool,
+  /// 双向 splice 是否可用（仅在 basic_ktls 可用时探测）。
+  pub splice: bool,
+}
+
+impl LinuxProbeReport {
+  /// 基础能力（包含基础可用但旧内核不支持在线换钥的情况）。
+  pub fn basic_probe(&self) -> LinuxProbe {
+    LinuxProbe {
+      ktls: self.basic_ktls,
+      splice: self.splice,
+    }
   }
+
+  /// 启动快路径门禁：kTLS 需基础与在线换钥都可用；splice 需 kTLS 已启用。
+  pub fn startup_probe(&self) -> LinuxProbe {
+    let ktls = self.basic_ktls && self.online_rekey;
+    LinuxProbe {
+      ktls,
+      splice: ktls && self.splice,
+    }
+  }
+}
+
+/// 完整探测一次，返回结构化能力报告。
+pub async fn probe_report() -> LinuxProbeReport {
+  let rekey = match probe_ktls().await {
+    Ok(rekey) => rekey,
+    Err(_) => return LinuxProbeReport::default(),
+  };
   let splice = probe_splice().await.is_ok();
-  LinuxProbe {
-    ktls: basic,
+  LinuxProbeReport {
+    basic_ktls: true,
+    online_rekey: rekey,
     splice,
   }
+}
+
+/// 测试/基础能力探针：只验证 kTLS 握手/移交与双向 splice，不要求内核支持在线换钥。
+pub async fn probe_basic() -> LinuxProbe {
+  probe_report().await.basic_probe()
 }
 
 /// 启动探针：kTLS 需同时通过握手/移交与在线 TX/RX 换钥能力验证（旧内核重复
 /// setsockopt 返回 EBUSY 时视为不支持，回退用户态 TLS），再验证双向 splice。
 pub async fn probe() -> LinuxProbe {
-  let rekey = match probe_ktls().await {
-    Ok(rekey) => rekey,
-    Err(_) => return LinuxProbe::default(),
-  };
-  if !rekey {
-    return LinuxProbe::default();
-  }
-  let splice = probe_splice().await.is_ok();
-  LinuxProbe { ktls: true, splice }
+  probe_report().await.startup_probe()
 }

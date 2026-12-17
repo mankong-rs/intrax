@@ -381,7 +381,7 @@ impl Client {
               if let Some(t) = ping_at.take()
                 && let Some(s) = &self.state
               {
-                s.set_heartbeat_rtt(t.elapsed().as_millis() as u64);
+                s.set_pong(t.elapsed().as_millis() as u64);
               }
             }
             Message::TunnelOpened(t) => match (t.tunnel_key, t.error) {
