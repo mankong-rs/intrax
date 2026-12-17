@@ -88,6 +88,11 @@ impl TunnelHandle {
     &self.id
   }
 
+  /// 当前作用域是否配置了令牌桶速率限制（splice 快速路径对此回退 copy+pacer）。
+  pub fn has_rate_limit(&self) -> bool {
+    self.spec().egress_bps > 0
+  }
+
   fn roll_day(&self, st: &mut TunnelState, now_secs: u64) {
     let day = now_secs / 86_400;
     if st.day != day {

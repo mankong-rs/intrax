@@ -59,7 +59,7 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
       }
       let mut prefix = inject_forwarded(&head, &peer.ip().to_string(), "http");
       prefix.extend_from_slice(&rest);
-      core.handle_flow(key, socket, prefix).await;
+      core.handle_flow_tcp(key, socket, prefix).await;
     });
   }
 }

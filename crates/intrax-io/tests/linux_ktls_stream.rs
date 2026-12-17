@@ -1,14 +1,16 @@
 #![cfg(target_os = "linux")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use intrax_io::cert::{ALPN_CONTROL, ALPN_DATA, TestCerts, generate_test_certs, server_tls_config};
 use intrax_io::linux::handshake::{client_handshake, server_handshake};
+use intrax_io::linux::splice_relay::{SpliceMeters, relay_splice};
 use intrax_io::linux::stream::KtlsTcpStream;
 use rustls::client::ClientConfig;
 use rustls::server::ServerConfig;
 use rustls::{CipherSuite, RootCertStore};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
@@ -80,6 +82,14 @@ async fn stream_pair(suite: CipherSuite, tickets: usize) -> (KtlsTcpStream, Ktls
   };
 
   tokio::join!(server_fut, client_fut)
+}
+
+#[tokio::test]
+async fn probe_reports_ktls_and_splice_support() {
+  let probe = intrax_io::linux::probe::probe().await;
+  eprintln!("linux probe={probe:?}");
+  assert!(probe.ktls, "kTLS probe failed");
+  assert!(probe.splice, "splice probe failed");
 }
 
 #[tokio::test]
@@ -181,4 +191,71 @@ async fn stream_pair_aes256_gcm() {
   let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 239) as u8).collect();
   server.write_all(&data).await.unwrap();
   assert_eq!(reader.await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn splice_relay_bidirectional_half_close_and_meters() {
+  let (tunnel_local, tunnel_peer) = stream_pair(CipherSuite::TLS13_AES_128_GCM_SHA256, 0).await;
+  let prefix = b"PREFIX:".to_vec();
+  let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+  let reply: Vec<u8> = (0..200 * 1024).map(|i| (i % 239) as u8).collect();
+  let expected_s2t = prefix.len() + payload.len();
+  let expected_t2s = reply.len();
+
+  let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let ext_addr = ext_listener.local_addr().unwrap();
+  let ext_task = tokio::spawn({
+    let payload = payload.clone();
+    let reply = reply.clone();
+    async move {
+      let stream = TcpStream::connect(ext_addr).await.unwrap();
+      let (mut r, mut w) = tokio::io::split(stream);
+      let write_fut = async move {
+        w.write_all(&payload).await.unwrap();
+        w.flush().await.unwrap();
+        w.shutdown().await.unwrap();
+      };
+      let read_fut = async move {
+        let mut got = vec![0u8; reply.len()];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, reply);
+      };
+      tokio::join!(write_fut, read_fut);
+    }
+  });
+  let (ext_local, _) = ext_listener.accept().await.unwrap();
+
+  let tunnel_task = tokio::spawn({
+    let prefix = prefix.clone();
+    let payload = payload.clone();
+    let reply = reply.clone();
+    async move {
+      let mut got = vec![0u8; expected_s2t];
+      let mut read = 0;
+      while read < got.len() {
+        let n = tunnel_peer.read(&mut got[read..]).await.unwrap();
+        assert!(n > 0, "unexpected EOF from splice tunnel");
+        read += n;
+      }
+      assert_eq!(&got[..prefix.len()], prefix.as_slice());
+      assert_eq!(&got[prefix.len()..], payload.as_slice());
+      tunnel_peer.write_all(&reply).await.unwrap();
+      tunnel_peer.shutdown().await.unwrap();
+    }
+  });
+
+  let t2s = Arc::new(AtomicU64::new(0));
+  let s2t = Arc::new(AtomicU64::new(0));
+  let meters = SpliceMeters {
+    tunnel_to_socket: vec![t2s.clone()],
+    socket_to_tunnel: vec![s2t.clone()],
+    egress_handles: Vec::new(),
+  };
+  relay_splice(&tunnel_local, ext_local, prefix, meters)
+    .await
+    .unwrap();
+  ext_task.await.unwrap();
+  tunnel_task.await.unwrap();
+  assert_eq!(t2s.load(Ordering::Relaxed), expected_t2s as u64);
+  assert_eq!(s2t.load(Ordering::Relaxed), expected_s2t as u64);
 }

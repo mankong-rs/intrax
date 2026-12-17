@@ -290,24 +290,62 @@ impl Client {
                   Ok(stream) => {
                     let host = spec.local_host.clone();
                     let port = spec.local_port;
-                    let (dr, dw) = stream.split();
-                    let (dr, dw) = match &counters {
-                      Some(c) => (
-                        Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()]))
-                          as Box<dyn DataRead>,
-                        Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()]))
-                          as Box<dyn DataWrite>,
-                      ),
-                      None => (dr, dw),
-                    };
                     if spec.tunnel_type == TunnelType::Udp {
+                      let (dr, dw) = stream.split();
+                      let (dr, dw) = match &counters {
+                        Some(c) => (
+                          Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()]))
+                            as Box<dyn DataRead>,
+                          Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()]))
+                            as Box<dyn DataWrite>,
+                        ),
+                        None => (dr, dw),
+                      };
                       tokio::spawn(async move {
                         let _ = udp_client_bridge(dr, dw, (host.as_str(), port)).await;
                       });
                     } else {
+                      #[cfg(target_os = "linux")]
+                      let zero_copy = self.config.linux.zero_copy;
                       tokio::spawn(async move {
                         match TcpStream::connect((host.as_str(), port)).await {
                           Ok(socket) => {
+                            #[allow(unused_mut)]
+                            let mut stream = stream;
+                            #[cfg(target_os = "linux")]
+                            if zero_copy == intrax_core::config::LinuxToggle::Auto
+                              && let Some(ktls) = stream.ktls_stream()
+                            {
+                              let meters = intrax_io::linux::splice_relay::SpliceMeters {
+                                tunnel_to_socket: counters
+                                  .as_ref()
+                                  .map(|c| vec![c.bytes_ingress.clone()])
+                                  .unwrap_or_default(),
+                                socket_to_tunnel: counters
+                                  .as_ref()
+                                  .map(|c| vec![c.bytes_egress.clone()])
+                                  .unwrap_or_default(),
+                                egress_handles: Vec::new(),
+                              };
+                              let _ = intrax_io::linux::splice_relay::relay_splice(
+                                ktls,
+                                socket,
+                                Vec::new(),
+                                meters,
+                              )
+                              .await;
+                              return;
+                            }
+                            let (dr, dw) = stream.split();
+                            let (dr, dw) = match &counters {
+                              Some(c) => (
+                                Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()]))
+                                  as Box<dyn DataRead>,
+                                Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()]))
+                                  as Box<dyn DataWrite>,
+                              ),
+                              None => (dr, dw),
+                            };
                             let _ = relay_halves(dr, dw, socket, Vec::new()).await;
                           }
                           Err(e) => tracing::warn!("connect local {host}:{port} failed: {e}"),

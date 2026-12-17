@@ -45,7 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let input = std::fs::read_to_string(config_path)?;
-  let (config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
+  #[allow(unused_mut)]
+  let (mut config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
   let audit = match &config.audit_log {
@@ -181,11 +182,25 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       )?;
       #[cfg(target_os = "linux")]
       let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
-        Some(intrax_io::cert::server_data_tls_config_from_pem(
-          Path::new(&config.ca_cert_path),
-          Path::new(&config.tls_cert_path),
-          Path::new(&config.tls_key_path),
-        )?)
+        let probe = intrax_io::linux::probe::probe().await;
+        tracing::info!(
+          "linux fastpath probe: ktls={} splice={}",
+          probe.ktls,
+          probe.splice
+        );
+        if probe.ktls {
+          if !probe.splice {
+            config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
+          }
+          Some(intrax_io::cert::server_data_tls_config_from_pem(
+            Path::new(&config.ca_cert_path),
+            Path::new(&config.tls_cert_path),
+            Path::new(&config.tls_key_path),
+          )?)
+        } else {
+          config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
+          None
+        }
       } else {
         None
       };

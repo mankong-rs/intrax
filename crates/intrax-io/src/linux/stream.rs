@@ -29,6 +29,32 @@ const READ_BUF_SIZE: usize = 18 * 1024;
 const TX_REKEY_NUMERATOR: u64 = 1;
 const TX_REKEY_DENOMINATOR: u64 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpliceRead {
+  Data(usize),
+  Eof,
+}
+
+fn splice_raw(fd_in: RawFd, fd_out: RawFd, max: usize) -> io::Result<usize> {
+  let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+  // SAFETY: fd_in/fd_out 由调用方保证有效；偏移指针为空表示使用当前文件位置。
+  let rc = unsafe {
+    libc::splice(
+      fd_in,
+      std::ptr::null_mut(),
+      fd_out,
+      std::ptr::null_mut(),
+      max,
+      flags,
+    )
+  };
+  if rc < 0 {
+    Err(io::Error::last_os_error())
+  } else {
+    Ok(rc as usize)
+  }
+}
+
 pub enum KtlsKernel {
   Client(KernelConnection<ClientConnectionData>),
   Server(KernelConnection<ServerConnectionData>),
@@ -462,6 +488,105 @@ impl KtlsTcpStream {
 
   pub fn raw_fd(&self) -> RawFd {
     self.shared.fd()
+  }
+
+  /// 取出已解密但尚未交付的明文（例如 DataOpen 解析余量），用于 splice 首块交付。
+  pub async fn take_pending_plaintext(&self) -> Vec<u8> {
+    let mut rx = self.shared.rx.lock().await;
+    let out = rx.pending[rx.pending_pos..].to_vec();
+    rx.pending.clear();
+    rx.pending_pos = 0;
+    out
+  }
+
+  /// 从 kTLS RX 零拷贝搬运到 pipe。遇到控制记录时按内核 `EINVAL` + requeue 语义恢复。
+  pub async fn splice_read_to_pipe(
+    &self,
+    pipe_w: RawFd,
+    max: usize,
+  ) -> Result<SpliceRead, IoError> {
+    let mut rx = self.shared.rx.lock().await;
+    loop {
+      if rx.peer_closed {
+        return Ok(SpliceRead::Eof);
+      }
+      let res = self
+        .shared
+        .io
+        .async_io(Interest::READABLE, |inner| {
+          splice_raw(inner.as_raw_fd(), pipe_w, max)
+        })
+        .await;
+      match res {
+        Ok(0) => return Ok(SpliceRead::Eof),
+        Ok(n) => {
+          if self.shared.confidentiality_limit != 0 && self.shared.confidentiality_limit != u64::MAX
+          {
+            let seq = get_rec_seq(self.shared.fd(), false)?;
+            if seq >= self.shared.confidentiality_limit {
+              return Err(IoError::Tls("RX confidentiality limit reached".into()));
+            }
+          }
+          return Ok(SpliceRead::Data(n));
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+          // 内核 tls_sw_splice_read 遇到非应用记录会返回 EINVAL 并 requeue；
+          // 用 recvmsg 取出控制记录、更新状态后再继续。
+          let rec = {
+            let recv_buf = &mut rx.recv_buf;
+            match self.shared.io.try_io(Interest::READABLE, |inner| {
+              try_recv_record(inner.as_raw_fd(), recv_buf)
+            }) {
+              Ok(r) => r,
+              Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(IoError::Unsupported);
+              }
+              Err(e) => return Err(IoError::Io(e)),
+            }
+          };
+          match rec {
+            ReceivedRecord::Control {
+              record_type,
+              payload,
+            } => {
+              self
+                .shared
+                .handle_control(&mut rx, record_type, payload)
+                .await?;
+              continue;
+            }
+            ReceivedRecord::Application(payload) => {
+              rx.pending = payload;
+              rx.pending_pos = 0;
+              return Err(IoError::Unsupported);
+            }
+          }
+        }
+        Err(e) => return Err(IoError::Io(e)),
+      }
+    }
+  }
+
+  /// 从 pipe 零拷贝写入 kTLS TX；处理待回应的 KeyUpdate 与 TX 安全预算。
+  pub async fn splice_write_from_pipe(&self, pipe_r: RawFd, max: usize) -> Result<usize, IoError> {
+    let _guard = self.shared.tx_lock.lock().await;
+    if self.shared.tx_closed.load(Ordering::Acquire) {
+      return Err(IoError::Closed);
+    }
+    if self.shared.need_tx_key_update.swap(false, Ordering::AcqRel) {
+      self.shared.send_key_update(false).await?;
+    }
+    self.shared.maybe_rekey_tx().await?;
+    let n = self
+      .shared
+      .io
+      .async_io(Interest::WRITABLE, |inner| {
+        splice_raw(pipe_r, inner.as_raw_fd(), max)
+      })
+      .await
+      .map_err(IoError::Io)?;
+    self.shared.maybe_rekey_tx().await?;
+    Ok(n)
   }
 
   /// 将已解密但尚未交给业务层的明文放回读取队列（例如 DataOpen 解析时多读的字节）。

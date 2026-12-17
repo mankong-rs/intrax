@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use intrax_core::config::{LinuxConfig, LinuxToggle};
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
@@ -75,6 +76,14 @@ fn count_targets(
 
 type PendingFlows = Arc<Mutex<HashMap<u32, (String, oneshot::Sender<Box<dyn DataStream>>)>>>;
 type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
+
+trait FlowIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> FlowIo for T {}
+
+enum FlowSocket {
+  Tcp(tokio::net::TcpStream),
+  Other(Box<dyn FlowIo>),
+}
 
 /// 一个在线客户端会话。
 pub struct Session {
@@ -153,6 +162,7 @@ pub struct ServerCore {
   client_slots: Arc<tokio::sync::Semaphore>,
   max_flows_per_client: usize,
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+  linux: LinuxConfig,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -299,6 +309,24 @@ impl ServerCore {
   where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
   {
+    self
+      .handle_flow_socket(key, FlowSocket::Other(Box::new(socket)), prefix)
+      .await;
+  }
+
+  /// 普通 TCP 业务 socket 入口（可走 Linux kTLS + splice 快速路径）。
+  pub async fn handle_flow_tcp(
+    &self,
+    key: TunnelKey,
+    socket: tokio::net::TcpStream,
+    prefix: Vec<u8>,
+  ) {
+    self
+      .handle_flow_socket(key, FlowSocket::Tcp(socket), prefix)
+      .await;
+  }
+
+  async fn handle_flow_socket(&self, key: TunnelKey, socket: FlowSocket, prefix: Vec<u8>) {
     let id = metrics_id(&key);
     if self.admission_denied(&key).await {
       tracing::warn!("admission denied (quota) for {id}");
@@ -346,7 +374,8 @@ impl ServerCore {
     if let Some(c) = &ccounters {
       c.flow_started();
     }
-    let stream = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+    #[allow(unused_mut)]
+    let mut stream = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
       Ok(Ok(s)) => s,
       _ => {
         if let Some(c) = &tcounters {
@@ -360,7 +389,6 @@ impl ServerCore {
         return;
       }
     };
-    let (dr, dw) = stream.split();
     let (egress_targets, ingress_targets) =
       count_targets(tcounters.as_deref(), ccounters.as_deref());
     let limit_handles = match &self.limiter {
@@ -374,13 +402,48 @@ impl ServerCore {
       }
       None => Vec::new(),
     };
+    let zero_copy_auto = self.linux.zero_copy == LinuxToggle::Auto;
+    let fallback_socket: Box<dyn FlowIo> = match socket {
+      FlowSocket::Tcp(tcp_socket) => {
+        #[cfg(target_os = "linux")]
+        if zero_copy_auto
+          && limit_handles.iter().all(|h| !h.has_rate_limit())
+          && let Some(ktls) = stream.ktls_stream()
+        {
+          let meters = intrax_io::linux::splice_relay::SpliceMeters {
+            tunnel_to_socket: egress_targets,
+            socket_to_tunnel: ingress_targets,
+            egress_handles: limit_handles,
+          };
+          let res =
+            intrax_io::linux::splice_relay::relay_splice(ktls, tcp_socket, prefix, meters).await;
+          if let Some(c) = &tcounters {
+            c.flow_ended(res.is_err());
+          }
+          if let Some(c) = &ccounters {
+            c.flow_ended(res.is_err());
+          }
+          let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
+          return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = zero_copy_auto;
+        Box::new(tcp_socket)
+      }
+      FlowSocket::Other(boxed) => {
+        #[cfg(not(target_os = "linux"))]
+        let _ = zero_copy_auto;
+        boxed
+      }
+    };
+    let (dr, dw) = stream.split();
     let dr: Box<dyn DataRead> = if limit_handles.is_empty() {
       Box::new(CountingRead::new(dr, egress_targets))
     } else {
       Box::new(LimitedRead::new(dr, limit_handles, egress_targets))
     };
     let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
-    let res = relay_halves(dr, dw, socket, prefix).await;
+    let res = relay_halves(dr, dw, fallback_socket, prefix).await;
     if let Some(c) = &tcounters {
       c.flow_ended(res.is_err());
     }
@@ -784,7 +847,7 @@ impl ServerCore {
         let core = core.clone();
         let key = k.clone();
         tokio::spawn(async move {
-          core.handle_flow(key, socket, Vec::new()).await;
+          core.handle_flow_tcp(key, socket, Vec::new()).await;
         });
       }
     })
@@ -908,6 +971,7 @@ impl Server {
         client_slots: Arc::new(tokio::sync::Semaphore::new(config_max_clients)),
         max_flows_per_client: config_max_flows,
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        linux: config.linux,
       },
     }
   }
@@ -1076,6 +1140,7 @@ mod session_tests {
       client_slots: Arc::new(tokio::sync::Semaphore::new(1000)),
       max_flows_per_client: 10_000,
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
+      linux: LinuxConfig::default(),
     }
   }
 

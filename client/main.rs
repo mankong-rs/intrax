@@ -45,6 +45,8 @@ async fn run(
   state: Arc<ClientState>,
   config_path: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  #[allow(unused_mut)]
+  let mut config = config;
   let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
   let handle = intrax_control::client::ClientHandle::new(cmd_tx);
 
@@ -96,11 +98,30 @@ async fn run(
       )?;
       #[cfg(target_os = "linux")]
       let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
-        intrax_io::cert::client_data_tls_config_from_pem(
-          Path::new(&config.ca_cert_path),
-          Path::new(&config.client_cert_path),
-          Path::new(&config.client_key_path),
-        )?
+        let probe = intrax_io::linux::probe::probe().await;
+        tracing::info!(
+          "linux fastpath probe: ktls={} splice={}",
+          probe.ktls,
+          probe.splice
+        );
+        if probe.ktls {
+          if !probe.splice {
+            config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
+          }
+          intrax_io::cert::client_data_tls_config_from_pem(
+            Path::new(&config.ca_cert_path),
+            Path::new(&config.client_cert_path),
+            Path::new(&config.client_key_path),
+          )?
+        } else {
+          config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
+          intrax_io::cert::client_tls_config_from_pem(
+            Path::new(&config.ca_cert_path),
+            Path::new(&config.client_cert_path),
+            Path::new(&config.client_key_path),
+            intrax_io::cert::ALPN_DATA,
+          )?
+        }
       } else {
         intrax_io::cert::client_tls_config_from_pem(
           Path::new(&config.ca_cert_path),
