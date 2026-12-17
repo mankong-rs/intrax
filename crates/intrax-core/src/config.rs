@@ -4,6 +4,39 @@ use crate::capability::Transport;
 use crate::error::IntraxError;
 use crate::tunnel::TunnelSpec;
 
+/// Linux 平台加速开关：首版只允许 auto/off。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinuxToggle {
+  #[default]
+  Off,
+  Auto,
+}
+
+impl LinuxToggle {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "auto" => Some(Self::Auto),
+      "off" => Some(Self::Off),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Auto => "auto",
+      Self::Off => "off",
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinuxConfig {
+  /// `auto`: 探测内核能力并尝试 kTLS；`off`: 强制用户态 TLS。
+  pub ktls: LinuxToggle,
+  /// `auto`: 仅在 kTLS 与双向 splice 条件满足时启用零拷贝。
+  pub zero_copy: LinuxToggle,
+}
+
 /// 稳定客户端身份格式：1..=64 字节，仅 `[A-Za-z0-9._-]`，首字符为字母或数字。
 pub fn validate_client_id(id: &str) -> Result<(), IntraxError> {
   if id.is_empty() || id.len() > 64 {
@@ -106,6 +139,8 @@ pub struct ServerConfig {
   pub dashboard_token: Option<String>,
   /// 审计日志路径（可选；缺省关闭审计）。
   pub audit_log: Option<String>,
+  /// Linux 平台加速开关。
+  pub linux: LinuxConfig,
 }
 
 impl Default for ServerConfig {
@@ -131,6 +166,7 @@ impl Default for ServerConfig {
       dashboard_bind: None,
       dashboard_token: None,
       audit_log: None,
+      linux: LinuxConfig::default(),
     }
   }
 }
@@ -200,6 +236,8 @@ pub struct ClientConfig {
   pub dashboard_bind: Option<String>,
   /// 面板鉴权 Token；绑定非 loopback 时必填。
   pub dashboard_token: Option<String>,
+  /// Linux 平台加速开关。
+  pub linux: LinuxConfig,
 }
 
 impl Default for ClientConfig {
@@ -217,6 +255,7 @@ impl Default for ClientConfig {
       dashboard_port: None,
       dashboard_bind: None,
       dashboard_token: None,
+      linux: LinuxConfig::default(),
     }
   }
 }

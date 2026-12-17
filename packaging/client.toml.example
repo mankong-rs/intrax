@@ -16,6 +16,13 @@ client_key_path = "/etc/intrax/certs/client.key"
 
 transport = "tcp"            # tcp 或 quic
 
+# Linux 平台加速开关（可选；v0.3 开发期省略时默认 off，门禁通过后发行默认值另行发布说明）。
+# ktls = "auto"       # auto: 探测并尝试 kTLS；off: 强制用户态 TLS
+# zero_copy = "auto"  # auto: kTLS 与双向 splice 均满足时启用零拷贝
+# [linux]
+# ktls = "auto"
+# zero_copy = "auto"
+
 # 本地面板（可选；阶段 2 支持增删改隧道）。
 # dashboard_port = 7600
 # dashboard_bind = "127.0.0.1"   # 非 loopback 时必须配置 dashboard_token

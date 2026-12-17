@@ -172,6 +172,7 @@ impl RuntimeConfig {
       "audit_log",
       &mut report.warnings,
     );
+    warn(new.linux != stored.linux, "linux", &mut report.warnings);
     if !report.warnings.is_empty() {
       tracing::warn!(
         "config reload ignored non-reloadable fields (restart required): {:?}",

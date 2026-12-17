@@ -1,8 +1,34 @@
+use intrax_core::config::{LimitsConfig, LinuxConfig, LinuxToggle};
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
 
 fn default_transport() -> String {
   "tcp".into()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxToml {
+  #[serde(default)]
+  pub ktls: Option<String>,
+  #[serde(default)]
+  pub zero_copy: Option<String>,
+}
+
+fn parse_linux_toggle(field: &str, value: Option<String>) -> Result<LinuxToggle, String> {
+  match value {
+    None => Ok(LinuxToggle::default()),
+    Some(v) => {
+      LinuxToggle::parse(&v).ok_or_else(|| format!("unknown linux.{field} {v} (expected auto|off)"))
+    }
+  }
+}
+
+fn parse_linux(t: LinuxToml) -> Result<LinuxConfig, String> {
+  Ok(LinuxConfig {
+    ktls: parse_linux_toggle("ktls", t.ktls)?,
+    zero_copy: parse_linux_toggle("zero_copy", t.zero_copy)?,
+  })
 }
 
 #[derive(Deserialize)]
@@ -41,6 +67,8 @@ pub struct ServerToml {
   pub dashboard_token: Option<String>,
   #[serde(default)]
   pub audit_log: Option<String>,
+  #[serde(default)]
+  pub linux: LinuxToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -97,6 +125,8 @@ pub struct ClientToml {
   pub dashboard_bind: Option<String>,
   #[serde(default)]
   pub dashboard_token: Option<String>,
+  #[serde(default)]
+  pub linux: LinuxToml,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +197,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
     audit_log: t.audit_log,
+    linux: parse_linux(t.linux)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -211,12 +242,13 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     dashboard_port: t.dashboard_port,
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
+    linux: parse_linux(t.linux)?,
   };
   config.validate().map_err(|e| e.to_string())?;
   Ok((config, transport))
 }
 
-use intrax_core::config::{LimitSpec, LimitsConfig};
+use intrax_core::config::LimitSpec;
 
 /// 原子写：唯一临时名、继承原文件权限（缺省 0600）、fsync 文件与父目录。
 fn write_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
@@ -517,6 +549,36 @@ burst_bytes = 1000
     assert_eq!(cfg.token, "secret");
     assert_eq!(cfg.http_port, Some(8080));
     assert_eq!(cfg.https_port, Some(8443));
+  }
+
+  #[test]
+  fn parse_linux_config() {
+    let server = format!("{SERVER_TOML}\n[linux]\nktls = \"auto\"\nzero_copy = \"off\"\n");
+    let (cfg, _) = parse_server_toml(&server).unwrap();
+    assert_eq!(
+      cfg.linux,
+      LinuxConfig {
+        ktls: LinuxToggle::Auto,
+        zero_copy: LinuxToggle::Off
+      }
+    );
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert_eq!(def.linux, LinuxConfig::default());
+
+    let bad = format!("{SERVER_TOML}\n[linux]\nktls = \"yes\"\n");
+    assert!(parse_server_toml(&bad).is_err());
+    let unknown = format!("{SERVER_TOML}\n[linux]\nfoo = \"auto\"\n");
+    assert!(parse_server_toml(&unknown).is_err());
+
+    let client = format!("{CLIENT_TOML}\n[linux]\nktls = \"auto\"\nzero_copy = \"auto\"\n");
+    let (ccfg, _) = parse_client_toml(&client).unwrap();
+    assert_eq!(
+      ccfg.linux,
+      LinuxConfig {
+        ktls: LinuxToggle::Auto,
+        zero_copy: LinuxToggle::Auto
+      }
+    );
   }
 
   #[test]

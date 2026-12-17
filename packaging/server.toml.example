@@ -37,6 +37,13 @@ dashboard_bind = "127.0.0.1"
 # 审计日志（可选；JSONL 追加，创建权限 0600）。
 # audit_log = "/var/lib/intrax/audit.jsonl"
 
+# Linux 平台加速开关（可选；v0.3 开发期省略时默认 off，门禁通过后发行默认值另行发布说明）。
+# ktls = "auto"       # auto: 探测并尝试 kTLS；off: 强制用户态 TLS
+# zero_copy = "auto"  # auto: kTLS 与双向 splice 均满足时启用零拷贝
+# [linux]
+# ktls = "auto"
+# zero_copy = "auto"
+
 # 配额与限速（可选；隧道 + 客户端双作用域）。
 # [limits.default]
 # daily_egress_bytes = 0   # 字节/日；0 = 不限
