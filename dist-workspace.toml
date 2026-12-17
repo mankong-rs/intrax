@@ -16,7 +16,7 @@ install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
 # Steps run before `dist build` in GitHub release jobs (Node for embedded web build).
-github-build-setup = "build-setup.yml"
+github-build-setup = "dist/build-setup.yml"
 
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-latest"
