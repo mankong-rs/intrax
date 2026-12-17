@@ -6,12 +6,116 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CipherSuite, ClientConfig, RootCertStore, ServerConfig};
+use serde::Serialize;
 
 use crate::error::IoError;
 
 pub const ALPN_CONTROL: &[u8] = b"intrax-ctl";
 pub const ALPN_DATA: &[u8] = b"intrax-data";
 pub const ALPN_QUIC: &[u8] = b"intrax-quic";
+
+/// 证书剩余有效期 <= 30 天时产生 warming 告警（不阻止启动/就绪，除非已过期）。
+pub const CERT_EXPIRY_WARN_DAYS: i64 = 30;
+
+/// 证书有效期摘要（脱敏：不包含路径、私钥或证书原文）。
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct CertificateInfo {
+  pub kind: String,
+  pub subject: Option<String>,
+  pub issuer: Option<String>,
+  pub not_before: Option<i64>,
+  pub not_after: Option<i64>,
+  pub days_remaining: Option<i64>,
+  pub expired: bool,
+  pub expiring_soon: bool,
+  pub error: Option<String>,
+}
+
+impl CertificateInfo {
+  fn error(kind: &str, message: String) -> Self {
+    Self {
+      kind: kind.to_string(),
+      error: Some(message),
+      ..Default::default()
+    }
+  }
+
+  pub fn is_healthy(&self) -> bool {
+    self.error.is_none() && !self.expired
+  }
+}
+
+fn now_unix() -> i64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs() as i64)
+    .unwrap_or(0)
+}
+
+fn inspect_certificate_at(kind: &str, path: &Path, now: i64) -> CertificateInfo {
+  let certs = match load_cert_chain(path) {
+    Ok(certs) => certs,
+    Err(e) => return CertificateInfo::error(kind, e.to_string()),
+  };
+  let Some(first) = certs.first() else {
+    return CertificateInfo::error(kind, "empty certificate chain".into());
+  };
+  let (_, cert) = match x509_parser::parse_x509_certificate(first.as_ref()) {
+    Ok(parsed) => parsed,
+    Err(e) => return CertificateInfo::error(kind, format!("parse certificate: {e}")),
+  };
+  let not_before = cert.validity().not_before.timestamp();
+  let not_after = cert.validity().not_after.timestamp();
+  let remaining = not_after - now;
+  let expired = remaining <= 0;
+  let days_remaining = remaining.div_euclid(86_400);
+  let expiring_soon = !expired && remaining <= CERT_EXPIRY_WARN_DAYS * 86_400;
+  CertificateInfo {
+    kind: kind.to_string(),
+    subject: Some(cert.subject().to_string()),
+    issuer: Some(cert.issuer().to_string()),
+    not_before: Some(not_before),
+    not_after: Some(not_after),
+    days_remaining: Some(days_remaining),
+    expired,
+    expiring_soon,
+    error: None,
+  }
+}
+
+/// 解析 PEM 证书链叶子证书的有效期信息。
+pub fn inspect_certificate(kind: &str, path: &Path) -> CertificateInfo {
+  inspect_certificate_at(kind, path, now_unix())
+}
+
+/// 批量解析证书有效期。
+pub fn inspect_certificates(specs: &[(&str, &Path)]) -> Vec<CertificateInfo> {
+  specs
+    .iter()
+    .map(|(kind, path)| inspect_certificate(kind, path))
+    .collect()
+}
+
+/// 启动日志告警：证书过期/临期/无法解析时输出明确 warning（不包含路径）。
+pub fn log_certificate_warnings(certs: &[CertificateInfo]) {
+  for c in certs {
+    if let Some(err) = &c.error {
+      tracing::warn!("certificate {} unreadable: {err}", c.kind);
+    } else if c.expired {
+      tracing::warn!(
+        "certificate {} expired at {}",
+        c.kind,
+        c.not_after.unwrap_or(0)
+      );
+    } else if c.expiring_soon {
+      tracing::warn!(
+        "certificate {} expires in {} days",
+        c.kind,
+        c.days_remaining.unwrap_or(0)
+      );
+    }
+  }
+}
 
 pub struct TestCerts {
   pub ca_der: CertificateDer<'static>,
@@ -471,6 +575,29 @@ mod tests {
       )
       .is_ok()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn certificate_info_reports_expiry_and_warning() {
+    let dir = std::env::temp_dir().join(format!("intrax-cert-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    gencert_files(&dir).unwrap();
+    let path = dir.join("server.crt");
+    let info = inspect_certificate("tls", &path);
+    assert!(info.error.is_none(), "error={:?}", info.error);
+    assert!(!info.expired);
+    assert!(!info.expiring_soon);
+    let not_after = info.not_after.unwrap();
+    let soon = inspect_certificate_at("tls", &path, not_after - 10 * 86_400);
+    assert!(!soon.expired && soon.expiring_soon);
+    assert_eq!(soon.days_remaining, Some(10));
+    let expired = inspect_certificate_at("tls", &path, not_after + 86_400);
+    assert!(expired.expired && !expired.expiring_soon);
+    assert!(!expired.is_healthy());
+    let missing = inspect_certificate("tls", &dir.join("missing.crt"));
+    assert!(missing.error.is_some());
+    assert!(!missing.is_healthy());
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

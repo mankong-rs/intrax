@@ -14,6 +14,7 @@ tokio-rustls = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
 pem = { workspace = true }
+x509-parser = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 tracing = { workspace = true }

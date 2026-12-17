@@ -186,3 +186,102 @@ mod build_info_tests {
     assert!(text.ends_with(" 1\n"));
   }
 }
+
+/// 渲染证书有效期/临期/过期指标；解析失败的证书跳过（System API 暴露错误详情）。
+pub fn render_certificate_metrics(
+  certs: &[intrax_io::cert::CertificateInfo],
+  now_secs: i64,
+) -> String {
+  let items: Vec<_> = certs
+    .iter()
+    .filter_map(|c| {
+      if c.error.is_some() {
+        return None;
+      }
+      let not_after = c.not_after?;
+      Some((c.kind.as_str(), not_after, c.expired, c.expiring_soon))
+    })
+    .collect();
+  if items.is_empty() {
+    return String::new();
+  }
+  let mut out = String::new();
+  out.push_str("# TYPE intrax_certificate_expiry_seconds gauge\n");
+  for (kind, not_after, _, _) in &items {
+    out.push_str(&format!(
+      "intrax_certificate_expiry_seconds{{kind=\"{}\"}} {}\n",
+      esc(kind),
+      not_after - now_secs
+    ));
+  }
+  out.push_str("# TYPE intrax_certificate_expired gauge\n");
+  for (kind, _, expired, _) in &items {
+    out.push_str(&format!(
+      "intrax_certificate_expired{{kind=\"{}\"}} {}\n",
+      esc(kind),
+      u8::from(*expired)
+    ));
+  }
+  out.push_str("# TYPE intrax_certificate_expiring_soon gauge\n");
+  for (kind, _, _, soon) in &items {
+    out.push_str(&format!(
+      "intrax_certificate_expiring_soon{{kind=\"{}\"}} {}\n",
+      esc(kind),
+      u8::from(*soon)
+    ));
+  }
+  out
+}
+
+/// 渲染账本/审计磁盘占用指标。
+pub fn render_storage_metrics(storage: &crate::storage::StorageSnapshot) -> String {
+  let mut out = String::new();
+  if !storage.ledger.enabled && !storage.audit.enabled {
+    return out;
+  }
+  out.push_str("# TYPE intrax_storage_bytes gauge\n");
+  for (kind, e) in [("ledger", &storage.ledger), ("audit", &storage.audit)] {
+    if e.enabled {
+      out.push_str(&format!(
+        "intrax_storage_bytes{{kind=\"{kind}\"}} {}\n",
+        e.bytes
+      ));
+    }
+  }
+  out.push_str("# TYPE intrax_storage_files gauge\n");
+  for (kind, e) in [("ledger", &storage.ledger), ("audit", &storage.audit)] {
+    if e.enabled {
+      out.push_str(&format!(
+        "intrax_storage_files{{kind=\"{kind}\"}} {}\n",
+        e.files
+      ));
+    }
+  }
+  out
+}
+
+#[cfg(test)]
+mod ops_metric_tests {
+  use super::*;
+
+  #[test]
+  fn certificate_metrics_render_expiry_flags() {
+    let cert = intrax_io::cert::CertificateInfo {
+      kind: "tls".into(),
+      not_after: Some(1_000_000),
+      expired: false,
+      expiring_soon: true,
+      ..Default::default()
+    };
+    let text = render_certificate_metrics(&[cert], 500_000);
+    assert!(text.contains("intrax_certificate_expiry_seconds{kind=\"tls\"} 500000"));
+    assert!(text.contains("intrax_certificate_expired{kind=\"tls\"} 0"));
+    assert!(text.contains("intrax_certificate_expiring_soon{kind=\"tls\"} 1"));
+    let broken = intrax_io::cert::CertificateInfo {
+      kind: "tls".into(),
+      error: Some("bad".into()),
+      ..Default::default()
+    };
+    assert!(render_certificate_metrics(&[broken], 0).is_empty());
+  }
+}

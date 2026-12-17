@@ -4,6 +4,7 @@ pub mod ledger;
 pub mod prometheus;
 pub mod registry;
 pub mod runtime;
+pub mod storage;
 pub mod system;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub use runtime::{
   AdmissionDenied, HandshakeFailure, LinuxFallbackReason, LinuxFastpathMode, LinuxFastpathSnapshot,
   RuntimeMetrics, RuntimeSnapshot,
 };
+pub use storage::{StorageEntry, StorageSnapshot, audit_storage, ledger_storage, storage_snapshot};
 pub use system::{HostSnapshot, ProcessSnapshot, SystemSampler, SystemSnapshot};
 
 /// 读半部字节计数装饰器（egress 方向：从隧道读到、写向访客）。
