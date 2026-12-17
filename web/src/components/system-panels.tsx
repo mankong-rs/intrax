@@ -12,9 +12,11 @@ import {
 } from "@/components/ui/table";
 import type {
   BuildInfo,
+  CertificateInfo,
   ClientSystemConfig,
   LinuxProbeDetail,
   ServerSystemConfig,
+  StorageSnapshot,
   SystemHost,
   SystemPeer,
   SystemPeers,
@@ -363,6 +365,121 @@ export function PeerCard({
           label="last pong"
           value={peer?.last_pong_at ? new Date(peer.last_pong_at * 1000).toLocaleString() : "—"}
         />
+      </CardContent>
+    </Card>
+  );
+}
+
+export function CertificateCard({ certificates }: { certificates?: CertificateInfo[] | null }) {
+  if (!certificates) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>证书有效期</CardTitle>
+          <CardDescription>当前后端未提供证书信息（旧版本 API）。</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>证书有效期</CardTitle>
+        <CardDescription>
+          叶子证书有效期（不展示证书/私钥路径与内容；临期阈值 30 天）。
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {certificates.length === 0 ? (
+          <div className="text-sm text-muted-foreground">未配置可解析的证书。</div>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>kind</TableHead>
+                <TableHead>subject</TableHead>
+                <TableHead>not after</TableHead>
+                <TableHead>remaining</TableHead>
+                <TableHead>status</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {certificates.map((c) => (
+                <TableRow key={c.kind}>
+                  <TableCell className="font-mono">{c.kind}</TableCell>
+                  <TableCell className="font-mono text-xs">{c.subject ?? "—"}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {c.not_after != null ? new Date(c.not_after * 1000).toLocaleString() : "—"}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {c.days_remaining != null ? `剩余 ${c.days_remaining} 天` : "—"}
+                  </TableCell>
+                  <TableCell>
+                    {c.error ? (
+                      <Badge variant="destructive" title={c.error}>
+                        解析失败
+                      </Badge>
+                    ) : c.expired ? (
+                      <Badge variant="destructive">已过期</Badge>
+                    ) : c.expiring_soon ? (
+                      <Badge variant="outline" className={WARN}>
+                        即将到期
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className={OK}>
+                        正常
+                      </Badge>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function StorageEntryBadge({ enabled, ready }: { enabled: boolean; ready: boolean }) {
+  if (!enabled) return <Badge variant="outline">disabled</Badge>;
+  return (
+    <Badge variant="outline" className={ready ? OK : WARN}>
+      {ready ? "ready" : "not ready"}
+    </Badge>
+  );
+}
+
+export function StorageCard({ storage }: { storage?: StorageSnapshot | null }) {
+  if (!storage) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>账本与审计存储</CardTitle>
+        <CardDescription>磁盘占用与轮转文件统计（只读统计，不包含文件内容）。</CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="flex flex-col gap-2 rounded-md border border-border/60 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-medium">ledger</span>
+            <StorageEntryBadge enabled={storage.ledger.enabled} ready={storage.ledger.ready} />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="files" value={String(storage.ledger.files)} />
+            <Field label="size" value={formatBytes(storage.ledger.bytes)} />
+          </div>
+        </div>
+        <div className="flex flex-col gap-2 rounded-md border border-border/60 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-medium">audit</span>
+            <StorageEntryBadge enabled={storage.audit.enabled} ready={storage.audit.ready} />
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <Field label="files" value={String(storage.audit.files)} />
+            <Field label="backups" value={String(storage.audit.backups)} />
+            <Field label="size" value={formatBytes(storage.audit.bytes)} />
+          </div>
+        </div>
       </CardContent>
     </Card>
   );

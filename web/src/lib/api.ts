@@ -225,6 +225,31 @@ export interface SystemRuntime {
   dashboard_auth_failures_total: number;
 }
 
+export interface CertificateInfo {
+  kind: string;
+  subject?: string | null;
+  issuer?: string | null;
+  not_before?: number | null;
+  not_after?: number | null;
+  days_remaining?: number | null;
+  expired: boolean;
+  expiring_soon: boolean;
+  error?: string | null;
+}
+
+export interface StorageEntry {
+  enabled: boolean;
+  ready: boolean;
+  files: number;
+  bytes: number;
+  backups: number;
+}
+
+export interface StorageSnapshot {
+  ledger: StorageEntry;
+  audit: StorageEntry;
+}
+
 export interface SystemInfo {
   build?: BuildInfo;
   host?: SystemHost | null;
@@ -238,6 +263,8 @@ export interface SystemInfo {
   runtime?: SystemRuntime | null;
   peers?: SystemPeers | null;
   peer?: SystemPeer | null;
+  certificates?: CertificateInfo[] | null;
+  storage?: StorageSnapshot | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {

@@ -1,19 +1,27 @@
+import { Suspense, lazy } from "react";
 import { CircleAlert } from "lucide-react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Layout } from "@/app/Layout";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Audit } from "@/pages/Audit";
-import { Clients } from "@/pages/Clients";
-import { ClientLogs } from "@/pages/client/ClientLogs";
-import { ClientOverview } from "@/pages/client/ClientOverview";
-import { ClientTunnels } from "@/pages/client/ClientTunnels";
-import { Limits } from "@/pages/Limits";
-import { Overview } from "@/pages/Overview";
-import { Settings } from "@/pages/Settings";
-import { System } from "@/pages/System";
-import { Traffic } from "@/pages/Traffic";
-import { Tunnels } from "@/pages/Tunnels";
 import { useAppStore } from "@/store/app";
+
+const Audit = lazy(() => import("@/pages/Audit").then((m) => ({ default: m.Audit })));
+const Clients = lazy(() => import("@/pages/Clients").then((m) => ({ default: m.Clients })));
+const ClientLogs = lazy(() =>
+  import("@/pages/client/ClientLogs").then((m) => ({ default: m.ClientLogs })),
+);
+const ClientOverview = lazy(() =>
+  import("@/pages/client/ClientOverview").then((m) => ({ default: m.ClientOverview })),
+);
+const ClientTunnels = lazy(() =>
+  import("@/pages/client/ClientTunnels").then((m) => ({ default: m.ClientTunnels })),
+);
+const Limits = lazy(() => import("@/pages/Limits").then((m) => ({ default: m.Limits })));
+const Overview = lazy(() => import("@/pages/Overview").then((m) => ({ default: m.Overview })));
+const Settings = lazy(() => import("@/pages/Settings").then((m) => ({ default: m.Settings })));
+const System = lazy(() => import("@/pages/System").then((m) => ({ default: m.System })));
+const Traffic = lazy(() => import("@/pages/Traffic").then((m) => ({ default: m.Traffic })));
+const Tunnels = lazy(() => import("@/pages/Tunnels").then((m) => ({ default: m.Tunnels })));
 
 export function App() {
   const role = useAppStore((s) => s.role);
@@ -35,30 +43,32 @@ export function App() {
   }
   return (
     <BrowserRouter>
-      <Routes>
-        <Route element={<Layout />}>
-          {role === "server" ? (
-            <>
-              <Route index element={<Overview />} />
-              <Route path="tunnels" element={<Tunnels />} />
-              <Route path="clients" element={<Clients />} />
-              <Route path="traffic" element={<Traffic />} />
-              <Route path="limits" element={<Limits />} />
-              <Route path="audit" element={<Audit />} />
-              <Route path="settings" element={<Settings />} />
-              <Route path="system" element={<System />} />
-            </>
-          ) : (
-            <>
-              <Route index element={<ClientOverview />} />
-              <Route path="tunnels" element={<ClientTunnels />} />
-              <Route path="logs" element={<ClientLogs />} />
-              <Route path="settings" element={<Settings />} />
-              <Route path="system" element={<System />} />
-            </>
-          )}
-        </Route>
-      </Routes>
+      <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">loading…</div>}>
+        <Routes>
+          <Route element={<Layout />}>
+            {role === "server" ? (
+              <>
+                <Route index element={<Overview />} />
+                <Route path="tunnels" element={<Tunnels />} />
+                <Route path="clients" element={<Clients />} />
+                <Route path="traffic" element={<Traffic />} />
+                <Route path="limits" element={<Limits />} />
+                <Route path="audit" element={<Audit />} />
+                <Route path="settings" element={<Settings />} />
+                <Route path="system" element={<System />} />
+              </>
+            ) : (
+              <>
+                <Route index element={<ClientOverview />} />
+                <Route path="tunnels" element={<ClientTunnels />} />
+                <Route path="logs" element={<ClientLogs />} />
+                <Route path="settings" element={<Settings />} />
+                <Route path="system" element={<System />} />
+              </>
+            )}
+          </Route>
+        </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

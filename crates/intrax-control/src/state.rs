@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use intrax_core::TunnelSpec;
 use intrax_core::config::LinuxConfig;
+use intrax_io::cert::CertificateInfo;
 use intrax_metrics::MetricsRegistry;
 use serde::Serialize;
 
@@ -186,6 +187,7 @@ pub struct ClientState {
   dashboard_port: RwLock<Option<u16>>,
   linux_config: RwLock<LinuxConfig>,
   linux_probe: RwLock<LinuxProbeDetail>,
+  certificates: RwLock<Vec<CertificateInfo>>,
   last_pong_at: AtomicU64,
   fastpath_splice: AtomicU64,
   fastpath_ktls_copy: AtomicU64,
@@ -217,6 +219,7 @@ impl ClientState {
       dashboard_port: RwLock::new(None),
       linux_config: RwLock::new(LinuxConfig::default()),
       linux_probe: RwLock::new(LinuxProbeDetail::default()),
+      certificates: RwLock::new(Vec::new()),
       last_pong_at: AtomicU64::new(0),
       fastpath_splice: AtomicU64::new(0),
       fastpath_ktls_copy: AtomicU64::new(0),
@@ -376,6 +379,18 @@ impl ClientState {
   pub fn linux_probe(&self) -> LinuxProbeDetail {
     self
       .linux_probe
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub fn set_certificates(&self, certs: Vec<CertificateInfo>) {
+    *self.certificates.write().unwrap_or_else(|e| e.into_inner()) = certs;
+  }
+
+  pub fn certificates(&self) -> Vec<CertificateInfo> {
+    self
+      .certificates
       .read()
       .unwrap_or_else(|e| e.into_inner())
       .clone()

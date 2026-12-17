@@ -53,6 +53,15 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   #[cfg(not(target_os = "linux"))]
   let probe_report = ();
   let linux_probe = build_linux_probe_detail(probe_report, transport, config.linux);
+  let mut cert_specs: Vec<(&str, &Path)> = vec![
+    ("tls", Path::new(&config.tls_cert_path)),
+    ("ca", Path::new(&config.ca_cert_path)),
+  ];
+  if config.https_port.is_some() && config.https_cert_path != config.tls_cert_path {
+    cert_specs.insert(1, ("https", Path::new(&config.https_cert_path)));
+  }
+  let certificates = intrax_io::cert::inspect_certificates(&cert_specs);
+  intrax_io::cert::log_certificate_warnings(&certificates);
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
   let audit = match &config.audit_log {
@@ -279,6 +288,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       linux_probe,
       config: dashboard_config,
       transport: transport_name.to_string(),
+      certificates,
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {

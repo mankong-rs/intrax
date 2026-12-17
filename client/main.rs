@@ -59,6 +59,12 @@ async fn run(
     config.transport,
     config.linux,
   ));
+  let certificates = intrax_io::cert::inspect_certificates(&[
+    ("client", Path::new(&config.client_cert_path)),
+    ("ca", Path::new(&config.ca_cert_path)),
+  ]);
+  intrax_io::cert::log_certificate_warnings(&certificates);
+  state.set_certificates(certificates);
   let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
   let handle = intrax_control::client::ClientHandle::new(cmd_tx);
 

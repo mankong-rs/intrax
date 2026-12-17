@@ -3,10 +3,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   BuildInfoCard,
+  CertificateCard,
   ConfigSummaryCard,
   FastpathCard,
   HostProcessCard,
   PeerCard,
+  StorageCard,
 } from "@/components/system-panels";
 import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
@@ -81,6 +83,10 @@ export function System() {
           fallbacks={data.fastpath?.fallbacks}
         />
         <PeerCard peers={data.peers} peer={data.peer} />
+      </div>
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <CertificateCard certificates={data.certificates} />
+        <StorageCard storage={data.storage} />
       </div>
     </div>
   );

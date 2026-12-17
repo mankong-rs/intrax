@@ -3,6 +3,7 @@
 pub mod runtime;
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,10 +17,12 @@ use intrax_control::audit::{AuditEvent, AuditLog};
 use intrax_control::state::LinuxProbeDetail;
 use intrax_core::ServerConfig;
 use intrax_dashboard_web::{with_assets, with_auth};
+use intrax_io::cert::CertificateInfo;
 use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{
-  HostSnapshot, MetricsRegistry, RuntimeMetrics, RuntimeSnapshot, Snapshot, SystemSampler,
+  HostSnapshot, MetricsRegistry, RuntimeMetrics, RuntimeSnapshot, Snapshot, StorageSnapshot,
+  SystemSampler, storage_snapshot,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -57,6 +60,7 @@ struct AppState {
   config: ServerConfig,
   transport: String,
   sampler: SystemSampler,
+  certificates: Vec<CertificateInfo>,
 }
 
 fn now_ts() -> u64 {
@@ -80,6 +84,7 @@ pub struct DashboardCtx {
   pub linux_probe: LinuxProbeDetail,
   pub config: ServerConfig,
   pub transport: String,
+  pub certificates: Vec<CertificateInfo>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -109,6 +114,7 @@ pub async fn serve(
     config: ctx.config,
     transport: ctx.transport,
     sampler,
+    certificates: ctx.certificates,
   };
 
   let hs = state.clone();
@@ -171,11 +177,14 @@ pub async fn serve(
   let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
   tracing::info!("intrax-dashboard listening on http://{addr}");
-  axum::serve(listener, app)
-    .with_graceful_shutdown(async move {
-      let _ = shutdown_rx.changed().await;
-    })
-    .await
+  axum::serve(
+    listener,
+    app.into_make_service_with_connect_info::<SocketAddr>(),
+  )
+  .with_graceful_shutdown(async move {
+    let _ = shutdown_rx.changed().await;
+  })
+  .await
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -185,6 +194,17 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   text.push_str(&state.runtime_metrics.render_prometheus());
   text.push_str(&intrax_metrics::prometheus::render_build_info());
+  text.push_str(&intrax_metrics::prometheus::render_certificate_metrics(
+    &state.certificates,
+    now_ts() as i64,
+  ));
+  let storage = storage_snapshot(
+    state.config.ledger_dir.as_deref(),
+    state.config.audit_log.as_deref(),
+  );
+  text.push_str(&intrax_metrics::prometheus::render_storage_metrics(
+    &storage,
+  ));
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -193,6 +213,7 @@ struct ReadyChecks {
   config: bool,
   ledger: bool,
   audit: bool,
+  certificates: bool,
 }
 
 #[derive(Serialize)]
@@ -251,7 +272,17 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
       ok
     }
   };
-  let ready = config_ok && ledger_ok && audit_ok;
+  let certificates_ok = state.certificates.iter().all(|c| c.is_healthy());
+  if !certificates_ok {
+    for c in &state.certificates {
+      if let Some(err) = &c.error {
+        errors.push(format!("certificate {}: {err}", c.kind));
+      } else if c.expired {
+        errors.push(format!("certificate {} expired", c.kind));
+      }
+    }
+  }
+  let ready = config_ok && ledger_ok && audit_ok && certificates_ok;
   let status = if ready {
     StatusCode::OK
   } else {
@@ -265,6 +296,7 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
         config: config_ok,
         ledger: ledger_ok,
         audit: audit_ok,
+        certificates: certificates_ok,
       },
       errors,
     }),
@@ -763,6 +795,8 @@ struct SystemView {
   fastpath: FastpathView,
   runtime: RuntimeSnapshot,
   peers: PeersView,
+  certificates: Vec<CertificateInfo>,
+  storage: StorageSnapshot,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -858,6 +892,8 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     },
     runtime,
     peers,
+    certificates: state.certificates.clone(),
+    storage: storage_snapshot(cfg.ledger_dir.as_deref(), cfg.audit_log.as_deref()),
   })
 }
 
@@ -1035,6 +1071,11 @@ mod tests {
     );
     bad.config.ledger_dir = Some("/nonexistent/ledger".into());
     bad.config.audit_log = Some("/nonexistent/audit/audit.jsonl".into());
+    bad.certificates = vec![CertificateInfo {
+      kind: "tls".into(),
+      expired: true,
+      ..Default::default()
+    }];
     let resp = readyz_handler(State(bad)).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
@@ -1045,6 +1086,7 @@ mod tests {
     assert_eq!(v["checks"]["config"], false);
     assert_eq!(v["checks"]["ledger"], false);
     assert_eq!(v["checks"]["audit"], false);
+    assert_eq!(v["checks"]["certificates"], false);
   }
 
   #[tokio::test]
@@ -1056,6 +1098,12 @@ mod tests {
       tls_key_path: "/secret/server.key".into(),
       ..ServerConfig::default()
     };
+    s.certificates = vec![CertificateInfo {
+      kind: "tls".into(),
+      subject: Some("CN=server".into()),
+      days_remaining: Some(90),
+      ..Default::default()
+    }];
     let meta = meta_payload(s.started_at);
     assert_eq!(meta.role, "server");
     assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
@@ -1072,6 +1120,8 @@ mod tests {
     assert!(text.contains("\"protocol_version\":\"1.2\""));
     assert!(text.contains("\"probe\""));
     assert!(text.contains("\"config_path\":\"/tmp/server.toml\""));
+    assert!(text.contains("\"certificates\""));
+    assert!(text.contains("\"storage\""));
     assert!(!text.contains("super-secret-token"));
     assert!(!text.contains("/secret/server.key"));
   }
@@ -1095,6 +1145,7 @@ mod tests {
       config: ServerConfig::default(),
       transport: "tcp".into(),
       sampler: SystemSampler::default(),
+      certificates: Vec::new(),
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1145,6 +1196,7 @@ mod tests {
       config: ServerConfig::default(),
       transport: "tcp".into(),
       sampler: SystemSampler::default(),
+      certificates: Vec::new(),
     }
   }
 

@@ -81,6 +81,23 @@ describe("System page", () => {
             ktls_unavailable: 2,
           },
         },
+        certificates: [
+          {
+            kind: "tls",
+            subject: "CN=intrax-test-server",
+            issuer: "CN=intrax-test-ca",
+            not_before: 1700000000,
+            not_after: 1900000000,
+            days_remaining: 10,
+            expired: false,
+            expiring_soon: true,
+            error: null,
+          },
+        ],
+        storage: {
+          ledger: { enabled: true, ready: true, files: 3, bytes: 4096, backups: 0 },
+          audit: { enabled: true, ready: true, files: 3, bytes: 2048, backups: 2 },
+        },
         runtime: {
           sessions_online: 1,
           handshake_failures_total: 0,
@@ -111,6 +128,10 @@ describe("System page", () => {
     expect(await screen.findByText("0.3.1")).toBeInTheDocument();
     expect(await screen.findByText("64 MiB × 5")).toBeInTheDocument();
     expect(await screen.findByText("fallback ktls_unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("CN=intrax-test-server")).toBeInTheDocument();
+    expect(await screen.findByText("剩余 10 天")).toBeInTheDocument();
+    expect(await screen.findByText("即将到期")).toBeInTheDocument();
+    expect(await screen.findByText("账本与审计存储")).toBeInTheDocument();
     unmount();
   });
 

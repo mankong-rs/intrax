@@ -3,6 +3,7 @@
 mod manager;
 pub use manager::ClientManager;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -159,6 +160,7 @@ fn meta_payload(started_at: u64, uptime_secs: u64) -> Meta {
 struct ReadyChecks {
   config: bool,
   endpoint: bool,
+  certificates: bool,
 }
 
 #[derive(Serialize)]
@@ -185,7 +187,18 @@ async fn readyz_handler(State(s): State<AppState>) -> Response {
   if !endpoint_ok {
     errors.push("server endpoint not configured".into());
   }
-  let ready = config_ok && endpoint_ok;
+  let certs = s.client.certificates();
+  let certificates_ok = certs.iter().all(|c| c.is_healthy());
+  if !certificates_ok {
+    for c in &certs {
+      if let Some(err) = &c.error {
+        errors.push(format!("certificate {}: {err}", c.kind));
+      } else if c.expired {
+        errors.push(format!("certificate {} expired", c.kind));
+      }
+    }
+  }
+  let ready = config_ok && endpoint_ok && certificates_ok;
   let status = if ready {
     StatusCode::OK
   } else {
@@ -198,6 +211,7 @@ async fn readyz_handler(State(s): State<AppState>) -> Response {
       checks: ReadyChecks {
         config: config_ok,
         endpoint: endpoint_ok,
+        certificates: certificates_ok,
       },
       errors,
     }),
@@ -278,6 +292,7 @@ struct SystemView {
   config: ClientConfigView,
   fastpath: FastpathView,
   peer: PeerView,
+  certificates: Vec<intrax_io::cert::CertificateInfo>,
 }
 
 async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
@@ -336,6 +351,7 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
       connected_since: snap.connected_since,
       last_pong_at: snap.last_pong_at,
     },
+    certificates: s.client.certificates(),
   })
 }
 
@@ -446,6 +462,14 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
       "intrax_linux_fastpath_fallbacks_total{{reason=\"{reason}\"}} {v}\n"
     ));
   }
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs() as i64)
+    .unwrap_or(0);
+  text.push_str(&intrax_metrics::prometheus::render_certificate_metrics(
+    &s.client.certificates(),
+    now,
+  ));
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -519,11 +543,14 @@ pub async fn serve(
   let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
   tracing::info!("intrax-client dashboard listening on http://{addr}");
-  axum::serve(listener, app)
-    .with_graceful_shutdown(async move {
-      let _ = shutdown_rx.changed().await;
-    })
-    .await
+  axum::serve(
+    listener,
+    app.into_make_service_with_connect_info::<SocketAddr>(),
+  )
+  .with_graceful_shutdown(async move {
+    let _ = shutdown_rx.changed().await;
+  })
+  .await
 }
 
 #[cfg(test)]
@@ -552,12 +579,24 @@ mod tests {
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     state.set_endpoint("127.0.0.1", 7000, "tcp");
     let app = AppState {
-      client: state,
+      client: state.clone(),
       manager: None,
       sampler: SystemSampler::default(),
     };
     let resp = readyz_handler(State(app)).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    state.set_certificates(vec![intrax_io::cert::CertificateInfo {
+      kind: "client".into(),
+      expired: true,
+      ..Default::default()
+    }]);
+    let app = AppState {
+      client: state,
+      manager: None,
+      sampler: SystemSampler::default(),
+    };
+    let resp = readyz_handler(State(app)).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
   }
 
   #[tokio::test]
@@ -571,6 +610,13 @@ mod tests {
       Some("linux/x86_64".into()),
       Some("1.2".into()),
     );
+    state.set_certificates(vec![intrax_io::cert::CertificateInfo {
+      kind: "client".into(),
+      subject: Some("CN=client".into()),
+      not_after: Some(1_800_000_000),
+      days_remaining: Some(42),
+      ..Default::default()
+    }]);
     let app = AppState {
       client: state,
       manager: None,
@@ -582,5 +628,7 @@ mod tests {
     assert!(text.contains("\"/tmp/client.toml\""));
     assert!(text.contains("\"server_version\":\"0.4.0\""));
     assert!(text.contains("\"probe\""));
+    assert!(text.contains("\"certificates\""));
+    assert!(text.contains("\"kind\":\"client\""));
   }
 }
