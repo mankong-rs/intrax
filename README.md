@@ -7,10 +7,10 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
-- 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板鉴权失败限速、账本/审计存储占用观测与前端路由拆包
+- 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）与 CSV/JSONL 导出、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板与控制端口握手鉴权失败限速、账本/审计存储占用观测、前端路由拆包与 Linux 基准脚本
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [变更日志](CHANGELOG.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
@@ -495,10 +495,11 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 - **证书与存储观测（v0.5）**：`/system` 展示各叶子证书 subject/有效期/剩余天数/状态（正常、即将到期 <=30 天、已过期、解析失败），以及服务端账本/审计文件数、备份数与磁盘占用；启动日志对过期/临期/无法解析证书输出 warning；过期或无法解析证书使 `/readyz` 返回 503（临期仅告警）。
 - **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings；Overview 显示服务端版本/平台/协议/session/重连状态/uptime/Linux 加速摘要与结构化事件；Tunnels 支持增删改（热应用并写回 `client.toml`）；Logs 支持级别/关键词过滤、行数选择与暂停刷新；支持手动重连。
-- **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；默认单文件 64 MiB、保留 5 个文件（`.1..N` 轮转，`audit_max_bytes=0` 关闭轮转），启动时从备份环回填最近事件；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤。
+- **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；默认单文件 64 MiB、保留 5 个文件（`.1..N` 轮转，`audit_max_bytes=0` 关闭轮转），启动时从备份环回填最近事件；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤；`GET /api/v1/audit/export?format=csv|jsonl&action=&outcome=&before_ts=&limit=` 导出（Audit 页“导出 CSV”按钮）。
 - **限速热更新**：限制策略变更会递增策略版本并即时唤醒等待中的限速读取/splice pacer，无需等旧等待到期。
 - **健康检查**：`/healthz` 始终返回 200；`/readyz` 深度检查配置路径、ledger 目录、audit 路径可写性与证书有效期（服务端）或配置路径、server endpoint 与证书有效期（客户端），就绪返回 200，否则 503 JSON `{ready, checks, errors}`。
-- **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。v0.5 起按来源 IP 对鉴权失败限速：60 秒内连续 10 次失败封禁 60 秒并返回 429 + `Retry-After`（封禁期间正确 token 也返回 429）；认证成功或轮换 token 会清除限速状态。
+- **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。v0.5 起按来源 IP 对鉴权失败限速：60 秒内连续 10 次失败封禁 60 秒并返回 429 + `Retry-After`（封禁期间正确 token 也返回 429）；认证成功或轮换 token 会清除限速状态。控制端口握手 token 失败也按对端 IP 限速（60s/10 次 -> 封禁 60s，返回 HelloResponse 错误码 10，指标 `reason="rate_limit"`）。
+- **Linux 基准脚本（P0 辅助）**：`python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --out bench.json`；测量吞吐/CPU 秒每 GiB/资源与两端实际 fastpath 模式。完整 §7.2 门禁完成前 `[linux]` 默认仍为 `off`。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 
 > 页面说明、典型操作与故障排查见 **[docs/usage.md](docs/usage.md)**。

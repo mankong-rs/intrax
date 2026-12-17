@@ -200,6 +200,9 @@ tls_terminate = true
 - **鉴权失败限速**：同一来源 IP 在 60 秒内连续 10 次 token 校验失败后，封禁该 IP 60 秒，
   受保护路径返回 `429 Too Many Requests` 与 `Retry-After` 秒数（封禁期间即使 token 正确也返回 429）；
   其他 IP 不受影响；认证成功清除该 IP 记录，轮换 `dashboard_token` 清空全部限速状态。
+  控制端口握手 token 失败同样按对端 IP 限速：60 秒内 10 次 `AuthFailed` 后封禁 60 秒，期间
+  `HelloResponse` 返回稳定错误码 `10`（`too many authentication failures; retry in Ns`），并计入
+  `intrax_handshake_failures_total{reason="rate_limit"}`。
 - 浏览器里设置 token：进入 **Settings** 页填写并保存（存于 `localStorage`，刷新后生效）。
   未授权时接口返回 401，页面会提示。
 - 健康检查：`/healthz`、`/readyz`（公开，无需 token）。`/healthz` 仅表示进程存活；`/readyz` 深度检查依赖——服务端检查 config 可读、ledger 目录可写、audit 父目录可写/已有文件可追加、证书未过期/可解析，客户端检查 config 可读、`server_addr`/`server_port` 有效与证书未过期/可解析；失败返回 503 与 `{ready:false, checks:{...}, errors:[...]}`。
@@ -213,7 +216,7 @@ tls_terminate = true
 | **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown） | 过滤、刷新、**断开**某会话（踢下线） |
 | **Traffic** | 按区间的账本报表（需 `ledger_dir`）：总 egress/ingress/flows/errors、Top 隧道图与表、客户端表 | 今日/7 天/30 天/自定义区间、导出 CSV |
 | **Limits** | 实时用量（quota/used/reserved/remaining/limited）+ `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
-| **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载 |
+| **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载、**导出 CSV**（当前过滤条件） |
 | **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
 | **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、重载配置 | 保存 token、重载配置并查看 warnings |
 
@@ -311,7 +314,11 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
 - Prometheus 指标：两端均输出 `intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与
   `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，
   客户端另含 `ktls_unavailable`）；客户端 `/metrics` 另含 `intrax_client_connected{state}`、`intrax_client_reconnects_total`、
-  `intrax_client_heartbeat_rtt_ms`、`intrax_client_uptime_seconds`。
+  `intrax_client_heartbeat_rtt_ms`、`intrax_client_uptime_seconds`。服务端握手失败指标新增 `reason="rate_limit"`。
+- **基准脚本（P0 辅助）**：在 Linux 仓库根目录运行
+  `python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --out bench.json`；
+  支持 `userspace|ktls_copy|splice` 与 `download|upload|latency`，可配 `--connections/--chunk`，输出吞吐、两端 CPU 秒/GiB、
+  RSS/fd/上下文切换、延迟 p50/p99 与实际 probe/flows；脚本不替代 §7.2 完整门禁，默认值仍保持 `off`。
 - **证书与存储指标（v0.5）**：两端 `/metrics` 输出 `intrax_certificate_expiry_seconds{kind}`（剩余秒数，可为负）、
   `intrax_certificate_expired{kind}`、`intrax_certificate_expiring_soon{kind}`；服务端另输出
   `intrax_storage_bytes{kind="ledger|audit"}` 与 `intrax_storage_files{kind="ledger|audit"}`。
@@ -323,6 +330,17 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
 
 ```bash
 intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
+```
+
+**导出审计（API）**
+
+```bash
+# CSV（默认按时间正序，支持 action/outcome/before_ts/limit，limit 最大 2000）
+curl -s -H "Authorization: Bearer <token>" \
+  "http://127.0.0.1:7500/api/v1/audit/export?format=csv&action=tunnel.open" -o audit.csv
+# JSONL
+curl -s -H "Authorization: Bearer <token>" \
+  "http://127.0.0.1:7500/api/v1/audit/export?format=jsonl&outcome=denied" -o audit.jsonl
 ```
 
 ## 6. 故障排查
@@ -338,6 +356,7 @@ intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 | 热加载无变化/提示 warnings | 仅 `limits` 与 `dashboard_token` 可热更新；bind/端口/证书/ledger/audit_log 需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
 | 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
+| 客户端握手错误码 10 / too many authentication failures | 同一对端 IP token 校验失败达到 10 次/60 秒被封禁 60 秒；确认客户端 token 正确，等待后重连（服务端重启会清空限速状态） |
 | `/readyz` 503 且 `checks.certificates=false` | 证书已过期或无法解析；更新证书文件并重启进程，查看启动日志/System 证书表 |
 | 证书即将到期通知 | 查看 `/metrics` 的 `intrax_certificate_expiry_seconds`/`intrax_certificate_expiring_soon` 或 System 证书卡片；默认 30 天内启动 warning |
 | 服务端拒绝启动（dashboard_token） | `dashboard_bind` 非 loopback 必须配 `dashboard_token` |
