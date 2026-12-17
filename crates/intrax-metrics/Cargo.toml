@@ -3,6 +3,8 @@ name = "intrax-metrics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
 
 [dependencies]
 intrax-core = { workspace = true }

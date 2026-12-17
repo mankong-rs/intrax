@@ -1,9 +1,9 @@
-use std::fs::File;
-use std::io::BufReader;
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
@@ -144,10 +144,10 @@ pub fn quic_server_config(certs: &TestCerts) -> Result<quinn::ServerConfig, IoEr
 }
 
 pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, IoError> {
-  let mut reader = BufReader::new(File::open(path).map_err(IoError::Io)?);
-  let certs = rustls_pemfile::certs(&mut reader)
+  let data = fs::read(path).map_err(IoError::Io)?;
+  let certs = CertificateDer::pem_slice_iter(&data)
     .collect::<Result<Vec<_>, _>>()
-    .map_err(IoError::Io)?;
+    .map_err(|e| IoError::Tls(format!("invalid PEM in {}: {e}", path.display())))?;
   if certs.is_empty() {
     return Err(IoError::Tls(format!(
       "no certificates in {}",
@@ -158,10 +158,9 @@ pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, IoEr
 }
 
 pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, IoError> {
-  let mut reader = BufReader::new(File::open(path).map_err(IoError::Io)?);
-  rustls_pemfile::private_key(&mut reader)
-    .map_err(IoError::Io)?
-    .ok_or_else(|| IoError::Tls(format!("no private key in {}", path.display())))
+  let data = fs::read(path).map_err(IoError::Io)?;
+  PrivateKeyDer::from_pem_slice(&data)
+    .map_err(|e| IoError::Tls(format!("no private key in {}: {e}", path.display())))
 }
 
 fn root_store_from_path(path: &Path) -> Result<RootCertStore, IoError> {

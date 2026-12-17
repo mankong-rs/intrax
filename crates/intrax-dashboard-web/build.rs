@@ -37,14 +37,15 @@ fn main() {
   }
 
   // Follow the checked-in lockfile; installation must not rewrite dependency versions.
-  let ok = if web.join("package-lock.json").exists() && has("npm") {
-    run(&web, "npm", &["ci", "--no-audit", "--no-fund"]) && run(&web, "npm", &["run", "build"])
+  let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+  let ok = if web.join("package-lock.json").exists() && has(npm) {
+    run(&web, npm, &["ci", "--no-audit", "--no-fund"]) && run(&web, npm, &["run", "build"])
   } else if has("vp") {
     run(&web, "vp", &["install", "--frozen-lockfile"]) && run(&web, "vp", &["build"])
   } else if web.join("pnpm-lock.yaml").exists() && has("pnpm") {
     run(&web, "pnpm", &["install", "--frozen-lockfile"]) && run(&web, "pnpm", &["run", "build"])
-  } else if has("npm") {
-    run(&web, "npm", &["ci", "--no-audit", "--no-fund"]) && run(&web, "npm", &["run", "build"])
+  } else if has(npm) {
+    run(&web, npm, &["ci", "--no-audit", "--no-fund"]) && run(&web, npm, &["run", "build"])
   } else if has("corepack") {
     run(&web, "corepack", &["pnpm", "install", "--frozen-lockfile"])
       && run(&web, "corepack", &["pnpm", "run", "build"])

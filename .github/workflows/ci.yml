@@ -27,6 +27,13 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
@@ -40,6 +47,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: cargo-deny
+        if: runner.os == 'Linux'
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources
@@ -62,6 +70,13 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

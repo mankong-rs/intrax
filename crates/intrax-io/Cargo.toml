@@ -3,6 +3,8 @@ name = "intrax-io"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
 
 [dependencies]
 intrax-core = { workspace = true }
@@ -11,7 +13,6 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
-rustls-pemfile = { workspace = true }
 pem = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
