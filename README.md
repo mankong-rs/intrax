@@ -7,9 +7,10 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
+- 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
@@ -91,6 +92,8 @@ intrax-server gencert ./certs
 | `ledger_flush_secs`  | u64?    | 账本 flush 周期（秒），默认 60               |
 | `ledger_retain_days` | u32?    | 账本保留天数；缺省不自动清理                 |
 | `audit_log`          | string? | 审计日志 JSONL 路径；缺省关闭审计            |
+| `audit_max_bytes`    | u64?    | 审计单文件上限（字节），默认 64 MiB；`0` 关闭轮转 |
+| `audit_max_files`    | u32?    | 审计保留文件数（含当前，1..=100），默认 5；轮转为 `.1..N` |
 
 > `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。`limits` 与 `dashboard_token` 支持 SIGHUP 或面板 reload 热更新。
 >
@@ -116,8 +119,10 @@ transport = "tcp"
 # ledger_dir = "/var/lib/intrax/ledger"
 # ledger_flush_secs = 60
 
-# 可选：审计日志（JSONL，权限 0600）
+# 可选：审计日志（JSONL，权限 0600；默认 64 MiB × 5 文件轮转）
 # audit_log = "/var/lib/intrax/audit.jsonl"
+# audit_max_bytes = 67108864  # 0 关闭轮转
+# audit_max_files = 5         # 含当前文件，1..=100
 
 # 可选：配额与限速（隧道 + 客户端双作用域）
 # [limits.default]
@@ -319,7 +324,7 @@ tls_terminate = true
   - 需要内核 `tls` 模块（`sudo modprobe tls`）与 `splice(2)`；缺失时探针失败并安全回退。`[linux]` 变更需重启服务端/客户端，不能热加载。
   - 回退与安全边界：握手缓冲未清空或单连接 ULP 不可用时，在消费 rustls 连接对象前改用同一 unbuffered 连接继续用户态 TLS，不重新握手、不丢弃已收数据；密钥提取/安装失败（不可逆移交点之后）关闭该数据连接并记录阶段错误，客户端对新流做有界退避（1s→60s）后回退用户态 TLS。splice 运行期遇到已分类“不支持 splice”错误时排空 pipe 后在同一连接降级为 kTLS copy（不丢已读数据、不重复计量/扣额度）；热启用速率限制也会切到 copy+pacer 并唤醒校验。
   - 限制：仅 TLS1.3 AES-GCM、数据连接禁用会话票据/0-RTT；自动按内核 `rec_seq` 在 TLS 机密性预算一半时主动更新密钥，RX 达到上限即关闭连接；控制记录（KeyUpdate/NewSessionTicket/alert）做长度与消息数上限校验，裸 TCP FIN 不视为 close_notify；egress 配额按隧道+客户端双作用域原子预留（chunk 前预留、读后提交、取消 Drop 释放，按预留 UTC day 归属）；内核 `EKEYEXPIRED`（等待 RX KeyUpdate）会主动派生/安装 RX 密钥并保守回应 KeyUpdate 后继续传输。尚未完成跨平台性能基准与默认值决策；`[linux]` 需重启生效。
-  - Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与 `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off|splice_unsupported"}`。
+  - Prometheus 指标：两端均输出 `intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与 `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，客户端另含 `ktls_unavailable`）；客户端 `/metrics` 还包含连接状态/重连/RTT/uptime 指标。
   - 发布门禁（性能基准、ARM64 Linux 实机验证、默认值启用）通过前，发行版保持默认 `off`。
 - **io_uring feature**：`--features intrax-io/io-uring` 仍为实验模块，不参与生产数据面；生产 splice 使用非阻塞 `splice(2)` + Tokio `AsyncFd`。
 - **特权端口（<1024）**：以 root 运行、前置反向代理，或 `setcap`。
@@ -447,8 +452,8 @@ pm2 logs intrax-server   # 查看日志
 仓库已配置 cargo-dist（`dist-workspace.toml`）。推送版本 tag 即触发 GitHub Release 构建：
 
 ```bash
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
@@ -488,7 +493,9 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 - **全局版本信息（v0.4）**：Sidebar/Header 显示角色、版本与协议徽标；`/system` 页面展示构建信息（版本/协议/git sha/target/profile/features）、主机与进程资源、脱敏配置摘要、Linux 探针能力细分（basic kTLS / online rekey / splice / 启用状态 / 降级原因）、流模式/回退计数、在线客户端版本分布或对端服务端版本。
 - **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings；Overview 显示服务端版本/平台/协议/session/重连状态/uptime/Linux 加速摘要与结构化事件；Tunnels 支持增删改（热应用并写回 `client.toml`）；Logs 支持级别/关键词过滤、行数选择与暂停刷新；支持手动重连。
-- **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤。
+- **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；默认单文件 64 MiB、保留 5 个文件（`.1..N` 轮转，`audit_max_bytes=0` 关闭轮转），启动时从备份环回填最近事件；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤。
+- **限速热更新**：限制策略变更会递增策略版本并即时唤醒等待中的限速读取/splice pacer，无需等旧等待到期。
+- **健康检查**：`/healthz` 始终返回 200；`/readyz` 深度检查配置路径、ledger 目录与 audit 路径可写性（服务端）或配置路径与 server endpoint（客户端），就绪返回 200，否则 503 JSON `{ready, checks, errors}`。
 - **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 

@@ -64,7 +64,7 @@ token = "change-me"
 
 按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
 `dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
-`audit_log`（审计 JSONL）、`[limits.*]`（隧道/客户端配额与限速，含 `[limits.client_default]`、
+`audit_log`/`audit_max_bytes`/`audit_max_files`（审计 JSONL 与轮转）、`[limits.*]`（隧道/客户端配额与限速，含 `[limits.client_default]`、
 `[limits.clients."office-nas"]`）、`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
 [server.toml.example](../packaging/server.toml.example) 或
 [README 第 3 节](../README.md#3-服务端配置servertoml)。
@@ -73,7 +73,12 @@ token = "change-me"
 
 ```toml
 audit_log = "/var/lib/intrax/audit.jsonl"   # 可选；JSONL 追加，创建权限 0600
+# audit_max_bytes = 67108864  # 单文件上限，默认 64 MiB；0 关闭轮转
+# audit_max_files = 5         # 含当前文件在内的保留数（1..=100），轮转为 .1..N
 ```
+
+审计默认按大小轮转（当前文件 + `.1..N` 备份，超出保留数的旧备份删除）；启动时会按从旧到新顺序
+扫描备份与当前文件回填最近事件供 Audit 页查询，损坏行会跳过。
 
 ### 2.2 启动
 
@@ -90,7 +95,7 @@ intrax-server server.toml
 
 ```bash
 curl -s http://127.0.0.1:7500/healthz          # 200
-curl -s http://127.0.0.1:7500/readyz           # 200
+curl -s http://127.0.0.1:7500/readyz           # 200/503，JSON 含 checks/errors
 curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/sessions
 ```
 
@@ -184,7 +189,7 @@ tls_terminate = true
 ## 4. Web 面板使用
 
 两端共用同一套前端，访问后自动按角色渲染：服务端面板（server）与客户端面板（client）。
-角色及版本/构建信息由 `GET /api/v1/meta` 返回（v0.4 起包含 `version`、`protocol_version`、`build`、`started_at`、`uptime_secs`）。
+角色及版本/构建信息由 `GET /api/v1/meta` 返回（v0.4 起包含 `version`、`protocol_version`、`build`、`started_at`、`uptime_secs`）。v0.5 起客户端 `/metrics` 与 `/api/v1/system.fastpath` 输出真实流模式/回退计数，两端 `/readyz` 返回依赖检查 JSON；审计默认按大小轮转。
 
 ### 4.1 通用
 
@@ -194,7 +199,7 @@ tls_terminate = true
   都需要 `Authorization: Bearer <token>`。
 - 浏览器里设置 token：进入 **Settings** 页填写并保存（存于 `localStorage`，刷新后生效）。
   未授权时接口返回 401，页面会提示。
-- 健康检查：`/healthz`、`/readyz`（公开，无需 token）。
+- 健康检查：`/healthz`、`/readyz`（公开，无需 token）。`/healthz` 仅表示进程存活；`/readyz` 深度检查依赖——服务端检查 config 可读、ledger 目录可写、audit 父目录可写/已有文件可追加，客户端检查 config 可读与 `server_addr`/`server_port` 有效；失败返回 503 与 `{ready:false, checks:{...}, errors:[...]}`。
 
 ### 4.2 服务端面板（server）
 
@@ -296,11 +301,14 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
 - 缓冲未清空或单连接 ULP 不可用时，连接在移交前改用同一 rustls unbuffered 连接继续用户态 TLS；移交后
   提取/安装失败会关闭该数据连接，客户端对新流做 1s→60s 有界退避后回退用户态 TLS。splice 运行期遇到
   不支持 splice 的错误会保留 pipe 中数据并在同一连接降级到 kTLS copy；热启用速率限制也会切到 copy+pacer。
+- 限速热更新：策略变更递增 watch 版本并立即唤醒正在等待的读取/splice pacer，新的速率或突发值立即生效。
 - 配额在 egress 分块前按隧道/客户端双作用域原子预留、读后提交，取消/错误释放未用预留。
 - 内核返回 `EKEYEXPIRED`（等待 RX KeyUpdate）时会主动派生并安装新 RX 密钥、保守回应 KeyUpdate 后恢复读取/splice。
 - 当前已知限制：性能基准与默认 auto 决策待完成；`[linux]` 不支持热加载；需要内核加载 `tls` 模块（`sudo modprobe tls`）。发行版默认值保持 `off`。
-- Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}`、
-  `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off|splice_unsupported"}`。
+- Prometheus 指标：两端均输出 `intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与
+  `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，
+  客户端另含 `ktls_unavailable`）；客户端 `/metrics` 另含 `intrax_client_connected{state}`、`intrax_client_reconnects_total`、
+  `intrax_client_heartbeat_rtt_ms`、`intrax_client_uptime_seconds`。
 
 **导出报表**
 
