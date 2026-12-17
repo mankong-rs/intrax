@@ -6,8 +6,8 @@
 
 > **构建与依赖**：从源码构建需 **Rust 1.88+** 与 C 编译器（构建 `ring`）；依赖版本统一在根目录
 > `[workspace.dependencies]` 管理，CI 与发布使用 `--locked`。完整环境要求、构建与交叉编译命令见
-> [README 第 1 节](../README.md#1-构建)。运行时无额外系统依赖；Linux 的 kTLS 与 io_uring 为可选增强
-> （见 [README 第 5 节](../README.md#5-linux-部署要点)）。
+> [README 第 1 节](../README.md#1-构建)。运行时无额外系统依赖；Linux 的 kTLS/splice 平台加速为可选增强且默认关闭
+> （见 [README 第 5 节](../README.md#5-linux-部署要点) 与下文「Linux 平台加速」）。
 
 ## 0. 角色与拓扑
 
@@ -65,8 +65,9 @@ token = "change-me"
 按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
 `dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
 `audit_log`（审计 JSONL）、`[limits.*]`（隧道/客户端配额与限速，含 `[limits.client_default]`、
-`[limits.clients."office-nas"]`）。完整字段见 [server.toml.example](../packaging/server.toml.example)
-或 [README 第 3 节](../README.md#3-服务端配置servertoml)。
+`[limits.clients."office-nas"]`）、`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
+[server.toml.example](../packaging/server.toml.example) 或
+[README 第 3 节](../README.md#3-服务端配置servertoml)。
 
 审计示例：
 
@@ -141,6 +142,7 @@ public_port = 2222
 
 - `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。
 - 同一服务端上相同 `client_id` 的新连接会**接管**旧会话：旧会话被踢并完成账本落账/资源清理后新会话才注册；接管超时返回错误码 `9`（客户端按退避重试）。请勿在多台设备复用同一 `client_id`。
+- 可选 `[linux]` 表（`ktls`、`zero_copy` 取 `off`/`auto`，默认 `off`）需重启生效，说明见第 5 节「Linux 平台加速」。
 
 ### 3.2 启动
 
@@ -271,6 +273,28 @@ egress_bps = 5242880              # 5 MiB/s
 
 > 隧道与客户端配额同时生效，任一超限即拒绝/限速；修改后可在面板 Limits 保存或 `kill -HUP` / reload API 热应用。
 
+### Linux 平台加速（v0.3，默认关闭）
+
+两端都可配置（客户端示例）：
+
+```toml
+[linux]
+ktls = "auto"       # off | auto，默认 off；需重启
+zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
+```
+
+- 启动时对本机回环执行 kTLS TLS1.3 + 双向 `splice(2)` 探针，日志会打印
+  `linux fastpath probe: ktls=... splice=...`；失败则自动禁用对应能力，连接继续使用用户态 TLS / 普通拷贝。
+- `ktls=auto` 仅用于 TLS1.3 AES-128-GCM / AES-256-GCM 数据连接；控制连接、HTTP/HTTPS 的 TLS 终结以及
+  TLS1.2 不受影响。数据连接关闭会话票据与 0-RTT。内核 `rec_seq` 达到机密性预算一半时主动更新 TX 密钥，
+  RX 达上限关闭连接；KeyUpdate、close_notify、ticket 控制记录由 record driver 处理。
+- `zero_copy=auto` 仅在 kTLS 生效且该 TCP 流无速率限制时走 `splice(2)` 零拷贝 relay；配置了限速的流或
+  `zero_copy=off` 时走 kTLS copy；kTLS 握手/密钥提取失败会在新建连接时回退用户态 TLS 并重连。
+- 当前已知限制：数据连接建立后 splice 运行期出错不会透明降级为 copy（会关闭该连接）；`[linux]` 不支持热加载；
+  需要内核加载 `tls` 模块（`sudo modprobe tls`）。发行版默认值在性能/ARM64/故障注入门禁通过前保持 `off`。
+- Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}`、
+  `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off"}`。
+
 **导出报表**
 
 ```bash
@@ -293,7 +317,8 @@ intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 | 端口冲突 / 隧道被拒 | 该 `public_port` 已被占用（含旧会话残留）；换端口或稍后重试 |
 | HTTP 隧道 404 | `domain` 与 `Host` 不匹配（注意 Host 端口的处理）或服务端未开 `http_port` |
 | 本地面板打不开 | 确认 `dashboard_port` 已设置、进程在跑、`dashboard_bind` 与访问地址一致 |
-| Windows/无 kTLS | 自动回退用户态 TLS / 普通拷贝，无需处理 |
+| Windows/无 kTLS | 未启用 `[linux]` 时走用户态 TLS / 普通拷贝；启用后探针失败也会自动回退并打印原因，无需处理 |
+| `[linux]` 配置修改后不生效 | `[linux]` 需重启进程（不可热加载）；确认已显式配置 `ktls="auto"`/`zero_copy="auto"`，默认 `off` |
 
 ## 7. 安全建议
 

@@ -5,9 +5,10 @@
 
 - 传输层：`tcp` 或 `quic`（QUIC 下 UDP 隧道走原生 datagram，零额外封装）
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
-- Linux 增强：kTLS Phase A（内核 TLS ULP 激活）、可选 io_uring splice 零拷贝
+- Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
+- 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
@@ -91,6 +92,8 @@ intrax-server gencert ./certs
 | `audit_log`          | string? | 审计日志 JSONL 路径；缺省关闭审计            |
 
 > `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。`limits` 与 `dashboard_token` 支持 SIGHUP 或面板 reload 热更新。
+>
+> 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
 
 示例：
 
@@ -132,6 +135,11 @@ transport = "tcp"
 # [limits.clients."office-nas"]
 # daily_egress_bytes = 1073741824
 # egress_bps = 10485760
+
+# 可选：Linux 平台加速（v0.3，默认 off；需重启生效）
+# [linux]
+# ktls = "off"       # off | auto（TLS1.3 AES-GCM 数据连接尝试内核 TLS）
+# zero_copy = "off"  # off | auto（需 ktls=auto；TCP 无速率限制流尝试 splice 零拷贝）
 ```
 
 > 完整带注释示例：`packaging/server.toml.example`；使用流程见 [docs/usage.md](docs/usage.md)。
@@ -184,6 +192,7 @@ intrax-server server.toml
 | `dashboard_port`   | u16?    | 本地面板端口（可选；见第 7 节）        |
 | `dashboard_bind`   | string? | 面板绑定地址，默认 `127.0.0.1`         |
 | `dashboard_token`  | string? | 面板鉴权 Token；非 loopback 绑定时必填 |
+| `[linux]`          | table?  | Linux 平台加速开关 `ktls`/`zero_copy`（`off`/`auto`，默认 `off`） |
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
 
@@ -298,13 +307,23 @@ tls_terminate = true
 ## 5. Linux 部署要点
 
 - **防火墙**：开放 `control_port`（客户端↔服务端复用通道），以及所有对外 `public_port` / `http_port` / `https_port`。
-- **kTLS（Phase A）**：服务端在 Linux 上自动对数据套接字启用 `tls` ULP。要做真实网卡卸载先 `sudo modprobe tls`；未加载模块时 `setsockopt` 返回 `ENOPROTOOPT`，安全回退到用户态 TLS，无需任何操作。
-- **io_uring splice**：仅当二进制以 `--features io-uring` 构建时启用，否则回退普通拷贝。
+- **Linux 平台加速（v0.3，默认关闭）**：在两端配置中显式开启后才启用：
+  ```toml
+  [linux]
+  ktls = "auto"
+  zero_copy = "auto"
+  ```
+  启动时会在本机回环执行 kTLS + 双向 splice 探针，日志输出 `linux fastpath probe: ktls=... splice=...`。`ktls=auto` 仅对 TLS1.3 AES-128/256-GCM 数据连接启用内核 TLS，控制连接、HTTP/HTTPS TLS 终结与 TLS1.2 继续走用户态；探针或单连接握手失败会记录原因并回退用户态 TLS。`zero_copy=auto` 仅在 `ktls` 生效且流无速率限制的 TCP 数据面使用 `splice(2)` 零拷贝 relay；有速率限制或 `zero_copy=off` 时使用 kTLS copy 路径。
+  - 需要内核 `tls` 模块（`sudo modprobe tls`）与 `splice(2)`；缺失时探针失败并安全回退。`[linux]` 变更需重启服务端/客户端，不能热加载。
+  - 限制：仅 TLS1.3 AES-GCM、数据连接禁用会话票据/0-RTT；自动按内核 `rec_seq` 在 TLS 机密性预算一半时主动更新密钥，RX 达到上限即关闭连接。当前尚未实现数据连接中途从 splice 降级到 copy 的透明迁移（出错会关闭该连接）；回退用户态覆盖连接建立阶段与失败重连。
+  - Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与 `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off"}`。
+  - 发布门禁（性能基准、ARM64 实机验证、故障注入矩阵、默认值启用）通过前，发行版保持默认 `off`。
+- **io_uring feature**：`--features intrax-io/io-uring` 仍为实验模块，不参与生产数据面；生产 splice 使用非阻塞 `splice(2)` + Tokio `AsyncFd`。
 - **特权端口（<1024）**：以 root 运行、前置反向代理，或 `setcap`。
 
 ### systemd 单元（示例）
 
-仓库提供带加固选项的示例：[packaging/intrax-server.service](packaging/intrax-server.service)。最小示例：
+仓库提供带加固选项的服务端与客户端示例：[packaging/intrax-server.service](packaging/intrax-server.service)、[packaging/intrax-client.service](packaging/intrax-client.service)；配置文件放在 `/var/lib/intrax/`（`StateDirectory=intrax` 可写，面板保存配置需要写权限），证书建议放 `/etc/intrax/certs/`。部署步骤见 [packaging/README.md](packaging/README.md)。最小示例：
 
 ```ini
 [Unit]
@@ -312,8 +331,9 @@ Description=intrax server
 After=network.target
 
 [Service]
-ExecStart=/opt/intrax/intrax-server /opt/intrax/server.toml
-WorkingDirectory=/opt/intrax
+ExecStart=/usr/local/bin/intrax-server /var/lib/intrax/server.toml
+WorkingDirectory=/var/lib/intrax
+StateDirectory=intrax
 Restart=on-failure
 User=intrax
 
@@ -321,7 +341,7 @@ User=intrax
 WantedBy=multi-user.target
 ```
 
-> 启用 `ledger_dir` 或 `audit_log` 时，确保对应目录对运行用户可写（打包的 `intrax-server.service` 已设置 `ReadWritePaths=/var/lib/intrax`）。
+> 启用 `ledger_dir` 或 `audit_log` 时，确保对应目录对运行用户可写（打包的 `intrax-server.service` 已设置 `StateDirectory=intrax` 与 `ReadWritePaths=/var/lib/intrax`）。
 
 ### pm2 启动脚本（示例）
 
@@ -437,7 +457,10 @@ CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
 
 Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和。
 
-> **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 `kTLS`（Phase A）与 `io_uring` splice 为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。
+- **配置示例附件**：`cargo-dist` 额外构建平台无关的 `intrax-config-examples.tar.gz`（由 `scripts/package-config-examples.sh` 生成），包含与版本一致的 `server.toml.example`、`client.toml.example`、`intrax-server.service`、`intrax-client.service`、`README.md` 与 `VERSION`。本地生成需要 GNU tar（macOS 可 `brew install gnu-tar` 后 `TAR=gtar sh scripts/package-config-examples.sh`）。
+- 发布前本地校验：`cargo fmt --all --check`、`cargo clippy ...`、`cargo test --workspace --locked`、`cargo deny check`、`cargo dist host --tag=vX.Y.Z` 与前端 `npm run check && npm run test && npm run build`。
+
+> **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 Linux kTLS/splice 平台加速为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。
 
 ---
 
