@@ -186,7 +186,12 @@ export function Traffic() {
         <CardContent>
           {chart.length > 0 ? (
             <ChartContainer config={trafficChartConfig} className="aspect-auto h-[240px] w-full">
-              <BarChart data={chart} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+              <BarChart
+                data={chart}
+                barCategoryGap="20%"
+                barGap={4}
+                margin={{ top: 8, right: 8, bottom: 0, left: 0 }}
+              >
                 <CartesianGrid vertical={false} />
                 <XAxis dataKey="id" tickLine={false} axisLine={false} tickMargin={8} />
                 <YAxis
@@ -204,8 +209,8 @@ export function Traffic() {
                     />
                   }
                 />
-                <Bar dataKey="egress" fill="var(--color-egress)" radius={4} />
-                <Bar dataKey="ingress" fill="var(--color-ingress)" radius={4} />
+                <Bar dataKey="egress" fill="var(--color-egress)" radius={4} maxBarSize={48} />
+                <Bar dataKey="ingress" fill="var(--color-ingress)" radius={4} maxBarSize={48} />
               </BarChart>
             </ChartContainer>
           ) : (
