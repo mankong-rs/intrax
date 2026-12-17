@@ -1,5 +1,6 @@
 //! intrax-core：intrax 协议层（帧 / TLV / 消息 / 协商 / 配置），零 I/O 依赖。
 
+pub mod build_info;
 pub mod capability;
 pub mod codec;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod tunnel;
 pub mod version;
 pub mod wire;
 
+pub use build_info::{BuildInfo, build_info};
 pub use capability::{Capabilities, Negotiation, Transport, TunnelType};
 pub use codec::{Codec, FrameEnvelope, StreamDecoder};
 pub use config::{ClientConfig, ServerConfig, validate_client_id};

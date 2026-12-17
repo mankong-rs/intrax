@@ -93,6 +93,10 @@ pub struct Session {
   pub client_id: Option<String>,
   /// 计量/配额使用的客户端 key：稳定 client_id 或遗留 owner。
   pub client_key: String,
+  pub protocol_version: ProtocolVersion,
+  pub client_version: Option<String>,
+  pub client_platform: Option<String>,
+  pub client_transport: Option<String>,
   pub connected_since: u64,
   pub outbound: mpsc::UnboundedSender<Message>,
   pub kick: Arc<tokio::sync::Notify>,
@@ -127,6 +131,13 @@ pub struct SessionInfo {
   pub owner: String,
   pub session_id: u64,
   pub client_id: Option<String>,
+  pub protocol_version: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub client_version: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub client_platform: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub client_transport: Option<String>,
   pub connected_since: u64,
   pub tunnels: Vec<String>,
 }
@@ -510,6 +521,8 @@ impl ServerCore {
               code: e.code(),
               message: e.to_string(),
             }),
+            server_version: None,
+            server_platform: None,
           }))
           .await;
         return Ok(());
@@ -527,11 +540,16 @@ impl ServerCore {
             code: ERR_INVALID_CLIENT_ID,
             message: e.to_string(),
           }),
+          server_version: None,
+          server_platform: None,
         }))
         .await;
       return Ok(());
     }
     let client_id = hello.client_id.clone();
+    let client_version = hello.client_version.clone();
+    let client_platform = hello.client_platform.clone();
+    let client_transport = hello.client_transport.clone();
     let attach_guard = if client_id.is_some() {
       Some(self.client_attach.lock().await)
     } else {
@@ -554,6 +572,8 @@ impl ServerCore {
                   code: ERR_CLIENT_TAKEOVER_TIMEOUT,
                   message: "client takeover timeout: old session did not close".into(),
                 }),
+                server_version: None,
+                server_platform: None,
               }))
               .await;
             return Ok(());
@@ -580,6 +600,8 @@ impl ServerCore {
             code: 6,
             message: "too many clients".into(),
           }),
+          server_version: None,
+          server_platform: None,
         }))
         .await;
       return Ok(());
@@ -587,11 +609,14 @@ impl ServerCore {
     let client_slot = permit.map_err(|_| IoError::Closed)?;
     let owner = format!("session-{session_id}");
     let client_key = client_id.clone().unwrap_or_else(|| owner.clone());
+    let build = intrax_core::build_info::build_info();
     control
       .send(&Message::HelloResponse(HelloResponse {
         negotiated_version: version,
         session_id,
         error: None,
+        server_version: Some(build.version.to_string()),
+        server_platform: Some(build.platform()),
       }))
       .await?;
 
@@ -611,6 +636,10 @@ impl ServerCore {
         session_id,
         client_id: client_id.clone(),
         client_key: client_key.clone(),
+        protocol_version: version,
+        client_version,
+        client_platform,
+        client_transport,
         connected_since: crate::state::now_unix(),
         outbound: outbound_tx.clone(),
         kick: kick.clone(),
@@ -844,6 +873,10 @@ impl ServerCore {
         owner: owner.clone(),
         session_id: s.session_id,
         client_id: s.client_id.clone(),
+        protocol_version: format!("{}.{}", s.protocol_version.major, s.protocol_version.minor),
+        client_version: s.client_version.clone(),
+        client_platform: s.client_platform.clone(),
+        client_transport: s.client_transport.clone(),
         connected_since: s.connected_since,
         tunnels: registry.tunnels_of(owner).iter().map(metrics_id).collect(),
       })
@@ -1202,6 +1235,9 @@ mod session_tests {
         token: "t".into(),
         capabilities: crate::handshake::client_capabilities(),
         client_id: None,
+        client_version: None,
+        client_platform: None,
+        client_transport: None,
       }))
     }
     async fn open_data(
@@ -1305,6 +1341,9 @@ mod session_tests {
       token: "t".into(),
       capabilities: crate::handshake::client_capabilities(),
       client_id: client_id.map(str::to_string),
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
     })
   }
 
@@ -1582,6 +1621,10 @@ mod session_tests {
       session_id: 9,
       client_id: Some("node-x".into()),
       client_key: "node-x".into(),
+      protocol_version: ProtocolVersion::CURRENT,
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
       connected_since: 0,
       outbound: out_tx,
       kick,
@@ -1621,6 +1664,9 @@ mod session_tests {
         token: "bad".into(),
         capabilities: crate::handshake::client_capabilities(),
         client_id: None,
+        client_version: None,
+        client_platform: None,
+        client_transport: None,
       }))
       .unwrap();
     match bad_rx.recv().await.unwrap() {
@@ -1771,6 +1817,10 @@ mod session_tests {
         session_id: 1,
         client_id: None,
         client_key: "session-1".into(),
+        protocol_version: ProtocolVersion::CURRENT,
+        client_version: None,
+        client_platform: None,
+        client_transport: None,
         connected_since: 0,
         outbound: tx,
         kick: kick.clone(),

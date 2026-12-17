@@ -170,11 +170,21 @@ impl Client {
     connected: &AtomicBool,
   ) -> Result<(), IoError> {
     let mut control = dialer.connect_control().await?;
+    let build = intrax_core::build_info::build_info();
     let hello = Message::Hello(Hello {
       version: ProtocolVersion::CURRENT,
       token: self.config.token.clone(),
       capabilities: client_capabilities(),
       client_id: self.config.client_id.clone(),
+      client_version: Some(build.version.to_string()),
+      client_platform: Some(build.platform()),
+      client_transport: Some(
+        match self.config.transport {
+          intrax_core::Transport::Tcp => "tcp",
+          intrax_core::Transport::Quic => "quic",
+        }
+        .to_string(),
+      ),
     });
     control.send(&hello).await?;
     let resp = match control.recv().await? {
@@ -196,6 +206,14 @@ impl Client {
     connected.store(true, Ordering::Relaxed);
     if let Some(s) = &self.state {
       s.clear_tunnels();
+      s.set_peer_info(
+        resp.server_version,
+        resp.server_platform,
+        Some(format!(
+          "{}.{}",
+          resp.negotiated_version.major, resp.negotiated_version.minor
+        )),
+      );
       s.set_connection(ConnectionState::Connected {
         session_id,
         since: now_unix(),

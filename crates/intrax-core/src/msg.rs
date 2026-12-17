@@ -3,11 +3,12 @@ use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
 use crate::tags::{
   DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ,
-  HELLO_CAPABILITIES, HELLO_CLIENT_ID, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG,
-  HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN, MTYPE_ERROR, MTYPE_FLOW_CLOSED,
-  MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL,
-  MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC,
-  PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
+  HELLO_CAPABILITIES, HELLO_CLIENT_ID, HELLO_CLIENT_PLATFORM, HELLO_CLIENT_TRANSPORT,
+  HELLO_CLIENT_VERSION, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION,
+  HR_SERVER_PLATFORM, HR_SERVER_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN, MTYPE_ERROR,
+  MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW,
+  MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY,
+  OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
 };
 use crate::tlv::{Tlv, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
@@ -51,6 +52,53 @@ impl FromTlvs for OpError {
   }
 }
 
+const MAX_META_VERSION: usize = 32;
+const MAX_META_PLATFORM: usize = 64;
+
+fn valid_version_char(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+}
+
+fn valid_platform_char(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/' | b'+')
+}
+
+fn optional_meta_str(
+  tlvs: &[Tlv],
+  tag: u16,
+  max_len: usize,
+  pred: fn(u8) -> bool,
+) -> Result<Option<String>, IntraxError> {
+  match find_tlv(tlvs, tag)? {
+    Some(t) => {
+      let mut r = Reader::new(&t.value);
+      let Ok(s) = r.read_str() else {
+        return Ok(None);
+      };
+      if r.remaining() != 0 || s.is_empty() || s.len() > max_len || !s.bytes().all(pred) {
+        Ok(None)
+      } else {
+        Ok(Some(s.to_string()))
+      }
+    }
+    None => Ok(None),
+  }
+}
+
+fn push_meta_tlv(
+  out: &mut Vec<Tlv>,
+  tag: u16,
+  value: &Option<String>,
+  max_len: usize,
+  pred: fn(u8) -> bool,
+) {
+  let Some(v) = value.as_deref() else { return };
+  if v.is_empty() || v.len() > max_len || !v.bytes().all(pred) {
+    return;
+  }
+  out.push(Tlv::new(tag, vec_str(v)));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
   pub version: ProtocolVersion,
@@ -58,6 +106,12 @@ pub struct Hello {
   pub capabilities: Capabilities,
   /// 可选稳定客户端身份（协议 v1.1）；`None` 表示遗留会话。
   pub client_id: Option<String>,
+  /// 可选客户端版本（协议 v1.2）。
+  pub client_version: Option<String>,
+  /// 可选客户端平台 `<os>/<arch>`（协议 v1.2）。
+  pub client_platform: Option<String>,
+  /// 可选客户端传输方式 `tcp`/`quic`（协议 v1.2）。
+  pub client_transport: Option<String>,
 }
 
 impl ToTlvs for Hello {
@@ -70,6 +124,25 @@ impl ToTlvs for Hello {
     if let Some(client_id) = &self.client_id {
       // 非 critical：旧服务端可忽略未知 tag 保持兼容。
       out.push(Tlv::new(HELLO_CLIENT_ID, vec_str(client_id)));
+    }
+    push_meta_tlv(
+      &mut out,
+      HELLO_CLIENT_VERSION,
+      &self.client_version,
+      MAX_META_VERSION,
+      valid_version_char,
+    );
+    push_meta_tlv(
+      &mut out,
+      HELLO_CLIENT_PLATFORM,
+      &self.client_platform,
+      MAX_META_PLATFORM,
+      valid_platform_char,
+    );
+    if let Some(transport) = self.client_transport.as_deref()
+      && matches!(transport, "tcp" | "quic")
+    {
+      out.push(Tlv::new(HELLO_CLIENT_TRANSPORT, vec_str(transport)));
     }
     out
   }
@@ -97,11 +170,30 @@ impl FromTlvs for Hello {
       }
       None => None,
     };
+    let client_version = optional_meta_str(
+      tlvs,
+      HELLO_CLIENT_VERSION,
+      MAX_META_VERSION,
+      valid_version_char,
+    )?;
+    let client_platform = optional_meta_str(
+      tlvs,
+      HELLO_CLIENT_PLATFORM,
+      MAX_META_PLATFORM,
+      valid_platform_char,
+    )?;
+    let client_transport = optional_meta_str(tlvs, HELLO_CLIENT_TRANSPORT, 16, |b| {
+      b.is_ascii_alphabetic()
+    })?
+    .filter(|t| matches!(t.as_str(), "tcp" | "quic"));
     Ok(Hello {
       version,
       token,
       capabilities,
       client_id,
+      client_version,
+      client_platform,
+      client_transport,
     })
   }
 }
@@ -111,6 +203,10 @@ pub struct HelloResponse {
   pub negotiated_version: ProtocolVersion,
   pub session_id: u64,
   pub error: Option<OpError>,
+  /// 可选服务端版本（协议 v1.2）。
+  pub server_version: Option<String>,
+  /// 可选服务端平台 `<os>/<arch>`（协议 v1.2）。
+  pub server_platform: Option<String>,
 }
 
 impl ToTlvs for HelloResponse {
@@ -126,6 +222,20 @@ impl ToTlvs for HelloResponse {
       out.push(Tlv::new(HR_ERR_CODE, crate::wire::vec_u16(e.code)));
       out.push(Tlv::new(HR_ERR_MSG, vec_str(&e.message)));
     }
+    push_meta_tlv(
+      &mut out,
+      HR_SERVER_VERSION,
+      &self.server_version,
+      MAX_META_VERSION,
+      valid_version_char,
+    );
+    push_meta_tlv(
+      &mut out,
+      HR_SERVER_PLATFORM,
+      &self.server_platform,
+      MAX_META_PLATFORM,
+      valid_platform_char,
+    );
     out
   }
 }
@@ -156,10 +266,24 @@ impl FromTlvs for HelloResponse {
       (None, None) => None,
       _ => return Err(IntraxError::InvalidData("partial error fields".into())),
     };
+    let server_version = optional_meta_str(
+      tlvs,
+      HR_SERVER_VERSION,
+      MAX_META_VERSION,
+      valid_version_char,
+    )?;
+    let server_platform = optional_meta_str(
+      tlvs,
+      HR_SERVER_PLATFORM,
+      MAX_META_PLATFORM,
+      valid_platform_char,
+    )?;
     Ok(HelloResponse {
       negotiated_version,
       session_id,
       error,
+      server_version,
+      server_platform,
     })
   }
 }
@@ -514,6 +638,9 @@ mod tests {
       token: "tok-123".into(),
       capabilities: caps,
       client_id: None,
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
     }
   }
 
@@ -544,6 +671,50 @@ mod tests {
       .collect();
     let decoded = Hello::from_tlvs(&tlvs).unwrap();
     assert_eq!(decoded.client_id, None);
+    assert_eq!(decoded.client_version, None);
+    assert_eq!(decoded.client_platform, None);
+    assert_eq!(decoded.client_transport, None);
+  }
+
+  #[test]
+  fn hello_meta_round_trip_and_invalid_ignored() {
+    let mut h = hello();
+    h.client_version = Some("0.4.0".into());
+    h.client_platform = Some("linux/aarch64".into());
+    h.client_transport = Some("quic".into());
+    round_trip(Message::Hello(h.clone()));
+
+    // 超长/非法/空值在解码时忽略，不影响其余字段
+    let mut tlvs = hello().to_tlvs();
+    tlvs.push(Tlv::new(
+      crate::tags::HELLO_CLIENT_VERSION,
+      vec_str(&"1".repeat(33)),
+    ));
+    tlvs.push(Tlv::new(
+      crate::tags::HELLO_CLIENT_PLATFORM,
+      vec_str("bad platform!"),
+    ));
+    tlvs.push(Tlv::new(
+      crate::tags::HELLO_CLIENT_TRANSPORT,
+      vec_str("udp"),
+    ));
+    let decoded = Hello::from_tlvs(&tlvs).unwrap();
+    assert_eq!(decoded.client_version, None);
+    assert_eq!(decoded.client_platform, None);
+    assert_eq!(decoded.client_transport, None);
+
+    // 非法编码值不发送
+    let mut bad = hello();
+    bad.client_version = Some("x".repeat(100));
+    bad.client_platform = Some("bad value".into());
+    bad.client_transport = Some("udp".into());
+    let tlvs = bad.to_tlvs();
+    assert!(!tlvs.iter().any(|t| matches!(
+      t.tag,
+      crate::tags::HELLO_CLIENT_VERSION
+        | crate::tags::HELLO_CLIENT_PLATFORM
+        | crate::tags::HELLO_CLIENT_TRANSPORT
+    )));
   }
 
   #[test]
@@ -574,6 +745,8 @@ mod tests {
       negotiated_version: ProtocolVersion { major: 1, minor: 0 },
       session_id: 42,
       error: None,
+      server_version: Some("0.4.0".into()),
+      server_platform: Some("linux/x86_64".into()),
     }));
     round_trip(Message::HelloResponse(HelloResponse {
       negotiated_version: ProtocolVersion { major: 1, minor: 0 },
@@ -582,6 +755,8 @@ mod tests {
         code: 2,
         message: "version mismatch".into(),
       }),
+      server_version: None,
+      server_platform: None,
     }));
   }
 

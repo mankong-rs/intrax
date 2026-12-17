@@ -19,12 +19,22 @@ pub const HELLO_TOKEN: u16 = 2;
 pub const HELLO_CAPABILITIES: u16 = 3;
 /// 可选稳定客户端身份（协议 v1.1，非 critical）；UTF-8 字符串，1..=64 字节。
 pub const HELLO_CLIENT_ID: u16 = 4;
+/// 可选客户端版本（协议 v1.2，非 critical）；UTF-8，最多 32 字节。
+pub const HELLO_CLIENT_VERSION: u16 = 5;
+/// 可选客户端平台 `<os>/<arch>`（协议 v1.2，非 critical）；UTF-8，最多 64 字节。
+pub const HELLO_CLIENT_PLATFORM: u16 = 6;
+/// 可选客户端传输方式 `tcp`/`quic`（协议 v1.2，非 critical）。
+pub const HELLO_CLIENT_TRANSPORT: u16 = 7;
 
 // HelloResponse
 pub const HR_NEGOTIATED_VERSION: u16 = 1;
 pub const HR_SESSION_ID: u16 = 2;
 pub const HR_ERR_CODE: u16 = 3;
 pub const HR_ERR_MSG: u16 = 4;
+/// 可选服务端版本（协议 v1.2，非 critical）；UTF-8，最多 32 字节。
+pub const HR_SERVER_VERSION: u16 = 5;
+/// 可选服务端平台 `<os>/<arch>`（协议 v1.2，非 critical）；UTF-8，最多 64 字节。
+pub const HR_SERVER_PLATFORM: u16 = 6;
 
 // OpenTunnel
 pub const OT_SPEC: u16 = 1;

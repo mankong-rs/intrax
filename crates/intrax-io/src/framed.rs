@@ -127,6 +127,9 @@ mod tests {
       token: "t".into(),
       capabilities: Capabilities::default(),
       client_id: Some("client-a".into()),
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
     });
     writer.send(&hello).await.unwrap();
 

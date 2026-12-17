@@ -14,6 +14,9 @@ fn hello_msg() -> Message {
     token: "bench-token".into(),
     capabilities: caps,
     client_id: Some("bench-client".into()),
+    client_version: None,
+    client_platform: None,
+    client_transport: None,
   })
 }
 

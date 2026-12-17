@@ -124,6 +124,8 @@ async fn edited_startup_tunnels_stay_edited_after_reconnect() {
         negotiated_version: ProtocolVersion::CURRENT,
         session_id: 1,
         error: None,
+        server_version: None,
+        server_platform: None,
       }))
       .await
       .unwrap();

@@ -53,6 +53,9 @@ mod tests {
       token: token.into(),
       capabilities: client_capabilities(),
       client_id: None,
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
     }
   }
 

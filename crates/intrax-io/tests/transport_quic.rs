@@ -11,6 +11,9 @@ fn hello() -> Message {
     token: "test-token".into(),
     capabilities: Capabilities::default(),
     client_id: None,
+    client_version: None,
+    client_platform: None,
+    client_transport: None,
   })
 }
 

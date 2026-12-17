@@ -58,6 +58,9 @@ pub struct ClientStatus {
   pub server_addr: String,
   pub server_port: u16,
   pub transport: String,
+  pub server_version: Option<String>,
+  pub server_platform: Option<String>,
+  pub protocol_version: Option<String>,
   pub tunnels: Vec<TunnelStatus>,
   pub events: Vec<LogEntry>,
 }
@@ -77,6 +80,9 @@ pub struct ClientState {
   server_addr: RwLock<String>,
   server_port: RwLock<u16>,
   transport: RwLock<String>,
+  server_version: RwLock<Option<String>>,
+  server_platform: RwLock<Option<String>>,
+  protocol_version: RwLock<Option<String>>,
   specs: RwLock<BTreeMap<String, TunnelSpec>>,
   events: Mutex<VecDeque<LogEntry>>,
   metrics: Arc<MetricsRegistry>,
@@ -92,6 +98,9 @@ impl ClientState {
       server_addr: RwLock::new(String::new()),
       server_port: RwLock::new(0),
       transport: RwLock::new("tcp".into()),
+      server_version: RwLock::new(None),
+      server_platform: RwLock::new(None),
+      protocol_version: RwLock::new(None),
       specs: RwLock::new(BTreeMap::new()),
       events: Mutex::new(VecDeque::new()),
       metrics: Arc::new(MetricsRegistry::new()),
@@ -110,6 +119,26 @@ impl ClientState {
     *self.server_addr.write().unwrap_or_else(|e| e.into_inner()) = addr.to_string();
     *self.server_port.write().unwrap_or_else(|e| e.into_inner()) = port;
     *self.transport.write().unwrap_or_else(|e| e.into_inner()) = transport.to_string();
+  }
+
+  pub fn set_peer_info(
+    &self,
+    server_version: Option<String>,
+    server_platform: Option<String>,
+    protocol_version: Option<String>,
+  ) {
+    *self
+      .server_version
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = server_version;
+    *self
+      .server_platform
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = server_platform;
+    *self
+      .protocol_version
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = protocol_version;
   }
 
   pub fn set_connection(&self, state: ConnectionState) {
@@ -226,6 +255,21 @@ impl ClientState {
       server_port: *self.server_port.read().unwrap_or_else(|e| e.into_inner()),
       transport: self
         .transport
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      server_version: self
+        .server_version
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      server_platform: self
+        .server_platform
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      protocol_version: self
+        .protocol_version
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone(),

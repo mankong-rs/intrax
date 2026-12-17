@@ -115,6 +115,9 @@ mod tests {
       token: "t".into(),
       capabilities: caps,
       client_id: None,
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
     })
   }
 
