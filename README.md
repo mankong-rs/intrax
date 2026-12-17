@@ -459,7 +459,7 @@ CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
 
 Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和。
 
-- **配置示例附件**：`cargo-dist` 额外构建平台无关的 `intrax-config-examples.tar.gz`（由 `scripts/package-config-examples.sh` 生成），包含与版本一致的 `server.toml.example`、`client.toml.example`、`intrax-server.service`、`intrax-client.service`、`README.md` 与 `VERSION`。本地生成需要 GNU tar（macOS 可 `brew install gnu-tar` 后 `TAR=gtar sh scripts/package-config-examples.sh`）。
+- **配置示例附件**：`cargo-dist` 额外构建平台无关的 `intrax-config-examples.tar.gz` 及 `.sha256` 校验文件（由 `scripts/package-config-examples.sh` 生成，仅挂在服务端发布产物上避免重复），包含与版本一致的 `server.toml.example`、`client.toml.example`、`intrax-server.service`、`intrax-client.service`、`README.md` 与 `VERSION`。本地生成需要 GNU tar（macOS 可 `brew install gnu-tar` 后 `TAR=gtar sh scripts/package-config-examples.sh`）。
 - 发布前本地校验：`cargo fmt --all --check`、`cargo clippy ...`、`cargo test --workspace --locked`、`cargo deny check`、`cargo dist host --tag=vX.Y.Z` 与前端 `npm run check && npm run test && npm run build`。
 
 > **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 Linux kTLS/splice 平台加速为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。

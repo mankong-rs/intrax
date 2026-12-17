@@ -23,5 +23,8 @@ tracing-subscriber = { workspace = true }
 
 [package.metadata.dist]
 [[package.metadata.dist.extra-artifacts]]
-artifacts = ["../target/distrib/intrax-config-examples.tar.gz"]
+artifacts = [
+  "../target/distrib-extra/intrax-config-examples.tar.gz",
+  "../target/distrib-extra/intrax-config-examples.tar.gz.sha256",
+]
 build = ["sh", "../scripts/package-config-examples.sh"]
