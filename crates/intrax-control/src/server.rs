@@ -91,7 +91,7 @@ pub struct ServerCore {
   limiter: Option<Arc<Limiter>>,
   listeners: Arc<Mutex<HashMap<TunnelKey, tokio::task::AbortHandle>>>,
   bind: String,
-  max_clients: usize,
+  client_slots: Arc<tokio::sync::Semaphore>,
   max_flows_per_client: usize,
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
 }
@@ -282,7 +282,8 @@ impl ServerCore {
       }
     };
     let session_id = self.session_id.fetch_add(1, Ordering::Relaxed);
-    if self.clients.read().await.len() >= self.max_clients {
+    let permit = self.client_slots.clone().try_acquire_owned();
+    if permit.is_err() {
       let _ = control
         .send(&Message::HelloResponse(HelloResponse {
           negotiated_version: ProtocolVersion::CURRENT,
@@ -295,6 +296,7 @@ impl ServerCore {
         .await;
       return Ok(());
     }
+    let _client_slot = permit.map_err(|_| IoError::Closed)?;
     control
       .send(&Message::HelloResponse(HelloResponse {
         negotiated_version: version,
@@ -583,7 +585,7 @@ impl Server {
         limiter: None,
         listeners: Arc::new(Mutex::new(HashMap::new())),
         bind: config.bind.clone(),
-        max_clients: config_max_clients,
+        client_slots: Arc::new(tokio::sync::Semaphore::new(config_max_clients)),
         max_flows_per_client: config_max_flows,
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
       },
@@ -722,10 +724,85 @@ mod session_tests {
       limiter: None,
       listeners: Arc::new(Mutex::new(HashMap::new())),
       bind: "0.0.0.0".into(),
-      max_clients: 1000,
+      client_slots: Arc::new(tokio::sync::Semaphore::new(1000)),
       max_flows_per_client: 10_000,
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
     }
+  }
+
+  struct AdmissionChannel {
+    hello: bool,
+    barrier: Arc<tokio::sync::Barrier>,
+    results: mpsc::UnboundedSender<bool>,
+  }
+
+  #[async_trait::async_trait]
+  impl ControlChannel for AdmissionChannel {
+    async fn send(&mut self, message: &Message) -> Result<(), IoError> {
+      if let Message::HelloResponse(response) = message {
+        // Hold all responses until every connection has attempted admission.
+        self.barrier.wait().await;
+        self.results.send(response.error.is_none()).unwrap();
+      }
+      Ok(())
+    }
+    async fn recv(&mut self) -> Result<Message, IoError> {
+      if self.hello {
+        return std::future::pending().await;
+      }
+      self.hello = true;
+      Ok(Message::Hello(intrax_core::msg::Hello {
+        version: ProtocolVersion::CURRENT,
+        token: "t".into(),
+        capabilities: crate::handshake::client_capabilities(),
+      }))
+    }
+    async fn open_data(
+      &mut self,
+      _: u32,
+      _: &TunnelKey,
+      _: TunnelType,
+    ) -> Result<Box<dyn DataStream>, IoError> {
+      Err(IoError::Closed)
+    }
+    async fn close(&mut self) -> Result<(), IoError> {
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn concurrent_handshakes_respect_client_limit_and_release_slots() {
+    let mut core = test_core();
+    core.client_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+      let core = core.clone();
+      let channel = AdmissionChannel {
+        hello: false,
+        barrier: barrier.clone(),
+        results: tx.clone(),
+      };
+      tasks.push(tokio::spawn(async move {
+        core.handle_control(Box::new(channel)).await
+      }));
+    }
+    let mut accepted = 0;
+    for _ in 0..8 {
+      accepted += usize::from(
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+          .await
+          .unwrap()
+          .unwrap(),
+      );
+    }
+    assert_eq!(accepted, 1);
+    for task in tasks {
+      task.abort();
+      let _ = task.await;
+    }
+    assert_eq!(core.client_slots.available_permits(), 1);
   }
 
   #[tokio::test]

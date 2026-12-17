@@ -163,17 +163,64 @@ fn read_totals(dir: &Path) -> Result<Option<Totals>, LedgerError> {
   }
 }
 
-fn write_totals_atomic(dir: &Path, totals: &Totals) -> Result<(), LedgerError> {
+fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), LedgerError> {
   fs::create_dir_all(dir)?;
-  let tmp = dir.join("totals.json.tmp");
-  let data = serde_json::to_vec(totals)?;
+  let tmp = dir.join(format!("{name}.tmp"));
+  let data = serde_json::to_vec(value)?;
   {
     let mut f = fs::File::create(&tmp)?;
     f.write_all(&data)?;
     f.sync_all()?;
   }
-  fs::rename(&tmp, totals_path(dir))?;
+  fs::rename(&tmp, dir.join(name))?;
+  sync_dir(dir)?;
   Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<(), LedgerError> {
+  #[cfg(unix)]
+  fs::File::open(dir)?.sync_all()?;
+  #[cfg(not(unix))]
+  let _ = dir;
+  Ok(())
+}
+
+fn write_totals_atomic(dir: &Path, totals: &Totals) -> Result<(), LedgerError> {
+  write_json_atomic(dir, "totals.json", totals)
+}
+
+/// A single-writer transaction. Original lengths make replay idempotent even
+/// when a crash or failed write leaves a partially appended JSONL record.
+#[derive(Serialize, Deserialize)]
+struct PendingCommit {
+  totals: Totals,
+  records: Vec<Record>,
+  lengths: BTreeMap<String, u64>,
+}
+
+fn recover_pending(dir: &Path) -> Result<bool, LedgerError> {
+  let bytes = match fs::read(dir.join("pending.json")) {
+    Ok(bytes) => bytes,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    Err(e) => return Err(e.into()),
+  };
+  let pending: PendingCommit = serde_json::from_slice(&bytes)?;
+  for (name, length) in &pending.lengths {
+    let file = fs::OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .open(dir.join(name))?;
+    file.set_len(*length)?;
+    file.sync_all()?;
+  }
+  for record in &pending.records {
+    append_record(dir, record)?;
+  }
+  write_totals_atomic(dir, &pending.totals)?;
+  fs::remove_file(dir.join("pending.json"))?;
+  sync_dir(dir)?;
+  Ok(true)
 }
 
 impl Ledger {
@@ -181,6 +228,7 @@ impl Ledger {
   pub fn open(dir: impl Into<PathBuf>) -> Result<Self, LedgerError> {
     let dir = dir.into();
     fs::create_dir_all(&dir)?;
+    recover_pending(&dir)?;
     let last = read_totals(&dir)?.unwrap_or_default();
     let now = last.updated_at;
     Ok(Self {
@@ -214,11 +262,27 @@ impl Ledger {
     Ok(())
   }
 
+  fn recover_state(&self, state: &mut LedgerState) -> Result<(), LedgerError> {
+    let recovering = self.dir.join("pending.json").exists();
+    let result = recover_pending(&self.dir);
+    // Publication may succeed even if the final journal cleanup fails.
+    if recovering && let Ok(Some(totals)) = read_totals(&self.dir) {
+      state.last_flush_at = totals.updated_at;
+      state.last = totals;
+    }
+    result.map(|_| ())
+  }
+
   /// 计算自上次 flush 以来的增量，追加到当日 JSONL 并原子更新 totals。
   /// `now` 为 unix 秒（调用方注入，便于测试）。
   pub fn flush(&self, registry: &MetricsRegistry, now: u64) -> Result<(), LedgerError> {
+    let mut committed = self.state.lock().unwrap();
+    self.recover_state(&mut committed)?;
     let snap = registry.snapshot();
-    let mut st = self.state.lock().unwrap();
+    let mut st = LedgerState {
+      last: committed.last.clone(),
+      last_flush_at: committed.last_flush_at,
+    };
     let interval_secs = now.saturating_sub(st.last_flush_at);
     let mut rec = Record {
       ts: now,
@@ -256,19 +320,24 @@ impl Ledger {
       st.last.clients.insert(c.id.clone(), cur);
     }
 
-    // 回收已消失的 id，避免 last 与 totals 无限增长。
+    // Build membership sets once instead of scanning the snapshot for every ID.
+    let tunnel_ids: std::collections::HashSet<_> =
+      snap.tunnels.iter().map(|t| t.id.as_str()).collect();
+    let client_ids: std::collections::HashSet<_> =
+      snap.clients.iter().map(|c| c.id.as_str()).collect();
     st.last
       .tunnels
-      .retain(|id, _| snap.tunnels.iter().any(|t| &t.id == id));
+      .retain(|id, _| tunnel_ids.contains(id.as_str()));
     st.last
       .clients
-      .retain(|id, _| snap.clients.iter().any(|c| &c.id == id));
+      .retain(|id, _| client_ids.contains(id.as_str()));
 
     st.last.updated_at = now;
     let prev_flush = st.last_flush_at;
     st.last_flush_at = now;
     let total_secs = now.saturating_sub(prev_flush);
 
+    let mut records = Vec::new();
     if !rec.tunnels.is_empty() || !rec.clients.is_empty() {
       if total_secs > 0 && day_str(prev_flush) != day_str(now) {
         // 跨 UTC 日：按时间比例把增量拆到前一日与新一日，避免整段记到新日。
@@ -276,18 +345,46 @@ impl Ledger {
         let before = midnight.saturating_sub(prev_flush).min(total_secs);
         let ratio = before as f64 / total_secs as f64;
         let (r1, r2) = split_record(&rec, ratio, prev_flush, midnight);
-        append_record(&self.dir, &r1)?;
-        append_record(&self.dir, &r2)?;
+        records.push(r1);
+        records.push(r2);
       } else {
-        append_record(&self.dir, &rec)?;
+        records.push(rec);
       }
     }
-    write_totals_atomic(&self.dir, &st.last)?;
+    let mut lengths = BTreeMap::new();
+    for record in &records {
+      let name = format!("{}.jsonl", day_str(record.ts));
+      let length = match fs::metadata(self.dir.join(&name)) {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => {
+          return Err(
+            std::io::Error::new(
+              std::io::ErrorKind::InvalidInput,
+              "ledger journal target is not a regular file",
+            )
+            .into(),
+          );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+      };
+      lengths.insert(name, length);
+    }
+    let pending = PendingCommit {
+      totals: st.last.clone(),
+      records,
+      lengths,
+    };
+    write_json_atomic(&self.dir, "pending.json", &pending)?;
+    self.recover_state(&mut committed)?;
+    *committed = st;
     Ok(())
   }
 
   /// 删除早于 `now - retain_days*86400` 的日文件，返回删除数量。
   pub fn prune(&self, retain_days: u32, now: u64) -> Result<u32, LedgerError> {
+    let mut state = self.state.lock().unwrap();
+    self.recover_state(&mut state)?;
     let cutoff = day_start_utc(now).saturating_sub(retain_days as u64 * 86_400);
     let mut removed = 0u32;
     for path in self.jsonl_files()? {
@@ -332,6 +429,8 @@ impl Ledger {
 
   /// 聚合半开区间 `[from, to)` 内的增量总和；跳过损坏行。
   pub fn aggregate(&self, from: u64, to: u64) -> Result<Report, LedgerError> {
+    let mut state = self.state.lock().unwrap();
+    self.recover_state(&mut state)?;
     let mut report = Report {
       from,
       to,
@@ -370,6 +469,7 @@ fn append_record(dir: &Path, rec: &Record) -> Result<(), LedgerError> {
     .append(true)
     .open(day_path(dir, rec.ts))?;
   writeln!(f, "{line}")?;
+  f.sync_all()?;
   Ok(())
 }
 
@@ -433,6 +533,118 @@ fn parse_day(name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  struct TestDir(PathBuf);
+  impl TestDir {
+    fn new() -> Self {
+      static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+      let dir = std::env::temp_dir().join(format!(
+        "intrax-ledger-fault-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+      ));
+      fs::create_dir_all(&dir).unwrap();
+      Self(dir)
+    }
+  }
+  impl Drop for TestDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  #[test]
+  fn failed_append_retries_without_losing_or_duplicating_usage() {
+    use std::sync::atomic::Ordering;
+    let dir = TestDir::new();
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    let counter = reg.tunnel("tcp:2222").unwrap();
+    counter.bytes_egress.store(100, Ordering::Relaxed);
+    let ledger = Ledger::open(&dir.0).unwrap();
+    // A directory at the target filename deterministically prevents append.
+    fs::create_dir(day_path(&dir.0, 1000)).unwrap();
+    assert!(ledger.flush(&reg, 1000).is_err());
+    assert!(ledger.totals().tunnels.is_empty());
+    fs::remove_dir(day_path(&dir.0, 1000)).unwrap();
+    counter.bytes_egress.fetch_add(50, Ordering::Relaxed);
+    ledger.flush(&reg, 1060).unwrap();
+    assert_eq!(ledger.totals().tunnels["tcp:2222"].egress, 150);
+    assert_eq!(
+      ledger.aggregate(0, 2000).unwrap().tunnels["tcp:2222"].egress,
+      150
+    );
+  }
+
+  #[test]
+  fn reopen_replays_partially_written_transaction_once() {
+    let dir = TestDir::new();
+    let acc = Acc {
+      egress: 100,
+      ..Acc::default()
+    };
+    let record = Record {
+      ts: 1000,
+      interval_secs: 60,
+      tunnels: BTreeMap::from([("tcp:2222".into(), acc.clone())]),
+      clients: BTreeMap::new(),
+    };
+    let pending = PendingCommit {
+      totals: Totals {
+        updated_at: 1000,
+        tunnels: BTreeMap::from([("tcp:2222".into(), acc)]),
+        clients: BTreeMap::new(),
+      },
+      records: vec![record.clone()],
+      lengths: BTreeMap::from([("1970-01-01.jsonl".into(), 0)]),
+    };
+    write_json_atomic(&dir.0, "pending.json", &pending).unwrap();
+    append_record(&dir.0, &record).unwrap();
+    // Simulate a complete append followed by a torn retry, before totals publication.
+    let mut torn = fs::OpenOptions::new()
+      .append(true)
+      .open(day_path(&dir.0, 1000))
+      .unwrap();
+    torn.write_all(b"{\"ts\":").unwrap();
+    torn.sync_all().unwrap();
+    let ledger = Ledger::open(&dir.0).unwrap();
+    assert_eq!(
+      ledger.aggregate(0, 2000).unwrap().tunnels["tcp:2222"].egress,
+      100
+    );
+    assert_eq!(ledger.totals().tunnels["tcp:2222"].egress, 100);
+    drop(ledger);
+    let ledger = Ledger::open(&dir.0).unwrap();
+    assert_eq!(
+      ledger.aggregate(0, 2000).unwrap().tunnels["tcp:2222"].egress,
+      100
+    );
+  }
+
+  #[test]
+  fn failed_totals_publication_recovers_on_reopen() {
+    use std::sync::atomic::Ordering;
+    let dir = TestDir::new();
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    reg
+      .tunnel("tcp:2222")
+      .unwrap()
+      .bytes_egress
+      .store(100, Ordering::Relaxed);
+    let ledger = Ledger::open(&dir.0).unwrap();
+    fs::create_dir(totals_path(&dir.0)).unwrap();
+    assert!(ledger.flush(&reg, 1000).is_err());
+    assert!(ledger.totals().tunnels.is_empty());
+    fs::remove_dir(totals_path(&dir.0)).unwrap();
+    drop(ledger);
+    let ledger = Ledger::open(&dir.0).unwrap();
+    assert_eq!(ledger.totals().tunnels["tcp:2222"].egress, 100);
+    assert_eq!(
+      ledger.aggregate(0, 2000).unwrap().tunnels["tcp:2222"].egress,
+      100
+    );
+  }
 
   #[test]
   fn date_conversion_known_values() {

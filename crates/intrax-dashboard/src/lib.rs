@@ -37,6 +37,7 @@ struct AppState {
   ledger: Option<Arc<Ledger>>,
   limiter: Option<Arc<Limiter>>,
   config_path: Option<std::path::PathBuf>,
+  config_write: Arc<Mutex<()>>,
   core: Option<intrax_control::server::ServerCore>,
 }
 
@@ -70,6 +71,7 @@ pub async fn serve(
     ledger: ctx.ledger,
     limiter: ctx.limiter,
     config_path: ctx.config_path,
+    config_write: Arc::new(Mutex::new(())),
     core: ctx.core,
   };
 
@@ -289,9 +291,10 @@ async fn report_handler(State(state): State<AppState>, Query(q): Query<ReportQue
   let now = now_ts();
   let from = q.from.unwrap_or_else(|| now - now % 86_400);
   let to = q.to.unwrap_or(now);
-  match ledger.aggregate(from, to) {
-    Ok(report) => Json(report).into_response(),
-    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+  match tokio::task::spawn_blocking(move || ledger.aggregate(from, to)).await {
+    Ok(Ok(report)) => Json(report).into_response(),
+    Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
   }
 }
 
@@ -370,10 +373,27 @@ async fn put_limits_config(State(state): State<AppState>, Json(body): Json<Limit
       .map(|(k, v)| (k, v.into()))
       .collect(),
   };
-  if let Err(e) = intrax_control::config_file::write_server_limits(path, &cfg) {
-    return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+  if let Err(e) = cfg.validate() {
+    return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
   }
-  l.apply_limits(cfg.clone());
+  let write = state.config_write.clone().lock_owned().await;
+  let path = path.clone();
+  let next = cfg.clone();
+  // Keep file persistence and runtime application in the same serialized task.
+  // Once scheduled, a disconnected HTTP caller cannot leave only the file updated.
+  let limiter = l.clone();
+  match tokio::task::spawn_blocking(move || {
+    let _write = write;
+    intrax_control::config_file::write_server_limits(&path, &next)?;
+    limiter.apply_limits(next);
+    Ok::<_, String>(())
+  })
+  .await
+  {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
   Json(LimitsDto {
     default: cfg.default.into(),
     tunnels: cfg
@@ -430,5 +450,29 @@ mod tests {
   fn meta_declares_server_role() {
     let v = meta_json();
     assert_eq!(v.role, "server");
+  }
+
+  #[tokio::test]
+  async fn oversized_limits_return_bad_request_without_changing_runtime() {
+    let limiter = Arc::new(Limiter::new(Default::default(), Default::default()));
+    let state = AppState {
+      registry: Arc::new(MetricsRegistry::new()),
+      history: Arc::new(Mutex::new(VecDeque::new())),
+      ledger: None,
+      limiter: Some(limiter.clone()),
+      config_path: Some(std::path::PathBuf::from("not-used.toml")),
+      config_write: Arc::new(Mutex::new(())),
+      core: None,
+    };
+    let body = LimitsDto {
+      default: LimitDto {
+        daily_egress_bytes: u64::MAX,
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let response = put_limits_config(State(state), Json(body)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(limiter.limits_config().default.daily_egress_bytes, 0);
   }
 }

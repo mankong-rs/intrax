@@ -864,6 +864,7 @@ dependencies = [
  "http-body-util",
  "mime_guess",
  "rust-embed",
+ "serde",
  "tokio",
  "tower",
 ]

@@ -239,6 +239,7 @@ fn write_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
 
 /// 仅更新 server.toml 的 `[limits]` 段，保留其它内容与注释；原子写。
 pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Result<(), String> {
+  limits.validate().map_err(|e| e.to_string())?;
   let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
   let mut doc = text
     .parse::<toml_edit::DocumentMut>()
@@ -381,6 +382,29 @@ token = "secret"
 dashboard_port = 7500
 dashboard_bind = "0.0.0.0"
 "#;
+
+  #[test]
+  fn limits_round_trip_at_integer_boundary_and_reject_overflow_before_writing() {
+    let dir = std::env::temp_dir().join(format!("intrax-limit-boundary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("server.toml");
+    std::fs::write(&path, SERVER_TOML).unwrap();
+    let mut limits = LimitsConfig {
+      default: LimitSpec {
+        daily_egress_bytes: i64::MAX as u64,
+        egress_bps: i64::MAX as u64,
+        burst_bytes: i64::MAX as u64,
+      },
+      ..Default::default()
+    };
+    write_server_limits(&path, &limits).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(parse_server_toml(&before).unwrap().0.limits, limits);
+    limits.default.egress_bps = u64::MAX;
+    assert!(write_server_limits(&path, &limits).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
 
   #[test]
   fn parse_server_dashboard_auth() {

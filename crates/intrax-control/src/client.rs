@@ -29,7 +29,9 @@ const PORT_CONFLICT_CODE: u16 = 4;
 pub fn spec_id(spec: &TunnelSpec) -> Option<TunnelKey> {
   let selector = match spec.tunnel_type {
     TunnelType::Tcp | TunnelType::Udp => TunnelSelector::Port(spec.public_port?),
-    TunnelType::Http | TunnelType::Https => TunnelSelector::Domain(spec.domain.clone()?),
+    TunnelType::Http | TunnelType::Https => {
+      TunnelSelector::Domain(spec.domain.as_ref()?.to_ascii_lowercase())
+    }
     TunnelType::Ext(_) => return None,
   };
   Some(TunnelKey {
@@ -42,6 +44,7 @@ pub fn spec_id(spec: &TunnelSpec) -> Option<TunnelKey> {
 pub enum ClientCommand {
   AddTunnel(TunnelSpec),
   RemoveTunnel(TunnelKey),
+  UpdateTunnel(TunnelKey, TunnelSpec),
   Reconnect,
 }
 
@@ -55,17 +58,24 @@ impl ClientHandle {
   pub fn new(tx: mpsc::UnboundedSender<ClientCommand>) -> Self {
     Self { tx }
   }
-  pub fn add_tunnel(&self, spec: TunnelSpec) -> Result<(), String> {
+  pub fn ensure_running(&self) -> Result<(), String> {
+    if self.tx.is_closed() {
+      Err("client not running".into())
+    } else {
+      Ok(())
+    }
+  }
+  pub fn send(&self, command: ClientCommand) -> Result<(), String> {
     self
       .tx
-      .send(ClientCommand::AddTunnel(spec))
+      .send(command)
       .map_err(|_| "client not running".to_string())
   }
+  pub fn add_tunnel(&self, spec: TunnelSpec) -> Result<(), String> {
+    self.send(ClientCommand::AddTunnel(spec))
+  }
   pub fn remove_tunnel(&self, key: TunnelKey) -> Result<(), String> {
-    self
-      .tx
-      .send(ClientCommand::RemoveTunnel(key))
-      .map_err(|_| "client not running".to_string())
+    self.send(ClientCommand::RemoveTunnel(key))
   }
   pub fn reconnect(&self) {
     let _ = self.tx.send(ClientCommand::Reconnect);
@@ -78,19 +88,20 @@ pub struct Client {
   heartbeat_timeout: Duration,
   state: Option<Arc<ClientState>>,
   cmd_rx: Option<mpsc::UnboundedReceiver<ClientCommand>>,
-  /// 运行时新增（面板）的隧道，重连后需重新注册。
-  extra_specs: std::sync::Mutex<HashMap<TunnelKey, TunnelSpec>>,
+  /// 当前期望配置；面板修改和删除在重连后仍然有效。
+  desired_specs: std::sync::Mutex<Vec<TunnelSpec>>,
 }
 
 impl Client {
   pub fn new(config: ClientConfig) -> Self {
+    let desired_specs = config.tunnels.clone();
     Self {
       config,
       heartbeat_interval: Duration::from_secs(30),
       heartbeat_timeout: Duration::from_secs(90),
       state: None,
       cmd_rx: None,
-      extra_specs: std::sync::Mutex::new(HashMap::new()),
+      desired_specs: std::sync::Mutex::new(desired_specs),
     }
   }
 
@@ -186,8 +197,7 @@ impl Client {
     }
 
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
-    let mut all_specs = self.config.tunnels.clone();
-    all_specs.extend(self.extra_specs.lock().unwrap().values().cloned());
+    let all_specs = self.desired_specs.lock().unwrap().clone();
     for spec in &all_specs {
       control
         .send(&Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
@@ -347,11 +357,14 @@ impl Client {
             Some(ClientCommand::AddTunnel(spec)) => {
               if let Some(k) = spec_id(&spec) {
                 pending_specs.insert(k.clone(), spec.clone());
-                self.extra_specs.lock().unwrap().insert(k, spec.clone());
+                let mut desired = self.desired_specs.lock().unwrap();
+                desired.retain(|s| spec_id(s).as_ref() != Some(&k));
+                desired.push(spec.clone());
               }
               control.send(&Message::OpenTunnel(OpenTunnel { spec })).await?;
             }
             Some(ClientCommand::RemoveTunnel(key)) => {
+              self.desired_specs.lock().unwrap().retain(|s| spec_id(s).as_ref() != Some(&key));
               control
                 .send(&Message::TunnelClosed(TunnelClosed {
                   tunnel_key: key.clone(),
@@ -359,10 +372,22 @@ impl Client {
                 .await?;
               specs.remove(&key);
               pending_specs.remove(&key);
-              self.extra_specs.lock().unwrap().remove(&key);
               if let Some(s) = &self.state {
                 s.remove_tunnel(&metrics_id(&key));
               }
+            }
+            Some(ClientCommand::UpdateTunnel(key, spec)) => {
+              {
+                let mut desired = self.desired_specs.lock().unwrap();
+                desired.retain(|s| spec_id(s).as_ref() != Some(&key));
+                desired.push(spec.clone());
+              }
+              control.send(&Message::TunnelClosed(TunnelClosed { tunnel_key: key.clone() })).await?;
+              specs.remove(&key);
+              pending_specs.remove(&key);
+              if let Some(s) = &self.state { s.remove_tunnel(&metrics_id(&key)); }
+              if let Some(next_key) = spec_id(&spec) { pending_specs.insert(next_key, spec.clone()); }
+              control.send(&Message::OpenTunnel(OpenTunnel { spec })).await?;
             }
             None => return Err(IoError::Closed),
           }
@@ -375,6 +400,27 @@ impl Client {
 #[cfg(test)]
 mod cmd_tests {
   use super::*;
+
+  #[test]
+  fn startup_configuration_keeps_auto_port_tunnels_and_order() {
+    let mut automatic = TunnelSpec {
+      tunnel_type: TunnelType::Tcp,
+      local_host: "127.0.0.1".into(),
+      local_port: 22,
+      public_port: None,
+      domain: None,
+      tls_terminate: false,
+      extra: vec![],
+    };
+    let first = automatic.clone();
+    automatic.local_port = 80;
+    let configured = vec![first, automatic];
+    let client = Client::new(ClientConfig {
+      tunnels: configured.clone(),
+      ..ClientConfig::default()
+    });
+    assert_eq!(*client.desired_specs.lock().unwrap(), configured);
+  }
 
   #[test]
   fn spec_id_matches_metrics_id() {

@@ -2,7 +2,7 @@
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Request};
+use axum::extract::{Path as AxumPath, Query, Request};
 use axum::http::{StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -88,6 +88,11 @@ pub fn is_protected(path: &str) -> bool {
   path.starts_with("/api") || path.starts_with("/ws") || path.starts_with("/metrics")
 }
 
+#[derive(serde::Deserialize)]
+struct AuthQuery {
+  token: Option<String>,
+}
+
 /// 给 Router 叠加 Bearer 鉴权（保护 `/api`、`/ws`、`/metrics`；`token=None` 放行）。
 pub fn with_auth<S>(router: Router<S>, token: Option<String>) -> Router<S>
 where
@@ -108,11 +113,10 @@ where
           .headers()
           .get(header::AUTHORIZATION)
           .and_then(|v| v.to_str().ok());
-        let query = req
-          .uri()
-          .query()
-          .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")));
-        if token_ok(header, query, &token) {
+        let query = Query::<AuthQuery>::try_from_uri(req.uri())
+          .ok()
+          .and_then(|q| q.0.token);
+        if token_ok(header, query.as_deref(), &token) {
           next.run(req).await
         } else {
           StatusCode::UNAUTHORIZED.into_response()
@@ -125,6 +129,35 @@ where
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn auth_decodes_query_tokens_and_rejects_duplicate_tokens() {
+    use tower::ServiceExt;
+    let app = with_auth(
+      Router::new().route("/ws", get(|| async { "ok" })),
+      Some("a+b&c=d %中文".into()),
+    );
+    for (uri, expected) in [
+      (
+        "/ws?token=a%2Bb%26c%3Dd%20%25%E4%B8%AD%E6%96%87",
+        StatusCode::OK,
+      ),
+      ("/ws?token=wrong", StatusCode::UNAUTHORIZED),
+      (
+        "/ws?token=wrong&token=a%2Bb%26c%3Dd%20%25%E4%B8%AD%E6%96%87",
+        StatusCode::UNAUTHORIZED,
+      ),
+    ] {
+      let request = axum::http::Request::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+      assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        expected
+      );
+    }
+  }
 
   #[test]
   fn embedded_index_exists() {

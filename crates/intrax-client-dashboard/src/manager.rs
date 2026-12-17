@@ -37,44 +37,80 @@ impl ClientManager {
     intrax_control::config_file::write_client_tunnels(&self.config_path, tunnels)
   }
 
-  pub fn add(&self, spec: TunnelSpec) -> Result<(), String> {
-    spec.validate().map_err(|e| e.to_string())?;
-    let key = spec_id(&spec).ok_or("invalid tunnel (missing public_port/domain)")?;
-    let mut next = self.tunnels.lock().unwrap().clone();
-    if next.iter().any(|s| spec_id(s).is_some_and(|k| k == key)) {
-      return Err("tunnel already exists".into());
-    }
-    next.push(spec.clone());
+  fn commit(
+    &self,
+    current: &mut Vec<TunnelSpec>,
+    next: Vec<TunnelSpec>,
+    command: intrax_control::client::ClientCommand,
+  ) -> Result<(), String> {
+    self.handle.ensure_running()?;
     self.persist(&next)?;
-    *self.tunnels.lock().unwrap() = next;
-    self.handle.add_tunnel(spec)
-  }
-
-  pub fn remove(&self, id: &str) -> Result<(), String> {
-    let mut next = self.tunnels.lock().unwrap().clone();
-    let before = next.len();
-    let mut removed_key = None;
-    next.retain(|s| match spec_id(s) {
-      Some(k) if metrics_id(&k) == id => {
-        removed_key = Some(k);
-        false
-      }
-      _ => true,
-    });
-    if next.len() == before {
-      return Err("tunnel not found".into());
+    if let Err(error) = self.handle.send(command) {
+      return match self.persist(current) {
+        Ok(()) => Err(error),
+        Err(rollback) => Err(format!(
+          "{error}; restoring configuration failed: {rollback}"
+        )),
+      };
     }
-    self.persist(&next)?;
-    *self.tunnels.lock().unwrap() = next;
-    if let Some(k) = removed_key {
-      self.handle.remove_tunnel(k)?;
-    }
+    *current = next;
     Ok(())
   }
 
+  pub fn add(&self, spec: TunnelSpec) -> Result<(), String> {
+    spec.validate().map_err(|e| e.to_string())?;
+    let key = spec_id(&spec).ok_or("invalid tunnel (missing public_port/domain)")?;
+    let mut current = self.tunnels.lock().unwrap();
+    if current.iter().any(|s| spec_id(s).is_some_and(|k| k == key)) {
+      return Err("tunnel already exists".into());
+    }
+    let mut next = current.clone();
+    next.push(spec.clone());
+    self.commit(
+      &mut current,
+      next,
+      intrax_control::client::ClientCommand::AddTunnel(spec),
+    )
+  }
+
+  pub fn remove(&self, id: &str) -> Result<(), String> {
+    let mut current = self.tunnels.lock().unwrap();
+    let index = current
+      .iter()
+      .position(|s| spec_id(s).is_some_and(|k| metrics_id(&k) == id))
+      .ok_or("tunnel not found")?;
+    let mut next = current.clone();
+    let key = spec_id(&next.remove(index)).ok_or("invalid tunnel")?;
+    self.commit(
+      &mut current,
+      next,
+      intrax_control::client::ClientCommand::RemoveTunnel(key),
+    )
+  }
+
   pub fn update(&self, id: &str, spec: TunnelSpec) -> Result<(), String> {
-    self.remove(id)?;
-    self.add(spec)
+    spec.validate().map_err(|e| e.to_string())?;
+    let key = spec_id(&spec).ok_or("invalid tunnel (missing public_port/domain)")?;
+    let mut current = self.tunnels.lock().unwrap();
+    let index = current
+      .iter()
+      .position(|s| spec_id(s).is_some_and(|k| metrics_id(&k) == id))
+      .ok_or("tunnel not found")?;
+    if current
+      .iter()
+      .enumerate()
+      .any(|(i, s)| i != index && spec_id(s).is_some_and(|k| k == key))
+    {
+      return Err("tunnel already exists".into());
+    }
+    let old_key = spec_id(&current[index]).ok_or("invalid tunnel")?;
+    let mut next = current.clone();
+    next[index] = spec.clone();
+    self.commit(
+      &mut current,
+      next,
+      intrax_control::client::ClientCommand::UpdateTunnel(old_key, spec),
+    )
   }
 
   pub fn reconnect(&self) {
@@ -97,6 +133,100 @@ mod tests {
       tls_terminate: false,
       extra: vec![],
     }
+  }
+
+  struct Fixture {
+    dir: PathBuf,
+    manager: ClientManager,
+    rx: tokio::sync::mpsc::UnboundedReceiver<intrax_control::client::ClientCommand>,
+  }
+
+  impl Fixture {
+    fn new() -> Self {
+      static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+      let dir = std::env::temp_dir().join(format!(
+        "intrax-manager-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+      ));
+      std::fs::create_dir_all(&dir).unwrap();
+      let path = dir.join("client.toml");
+      std::fs::write(&path, "server_addr = \"s\"\ntunnels = []\n").unwrap();
+      let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+      Self {
+        dir,
+        manager: ClientManager::new(path, vec![], ClientHandle::new(tx)),
+        rx,
+      }
+    }
+    fn text(&self) -> String {
+      std::fs::read_to_string(self.dir.join("client.toml")).unwrap()
+    }
+  }
+  impl Drop for Fixture {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.dir);
+    }
+  }
+
+  #[test]
+  fn invalid_or_conflicting_update_preserves_old_configuration() {
+    let mut f = Fixture::new();
+    f.manager.add(tcp(2222)).unwrap();
+    f.manager.add(tcp(3333)).unwrap();
+    while f.rx.try_recv().is_ok() {}
+    let before = f.text();
+    let mut invalid = tcp(4444);
+    invalid.local_port = 0;
+    assert!(f.manager.update("tcp:2222", invalid).is_err());
+    assert!(f.manager.update("tcp:2222", tcp(3333)).is_err());
+    assert_eq!(f.text(), before);
+    assert_eq!(f.manager.list().len(), 2);
+    assert!(f.rx.try_recv().is_err());
+  }
+
+  #[test]
+  fn update_persists_once_and_queues_one_command() {
+    let mut f = Fixture::new();
+    f.manager.add(tcp(2222)).unwrap();
+    f.rx.try_recv().unwrap();
+    f.manager.update("tcp:2222", tcp(3333)).unwrap();
+    assert_eq!(f.manager.list()[0].0, "tcp:3333");
+    assert!(!f.text().contains("public_port = 2222"));
+    assert!(matches!(
+      f.rx.try_recv().unwrap(),
+      intrax_control::client::ClientCommand::UpdateTunnel(_, _)
+    ));
+    assert!(f.rx.try_recv().is_err());
+  }
+
+  #[test]
+  fn stopped_runtime_and_failed_write_preserve_configuration() {
+    let mut f = Fixture::new();
+    f.manager.add(tcp(2222)).unwrap();
+    f.rx.try_recv().unwrap();
+    let before = f.text();
+    std::fs::rename(f.dir.join("client.toml"), f.dir.join("saved.toml")).unwrap();
+    assert!(f.manager.update("tcp:2222", tcp(3333)).is_err());
+    assert_eq!(f.manager.list()[0].0, "tcp:2222");
+    assert!(f.rx.try_recv().is_err());
+    std::fs::rename(f.dir.join("saved.toml"), f.dir.join("client.toml")).unwrap();
+    f.rx.close();
+    assert!(f.manager.update("tcp:2222", tcp(3333)).is_err());
+    assert_eq!(f.text(), before);
+  }
+
+  #[test]
+  fn concurrent_adds_preserve_all_changes() {
+    let f = Fixture::new();
+    std::thread::scope(|scope| {
+      for port in 2200..2216 {
+        let manager = &f.manager;
+        scope.spawn(move || manager.add(tcp(port)).unwrap());
+      }
+    });
+    assert_eq!(f.manager.list().len(), 16);
+    assert_eq!(f.text().matches("[[tunnels]]").count(), 16);
   }
 
   #[test]

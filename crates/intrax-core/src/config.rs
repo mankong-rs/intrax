@@ -20,6 +20,28 @@ pub struct LimitsConfig {
   pub tunnels: BTreeMap<String, LimitSpec>,
 }
 
+impl LimitsConfig {
+  /// TOML integers are signed 64-bit; reject values that cannot round-trip.
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    for (id, spec) in std::iter::once(("default", &self.default))
+      .chain(self.tunnels.iter().map(|(id, spec)| (id.as_str(), spec)))
+    {
+      for (field, value) in [
+        ("daily_egress_bytes", spec.daily_egress_bytes),
+        ("egress_bps", spec.egress_bps),
+        ("burst_bytes", spec.burst_bytes),
+      ] {
+        if i64::try_from(value).is_err() {
+          return Err(IntraxError::InvalidData(format!(
+            "limits.{id}.{field} exceeds the maximum TOML integer"
+          )));
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
@@ -78,6 +100,7 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
+    self.limits.validate()?;
     if self.control_port == 0 {
       return Err(IntraxError::InvalidPort {
         port: self.control_port,
@@ -235,6 +258,26 @@ mod tests {
       domain: None,
       tls_terminate: false,
       extra: vec![],
+    }
+  }
+
+  #[test]
+  fn limits_reject_values_that_cannot_round_trip_through_toml() {
+    let mut config = LimitsConfig::default();
+    config.default.daily_egress_bytes = i64::MAX as u64;
+    assert!(config.validate().is_ok());
+    config.default.daily_egress_bytes += 1;
+    assert!(config.validate().is_err());
+    config.default = LimitSpec::default();
+    for field in 0..3 {
+      let mut limit = LimitSpec::default();
+      match field {
+        0 => limit.daily_egress_bytes = u64::MAX,
+        1 => limit.egress_bps = u64::MAX,
+        _ => limit.burst_bytes = u64::MAX,
+      }
+      config.tunnels.insert("tcp:2222".into(), limit);
+      assert!(config.validate().is_err());
     }
   }
 

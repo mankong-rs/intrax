@@ -119,7 +119,7 @@ intrax-server server.toml
 服务端在 relay 点按 `egress`（服务端→访客，计费大头）/ `ingress` 方向统计每隧道、每客户端的字节数：
 
 - 实时：dashboard（`dashboard_port`）的 tunnels/clients 表显示累计与速率；`/metrics` 提供 Prometheus 序列。
-- 持久化：配置 `ledger_dir` 后，每 `ledger_flush_secs` 秒将增量写入 `YYYY-MM-DD.jsonl`，累计写入 `totals.json`；重启自动恢复。
+- 持久化：配置 `ledger_dir` 后，每 `ledger_flush_secs` 秒将增量写入 `YYYY-MM-DD.jsonl`，累计写入 `totals.json`；重启自动恢复。提交期间使用 `pending.json` 保存恢复信息，写盘失败后重试或重启会重放未完成提交，避免增量漏记或重复追加。账本目录仅供一个服务端进程写入，请勿手动删除未完成的 `pending.json`。
 - 报表：`intrax-server report <ledger_dir> [from] [to]`（`from`/`to` 为 unix 秒或 `YYYY-MM-DD`，缺省为当日起始至今）。
 
 ### 配额与限速
