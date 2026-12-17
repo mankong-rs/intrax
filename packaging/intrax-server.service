@@ -5,12 +5,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/intrax-server /etc/intrax/server.toml
-WorkingDirectory=/etc/intrax
+# 配置文件放在可写状态目录，面板保存限额/热加载写回 server.toml 时才有目录写权限。
+ExecStart=/usr/local/bin/intrax-server /var/lib/intrax/server.toml
+WorkingDirectory=/var/lib/intrax
 User=intrax
 Group=intrax
 Restart=on-failure
 RestartSec=3
+
+# 证书等只读资产建议放 /etc/intrax/certs；运行时可写配置使用 StateDirectory。
+StateDirectory=intrax
+StateDirectoryMode=0750
 
 # 加固
 NoNewPrivileges=true
