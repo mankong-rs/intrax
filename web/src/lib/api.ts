@@ -114,6 +114,15 @@ export interface BuildInfo {
   features: string[];
 }
 
+export interface AuthPrincipal {
+  name: string;
+  role: "viewer" | "admin";
+}
+
+export function fetchAuth(): Promise<AuthPrincipal> {
+  return getJson("/api/v1/auth");
+}
+
 export interface Meta {
   role: Role;
   version: string;

@@ -216,6 +216,7 @@ pub struct QuicControlChannel {
   writer: FramedWriter<quinn::SendStream>,
   conn: quinn::Connection,
   peer_addr: Option<SocketAddr>,
+  peer_fingerprint: Option<String>,
   _endpoint: Option<quinn::Endpoint>,
 }
 
@@ -223,6 +224,10 @@ pub struct QuicControlChannel {
 impl ControlChannel for QuicControlChannel {
   fn peer_addr(&self) -> Option<SocketAddr> {
     self.peer_addr
+  }
+
+  fn peer_cert_fingerprint(&self) -> Option<String> {
+    self.peer_fingerprint.clone()
   }
 
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
@@ -309,6 +314,7 @@ impl Dialer for QuicDialer {
       writer: FramedWriter::new(send),
       conn: conn.clone(),
       peer_addr: None,
+      peer_fingerprint: None,
       _endpoint: Some(endpoint),
     }))
   }
@@ -373,11 +379,17 @@ impl QuicAcceptor {
               return;
             }
           };
+          let peer_fingerprint = conn.peer_identity().and_then(|id| {
+            id.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+              .ok()
+              .and_then(|certs| crate::cert::fingerprint_sha256_certs(Some(&certs)))
+          });
           let ch = QuicControlChannel {
             reader: FramedReader::new(cr),
             writer: FramedWriter::new(cs),
             conn: conn.clone(),
             peer_addr: Some(conn.remote_address()),
+            peer_fingerprint,
             _endpoint: None,
           };
           let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));

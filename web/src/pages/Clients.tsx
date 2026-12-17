@@ -21,6 +21,7 @@ import { useAppStore } from "@/store/app";
 import { useLiveStore } from "@/store/live";
 
 export function Clients() {
+  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const meta = useAppStore((s) => s.meta);
   const liveClients = useLiveStore((s) => s.clients);
   const { data, error, refresh } = usePolling(fetchSessions, 2000, true);
@@ -127,6 +128,7 @@ export function Clients() {
                         <Button
                           variant="destructive"
                           size="sm"
+                          disabled={!canWrite}
                           onClick={() => void onDisconnect(s.owner)}
                         >
                           断开

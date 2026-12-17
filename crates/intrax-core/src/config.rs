@@ -42,6 +42,132 @@ pub struct LinuxConfig {
   pub zero_copy: LinuxToggle,
 }
 
+/// 客户端身份绑定模式：默认 off 兼容旧行为；warn 仅审计/指标；enforce 拒绝不匹配握手。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdentityBind {
+  #[default]
+  Off,
+  Warn,
+  Enforce,
+}
+
+impl IdentityBind {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "off" => Some(Self::Off),
+      "warn" => Some(Self::Warn),
+      "enforce" => Some(Self::Enforce),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Off => "off",
+      Self::Warn => "warn",
+      Self::Enforce => "enforce",
+    }
+  }
+}
+
+/// 服务端客户端身份绑定配置：client_id -> 客户端叶子证书 SHA-256（64 位小写 hex）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityConfig {
+  pub bind: IdentityBind,
+  pub clients: BTreeMap<String, String>,
+}
+
+impl IdentityConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    for (client_id, fp) in &self.clients {
+      validate_client_id(client_id)?;
+      validate_fingerprint_sha256(fp)?;
+    }
+    Ok(())
+  }
+}
+
+/// 校验 64 位小写十六进制 SHA-256 指纹。
+pub fn validate_fingerprint_sha256(fp: &str) -> Result<(), IntraxError> {
+  if fp.len() != 64 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    return Err(IntraxError::InvalidData(
+      "fingerprint_sha256 must be 64 lowercase hex characters".into(),
+    ));
+  }
+  Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardRole {
+  #[default]
+  Viewer,
+  Admin,
+}
+
+impl DashboardRole {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "viewer" => Some(Self::Viewer),
+      "admin" => Some(Self::Admin),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Viewer => "viewer",
+      Self::Admin => "admin",
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardTokenConfig {
+  pub name: String,
+  pub role: DashboardRole,
+  pub token: String,
+}
+
+fn validate_dashboard_tokens(tokens: &[DashboardTokenConfig]) -> Result<(), IntraxError> {
+  let mut names = std::collections::BTreeSet::new();
+  let mut values = std::collections::BTreeSet::new();
+  for t in tokens {
+    if t.name.is_empty()
+      || t.name.len() > 64
+      || !t
+        .name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+      return Err(IntraxError::InvalidData(
+        "dashboard_tokens name must be 1..=64 [A-Za-z0-9._-]".into(),
+      ));
+    }
+    if t.token.is_empty() {
+      return Err(IntraxError::InvalidData(
+        "dashboard_tokens token must not be empty".into(),
+      ));
+    }
+    if !names.insert(t.name.as_str()) {
+      return Err(IntraxError::InvalidData(format!(
+        "duplicate dashboard_tokens name {}",
+        t.name
+      )));
+    }
+    if !values.insert(t.token.as_str()) {
+      return Err(IntraxError::InvalidData(
+        "duplicate dashboard_tokens token".into(),
+      ));
+    }
+  }
+  Ok(())
+}
+
+fn has_admin_token(legacy_token: Option<&str>, tokens: &[DashboardTokenConfig]) -> bool {
+  legacy_token.is_some_and(|t| !t.is_empty())
+    || tokens.iter().any(|t| t.role == DashboardRole::Admin)
+}
+
 /// 稳定客户端身份格式：1..=64 字节，仅 `[A-Za-z0-9._-]`，首字符为字母或数字。
 pub fn validate_client_id(id: &str) -> Result<(), IntraxError> {
   if id.is_empty() || id.len() > 64 {
@@ -140,8 +266,12 @@ pub struct ServerConfig {
   pub limits: LimitsConfig,
   /// 面板绑定地址；缺省 `127.0.0.1`。
   pub dashboard_bind: Option<String>,
-  /// 面板鉴权 Token；绑定非 loopback 时必填。
+  /// 面板鉴权 Token（兼容字段，等价于 admin 身份）；绑定非 loopback 时至少需要一个 admin token。
   pub dashboard_token: Option<String>,
+  /// 面板多身份 token（viewer/admin）；与 legacy dashboard_token 并存。
+  pub dashboard_tokens: Vec<DashboardTokenConfig>,
+  /// 客户端身份绑定（默认 off）。
+  pub identity: IdentityConfig,
   /// 审计日志路径（可选；缺省关闭审计）。
   pub audit_log: Option<String>,
   /// 审计日志轮转阈值（字节；0=不轮转）。
@@ -174,6 +304,8 @@ impl Default for ServerConfig {
       limits: LimitsConfig::default(),
       dashboard_bind: None,
       dashboard_token: None,
+      dashboard_tokens: Vec::new(),
+      identity: IdentityConfig::default(),
       audit_log: None,
       audit_max_bytes: DEFAULT_AUDIT_MAX_BYTES,
       audit_max_files: DEFAULT_AUDIT_MAX_FILES,
@@ -185,6 +317,8 @@ impl Default for ServerConfig {
 impl ServerConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     self.limits.validate()?;
+    self.identity.validate()?;
+    validate_dashboard_tokens(&self.dashboard_tokens)?;
     if self.audit_max_files == 0 || self.audit_max_files > 100 {
       return Err(IntraxError::InvalidData(
         "server: audit_max_files must be 1..=100".into(),
@@ -224,9 +358,9 @@ impl ServerConfig {
     }
     if let Some(bind) = &self.dashboard_bind {
       let is_loopback = bind == "127.0.0.1" || bind == "::1" || bind == "localhost";
-      if !is_loopback && self.dashboard_token.as_deref().unwrap_or("").is_empty() {
+      if !is_loopback && !has_admin_token(self.dashboard_token.as_deref(), &self.dashboard_tokens) {
         return Err(IntraxError::InvalidData(
-          "server: dashboard_token required when dashboard_bind is non-loopback".into(),
+          "server: dashboard admin token required when dashboard_bind is non-loopback".into(),
         ));
       }
     }
@@ -250,8 +384,10 @@ pub struct ClientConfig {
   pub dashboard_port: Option<u16>,
   /// 面板绑定地址；缺省 `127.0.0.1`。
   pub dashboard_bind: Option<String>,
-  /// 面板鉴权 Token；绑定非 loopback 时必填。
+  /// 面板鉴权 Token（兼容字段，等价于 admin 身份）。
   pub dashboard_token: Option<String>,
+  /// 面板多身份 token（viewer/admin）。
+  pub dashboard_tokens: Vec<DashboardTokenConfig>,
   /// Linux 平台加速开关。
   pub linux: LinuxConfig,
 }
@@ -271,6 +407,7 @@ impl Default for ClientConfig {
       dashboard_port: None,
       dashboard_bind: None,
       dashboard_token: None,
+      dashboard_tokens: Vec::new(),
       linux: LinuxConfig::default(),
     }
   }
@@ -278,6 +415,7 @@ impl Default for ClientConfig {
 
 impl ClientConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
+    validate_dashboard_tokens(&self.dashboard_tokens)?;
     if let Some(id) = &self.client_id {
       validate_client_id(id)?;
     }
@@ -322,9 +460,9 @@ impl ClientConfig {
     }
     if let Some(bind) = &self.dashboard_bind {
       let is_loopback = bind == "127.0.0.1" || bind == "::1" || bind == "localhost";
-      if !is_loopback && self.dashboard_token.as_deref().unwrap_or("").is_empty() {
+      if !is_loopback && !has_admin_token(self.dashboard_token.as_deref(), &self.dashboard_tokens) {
         return Err(IntraxError::InvalidData(
-          "client: dashboard_token required when dashboard_bind is non-loopback".into(),
+          "client: dashboard admin token required when dashboard_bind is non-loopback".into(),
         ));
       }
     }

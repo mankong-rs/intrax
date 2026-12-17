@@ -22,6 +22,7 @@ import {
   type LimitsConfig,
 } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { useAppStore } from "@/store/app";
 import { usePolling } from "@/lib/hooks";
 
 const FIELDS: (keyof LimitSpec)[] = ["daily_egress_bytes", "egress_bps", "burst_bytes"];
@@ -70,6 +71,7 @@ function LimitRow({
 }
 
 export function Limits() {
+  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const [cfg, setCfg] = useState<LimitsConfig | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -249,7 +251,12 @@ export function Limits() {
                 if (e.key === "Enter") addClientOverride();
               }}
             />
-            <Button type="button" variant="outline" onClick={addClientOverride}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={addClientOverride}
+              disabled={!canWrite}
+            >
               新增客户端覆盖
             </Button>
           </div>
@@ -257,7 +264,9 @@ export function Limits() {
       </Card>
 
       <div className="flex items-center gap-3">
-        <Button onClick={save}>保存</Button>
+        <Button onClick={save} disabled={!canWrite}>
+          保存
+        </Button>
         {saved ? (
           <Badge
             variant="outline"

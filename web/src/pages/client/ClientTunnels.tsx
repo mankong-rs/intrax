@@ -147,6 +147,7 @@ function TunnelForm({
 }
 
 export function ClientTunnels() {
+  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const [tunnels, setTunnels] = useState<ClientTunnel[]>([]);
   const [editing, setEditing] = useState<{ id: string | null; form: TunnelInput } | null>(null);
 
@@ -206,6 +207,7 @@ export function ClientTunnels() {
           <Button
             variant="outline"
             size="sm"
+            disabled={!canWrite}
             onClick={() => setEditing({ id: t.id, form: toInput(t) })}
           >
             编辑
@@ -213,6 +215,7 @@ export function ClientTunnels() {
           <Button
             variant="destructive"
             size="sm"
+            disabled={!canWrite}
             onClick={async () => {
               await removeTunnel(t.id).catch(() => {});
               refresh();
@@ -228,9 +231,12 @@ export function ClientTunnels() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex gap-2">
-        <Button onClick={() => setEditing({ id: null, form: emptyForm })}>新增隧道</Button>
+        <Button onClick={() => setEditing({ id: null, form: emptyForm })} disabled={!canWrite}>
+          新增隧道
+        </Button>
         <Button
           variant="outline"
+          disabled={!canWrite}
           onClick={async () => {
             await reconnectClient().catch(() => {});
           }}

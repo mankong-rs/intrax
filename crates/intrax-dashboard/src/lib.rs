@@ -28,8 +28,8 @@ use intrax_metrics::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-pub use intrax_dashboard_web::AuthState;
-pub use runtime::{ReloadReport, RuntimeConfig};
+pub use intrax_dashboard_web::{AuthRole, AuthState, Principal, TokenSpec};
+pub use runtime::{ReloadReport, RuntimeConfig, TlsReload, auth_state_from_config};
 
 /// 历史采样点。
 #[derive(Serialize, Clone)]
@@ -61,7 +61,7 @@ struct AppState {
   config: ServerConfig,
   transport: String,
   sampler: SystemSampler,
-  certificates: Vec<CertificateInfo>,
+  certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
 }
 
 fn now_ts() -> u64 {
@@ -85,7 +85,7 @@ pub struct DashboardCtx {
   pub linux_probe: LinuxProbeDetail,
   pub config: ServerConfig,
   pub transport: String,
-  pub certificates: Vec<CertificateInfo>,
+  pub certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -162,6 +162,7 @@ pub async fn serve(
         get(get_limits_config).put(put_limits_config),
       )
       .route("/api/v1/meta", get(meta_handler))
+      .route("/api/v1/auth", get(auth_handler))
       .route("/healthz", get(|| async { StatusCode::OK }))
       .route("/readyz", get(readyz_handler))
       .route("/api/v1/audit", get(audit_handler))
@@ -196,10 +197,12 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   text.push_str(&state.runtime_metrics.render_prometheus());
   text.push_str(&intrax_metrics::prometheus::render_build_info());
+  let certs = state.certificates.read().unwrap_or_else(|e| e.into_inner());
   text.push_str(&intrax_metrics::prometheus::render_certificate_metrics(
-    &state.certificates,
+    &certs,
     now_ts() as i64,
   ));
+  drop(certs);
   let storage = storage_snapshot(
     state.config.ledger_dir.as_deref(),
     state.config.audit_log.as_deref(),
@@ -274,9 +277,10 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
       ok
     }
   };
-  let certificates_ok = state.certificates.iter().all(|c| c.is_healthy());
+  let certs = state.certificates.read().unwrap_or_else(|e| e.into_inner());
+  let certificates_ok = certs.iter().all(|c| c.is_healthy());
   if !certificates_ok {
-    for c in &state.certificates {
+    for c in certs.iter() {
       if let Some(err) = &c.error {
         errors.push(format!("certificate {}: {err}", c.kind));
       } else if c.expired {
@@ -284,6 +288,7 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
       }
     }
   }
+  drop(certs);
   let ready = config_ok && ledger_ok && audit_ok && certificates_ok;
   let status = if ready {
     StatusCode::OK
@@ -606,7 +611,11 @@ async fn get_limits_config(State(state): State<AppState>) -> Response {
   }
 }
 
-async fn put_limits_config(State(state): State<AppState>, Json(body): Json<LimitsDto>) -> Response {
+async fn put_limits_config(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(body): Json<LimitsDto>,
+) -> Response {
   let (Some(l), Some(path)) = (&state.limiter, &state.config_path) else {
     return (StatusCode::NOT_IMPLEMENTED, "limits not enabled").into_response();
   };
@@ -649,11 +658,12 @@ async fn put_limits_config(State(state): State<AppState>, Json(body): Json<Limit
     runtime.note_limits_applied(&cfg);
   }
   if let Some(audit) = &state.audit {
-    let event =
-      AuditEvent::new("limits.update", "admin", "limits", "ok").with_detail(serde_json::json!({
+    let event = AuditEvent::new("limits.update", &principal.name, "limits", "ok").with_detail(
+      serde_json::json!({
         "tunnels": cfg.tunnels.len(),
         "clients": cfg.clients.len(),
-      }));
+      }),
+    );
     let _ = audit.record(event);
   }
   Json(LimitsDto {
@@ -894,7 +904,11 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     },
     runtime,
     peers,
-    certificates: state.certificates.clone(),
+    certificates: state
+      .certificates
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone(),
     storage: storage_snapshot(cfg.ledger_dir.as_deref(), cfg.audit_log.as_deref()),
   })
 }
@@ -1091,11 +1105,15 @@ async fn audit_export_handler(
     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn reload_handler(State(state): State<AppState>) -> Response {
+async fn reload_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
   let Some(runtime) = state.runtime.clone() else {
     return (StatusCode::NOT_IMPLEMENTED, "config reload not enabled").into_response();
   };
-  match tokio::task::spawn_blocking(move || runtime.reload("admin")).await {
+  let actor = principal.name;
+  match tokio::task::spawn_blocking(move || runtime.reload(&actor)).await {
     Ok(Ok(report)) => Json(report).into_response(),
     Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1111,6 +1129,7 @@ async fn sessions_handler(State(state): State<AppState>) -> Response {
 
 async fn disconnect_handler(
   State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
   axum::extract::Path(owner): axum::extract::Path<String>,
 ) -> Response {
   match &state.core {
@@ -1119,7 +1138,7 @@ async fn disconnect_handler(
       if let Some(audit) = &state.audit {
         let _ = audit.record(AuditEvent::new(
           "session.kick",
-          "admin",
+          &principal.name,
           format!("session:{owner}"),
           "ok",
         ));
@@ -1132,6 +1151,10 @@ async fn disconnect_handler(
 
 async fn meta_handler(State(state): State<AppState>) -> Json<Meta> {
   Json(meta_payload(state.started_at))
+}
+
+async fn auth_handler(Extension(principal): Extension<Principal>) -> Json<Principal> {
+  Json(principal)
 }
 
 #[cfg(test)]
@@ -1161,7 +1184,7 @@ mod tests {
     );
     bad.config.ledger_dir = Some("/nonexistent/ledger".into());
     bad.config.audit_log = Some("/nonexistent/audit/audit.jsonl".into());
-    bad.certificates = vec![CertificateInfo {
+    *bad.certificates.write().unwrap() = vec![CertificateInfo {
       kind: "tls".into(),
       expired: true,
       ..Default::default()
@@ -1188,7 +1211,7 @@ mod tests {
       tls_key_path: "/secret/server.key".into(),
       ..ServerConfig::default()
     };
-    s.certificates = vec![CertificateInfo {
+    *s.certificates.write().unwrap() = vec![CertificateInfo {
       kind: "tls".into(),
       subject: Some("CN=server".into()),
       days_remaining: Some(90),
@@ -1315,7 +1338,7 @@ mod tests {
       config: ServerConfig::default(),
       transport: "tcp".into(),
       sampler: SystemSampler::default(),
-      certificates: Vec::new(),
+      certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1324,7 +1347,12 @@ mod tests {
       },
       ..Default::default()
     };
-    let response = put_limits_config(State(state), Json(body)).await;
+    let response = put_limits_config(
+      State(state),
+      Extension(Principal::anonymous_admin()),
+      Json(body),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(limiter.limits_config().default.daily_egress_bytes, 0);
   }
@@ -1366,7 +1394,7 @@ mod tests {
       config: ServerConfig::default(),
       transport: "tcp".into(),
       sampler: SystemSampler::default(),
-      certificates: Vec::new(),
+      certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
     }
   }
 
@@ -1470,7 +1498,12 @@ mod tests {
       .collect(),
       ..Default::default()
     };
-    let resp = put_limits_config(State(s), Json(body)).await;
+    let resp = put_limits_config(
+      State(s),
+      Extension(Principal::anonymous_admin()),
+      Json(body),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cfg = limiter.limits_config();
     assert_eq!(cfg.client_default.daily_egress_bytes, 100);
@@ -1505,7 +1538,7 @@ mod tests {
       text.replace("daily_egress_bytes = 1", "daily_egress_bytes = 9"),
     )
     .unwrap();
-    let resp = reload_handler(State(s)).await;
+    let resp = reload_handler(State(s), Extension(Principal::anonymous_admin())).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
       .await
@@ -1514,7 +1547,11 @@ mod tests {
     assert!(report.changed.contains(&"limits".to_string()));
     assert_eq!(limiter.limits_config().default.daily_egress_bytes, 9);
 
-    let disabled = reload_handler(State(state(None, None))).await;
+    let disabled = reload_handler(
+      State(state(None, None)),
+      Extension(Principal::anonymous_admin()),
+    )
+    .await;
     assert_eq!(disabled.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

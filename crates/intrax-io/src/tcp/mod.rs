@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -310,6 +310,7 @@ pub struct TcpControlChannel {
   writer: FramedWriter<WriteHalf>,
   server_addr: Option<SocketAddr>,
   peer_addr: Option<SocketAddr>,
+  peer_fingerprint: Option<String>,
   data_config: Option<Arc<rustls::ClientConfig>>,
   #[cfg(target_os = "linux")]
   ktls_failures: u32,
@@ -335,6 +336,7 @@ impl TcpControlChannel {
       writer: FramedWriter::new(w),
       server_addr: Some(server_addr),
       peer_addr: None,
+      peer_fingerprint: None,
       data_config: Some(data_config),
       #[cfg(target_os = "linux")]
       ktls_failures: 0,
@@ -346,6 +348,7 @@ impl TcpControlChannel {
   fn server(
     tls: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     peer_addr: Option<SocketAddr>,
+    peer_fingerprint: Option<String>,
   ) -> Self {
     let (r, w) = split_stream(tls);
     Self {
@@ -353,6 +356,7 @@ impl TcpControlChannel {
       writer: FramedWriter::new(w),
       server_addr: None,
       peer_addr,
+      peer_fingerprint,
       data_config: None,
       #[cfg(target_os = "linux")]
       ktls_failures: 0,
@@ -375,6 +379,10 @@ async fn connect_data_tcp(addr: SocketAddr) -> Result<TcpStream, IoError> {
 impl ControlChannel for TcpControlChannel {
   fn peer_addr(&self) -> Option<SocketAddr> {
     self.peer_addr
+  }
+
+  fn peer_cert_fingerprint(&self) -> Option<String> {
+    self.peer_fingerprint.clone()
   }
 
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
@@ -533,6 +541,34 @@ impl DataAcceptor for TcpDataAcceptor {
   }
 }
 
+/// 可热替换的 TCP 数据面/控制面 TLS 配置（新连接读取最新快照，旧连接不受影响）。
+type ServerTlsPair = (Arc<rustls::ServerConfig>, Option<Arc<rustls::ServerConfig>>);
+
+#[derive(Clone)]
+pub struct ReloadableTls {
+  inner: Arc<RwLock<ServerTlsPair>>,
+}
+
+impl ReloadableTls {
+  pub fn new(control: Arc<rustls::ServerConfig>, data: Option<Arc<rustls::ServerConfig>>) -> Self {
+    Self {
+      inner: Arc::new(RwLock::new((control, data))),
+    }
+  }
+
+  pub fn replace(
+    &self,
+    control: Arc<rustls::ServerConfig>,
+    data: Option<Arc<rustls::ServerConfig>>,
+  ) {
+    *self.inner.write().unwrap_or_else(|e| e.into_inner()) = (control, data);
+  }
+
+  fn snapshot(&self) -> (Arc<rustls::ServerConfig>, Option<Arc<rustls::ServerConfig>>) {
+    self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+  }
+}
+
 pub struct TcpAcceptor;
 
 #[cfg(target_os = "linux")]
@@ -661,7 +697,8 @@ async fn handle_linux_connection(
   let alpn = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
   match alpn.as_deref() {
     Some(a) if a == ALPN_CONTROL => {
-      let ch = TcpControlChannel::server(tls, peer_addr);
+      let fp = crate::cert::fingerprint_sha256_certs(tls.get_ref().1.peer_certificates());
+      let ch = TcpControlChannel::server(tls, peer_addr, fp);
       let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
     }
     Some(a) if a == ALPN_DATA => {
@@ -687,12 +724,21 @@ impl TcpAcceptor {
     data_config: Option<Arc<rustls::ServerConfig>>,
     linux: LinuxConfig,
   ) -> Result<(TcpControlAcceptor, TcpDataAcceptor, SocketAddr), IoError> {
+    let tls = ReloadableTls::new(server_config, data_config);
+    Self::bind_with_reloadable_tls(addr, tls, linux).await
+  }
+
+  pub async fn bind_with_reloadable_tls(
+    addr: SocketAddr,
+    tls: ReloadableTls,
+    linux: LinuxConfig,
+  ) -> Result<(TcpControlAcceptor, TcpDataAcceptor, SocketAddr), IoError> {
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (data_tx, data_rx) = mpsc::unbounded_channel();
-    let use_ktls =
-      cfg!(target_os = "linux") && linux.ktls == LinuxToggle::Auto && data_config.is_some();
+    let data_available = tls.snapshot().1.is_some();
+    let use_ktls = cfg!(target_os = "linux") && linux.ktls == LinuxToggle::Auto && data_available;
     #[cfg(not(target_os = "linux"))]
     let _ = use_ktls;
 
@@ -703,14 +749,18 @@ impl TcpAcceptor {
           Err(_) => continue,
         };
         tune_socket(&tcp);
-        let control_config = server_config.clone();
-        let data_config = data_config.clone();
+        let (control_config, data_config) = tls.snapshot();
         let control_tx = control_tx.clone();
         let data_tx = data_tx.clone();
         tokio::spawn(async move {
           #[cfg(target_os = "linux")]
           if use_ktls {
-            let data_config = data_config.expect("use_ktls requires data config");
+            let Some(data_config) = data_config else {
+              let _ = control_tx.send(Err(IoError::Tls(
+                "missing data TLS config after reload".into(),
+              )));
+              return;
+            };
             handle_linux_connection(
               tcp,
               Some(peer),
@@ -742,7 +792,8 @@ impl TcpAcceptor {
           let alpn = tls.get_ref().1.alpn_protocol();
           match alpn {
             Some(a) if a == ALPN_CONTROL => {
-              let ch = TcpControlChannel::server(tls, Some(peer));
+              let fp = crate::cert::fingerprint_sha256_certs(tls.get_ref().1.peer_certificates());
+              let ch = TcpControlChannel::server(tls, Some(peer), fp);
               let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
             }
             Some(a) if a == ALPN_DATA => {

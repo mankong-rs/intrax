@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -29,10 +29,60 @@ struct FailureState {
   blocked_until: Option<Instant>,
 }
 
-/// 共享鉴权状态：`dashboard_token` 可热更新，epoch 用于通知 WS 断开旧连接。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthRole {
+  Viewer,
+  Admin,
+}
+
+impl AuthRole {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "viewer" => Some(Self::Viewer),
+      "admin" => Some(Self::Admin),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Viewer => "viewer",
+      Self::Admin => "admin",
+    }
+  }
+
+  pub fn can_write(self) -> bool {
+    self == Self::Admin
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Principal {
+  pub name: String,
+  pub role: AuthRole,
+}
+
+impl Principal {
+  pub fn anonymous_admin() -> Self {
+    Self {
+      name: "anonymous".into(),
+      role: AuthRole::Admin,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenSpec {
+  pub name: String,
+  pub role: AuthRole,
+  pub token: String,
+}
+
+/// 共享鉴权状态：面板 tokens 可热更新，epoch 用于通知 WS 断开旧连接。
 #[derive(Clone)]
 pub struct AuthState {
-  token: Arc<RwLock<Option<String>>>,
+  tokens: Arc<RwLock<Vec<TokenSpec>>>,
   epoch: Arc<tokio::sync::watch::Sender<u64>>,
   on_failure: Option<AuthFailureHook>,
   throttle: Arc<Mutex<HashMap<IpAddr, FailureState>>>,
@@ -41,8 +91,28 @@ pub struct AuthState {
 impl AuthState {
   pub fn new(token: Option<String>) -> Self {
     let (epoch, _) = tokio::sync::watch::channel(0u64);
+    let tokens = token
+      .filter(|t| !t.is_empty())
+      .map(|t| {
+        vec![TokenSpec {
+          name: "admin".into(),
+          role: AuthRole::Admin,
+          token: t,
+        }]
+      })
+      .unwrap_or_default();
     Self {
-      token: Arc::new(RwLock::new(token)),
+      tokens: Arc::new(RwLock::new(tokens)),
+      epoch: Arc::new(epoch),
+      on_failure: None,
+      throttle: Arc::new(Mutex::new(HashMap::new())),
+    }
+  }
+
+  pub fn with_tokens(tokens: Vec<TokenSpec>) -> Self {
+    let (epoch, _) = tokio::sync::watch::channel(0u64);
+    Self {
+      tokens: Arc::new(RwLock::new(tokens)),
       epoch: Arc::new(epoch),
       on_failure: None,
       throttle: Arc::new(Mutex::new(HashMap::new())),
@@ -55,19 +125,24 @@ impl AuthState {
   }
 
   pub fn token(&self) -> Option<String> {
-    self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    self
+      .tokens
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .first()
+      .map(|t| t.token.clone())
   }
 
   pub fn is_required(&self) -> bool {
-    self
-      .token
+    !self
+      .tokens
       .read()
       .unwrap_or_else(|e| e.into_inner())
-      .is_some()
+      .is_empty()
   }
 
-  pub fn set_token(&self, token: Option<String>) {
-    *self.token.write().unwrap_or_else(|e| e.into_inner()) = token;
+  pub fn set_tokens(&self, tokens: Vec<TokenSpec>) {
+    *self.tokens.write().unwrap_or_else(|e| e.into_inner()) = tokens;
     self
       .throttle
       .lock()
@@ -75,6 +150,57 @@ impl AuthState {
       .clear();
     let next = *self.epoch.borrow() + 1;
     self.epoch.send_replace(next);
+  }
+
+  pub fn set_token(&self, token: Option<String>) {
+    let tokens = token
+      .filter(|t| !t.is_empty())
+      .map(|t| {
+        vec![TokenSpec {
+          name: "admin".into(),
+          role: AuthRole::Admin,
+          token: t,
+        }]
+      })
+      .unwrap_or_default();
+    self.set_tokens(tokens);
+  }
+
+  fn authenticate(&self, header: Option<&str>, query: Option<&str>) -> Option<Principal> {
+    let tokens = self.tokens.read().unwrap_or_else(|e| e.into_inner());
+    let mut found = None;
+    for t in tokens.iter() {
+      if token_ok(header, query, &t.token) && found.is_none() {
+        found = Some(Principal {
+          name: t.name.clone(),
+          role: t.role,
+        });
+      }
+    }
+    found
+  }
+
+  pub fn principal_roles(&self) -> Vec<(String, AuthRole)> {
+    self
+      .tokens
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .iter()
+      .map(|t| (t.name.clone(), t.role))
+      .collect()
+  }
+
+  pub fn principal_list(&self) -> Vec<Principal> {
+    self
+      .tokens
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .iter()
+      .map(|t| Principal {
+        name: t.name.clone(),
+        role: t.role,
+      })
+      .collect()
   }
 
   pub fn epoch(&self) -> u64 {
@@ -272,9 +398,10 @@ where
         if !is_protected(&path) {
           return next.run(req).await;
         }
-        let Some(expected) = auth.token() else {
+        if !auth.is_required() {
+          req.extensions_mut().insert(Principal::anonymous_admin());
           return next.run(req).await;
-        };
+        }
         let ip = peer_ip(&req);
         if let Some(remaining) = auth.blocked_for(ip) {
           return too_many_failures(remaining);
@@ -286,8 +413,17 @@ where
         let query = Query::<AuthQuery>::try_from_uri(req.uri())
           .ok()
           .and_then(|q| q.0.token);
-        if token_ok(header, query.as_deref(), &expected) {
+        if let Some(principal) = auth.authenticate(header, query.as_deref()) {
           auth.record_success(ip);
+          req.extensions_mut().insert(principal.clone());
+          let read_only = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+          if !read_only && !principal.role.can_write() {
+            return (
+              StatusCode::FORBIDDEN,
+              "forbidden: admin role required for write operations",
+            )
+              .into_response();
+          }
           next.run(req).await
         } else {
           auth.record_failure(ip);
@@ -531,5 +667,69 @@ mod tests {
     // 轮换 token 清除限速状态
     auth.set_token(Some("new".into()));
     assert_eq!(attempt(ip1, Some("new")).await.status(), StatusCode::OK);
+  }
+
+  #[tokio::test]
+  async fn auth_roles_enforce_admin_for_writes_and_expose_principal() {
+    use axum::Extension;
+    use axum::http::Request;
+    use axum::routing::{get, post};
+    use tower::ServiceExt;
+
+    let auth = AuthState::with_tokens(vec![
+      TokenSpec {
+        name: "viewer1".into(),
+        role: AuthRole::Viewer,
+        token: "v".into(),
+      },
+      TokenSpec {
+        name: "admin1".into(),
+        role: AuthRole::Admin,
+        token: "a".into(),
+      },
+    ]);
+    let app = with_auth(
+      Router::new()
+        .route(
+          "/api/v1/whoami",
+          get(|Extension(p): Extension<Principal>| async move { axum::Json(p) }),
+        )
+        .route("/api/v1/mutate", post(|| async { "ok" })),
+      auth,
+    );
+    let call = |method: &str, uri: &str, token: Option<&str>| {
+      let app = app.clone();
+      let method = method.to_string();
+      let uri = uri.to_string();
+      let token = token.map(str::to_string);
+      async move {
+        let mut req = Request::builder().method(method.as_str()).uri(uri);
+        if let Some(t) = token {
+          req = req.header("authorization", format!("Bearer {t}"));
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+      }
+    };
+    assert_eq!(
+      call("GET", "/api/v1/whoami", Some("v")).await.status(),
+      StatusCode::OK
+    );
+    let body = call("GET", "/api/v1/whoami", Some("v")).await.into_body();
+    let bytes = axum::body::to_bytes(body, 1024).await.unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("\"name\":\"viewer1\""), "text={text}");
+    assert!(text.contains("\"role\":\"viewer\""), "text={text}");
+    assert_eq!(
+      call("POST", "/api/v1/mutate", Some("v")).await.status(),
+      StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+      call("POST", "/api/v1/mutate", Some("a")).await.status(),
+      StatusCode::OK
+    );
+    assert_eq!(
+      call("GET", "/api/v1/whoami", Some("bad")).await.status(),
+      StatusCode::UNAUTHORIZED
+    );
   }
 }

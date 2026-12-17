@@ -83,6 +83,24 @@ fn inspect_certificate_at(kind: &str, path: &Path, now: i64) -> CertificateInfo 
   }
 }
 
+/// 计算 DER 证书的 SHA-256 指纹（64 位小写 hex）。
+pub fn fingerprint_sha256_der(der: &[u8]) -> String {
+  let digest = ring::digest::digest(&ring::digest::SHA256, der);
+  let mut out = String::with_capacity(64);
+  for b in digest.as_ref() {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{b:02x}");
+  }
+  out
+}
+
+/// 从证书链取叶子证书 SHA-256 指纹。
+pub fn fingerprint_sha256_certs(certs: Option<&[CertificateDer<'static>]>) -> Option<String> {
+  certs
+    .and_then(|c| c.first())
+    .map(|c| fingerprint_sha256_der(c.as_ref()))
+}
+
 /// 解析 PEM 证书链叶子证书的有效期信息。
 pub fn inspect_certificate(kind: &str, path: &Path) -> CertificateInfo {
   inspect_certificate_at(kind, path, now_unix())
@@ -576,6 +594,18 @@ mod tests {
       .is_ok()
     );
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn fingerprint_sha256_matches_known_vector_and_leaf() {
+    assert_eq!(
+      fingerprint_sha256_der(b"abc"),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let certs = generate_test_certs();
+    let fp = fingerprint_sha256_certs(Some(std::slice::from_ref(&certs.server_cert))).unwrap();
+    assert_eq!(fp.len(), 64);
+    assert!(fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
   }
 
   #[test]

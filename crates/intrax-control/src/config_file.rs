@@ -1,5 +1,6 @@
 use intrax_core::config::{
-  DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, LimitsConfig, LinuxConfig, LinuxToggle,
+  DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DashboardRole, DashboardTokenConfig,
+  IdentityBind, IdentityConfig, LimitsConfig, LinuxConfig, LinuxToggle,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -31,6 +32,65 @@ fn parse_linux(t: LinuxToml) -> Result<LinuxConfig, String> {
     ktls: parse_linux_toggle("ktls", t.ktls)?,
     zero_copy: parse_linux_toggle("zero_copy", t.zero_copy)?,
   })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityToml {
+  #[serde(default)]
+  pub bind: Option<String>,
+  #[serde(default)]
+  pub clients: std::collections::BTreeMap<String, IdentityClientToml>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityClientToml {
+  pub fingerprint_sha256: String,
+}
+
+fn parse_identity(t: IdentityToml) -> Result<IdentityConfig, String> {
+  let bind = match t.bind {
+    None => IdentityBind::default(),
+    Some(v) => IdentityBind::parse(&v)
+      .ok_or_else(|| format!("unknown identity.bind {v} (expected off|warn|enforce)"))?,
+  };
+  let clients = t
+    .clients
+    .into_iter()
+    .map(|(id, c)| (id, c.fingerprint_sha256))
+    .collect();
+  let config = IdentityConfig { bind, clients };
+  config.validate().map_err(|e| e.to_string())?;
+  Ok(config)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardTokenToml {
+  pub name: String,
+  pub role: String,
+  pub token: String,
+}
+
+fn parse_dashboard_tokens(
+  tokens: Vec<DashboardTokenToml>,
+) -> Result<Vec<DashboardTokenConfig>, String> {
+  let mut out = Vec::with_capacity(tokens.len());
+  for t in tokens {
+    let role = DashboardRole::parse(&t.role).ok_or_else(|| {
+      format!(
+        "unknown dashboard_tokens role {} (expected viewer|admin)",
+        t.role
+      )
+    })?;
+    out.push(DashboardTokenConfig {
+      name: t.name,
+      role,
+      token: t.token,
+    });
+  }
+  Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -67,6 +127,10 @@ pub struct ServerToml {
   pub dashboard_bind: Option<String>,
   #[serde(default)]
   pub dashboard_token: Option<String>,
+  #[serde(default)]
+  pub dashboard_tokens: Vec<DashboardTokenToml>,
+  #[serde(default)]
+  pub identity: IdentityToml,
   #[serde(default)]
   pub audit_log: Option<String>,
   #[serde(default)]
@@ -132,6 +196,8 @@ pub struct ClientToml {
   #[serde(default)]
   pub dashboard_token: Option<String>,
   #[serde(default)]
+  pub dashboard_tokens: Vec<DashboardTokenToml>,
+  #[serde(default)]
   pub linux: LinuxToml,
 }
 
@@ -185,6 +251,9 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
   let transport = parse_transport(&t.transport)?;
   let https_cert = t.https_cert_path.unwrap_or_else(|| t.tls_cert_path.clone());
   let https_key = t.https_key_path.unwrap_or_else(|| t.tls_key_path.clone());
+  let dashboard_token = t.dashboard_token.clone();
+  let dashboard_tokens = parse_dashboard_tokens(t.dashboard_tokens)?;
+  let identity = parse_identity(t.identity)?;
   let config = ServerConfig {
     bind: t.bind,
     control_port: t.control_port,
@@ -201,7 +270,9 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     ledger_flush_secs: t.ledger_flush_secs.unwrap_or(60),
     ledger_retain_days: t.ledger_retain_days,
     dashboard_bind: t.dashboard_bind,
-    dashboard_token: t.dashboard_token,
+    dashboard_token,
+    dashboard_tokens,
+    identity,
     audit_log: t.audit_log,
     audit_max_bytes: t.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES),
     audit_max_files: t.audit_max_files.unwrap_or(DEFAULT_AUDIT_MAX_FILES),
@@ -250,6 +321,7 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     dashboard_port: t.dashboard_port,
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
+    dashboard_tokens: parse_dashboard_tokens(t.dashboard_tokens)?,
     linux: parse_linux(t.linux)?,
   };
   config.validate().map_err(|e| e.to_string())?;
@@ -467,6 +539,35 @@ dashboard_bind = "0.0.0.0"
     assert!(write_server_limits(&path, &limits).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn parse_server_identity_and_dashboard_tokens() {
+    let toml = format!(
+      "{SERVER_TOML}\n[identity]\nbind = \"enforce\"\n[identity.clients.\"office-nas\"]\nfingerprint_sha256 = \"{}\"\n[[dashboard_tokens]]\nname = \"alice\"\nrole = \"admin\"\ntoken = \"a\"\n[[dashboard_tokens]]\nname = \"viewer\"\nrole = \"viewer\"\ntoken = \"v\"\n",
+      "a".repeat(64)
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert_eq!(
+      cfg.identity.bind,
+      intrax_core::config::IdentityBind::Enforce
+    );
+    assert_eq!(cfg.identity.clients["office-nas"], "a".repeat(64));
+    assert_eq!(cfg.dashboard_tokens.len(), 2);
+    assert_eq!(
+      cfg.dashboard_tokens[0].role,
+      intrax_core::config::DashboardRole::Admin
+    );
+    assert_eq!(
+      cfg.dashboard_tokens[1].role,
+      intrax_core::config::DashboardRole::Viewer
+    );
+    assert!(parse_server_toml(&toml.replace(&"a".repeat(64), "not-hex")).is_err());
+    assert!(parse_server_toml(&toml.replace("role = \"viewer\"", "role = \"root\"")).is_err());
+    let dup = format!(
+      "{SERVER_TOML}\n[[dashboard_tokens]]\nname = \"x\"\nrole = \"admin\"\ntoken = \"t\"\n[[dashboard_tokens]]\nname = \"y\"\nrole = \"viewer\"\ntoken = \"t\"\n"
+    );
+    assert!(parse_server_toml(&dup).is_err());
   }
 
   #[test]

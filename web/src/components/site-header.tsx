@@ -12,6 +12,7 @@ export function SiteHeader({ title }: { title: string }) {
   const theme = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
   const role = useAppStore((s) => s.role);
+  const principal = useAppStore((s) => s.principal);
   const connected = useConnectionStore((s) => s.connected);
   const dark = theme === "dark";
 
@@ -30,6 +31,11 @@ export function SiteHeader({ title }: { title: string }) {
                 }`}
               />
               {connected ? "live" : "reconnecting"}
+            </Badge>
+          ) : null}
+          {principal ? (
+            <Badge variant="outline" className="hidden sm:inline-flex font-mono">
+              {principal.name} · {principal.role}
             </Badge>
           ) : null}
           <VersionBadge className="hidden md:inline-flex" />

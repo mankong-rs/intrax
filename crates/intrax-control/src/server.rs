@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use intrax_core::config::{LinuxConfig, LinuxToggle};
+use intrax_core::config::{IdentityBind, IdentityConfig, LinuxConfig, LinuxToggle};
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
 use intrax_core::{
-  ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_INVALID_CLIENT_ID, IntraxError, Message,
-  ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType, validate_client_id,
+  ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID,
+  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType,
+  validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
@@ -20,8 +21,8 @@ use intrax_io::transport::{
 };
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{
-  AdmissionDenied, CountingRead, CountingWrite, HandshakeFailure, LinuxFallbackReason,
-  LinuxFastpathMode, MetricsRegistry, RuntimeMetrics,
+  AdmissionDenied, CountingRead, CountingWrite, HandshakeFailure, IdentityMismatchReason,
+  LinuxFallbackReason, LinuxFastpathMode, MetricsRegistry, RuntimeMetrics,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -98,6 +99,8 @@ pub struct Session {
   pub client_version: Option<String>,
   pub client_platform: Option<String>,
   pub client_transport: Option<String>,
+  /// TLS 对端客户端叶子证书 SHA-256 指纹（mTLS 服务端可见；warn 模式可能为不匹配值）。
+  pub client_cert_fingerprint: Option<String>,
   pub connected_since: u64,
   pub outbound: mpsc::UnboundedSender<Message>,
   pub kick: Arc<tokio::sync::Notify>,
@@ -139,6 +142,8 @@ pub struct SessionInfo {
   pub client_platform: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub client_transport: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub client_cert_fingerprint: Option<String>,
   pub connected_since: u64,
   pub tunnels: Vec<String>,
 }
@@ -217,9 +222,95 @@ impl HandshakeAuthLimiter {
   }
 }
 
+/// HTTPS 终结 TLS  acceptor 热替换容器（HTTPS 路由任务每次读取最新快照）。
+#[derive(Clone)]
+pub struct ReloadableTerminator {
+  inner: Arc<std::sync::RwLock<Arc<TlsAcceptor>>>,
+}
+
+impl ReloadableTerminator {
+  pub fn new(acceptor: TlsAcceptor) -> Self {
+    Self {
+      inner: Arc::new(std::sync::RwLock::new(Arc::new(acceptor))),
+    }
+  }
+
+  pub fn replace(&self, acceptor: TlsAcceptor) {
+    *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(acceptor);
+  }
+
+  pub fn snapshot(&self) -> Arc<TlsAcceptor> {
+    self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+  }
+}
+
+/// 服务端控制面可热更新凭据（注册 token + 客户端身份绑定）。
+#[derive(Clone)]
+pub struct ControlReload {
+  token: Arc<std::sync::RwLock<String>>,
+  identity: Arc<std::sync::RwLock<IdentityConfig>>,
+}
+
+impl ControlReload {
+  pub fn new(token: String, identity: IdentityConfig) -> Self {
+    Self {
+      token: Arc::new(std::sync::RwLock::new(token)),
+      identity: Arc::new(std::sync::RwLock::new(identity)),
+    }
+  }
+
+  pub fn from_config(config: &ServerConfig) -> Self {
+    Self::new(config.token.clone(), config.identity.clone())
+  }
+
+  pub fn token(&self) -> String {
+    self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+  }
+
+  pub fn set_token(&self, token: String) {
+    *self.token.write().unwrap_or_else(|e| e.into_inner()) = token;
+  }
+
+  pub fn identity(&self) -> IdentityConfig {
+    self
+      .identity
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub fn set_identity(&self, identity: IdentityConfig) {
+    *self.identity.write().unwrap_or_else(|e| e.into_inner()) = identity;
+  }
+}
+
+fn identity_mismatch_reason(
+  identity: &IdentityConfig,
+  client_id: Option<&str>,
+  peer_fingerprint: Option<&str>,
+) -> Option<IdentityMismatchReason> {
+  if identity.bind == IdentityBind::Off {
+    return None;
+  }
+  let Some(client_id) = client_id else {
+    return Some(IdentityMismatchReason::MissingClientId);
+  };
+  let Some(expected) = identity.clients.get(client_id) else {
+    return Some(IdentityMismatchReason::NotRegistered);
+  };
+  let Some(actual) = peer_fingerprint else {
+    return Some(IdentityMismatchReason::MissingCert);
+  };
+  if actual.eq_ignore_ascii_case(expected) {
+    None
+  } else {
+    Some(IdentityMismatchReason::FingerprintMismatch)
+  }
+}
+
 #[derive(Clone)]
 pub struct ServerCore {
-  token: String,
+  control: ControlReload,
   registry: Arc<RwLock<TunnelRegistry>>,
   pending: PendingFlows,
   stream_id: Arc<AtomicU64>,
@@ -242,7 +333,7 @@ pub struct ServerCore {
   /// 运行态指标。
   runtime: Arc<RuntimeMetrics>,
   /// HTTPS 终结模式的 TLS 接受器（公网访客无客户端证书，独立于控制面配置）。
-  terminator: Option<Arc<TlsAcceptor>>,
+  terminator: Option<ReloadableTerminator>,
   limiter: Option<Arc<Limiter>>,
   listeners: Arc<Mutex<HashMap<TunnelKey, tokio::task::AbortHandle>>>,
   bind: String,
@@ -323,7 +414,7 @@ impl ServerCore {
 
   /// 取终结接受器的克隆快照供路由任务使用。
   pub(crate) fn terminator(&self) -> Option<Arc<TlsAcceptor>> {
-    self.terminator.clone()
+    self.terminator.as_ref().map(|t| t.snapshot())
   }
 
   /// 按域名查 7 层路由，返回 (隧道键, 是否 TLS 终结)。
@@ -574,6 +665,7 @@ impl ServerCore {
 
   async fn handle_control(self, mut control: Box<dyn ControlChannel>) -> Result<(), IoError> {
     let peer_ip = control.peer_addr().map(|a| a.ip());
+    let peer_fingerprint = control.peer_cert_fingerprint();
     if let Some(ip) = peer_ip
       && let Some(remaining) = self.handshake_auth.blocked_for(ip)
     {
@@ -604,7 +696,8 @@ impl ServerCore {
         )));
       }
     };
-    let (version, _caps) = match negotiate_hello(&self.token, &hello) {
+    let control_token = self.control.token();
+    let (version, _caps) = match negotiate_hello(&control_token, &hello) {
       Ok(r) => {
         if let Some(ip) = peer_ip {
           self.handshake_auth.record_success(ip);
@@ -654,6 +747,43 @@ impl ServerCore {
         }))
         .await;
       return Ok(());
+    }
+    let identity = self.control.identity();
+    if let Some(reason) = identity_mismatch_reason(
+      &identity,
+      hello.client_id.as_deref(),
+      peer_fingerprint.as_deref(),
+    ) {
+      self.runtime.identity_mismatch(reason);
+      let denied = identity.bind == IdentityBind::Enforce;
+      self.audit(
+        "session.identity_mismatch",
+        client_actor(hello.client_id.as_deref()),
+        "session",
+        if denied { "denied" } else { "warn" },
+        Some(serde_json::json!({"reason": reason.as_str()})),
+      );
+      if denied {
+        self.runtime.handshake_failure(HandshakeFailure::Identity);
+        let _ = control
+          .send(&Message::HelloResponse(HelloResponse {
+            negotiated_version: ProtocolVersion::CURRENT,
+            session_id: 0,
+            error: Some(OpError {
+              code: ERR_IDENTITY_MISMATCH,
+              message: "client identity binding failed".into(),
+            }),
+            server_version: None,
+            server_platform: None,
+          }))
+          .await;
+        return Ok(());
+      }
+      tracing::warn!(
+        "client identity mismatch (warn mode): client_id={:?} reason={}",
+        hello.client_id,
+        reason.as_str()
+      );
     }
     let client_id = hello.client_id.clone();
     let client_version = hello.client_version.clone();
@@ -749,6 +879,7 @@ impl ServerCore {
         client_version,
         client_platform,
         client_transport,
+        client_cert_fingerprint: peer_fingerprint.clone(),
         connected_since: crate::state::now_unix(),
         outbound: outbound_tx.clone(),
         kick: kick.clone(),
@@ -991,6 +1122,7 @@ impl ServerCore {
         client_version: s.client_version.clone(),
         client_platform: s.client_platform.clone(),
         client_transport: s.client_transport.clone(),
+        client_cert_fingerprint: s.client_cert_fingerprint.clone(),
         connected_since: s.connected_since,
         tunnels: registry.tunnels_of(owner).iter().map(metrics_id).collect(),
       })
@@ -1126,7 +1258,7 @@ impl Server {
     let config_max_flows = config.max_connections_per_client;
     Self {
       core: ServerCore {
-        token: config.token,
+        control: ControlReload::new(config.token, config.identity),
         registry: Arc::new(RwLock::new(TunnelRegistry::new())),
         pending: Arc::new(Mutex::new(HashMap::new())),
         stream_id: Arc::new(AtomicU64::new(1)),
@@ -1154,6 +1286,22 @@ impl Server {
         handshake_auth: HandshakeAuthLimiter::default(),
       },
     }
+  }
+
+  /// 使用共享的可热更新控制面凭据（token + identity bindings）。
+  pub fn with_control_reload(mut self, control: ControlReload) -> Self {
+    self.core.control = control;
+    self
+  }
+
+  /// 分享控制面凭据热更新句柄。
+  pub fn control_reload(&self) -> ControlReload {
+    self.core.control.clone()
+  }
+
+  /// 分享 HTTPS 终结 acceptor 热更新句柄（未启用时为 None）。
+  pub fn terminator_reload(&self) -> Option<ReloadableTerminator> {
+    self.core.terminator.clone()
   }
 
   /// 挂载指标注册表（流生命周期与字节计数埋点）。
@@ -1198,7 +1346,12 @@ impl Server {
 
   /// 挂载 HTTPS 终结模式的 TLS 接受器（面向公网访客，不要求客户端证书）。
   pub fn with_tls_terminator(mut self, acceptor: TlsAcceptor) -> Self {
-    self.core.terminator = Some(Arc::new(acceptor));
+    self.core.terminator = Some(ReloadableTerminator::new(acceptor));
+    self
+  }
+
+  pub fn with_reloadable_terminator(mut self, terminator: ReloadableTerminator) -> Self {
+    self.core.terminator = Some(terminator);
     self
   }
 
@@ -1297,7 +1450,7 @@ mod session_tests {
 
   fn test_core() -> ServerCore {
     ServerCore {
-      token: "t".into(),
+      control: ControlReload::new("t".into(), IdentityConfig::default()),
       registry: Arc::new(RwLock::new(TunnelRegistry::new())),
       pending: Arc::new(Mutex::new(HashMap::new())),
       stream_id: Arc::new(AtomicU64::new(1)),
@@ -1409,12 +1562,17 @@ mod session_tests {
     incoming: mpsc::UnboundedReceiver<Message>,
     outgoing: mpsc::UnboundedSender<Message>,
     peer: Option<SocketAddr>,
+    fingerprint: Option<String>,
   }
 
   #[async_trait::async_trait]
   impl ControlChannel for ScriptedChannel {
     fn peer_addr(&self) -> Option<SocketAddr> {
       self.peer
+    }
+
+    fn peer_cert_fingerprint(&self) -> Option<String> {
+      self.fingerprint.clone()
     }
 
     async fn send(&mut self, message: &Message) -> Result<(), IoError> {
@@ -1457,12 +1615,25 @@ mod session_tests {
     mpsc::UnboundedReceiver<Message>,
     tokio::task::JoinHandle<Result<(), IoError>>,
   ) {
+    spawn_session_with_peer_fp(core, peer, None)
+  }
+
+  fn spawn_session_with_peer_fp(
+    core: &ServerCore,
+    peer: Option<SocketAddr>,
+    fingerprint: Option<String>,
+  ) -> (
+    mpsc::UnboundedSender<Message>,
+    mpsc::UnboundedReceiver<Message>,
+    tokio::task::JoinHandle<Result<(), IoError>>,
+  ) {
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let channel = ScriptedChannel {
       incoming: in_rx,
       outgoing: out_tx,
       peer,
+      fingerprint,
     };
     let core = core.clone();
     let task = tokio::spawn(async move { core.handle_control(Box::new(channel)).await });
@@ -1771,6 +1942,7 @@ mod session_tests {
       client_version: None,
       client_platform: None,
       client_transport: None,
+      client_cert_fingerprint: None,
       connected_since: 0,
       outbound: out_tx,
       kick,
@@ -2027,6 +2199,66 @@ mod session_tests {
   }
 
   #[tokio::test]
+  async fn identity_binding_warn_and_enforce_reject_mismatch() {
+    use intrax_core::config::{IdentityBind, IdentityConfig};
+    let fp = "a".repeat(64);
+    let mut core = test_core();
+    core.control = ControlReload::new(
+      "t".into(),
+      IdentityConfig {
+        bind: IdentityBind::Warn,
+        clients: [("office-nas".to_string(), fp.clone())]
+          .into_iter()
+          .collect(),
+      },
+    );
+    // warn: 指纹不匹配仍建立会话，记指标
+    let (tx, mut rx, task) = spawn_session_with_peer_fp(&core, None, Some("b".repeat(64)));
+    tx.send(hello_with_client_id(Some("office-nas"))).unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Message::HelloResponse(r) if r.error.is_none()));
+    drop(tx);
+    task.await.unwrap().unwrap();
+    assert_eq!(core.runtime.snapshot().identity_mismatches_total, 1);
+    assert!(
+      core
+        .runtime
+        .render_prometheus()
+        .contains("intrax_identity_mismatches_total{reason=\"fingerprint_mismatch\"} 1")
+    );
+
+    core.control.set_identity(IdentityConfig {
+      bind: IdentityBind::Enforce,
+      clients: [("office-nas".to_string(), fp.clone())]
+        .into_iter()
+        .collect(),
+    });
+    let (tx, mut rx, task) = spawn_session_with_peer_fp(&core, None, Some("b".repeat(64)));
+    tx.send(hello_with_client_id(Some("office-nas"))).unwrap();
+    match rx.recv().await.unwrap() {
+      Message::HelloResponse(r) => assert_eq!(
+        r.error.map(|e| e.code),
+        Some(intrax_core::ERR_IDENTITY_MISMATCH)
+      ),
+      other => panic!("unexpected {other:?}"),
+    }
+    task.await.unwrap().unwrap();
+    // 匹配指纹通过且 SessionInfo 暴露指纹
+    let (tx2, mut rx2, task2) = spawn_session_with_peer_fp(&core, None, Some(fp.clone()));
+    tx2.send(hello_with_client_id(Some("office-nas"))).unwrap();
+    assert!(matches!(rx2.recv().await.unwrap(), Message::HelloResponse(r) if r.error.is_none()));
+    let list = core.sessions().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+      list[0].client_cert_fingerprint.as_deref(),
+      Some(fp.as_str())
+    );
+    drop(tx2);
+    task2.await.unwrap().unwrap();
+    let rendered = core.runtime.render_prometheus();
+    assert!(rendered.contains("intrax_handshake_failures_total{reason=\"identity\"} 1"));
+  }
+
+  #[tokio::test]
   async fn sessions_list_and_disconnect_notifies() {
     let core = test_core();
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -2042,6 +2274,7 @@ mod session_tests {
         client_version: None,
         client_platform: None,
         client_transport: None,
+        client_cert_fingerprint: None,
         connected_since: 0,
         outbound: tx,
         kick: kick.clone(),

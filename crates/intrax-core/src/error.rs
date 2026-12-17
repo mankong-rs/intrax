@@ -4,6 +4,7 @@ use std::fmt;
 pub const ERR_INVALID_CLIENT_ID: u16 = 8;
 pub const ERR_CLIENT_TAKEOVER_TIMEOUT: u16 = 9;
 pub const ERR_AUTH_RATE_LIMITED: u16 = 10;
+pub const ERR_IDENTITY_MISMATCH: u16 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntraxError {

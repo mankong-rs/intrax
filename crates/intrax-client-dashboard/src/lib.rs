@@ -7,13 +7,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use intrax_control::state::{ClientState, ClientStatus, LinuxProbeDetail, LogEntry, TunnelStatus};
-use intrax_dashboard_web::{with_assets, with_auth};
+use intrax_core::config::DashboardRole;
+pub use intrax_dashboard_web::AuthState as ClientAuthState;
+use intrax_dashboard_web::{AuthRole, AuthState, Principal, TokenSpec, with_assets, with_auth};
 use intrax_metrics::{HostSnapshot, SystemSampler};
 use serde::{Deserialize, Serialize};
 
@@ -217,6 +219,38 @@ async fn readyz_handler(State(s): State<AppState>) -> Response {
     }),
   )
     .into_response()
+}
+
+/// 从 ClientConfig 构造面板多身份 token 列表。
+pub fn auth_tokens_from_config(cfg: &intrax_core::ClientConfig) -> Vec<TokenSpec> {
+  let mut out = Vec::new();
+  if let Some(t) = cfg.dashboard_token.as_deref().filter(|t| !t.is_empty()) {
+    out.push(TokenSpec {
+      name: "admin".into(),
+      role: AuthRole::Admin,
+      token: t.to_string(),
+    });
+  }
+  for t in &cfg.dashboard_tokens {
+    out.push(TokenSpec {
+      name: t.name.clone(),
+      role: match t.role {
+        DashboardRole::Viewer => AuthRole::Viewer,
+        DashboardRole::Admin => AuthRole::Admin,
+      },
+      token: t.token.clone(),
+    });
+  }
+  out
+}
+
+/// 从 ClientConfig 构造面板多身份鉴权状态（legacy dashboard_token 视作 admin）。
+pub fn auth_state_from_config(cfg: &intrax_core::ClientConfig) -> AuthState {
+  AuthState::with_tokens(auth_tokens_from_config(cfg))
+}
+
+async fn auth_handler(Extension(principal): Extension<Principal>) -> Json<Principal> {
+  Json(principal)
 }
 
 async fn meta_handler(State(s): State<AppState>) -> Json<Meta> {
@@ -493,7 +527,7 @@ pub async fn serve(
   bind: &str,
   port: u16,
   state: Arc<ClientState>,
-  token: Option<String>,
+  auth: AuthState,
   manager: Option<Arc<ClientManager>>,
   mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -519,6 +553,7 @@ pub async fn serve(
     with_assets(
       Router::new()
         .route("/api/v1/meta", get(meta_handler))
+        .route("/api/v1/auth", get(auth_handler))
         .route("/api/v1/system", get(system_handler))
         .route("/metrics", get(metrics_handler))
         .route("/healthz", get(|| async { StatusCode::OK }))
@@ -536,7 +571,7 @@ pub async fn serve(
         .route("/api/v1/logs", get(logs_handler))
         .route("/ws", get(ws_handler)),
     ),
-    token,
+    auth,
   )
   .with_state(app_state);
 

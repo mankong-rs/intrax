@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 intrax-core = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+ring = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 quinn = { workspace = true }

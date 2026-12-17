@@ -16,8 +16,8 @@ use intrax_io::transport::{DataRead, DataStream, DataWrite};
 
 pub use registry::{ClientSnap, Counters, MetricsRegistry, Snapshot, TunnelSnap};
 pub use runtime::{
-  AdmissionDenied, HandshakeFailure, LinuxFallbackReason, LinuxFastpathMode, LinuxFastpathSnapshot,
-  RuntimeMetrics, RuntimeSnapshot,
+  AdmissionDenied, HandshakeFailure, IdentityMismatchReason, LinuxFallbackReason,
+  LinuxFastpathMode, LinuxFastpathSnapshot, RuntimeMetrics, RuntimeSnapshot,
 };
 pub use storage::{StorageEntry, StorageSnapshot, audit_storage, ledger_storage, storage_snapshot};
 pub use system::{HostSnapshot, ProcessSnapshot, SystemSampler, SystemSnapshot};

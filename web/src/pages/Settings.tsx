@@ -11,6 +11,7 @@ import { useAppStore } from "@/store/app";
 export function Settings() {
   const role = useAppStore((s) => s.role);
   const meta = useAppStore((s) => s.meta);
+  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const [token, setToken] = useState(localStorage.getItem("intrax_token") ?? "");
   const [saved, setSaved] = useState(false);
   const [reload, setReload] = useState<ReloadReport | null>(null);
@@ -122,9 +123,12 @@ export function Settings() {
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-center gap-3">
-              <Button variant="outline" onClick={doReload} disabled={reloading}>
+              <Button variant="outline" onClick={doReload} disabled={reloading || !canWrite}>
                 {reloading ? "重载中…" : "重载配置"}
               </Button>
+              {!canWrite ? (
+                <span className="text-xs text-muted-foreground">当前角色为 viewer，仅可查看</span>
+              ) : null}
             </div>
             {reloadError ? (
               <Alert variant="destructive">

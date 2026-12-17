@@ -12,6 +12,26 @@ pub enum HandshakeFailure {
   Limit,
   ClientId,
   RateLimit,
+  Identity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityMismatchReason {
+  MissingClientId,
+  NotRegistered,
+  MissingCert,
+  FingerprintMismatch,
+}
+
+impl IdentityMismatchReason {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::MissingClientId => "missing_client_id",
+      Self::NotRegistered => "not_registered",
+      Self::MissingCert => "missing_cert",
+      Self::FingerprintMismatch => "fingerprint_mismatch",
+    }
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +63,11 @@ struct Inner {
   handshake_limit: AtomicU64,
   handshake_client_id: AtomicU64,
   handshake_rate_limit: AtomicU64,
+  handshake_identity: AtomicU64,
+  identity_missing_client_id: AtomicU64,
+  identity_not_registered: AtomicU64,
+  identity_missing_cert: AtomicU64,
+  identity_fingerprint_mismatch: AtomicU64,
   session_takeovers: AtomicU64,
   admission_tunnel_quota: AtomicU64,
   admission_client_quota: AtomicU64,
@@ -73,6 +98,7 @@ pub struct LinuxFastpathSnapshot {
 pub struct RuntimeSnapshot {
   pub sessions_online: i64,
   pub handshake_failures_total: u64,
+  pub identity_mismatches_total: u64,
   pub session_takeovers_total: u64,
   pub admission_denied_total: u64,
   pub audit_write_errors_total: u64,
@@ -114,6 +140,17 @@ impl RuntimeMetrics {
       HandshakeFailure::Limit => &self.inner.handshake_limit,
       HandshakeFailure::ClientId => &self.inner.handshake_client_id,
       HandshakeFailure::RateLimit => &self.inner.handshake_rate_limit,
+      HandshakeFailure::Identity => &self.inner.handshake_identity,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn identity_mismatch(&self, reason: IdentityMismatchReason) {
+    let c = match reason {
+      IdentityMismatchReason::MissingClientId => &self.inner.identity_missing_client_id,
+      IdentityMismatchReason::NotRegistered => &self.inner.identity_not_registered,
+      IdentityMismatchReason::MissingCert => &self.inner.identity_missing_cert,
+      IdentityMismatchReason::FingerprintMismatch => &self.inner.identity_fingerprint_mismatch,
     };
     c.fetch_add(1, Ordering::Relaxed);
   }
@@ -199,6 +236,16 @@ impl RuntimeMetrics {
       &self.inner.handshake_limit,
       &self.inner.handshake_client_id,
       &self.inner.handshake_rate_limit,
+      &self.inner.handshake_identity,
+    ]
+    .into_iter()
+    .map(|c| c.load(Ordering::Relaxed))
+    .sum();
+    let identity_mismatches = [
+      &self.inner.identity_missing_client_id,
+      &self.inner.identity_not_registered,
+      &self.inner.identity_missing_cert,
+      &self.inner.identity_fingerprint_mismatch,
     ]
     .into_iter()
     .map(|c| c.load(Ordering::Relaxed))
@@ -214,6 +261,7 @@ impl RuntimeMetrics {
     RuntimeSnapshot {
       sessions_online: self.inner.sessions_online.load(Ordering::Relaxed),
       handshake_failures_total: handshake,
+      identity_mismatches_total: identity_mismatches,
       session_takeovers_total: self.inner.session_takeovers.load(Ordering::Relaxed),
       admission_denied_total: admission,
       audit_write_errors_total: self.inner.audit_write_errors.load(Ordering::Relaxed),
@@ -237,9 +285,25 @@ impl RuntimeMetrics {
       ("limit", &self.inner.handshake_limit),
       ("client_id", &self.inner.handshake_client_id),
       ("rate_limit", &self.inner.handshake_rate_limit),
+      ("identity", &self.inner.handshake_identity),
     ] {
       out.push_str(&format!(
         "intrax_handshake_failures_total{{reason=\"{reason}\"}} {}\n",
+        c.load(Ordering::Relaxed)
+      ));
+    }
+    out.push_str("# TYPE intrax_identity_mismatches_total counter\n");
+    for (reason, c) in [
+      ("missing_client_id", &self.inner.identity_missing_client_id),
+      ("not_registered", &self.inner.identity_not_registered),
+      ("missing_cert", &self.inner.identity_missing_cert),
+      (
+        "fingerprint_mismatch",
+        &self.inner.identity_fingerprint_mismatch,
+      ),
+    ] {
+      out.push_str(&format!(
+        "intrax_identity_mismatches_total{{reason=\"{reason}\"}} {}\n",
         c.load(Ordering::Relaxed)
       ));
     }
@@ -325,6 +389,8 @@ mod tests {
     m.handshake_failure(HandshakeFailure::Limit);
     m.handshake_failure(HandshakeFailure::ClientId);
     m.handshake_failure(HandshakeFailure::RateLimit);
+    m.handshake_failure(HandshakeFailure::Identity);
+    m.identity_mismatch(IdentityMismatchReason::FingerprintMismatch);
     m.session_takeover();
     m.admission_denied(AdmissionDenied::TunnelQuota);
     m.admission_denied(AdmissionDenied::ClientQuota);
@@ -342,7 +408,8 @@ mod tests {
 
     let snap = m.snapshot();
     assert_eq!(snap.sessions_online, 1);
-    assert_eq!(snap.handshake_failures_total, 5);
+    assert_eq!(snap.handshake_failures_total, 6);
+    assert_eq!(snap.identity_mismatches_total, 1);
     assert_eq!(snap.session_takeovers_total, 1);
     assert_eq!(snap.admission_denied_total, 3);
     assert_eq!(snap.audit_write_errors_total, 1);
@@ -365,6 +432,8 @@ mod tests {
       "intrax_handshake_failures_total{reason=\"limit\"} 1",
       "intrax_handshake_failures_total{reason=\"client_id\"} 1",
       "intrax_handshake_failures_total{reason=\"rate_limit\"} 1",
+      "intrax_handshake_failures_total{reason=\"identity\"} 1",
+      "intrax_identity_mismatches_total{reason=\"fingerprint_mismatch\"} 1",
       "intrax_session_takeovers_total 1",
       "intrax_admission_denied_total{reason=\"tunnel_quota\"} 1",
       "intrax_admission_denied_total{reason=\"client_quota\"} 1",

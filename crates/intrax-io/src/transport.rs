@@ -28,6 +28,11 @@ pub trait ControlChannel: Send {
   fn peer_addr(&self) -> Option<SocketAddr> {
     None
   }
+
+  /// 对端客户端叶子证书 SHA-256 指纹（mTLS 服务端；测试/客户端侧可为 None）。
+  fn peer_cert_fingerprint(&self) -> Option<String> {
+    None
+  }
 }
 
 /// 数据流读半部分。

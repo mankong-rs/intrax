@@ -84,6 +84,7 @@ impl ClientHandle {
 
 pub struct Client {
   config: ClientConfig,
+  token: Arc<std::sync::RwLock<String>>,
   heartbeat_interval: Duration,
   heartbeat_timeout: Duration,
   state: Option<Arc<ClientState>>,
@@ -95,14 +96,22 @@ pub struct Client {
 impl Client {
   pub fn new(config: ClientConfig) -> Self {
     let desired_specs = config.tunnels.clone();
+    let token = Arc::new(std::sync::RwLock::new(config.token.clone()));
     Self {
       config,
+      token,
       heartbeat_interval: Duration::from_secs(30),
       heartbeat_timeout: Duration::from_secs(90),
       state: None,
       cmd_rx: None,
       desired_specs: std::sync::Mutex::new(desired_specs),
     }
+  }
+
+  /// 使用共享 token 句柄（客户端 SIGHUP 热轮换注册 token 后新会话生效）。
+  pub fn with_token_handle(mut self, token: Arc<std::sync::RwLock<String>>) -> Self {
+    self.token = token;
+    self
   }
 
   /// 挂载共享客户端状态（面板可读）。
@@ -171,9 +180,10 @@ impl Client {
   ) -> Result<(), IoError> {
     let mut control = dialer.connect_control().await?;
     let build = intrax_core::build_info::build_info();
+    let token = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
     let hello = Message::Hello(Hello {
       version: ProtocolVersion::CURRENT,
-      token: self.config.token.clone(),
+      token,
       capabilities: client_capabilities(),
       client_id: self.config.client_id.clone(),
       client_version: Some(build.version.to_string()),

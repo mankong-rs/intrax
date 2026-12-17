@@ -60,8 +60,13 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   if config.https_port.is_some() && config.https_cert_path != config.tls_cert_path {
     cert_specs.insert(1, ("https", Path::new(&config.https_cert_path)));
   }
-  let certificates = intrax_io::cert::inspect_certificates(&cert_specs);
-  intrax_io::cert::log_certificate_warnings(&certificates);
+  let certificates = Arc::new(std::sync::RwLock::new(
+    intrax_io::cert::inspect_certificates(&cert_specs),
+  ));
+  intrax_io::cert::log_certificate_warnings(
+    &certificates.read().unwrap_or_else(|e| e.into_inner()),
+  );
+  let control_reload = intrax_control::server::ControlReload::from_config(&config);
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
   let audit = match &config.audit_log {
@@ -80,19 +85,17 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .unwrap_or_else(|| "127.0.0.1".to_string());
   let auth_audit = audit.clone();
   let auth_metrics = runtime_metrics.clone();
-  let auth = intrax_dashboard::AuthState::new(config.dashboard_token.clone()).with_failure_hook(
-    move |path| {
-      auth_metrics.dashboard_auth_failure();
-      if let Some(audit) = &auth_audit {
-        let _ = audit.record(intrax_control::audit::AuditEvent::new(
-          "dashboard.auth_failed",
-          "system",
-          path.to_string(),
-          "denied",
-        ));
-      }
-    },
-  );
+  let auth = intrax_dashboard::auth_state_from_config(&config).with_failure_hook(move |path| {
+    auth_metrics.dashboard_auth_failure();
+    if let Some(audit) = &auth_audit {
+      let _ = audit.record(intrax_control::audit::AuditEvent::new(
+        "dashboard.auth_failed",
+        "system",
+        path.to_string(),
+        "denied",
+      ));
+    }
+  });
 
   let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
   tokio::spawn(async move {
@@ -161,14 +164,18 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
   }
 
-  let runtime = Arc::new(intrax_dashboard::RuntimeConfig::new(
-    config_path,
-    config.clone(),
-    limiter.clone(),
-    auth.clone(),
-    audit.clone(),
-    runtime_metrics.clone(),
-  ));
+  let runtime = Arc::new(
+    intrax_dashboard::RuntimeConfig::new(
+      config_path,
+      config.clone(),
+      limiter.clone(),
+      auth.clone(),
+      audit.clone(),
+      runtime_metrics.clone(),
+    )
+    .with_control_reload(control_reload.clone())
+    .with_certificates(certificates.clone()),
+  );
   #[cfg(unix)]
   {
     use tokio::signal::unix::{SignalKind, signal};
@@ -190,6 +197,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     });
   }
 
+  let mut tcp_tls_reload: Option<intrax_io::tcp::ReloadableTls> = None;
+  let mut https_tls_reload: Option<intrax_control::server::ReloadableTerminator> = None;
+  let mut data_tls_enabled = false;
   let (control_acc, data_acc, addr) = match transport {
     Transport::Tcp => {
       let cfg = intrax_io::cert::server_tls_config_from_pem(
@@ -224,8 +234,12 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       #[cfg(not(target_os = "linux"))]
       let data_cfg = None;
       let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
+      data_tls_enabled = data_cfg.is_some();
+      let tls_reload = intrax_io::tcp::ReloadableTls::new(cfg, data_cfg);
+      tcp_tls_reload = Some(tls_reload.clone());
       let (c, d, a) =
-        intrax_io::tcp::TcpAcceptor::bind_with_linux(bind, cfg, data_cfg, config.linux).await?;
+        intrax_io::tcp::TcpAcceptor::bind_with_reloadable_tls(bind, tls_reload, config.linux)
+          .await?;
       (
         Box::new(c) as Box<dyn ControlAcceptor>,
         Box::new(d) as Box<dyn DataAcceptor>,
@@ -253,6 +267,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     Transport::Quic => "quic",
   };
   let mut server = intrax_control::server::Server::new(config)
+    .with_control_reload(control_reload.clone())
     .with_metrics(metrics.clone())
     .with_limiter(limiter.clone())
     .with_runtime_metrics(runtime_metrics.clone());
@@ -270,9 +285,16 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       Path::new(&https_key),
     )?;
     let acceptor = tokio_rustls::TlsAcceptor::from(cert);
-    server = server.with_tls_terminator(acceptor);
+    let reload = intrax_control::server::ReloadableTerminator::new(acceptor);
+    https_tls_reload = Some(reload.clone());
+    server = server.with_reloadable_terminator(reload);
     tracing::info!("intrax-server https termination listening on :{port}");
   }
+  runtime.set_tls_reload(intrax_dashboard::TlsReload {
+    tcp: tcp_tls_reload,
+    https: https_tls_reload,
+    data_enabled: data_tls_enabled,
+  });
 
   if let Some(port) = dashboard_port {
     let ctx = intrax_dashboard::DashboardCtx {

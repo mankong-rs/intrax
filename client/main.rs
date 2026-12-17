@@ -86,12 +86,38 @@ async fn run(
     let _ = shutdown_tx.send(true);
   });
 
+  #[cfg(target_os = "linux")]
+  let data_ktls_active = {
+    let probe = probe_report.startup_probe();
+    tracing::info!(
+      "linux fastpath probe: ktls={} splice={}",
+      probe.ktls,
+      probe.splice
+    );
+    if config.linux.ktls == intrax_core::config::LinuxToggle::Auto && probe.ktls && !probe.splice {
+      config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
+    }
+    config.linux.ktls == intrax_core::config::LinuxToggle::Auto && probe.ktls
+  };
+  #[cfg(not(target_os = "linux"))]
+  let data_ktls_active = false;
+  if !data_ktls_active && config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
+    config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
+  }
+  state.set_linux_config(config.linux);
+
+  let shared_config = Arc::new(std::sync::RwLock::new(config.clone()));
+  let token_handle = Arc::new(std::sync::RwLock::new(config.token.clone()));
+  let client_auth = intrax_client_dashboard::auth_state_from_config(&config);
+  // 启动时先验证证书/私钥可加载。
+  let _initial_dialer = build_client_dialer(&config, data_ktls_active)?;
+
   if let Some(port) = config.dashboard_port {
     let bind = config
       .dashboard_bind
       .clone()
       .unwrap_or_else(|| "127.0.0.1".to_string());
-    let token = config.dashboard_token.clone();
+    let auth = client_auth.clone();
     let st = state.clone();
     let mgr = Arc::new(intrax_client_dashboard::ClientManager::new(
       std::path::PathBuf::from(&config_path),
@@ -100,12 +126,74 @@ async fn run(
     ));
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, token, Some(mgr), sr).await {
+      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, auth, Some(mgr), sr).await {
         tracing::error!("client dashboard error: {e}");
       }
     });
   }
 
+  #[cfg(unix)]
+  {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup())?;
+    let shared = shared_config.clone();
+    let token = token_handle.clone();
+    let auth = client_auth.clone();
+    let st = state.clone();
+    let h = handle.clone();
+    let path = config_path.clone();
+    tokio::spawn(async move {
+      while hup.recv().await.is_some() {
+        let path = path.clone();
+        let current = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let res = tokio::task::spawn_blocking(move || {
+          reload_client_config(&path, &current, data_ktls_active)
+        })
+        .await;
+        match res {
+          Ok(Ok(next)) => {
+            let certs = intrax_io::cert::inspect_certificates(&[
+              ("client", Path::new(&next.client_cert_path)),
+              ("ca", Path::new(&next.ca_cert_path)),
+            ]);
+            intrax_io::cert::log_certificate_warnings(&certs);
+            st.set_certificates(certs);
+            *token.write().unwrap_or_else(|e| e.into_inner()) = next.token.clone();
+            *shared.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+            auth.set_tokens(intrax_client_dashboard::auth_tokens_from_config(&next));
+            tracing::info!("client credentials reloaded via SIGHUP; reconnecting");
+            h.reconnect();
+          }
+          Ok(Err(e)) => tracing::warn!("client credential reload failed (keeping old config): {e}"),
+          Err(e) => tracing::error!("client reload task failed: {e}"),
+        }
+      }
+    });
+  }
+
+  state.set_linux_config(config.linux);
+  tracing::info!("intrax-client connecting to {}", config.server_addr);
+  let dialer = ReloadableDialer {
+    config: shared_config,
+    data_ktls_active,
+  };
+  state.set_client_id(config.client_id.clone());
+  let client = intrax_control::client::Client::new(config)
+    .with_token_handle(token_handle)
+    .with_state(state)
+    .with_commands(cmd_rx);
+  let mut sr = shutdown_rx.clone();
+  tokio::select! {
+    r = client.run(Box::new(dialer)) => { r?; }
+    _ = sr.changed() => { tracing::info!("client shutting down"); }
+  }
+  Ok(())
+}
+
+fn build_client_dialer(
+  config: &ClientConfig,
+  data_ktls_active: bool,
+) -> Result<Box<dyn Dialer>, intrax_io::error::IoError> {
   let dialer: Box<dyn Dialer> = match config.transport {
     Transport::Tcp => {
       let control_cfg = intrax_io::cert::client_tls_config_from_pem(
@@ -115,31 +203,12 @@ async fn run(
         intrax_io::cert::ALPN_CONTROL,
       )?;
       #[cfg(target_os = "linux")]
-      let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
-        let probe = probe_report.startup_probe();
-        tracing::info!(
-          "linux fastpath probe: ktls={} splice={}",
-          probe.ktls,
-          probe.splice
-        );
-        if probe.ktls {
-          if !probe.splice {
-            config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
-          }
-          intrax_io::cert::client_data_tls_config_from_pem(
-            Path::new(&config.ca_cert_path),
-            Path::new(&config.client_cert_path),
-            Path::new(&config.client_key_path),
-          )?
-        } else {
-          config.linux.zero_copy = intrax_core::config::LinuxToggle::Off;
-          intrax_io::cert::client_tls_config_from_pem(
-            Path::new(&config.ca_cert_path),
-            Path::new(&config.client_cert_path),
-            Path::new(&config.client_key_path),
-            intrax_io::cert::ALPN_DATA,
-          )?
-        }
+      let data_cfg = if data_ktls_active {
+        intrax_io::cert::client_data_tls_config_from_pem(
+          Path::new(&config.ca_cert_path),
+          Path::new(&config.client_cert_path),
+          Path::new(&config.client_key_path),
+        )?
       } else {
         intrax_io::cert::client_tls_config_from_pem(
           Path::new(&config.ca_cert_path),
@@ -149,13 +218,18 @@ async fn run(
         )?
       };
       #[cfg(not(target_os = "linux"))]
-      let data_cfg = intrax_io::cert::client_tls_config_from_pem(
-        Path::new(&config.ca_cert_path),
-        Path::new(&config.client_cert_path),
-        Path::new(&config.client_key_path),
-        intrax_io::cert::ALPN_DATA,
-      )?;
-      let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port).parse()?;
+      let data_cfg = {
+        let _ = data_ktls_active;
+        intrax_io::cert::client_tls_config_from_pem(
+          Path::new(&config.ca_cert_path),
+          Path::new(&config.client_cert_path),
+          Path::new(&config.client_key_path),
+          intrax_io::cert::ALPN_DATA,
+        )?
+      };
+      let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port)
+        .parse()
+        .map_err(|e| intrax_core::IntraxError::InvalidData(format!("server endpoint: {e}")))?;
       Box::new(intrax_io::tcp::TcpDialer {
         server_addr: addr,
         control_config: control_cfg,
@@ -168,26 +242,74 @@ async fn run(
         Path::new(&config.client_cert_path),
         Path::new(&config.client_key_path),
       )?;
-      let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port).parse()?;
+      let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port)
+        .parse()
+        .map_err(|e| intrax_core::IntraxError::InvalidData(format!("server endpoint: {e}")))?;
       Box::new(intrax_io::quic::QuicDialer {
         server_addr: addr,
         client_config: client_cfg,
       })
     }
   };
-  state.set_linux_config(config.linux);
-  tracing::info!("intrax-client connecting to {}", config.server_addr);
-  let client = intrax_control::client::Client::new(config)
-    .with_state(state)
-    .with_commands(cmd_rx);
-  let mut sr = shutdown_rx.clone();
-  tokio::select! {
-    r = client.run(dialer) => { r?; }
-    _ = sr.changed() => { tracing::info!("client shutting down"); }
-  }
-  Ok(())
+  Ok(dialer)
 }
 
+fn reload_client_config(
+  path: &str,
+  current: &ClientConfig,
+  data_ktls_active: bool,
+) -> Result<ClientConfig, String> {
+  let input = std::fs::read_to_string(path).map_err(|e| format!("read config: {e}"))?;
+  let (new, _transport) = intrax_control::config_file::parse_client_toml(&input)?;
+  if new.transport != current.transport {
+    return Err("client transport changes require restart".into());
+  }
+  if new.linux != current.linux {
+    return Err("client [linux] changes require restart".into());
+  }
+  let mut next = current.clone();
+  next.server_addr = new.server_addr;
+  next.server_port = new.server_port;
+  next.token = new.token;
+  next.client_cert_path = new.client_cert_path;
+  next.client_key_path = new.client_key_path;
+  next.ca_cert_path = new.ca_cert_path;
+  next.dashboard_token = new.dashboard_token;
+  next.dashboard_tokens = new.dashboard_tokens;
+  let certs = intrax_io::cert::inspect_certificates(&[
+    ("client", Path::new(&next.client_cert_path)),
+    ("ca", Path::new(&next.ca_cert_path)),
+  ]);
+  if let Some(c) = certs.iter().find(|c| !c.is_healthy()) {
+    return Err(format!(
+      "certificate {} not usable: {}",
+      c.kind,
+      c.error.clone().unwrap_or_else(|| "expired".into())
+    ));
+  }
+  let _ = build_client_dialer(&next, data_ktls_active).map_err(|e| e.to_string())?;
+  Ok(next)
+}
+
+struct ReloadableDialer {
+  config: Arc<std::sync::RwLock<ClientConfig>>,
+  data_ktls_active: bool,
+}
+
+#[async_trait::async_trait]
+impl Dialer for ReloadableDialer {
+  async fn connect_control(
+    &self,
+  ) -> Result<Box<dyn intrax_io::transport::ControlChannel>, intrax_io::error::IoError> {
+    let cfg = self
+      .config
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+    let inner = build_client_dialer(&cfg, self.data_ktls_active)?;
+    inner.connect_control().await
+  }
+}
 #[cfg(target_os = "linux")]
 fn build_linux_probe_detail(
   report: intrax_io::linux::probe::LinuxProbeReport,
