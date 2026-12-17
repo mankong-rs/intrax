@@ -310,6 +310,40 @@ impl Shared {
     }
   }
 
+  fn force_rx_key_update(&self) -> Result<(), IoError> {
+    let (seq, secret) = {
+      let mut kernel = self.kernel.lock().unwrap_or_else(|e| e.into_inner());
+      kernel.update_rx_secret()?
+    };
+    install_rx(self.fd(), &secret, seq)?;
+    // 未拿到原始 KeyUpdate 记录时保守回应一次更新，保证对端 request_update 得到响应。
+    self.need_tx_key_update.store(true, Ordering::Release);
+    Ok(())
+  }
+
+  /// 内核返回 EKEYEXPIRED 时：优先取 rx_list 中待交付的 KeyUpdate 控制记录；
+  /// 若无记录可读则主动派生并安装下一 RX 密钥以解除内核 key_update_pending。
+  async fn recover_ekeyexpired(&self, rx: &mut RxState) -> Result<(), IoError> {
+    let rec = try_recv_record(self.fd(), &mut rx.recv_buf);
+    match rec {
+      Ok(ReceivedRecord::Control {
+        record_type,
+        payload,
+      }) => self.handle_control(rx, record_type, payload).await,
+      Ok(ReceivedRecord::Application(payload)) => {
+        rx.pending = payload;
+        rx.pending_pos = 0;
+        self.force_rx_key_update()
+      }
+      Err(e)
+        if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EKEYEXPIRED) =>
+      {
+        self.force_rx_key_update()
+      }
+      Err(e) => Err(IoError::Io(e)),
+    }
+  }
+
   async fn read_app(&self, buf: &mut [u8]) -> Result<usize, IoError> {
     let mut rx = self.rx.lock().await;
     let mut control_records = 0usize;
@@ -328,14 +362,31 @@ impl Shared {
         return Ok(0);
       }
       let fd = self.fd();
-      let recv_buf = &mut rx.recv_buf;
-      let rec = self
-        .io
-        .async_io(Interest::READABLE, |inner| {
-          try_recv_record(inner.as_raw_fd(), recv_buf)
-        })
-        .await
-        .map_err(IoError::Io)?;
+      let rec = match try_recv_record(fd, &mut rx.recv_buf) {
+        Ok(rec) => rec,
+        Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
+          self.recover_ekeyexpired(&mut rx).await?;
+          continue;
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+          let recv_buf = &mut rx.recv_buf;
+          let res = self
+            .io
+            .async_io(Interest::READABLE, |inner| {
+              try_recv_record(inner.as_raw_fd(), recv_buf)
+            })
+            .await;
+          match res {
+            Ok(rec) => rec,
+            Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
+              self.recover_ekeyexpired(&mut rx).await?;
+              continue;
+            }
+            Err(e) => return Err(IoError::Io(e)),
+          }
+        }
+        Err(e) => return Err(IoError::Io(e)),
+      };
       if self.confidentiality_limit != 0 && self.confidentiality_limit != u64::MAX {
         let seq = get_rec_seq(fd, false)?;
         if seq >= self.confidentiality_limit {
@@ -537,13 +588,20 @@ impl KtlsTcpStream {
       if rx.peer_closed {
         return Ok(SpliceRead::Eof);
       }
-      let res = self
-        .shared
-        .io
-        .async_io(Interest::READABLE, |inner| {
-          splice_raw(inner.as_raw_fd(), pipe_w, max)
-        })
-        .await;
+      // 先直接做一次非阻塞 splice，避免 kTLS rekey/控制记录场景下仅依赖 readable 事件。
+      let res = match splice_raw(self.shared.fd(), pipe_w, max) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+          self
+            .shared
+            .io
+            .async_io(Interest::READABLE, |inner| {
+              splice_raw(inner.as_raw_fd(), pipe_w, max)
+            })
+            .await
+        }
+        Err(e) => Err(e),
+      };
       match res {
         Ok(0) => {
           return Err(IoError::Tls("peer closed without TLS close_notify".into()));
@@ -558,20 +616,19 @@ impl KtlsTcpStream {
           }
           return Ok(SpliceRead::Data(n));
         }
+        Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
+          self.shared.recover_ekeyexpired(&mut rx).await?;
+          continue;
+        }
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
           // 内核 tls_sw_splice_read 遇到非应用记录会返回 EINVAL 并 requeue；
           // 用 recvmsg 取出控制记录、更新状态后再继续。
-          let rec = {
-            let recv_buf = &mut rx.recv_buf;
-            match self.shared.io.try_io(Interest::READABLE, |inner| {
-              try_recv_record(inner.as_raw_fd(), recv_buf)
-            }) {
-              Ok(r) => r,
-              Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                return Err(IoError::Unsupported);
-              }
-              Err(e) => return Err(IoError::Io(e)),
+          let rec = match try_recv_record(self.shared.fd(), &mut rx.recv_buf) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+              return Err(IoError::Unsupported);
             }
+            Err(e) => return Err(IoError::Io(e)),
           };
           match rec {
             ReceivedRecord::Control {
