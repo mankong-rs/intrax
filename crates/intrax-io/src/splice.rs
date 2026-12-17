@@ -127,8 +127,8 @@ mod sys {
 
 /// 尝试用 io_uring 在两个 fd 间零拷贝转发。不支持时返回 `Unsupported`。
 pub fn try_io_uring_splice(
-  rfd: std::os::fd::RawFd,
-  wfd: std::os::fd::RawFd,
+  rfd: std::os::raw::c_int,
+  wfd: std::os::raw::c_int,
 ) -> Result<u64, crate::error::IoError> {
   #[cfg(all(target_os = "linux", feature = "io-uring"))]
   {

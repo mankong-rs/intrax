@@ -28,10 +28,10 @@ mod sys {
       Ok(true)
     } else {
       let e = io::Error::last_os_error();
-      // EEXIST：已启用；ENOPROTOOPT/EPROTONOSUPPORT：内核无 kTLS 模块
+      // EEXIST：已启用；ENOENT（模块加载失败）、ENOPROTOOPT/EPROTONOSUPPORT：内核无 kTLS 模块
       match e.raw_os_error() {
         Some(libc::EEXIST) => Ok(true),
-        Some(libc::ENOPROTOOPT) | Some(libc::EPROTONOSUPPORT) => Ok(false),
+        Some(libc::ENOENT) | Some(libc::ENOPROTOOPT) | Some(libc::EPROTONOSUPPORT) => Ok(false),
         _ => Err(e),
       }
     }
@@ -48,7 +48,7 @@ pub const KTLS_COMPILE_SUPPORTED: bool = cfg!(target_os = "linux");
 ///
 /// - Linux：调用 `setsockopt(SOL_TCP, TCP_ULP, "tls")`，返回内核是否具备 kTLS 能力。
 /// - 其他平台：返回 `Ok(false)`（无操作，上层继续用户态 TLS）。
-pub fn try_enable_ktls_ulp(fd: std::os::fd::RawFd) -> Result<bool, crate::error::IoError> {
+pub fn try_enable_ktls_ulp(fd: std::os::raw::c_int) -> Result<bool, crate::error::IoError> {
   #[cfg(target_os = "linux")]
   {
     sys::enable_tls_ulp(fd).map_err(crate::error::IoError::Io)
@@ -67,7 +67,7 @@ pub fn try_enable_ktls_ulp(fd: std::os::fd::RawFd) -> Result<bool, crate::error:
 /// 返回 `Ok(false)` 表示尚未安装（继续用户态 TLS）。
 #[allow(dead_code)]
 pub fn try_install_tx_keys(
-  _fd: std::os::fd::RawFd,
+  _fd: std::os::raw::c_int,
   _key: &[u8],
   _iv: &[u8],
   _seq: u64,
@@ -83,7 +83,7 @@ mod tests {
   #[test]
   fn enable_ulp_is_safe_on_non_linux() {
     // 非 Linux 平台必须安全回退，不应 panic 或错误。
-    let r = try_enable_ktls_ulp(std::os::fd::RawFd::MIN);
+    let r = try_enable_ktls_ulp(-1);
     assert!(r.is_ok());
   }
 
