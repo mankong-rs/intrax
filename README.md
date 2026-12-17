@@ -8,7 +8,7 @@
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
