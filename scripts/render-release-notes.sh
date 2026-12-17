@@ -14,10 +14,10 @@ awk -v ver="$VERSION" '
   !found && is_heading($0) {
     line = $0
     sub(/^## +v?/, "", line)
-    # 匹配版本号后紧跟空白、括号或行尾
+    # 匹配版本号后紧跟行尾/空白/括号（避免把 0.5.01 当作 0.5.0）
     if (index(line, ver) == 1) {
-      rest = substr(line, length(ver) + 1, 1)
-      if (rest == "" || rest == " " || rest == "\t" || rest == "（" || rest == "(") {
+      rest = substr(line, length(ver) + 1)
+      if (rest == "" || rest !~ /^[0-9.]/) {
         found = 1
         next
       }
