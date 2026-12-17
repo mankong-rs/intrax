@@ -11,6 +11,7 @@ pub enum HandshakeFailure {
   Version,
   Limit,
   ClientId,
+  RateLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ struct Inner {
   handshake_version: AtomicU64,
   handshake_limit: AtomicU64,
   handshake_client_id: AtomicU64,
+  handshake_rate_limit: AtomicU64,
   session_takeovers: AtomicU64,
   admission_tunnel_quota: AtomicU64,
   admission_client_quota: AtomicU64,
@@ -111,6 +113,7 @@ impl RuntimeMetrics {
       HandshakeFailure::Version => &self.inner.handshake_version,
       HandshakeFailure::Limit => &self.inner.handshake_limit,
       HandshakeFailure::ClientId => &self.inner.handshake_client_id,
+      HandshakeFailure::RateLimit => &self.inner.handshake_rate_limit,
     };
     c.fetch_add(1, Ordering::Relaxed);
   }
@@ -195,6 +198,7 @@ impl RuntimeMetrics {
       &self.inner.handshake_version,
       &self.inner.handshake_limit,
       &self.inner.handshake_client_id,
+      &self.inner.handshake_rate_limit,
     ]
     .into_iter()
     .map(|c| c.load(Ordering::Relaxed))
@@ -232,6 +236,7 @@ impl RuntimeMetrics {
       ("version", &self.inner.handshake_version),
       ("limit", &self.inner.handshake_limit),
       ("client_id", &self.inner.handshake_client_id),
+      ("rate_limit", &self.inner.handshake_rate_limit),
     ] {
       out.push_str(&format!(
         "intrax_handshake_failures_total{{reason=\"{reason}\"}} {}\n",
@@ -319,6 +324,7 @@ mod tests {
     m.handshake_failure(HandshakeFailure::Version);
     m.handshake_failure(HandshakeFailure::Limit);
     m.handshake_failure(HandshakeFailure::ClientId);
+    m.handshake_failure(HandshakeFailure::RateLimit);
     m.session_takeover();
     m.admission_denied(AdmissionDenied::TunnelQuota);
     m.admission_denied(AdmissionDenied::ClientQuota);
@@ -336,7 +342,7 @@ mod tests {
 
     let snap = m.snapshot();
     assert_eq!(snap.sessions_online, 1);
-    assert_eq!(snap.handshake_failures_total, 4);
+    assert_eq!(snap.handshake_failures_total, 5);
     assert_eq!(snap.session_takeovers_total, 1);
     assert_eq!(snap.admission_denied_total, 3);
     assert_eq!(snap.audit_write_errors_total, 1);
@@ -358,6 +364,7 @@ mod tests {
       "intrax_handshake_failures_total{reason=\"version\"} 1",
       "intrax_handshake_failures_total{reason=\"limit\"} 1",
       "intrax_handshake_failures_total{reason=\"client_id\"} 1",
+      "intrax_handshake_failures_total{reason=\"rate_limit\"} 1",
       "intrax_session_takeovers_total 1",
       "intrax_admission_denied_total{reason=\"tunnel_quota\"} 1",
       "intrax_admission_denied_total{reason=\"client_quota\"} 1",

@@ -309,6 +309,7 @@ pub struct TcpControlChannel {
   reader: FramedReader<ReadHalf>,
   writer: FramedWriter<WriteHalf>,
   server_addr: Option<SocketAddr>,
+  peer_addr: Option<SocketAddr>,
   data_config: Option<Arc<rustls::ClientConfig>>,
   #[cfg(target_os = "linux")]
   ktls_failures: u32,
@@ -333,6 +334,7 @@ impl TcpControlChannel {
       reader: FramedReader::new(r),
       writer: FramedWriter::new(w),
       server_addr: Some(server_addr),
+      peer_addr: None,
       data_config: Some(data_config),
       #[cfg(target_os = "linux")]
       ktls_failures: 0,
@@ -341,12 +343,16 @@ impl TcpControlChannel {
     }
   }
 
-  fn server(tls: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+  fn server(
+    tls: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    peer_addr: Option<SocketAddr>,
+  ) -> Self {
     let (r, w) = split_stream(tls);
     Self {
       reader: FramedReader::new(r),
       writer: FramedWriter::new(w),
       server_addr: None,
+      peer_addr,
       data_config: None,
       #[cfg(target_os = "linux")]
       ktls_failures: 0,
@@ -367,6 +373,10 @@ async fn connect_data_tcp(addr: SocketAddr) -> Result<TcpStream, IoError> {
 
 #[async_trait]
 impl ControlChannel for TcpControlChannel {
+  fn peer_addr(&self) -> Option<SocketAddr> {
+    self.peer_addr
+  }
+
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
     self.writer.send(msg).await
   }
@@ -528,6 +538,7 @@ pub struct TcpAcceptor;
 #[cfg(target_os = "linux")]
 async fn handle_linux_connection(
   mut tcp: TcpStream,
+  peer_addr: Option<SocketAddr>,
   control_config: Arc<rustls::ServerConfig>,
   data_config: Arc<rustls::ServerConfig>,
   control_tx: mpsc::UnboundedSender<ControlResult>,
@@ -650,7 +661,7 @@ async fn handle_linux_connection(
   let alpn = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
   match alpn.as_deref() {
     Some(a) if a == ALPN_CONTROL => {
-      let ch = TcpControlChannel::server(tls);
+      let ch = TcpControlChannel::server(tls, peer_addr);
       let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
     }
     Some(a) if a == ALPN_DATA => {
@@ -687,7 +698,7 @@ impl TcpAcceptor {
 
     tokio::spawn(async move {
       loop {
-        let (tcp, _) = match listener.accept().await {
+        let (tcp, peer) = match listener.accept().await {
           Ok(v) => v,
           Err(_) => continue,
         };
@@ -700,7 +711,15 @@ impl TcpAcceptor {
           #[cfg(target_os = "linux")]
           if use_ktls {
             let data_config = data_config.expect("use_ktls requires data config");
-            handle_linux_connection(tcp, control_config, data_config, control_tx, data_tx).await;
+            handle_linux_connection(
+              tcp,
+              Some(peer),
+              control_config,
+              data_config,
+              control_tx,
+              data_tx,
+            )
+            .await;
             return;
           }
           let _ = data_config;
@@ -723,7 +742,7 @@ impl TcpAcceptor {
           let alpn = tls.get_ref().1.alpn_protocol();
           match alpn {
             Some(a) if a == ALPN_CONTROL => {
-              let ch = TcpControlChannel::server(tls);
+              let ch = TcpControlChannel::server(tls, Some(peer));
               let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
             }
             Some(a) if a == ALPN_DATA => {

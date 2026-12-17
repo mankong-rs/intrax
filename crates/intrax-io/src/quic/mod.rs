@@ -215,11 +215,16 @@ pub struct QuicControlChannel {
   reader: FramedReader<quinn::RecvStream>,
   writer: FramedWriter<quinn::SendStream>,
   conn: quinn::Connection,
+  peer_addr: Option<SocketAddr>,
   _endpoint: Option<quinn::Endpoint>,
 }
 
 #[async_trait]
 impl ControlChannel for QuicControlChannel {
+  fn peer_addr(&self) -> Option<SocketAddr> {
+    self.peer_addr
+  }
+
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
     self.writer.send(msg).await
   }
@@ -303,6 +308,7 @@ impl Dialer for QuicDialer {
       reader: FramedReader::new(recv),
       writer: FramedWriter::new(send),
       conn: conn.clone(),
+      peer_addr: None,
       _endpoint: Some(endpoint),
     }))
   }
@@ -371,6 +377,7 @@ impl QuicAcceptor {
             reader: FramedReader::new(cr),
             writer: FramedWriter::new(cs),
             conn: conn.clone(),
+            peer_addr: Some(conn.remote_address()),
             _endpoint: None,
           };
           let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));

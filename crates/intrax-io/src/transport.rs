@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use async_trait::async_trait;
 use intrax_core::{Message, TunnelKey, TunnelType};
 
@@ -21,6 +23,11 @@ pub trait ControlChannel: Send {
     tunnel_type: TunnelType,
   ) -> Result<Box<dyn DataStream>, IoError>;
   async fn close(&mut self) -> Result<(), IoError>;
+
+  /// 服务端接受的连接对端地址（用于握手失败限速等）；客户端侧/测试通道可返回 None。
+  fn peer_addr(&self) -> Option<SocketAddr> {
+    None
+  }
 }
 
 /// 数据流读半部分。

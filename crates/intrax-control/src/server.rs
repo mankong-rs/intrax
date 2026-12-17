@@ -1,15 +1,16 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use intrax_core::config::{LinuxConfig, LinuxToggle};
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
 use intrax_core::{
-  ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_INVALID_CLIENT_ID, IntraxError, Message, ProtocolVersion,
-  ServerConfig, TunnelKey, TunnelSelector, TunnelType, validate_client_id,
+  ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_INVALID_CLIENT_ID, IntraxError, Message,
+  ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType, validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
@@ -142,6 +143,80 @@ pub struct SessionInfo {
   pub tunnels: Vec<String>,
 }
 
+const HANDSHAKE_AUTH_WINDOW: Duration = Duration::from_secs(60);
+const HANDSHAKE_AUTH_LIMIT: u32 = 10;
+const HANDSHAKE_AUTH_BLOCK: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct AuthFailureState {
+  window_start: Option<Instant>,
+  failures: u32,
+  blocked_until: Option<Instant>,
+}
+
+/// 控制面握手 token 失败限速（按对端 IP）：60s 内 10 次失败后封禁 60s。
+#[derive(Clone, Default)]
+struct HandshakeAuthLimiter {
+  inner: Arc<std::sync::Mutex<HashMap<IpAddr, AuthFailureState>>>,
+}
+
+impl HandshakeAuthLimiter {
+  fn blocked_for(&self, ip: IpAddr) -> Option<Duration> {
+    let now = Instant::now();
+    let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let st = map.get_mut(&ip)?;
+    if let Some(until) = st.blocked_until {
+      if until > now {
+        return Some(until - now);
+      }
+      st.blocked_until = None;
+      st.failures = 0;
+      st.window_start = None;
+    }
+    if let Some(start) = st.window_start
+      && now.duration_since(start) > HANDSHAKE_AUTH_WINDOW
+    {
+      *st = AuthFailureState::default();
+    }
+    None
+  }
+
+  fn record_failure(&self, ip: IpAddr) {
+    let now = Instant::now();
+    let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 4096 {
+      map.retain(|_, st| {
+        st.blocked_until.is_some_and(|until| until > now)
+          || st
+            .window_start
+            .is_some_and(|start| now.duration_since(start) <= HANDSHAKE_AUTH_WINDOW)
+      });
+    }
+    let st = map.entry(ip).or_default();
+    let within_window = st
+      .window_start
+      .is_some_and(|start| now.duration_since(start) <= HANDSHAKE_AUTH_WINDOW);
+    if !within_window {
+      st.window_start = Some(now);
+      st.failures = 0;
+    }
+    st.failures = st.failures.saturating_add(1);
+    if st.failures >= HANDSHAKE_AUTH_LIMIT {
+      st.blocked_until = Some(now + HANDSHAKE_AUTH_BLOCK);
+      st.failures = 0;
+      st.window_start = None;
+    }
+  }
+
+  fn record_success(&self, ip: IpAddr) {
+    self
+      .inner
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&ip);
+  }
+}
+
 #[derive(Clone)]
 pub struct ServerCore {
   token: String,
@@ -175,6 +250,7 @@ pub struct ServerCore {
   max_flows_per_client: usize,
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
   linux: LinuxConfig,
+  handshake_auth: HandshakeAuthLimiter,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -497,6 +573,29 @@ impl ServerCore {
   }
 
   async fn handle_control(self, mut control: Box<dyn ControlChannel>) -> Result<(), IoError> {
+    let peer_ip = control.peer_addr().map(|a| a.ip());
+    if let Some(ip) = peer_ip
+      && let Some(remaining) = self.handshake_auth.blocked_for(ip)
+    {
+      self.runtime.handshake_failure(HandshakeFailure::RateLimit);
+      tracing::warn!("handshake rate limited from {ip}");
+      let _ = control
+        .send(&Message::HelloResponse(HelloResponse {
+          negotiated_version: ProtocolVersion::CURRENT,
+          session_id: 0,
+          error: Some(OpError {
+            code: ERR_AUTH_RATE_LIMITED,
+            message: format!(
+              "too many authentication failures; retry in {}s",
+              remaining.as_secs().max(1)
+            ),
+          }),
+          server_version: None,
+          server_platform: None,
+        }))
+        .await;
+      return Ok(());
+    }
     let hello = match control.recv().await? {
       Message::Hello(h) => h,
       _ => {
@@ -506,12 +605,22 @@ impl ServerCore {
       }
     };
     let (version, _caps) = match negotiate_hello(&self.token, &hello) {
-      Ok(r) => (r.version, r.capabilities),
+      Ok(r) => {
+        if let Some(ip) = peer_ip {
+          self.handshake_auth.record_success(ip);
+        }
+        (r.version, r.capabilities)
+      }
       Err(e) => {
         let reason = match e {
           IntraxError::VersionMismatch { .. } => HandshakeFailure::Version,
           _ => HandshakeFailure::Auth,
         };
+        if matches!(e, IntraxError::AuthFailed)
+          && let Some(ip) = peer_ip
+        {
+          self.handshake_auth.record_failure(ip);
+        }
         self.runtime.handshake_failure(reason);
         let _ = control
           .send(&Message::HelloResponse(HelloResponse {
@@ -1042,6 +1151,7 @@ impl Server {
         max_flows_per_client: config_max_flows,
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
         linux: config.linux,
+        handshake_auth: HandshakeAuthLimiter::default(),
       },
     }
   }
@@ -1182,6 +1292,7 @@ impl Server {
 mod session_tests {
   use super::*;
   use intrax_core::TunnelSpec;
+  use std::net::SocketAddr;
   use tokio::sync::mpsc;
 
   fn test_core() -> ServerCore {
@@ -1211,6 +1322,7 @@ mod session_tests {
       max_flows_per_client: 10_000,
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
       linux: LinuxConfig::default(),
+      handshake_auth: HandshakeAuthLimiter::default(),
     }
   }
 
@@ -1296,10 +1408,15 @@ mod session_tests {
   struct ScriptedChannel {
     incoming: mpsc::UnboundedReceiver<Message>,
     outgoing: mpsc::UnboundedSender<Message>,
+    peer: Option<SocketAddr>,
   }
 
   #[async_trait::async_trait]
   impl ControlChannel for ScriptedChannel {
+    fn peer_addr(&self) -> Option<SocketAddr> {
+      self.peer
+    }
+
     async fn send(&mut self, message: &Message) -> Result<(), IoError> {
       self
         .outgoing
@@ -1329,15 +1446,39 @@ mod session_tests {
     mpsc::UnboundedReceiver<Message>,
     tokio::task::JoinHandle<Result<(), IoError>>,
   ) {
+    spawn_session_with_peer(core, None)
+  }
+
+  fn spawn_session_with_peer(
+    core: &ServerCore,
+    peer: Option<SocketAddr>,
+  ) -> (
+    mpsc::UnboundedSender<Message>,
+    mpsc::UnboundedReceiver<Message>,
+    tokio::task::JoinHandle<Result<(), IoError>>,
+  ) {
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let channel = ScriptedChannel {
       incoming: in_rx,
       outgoing: out_tx,
+      peer,
     };
     let core = core.clone();
     let task = tokio::spawn(async move { core.handle_control(Box::new(channel)).await });
     (in_tx, out_rx, task)
+  }
+
+  fn hello_with_token(token: &str) -> Message {
+    Message::Hello(intrax_core::msg::Hello {
+      version: ProtocolVersion::CURRENT,
+      token: token.into(),
+      capabilities: crate::handshake::client_capabilities(),
+      client_id: None,
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
+    })
   }
 
   fn hello_with_client_id(client_id: Option<&str>) -> Message {
@@ -1840,6 +1981,49 @@ mod session_tests {
     assert!(list[0].client_transport.is_none());
     drop(tx);
     task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn handshake_auth_failure_rate_limits_by_peer_ip() {
+    let core = test_core();
+    let ip1 = SocketAddr::from(([10, 0, 0, 1], 40001));
+    let ip2 = SocketAddr::from(([10, 0, 0, 2], 40002));
+    let auth_error_code = |msg: Message| match msg {
+      Message::HelloResponse(r) => r.error.map(|e| e.code),
+      other => panic!("unexpected {other:?}"),
+    };
+    for _ in 0..HANDSHAKE_AUTH_LIMIT {
+      let (tx, mut rx, task) = spawn_session_with_peer(&core, Some(ip1));
+      tx.send(hello_with_token("bad")).unwrap();
+      assert_eq!(auth_error_code(rx.recv().await.unwrap()), Some(1));
+      drop(tx);
+      task.await.unwrap().unwrap();
+    }
+    // 封禁后即使 token 正确也返回限速错误码 10
+    let (tx, mut rx, task) = spawn_session_with_peer(&core, Some(ip1));
+    tx.send(hello_with_token("t")).unwrap();
+    assert_eq!(
+      auth_error_code(rx.recv().await.unwrap()),
+      Some(ERR_AUTH_RATE_LIMITED)
+    );
+    drop(tx);
+    task.await.unwrap().unwrap();
+    // 其他 IP 不受影响
+    let (tx2, mut rx2, task2) = spawn_session_with_peer(&core, Some(ip2));
+    tx2.send(hello_with_token("bad")).unwrap();
+    assert_eq!(auth_error_code(rx2.recv().await.unwrap()), Some(1));
+    drop(tx2);
+    task2.await.unwrap().unwrap();
+    let (tx3, mut rx3, task3) = spawn_session_with_peer(&core, Some(ip2));
+    tx3.send(hello_with_token("t")).unwrap();
+    assert_eq!(auth_error_code(rx3.recv().await.unwrap()), None);
+    drop(tx3);
+    task3.await.unwrap().unwrap();
+    let rendered = core.runtime.render_prometheus();
+    assert!(
+      rendered.contains("intrax_handshake_failures_total{reason=\"rate_limit\"} 1"),
+      "rendered={rendered}"
+    );
   }
 
   #[tokio::test]
