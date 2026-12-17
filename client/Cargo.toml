@@ -1,10 +1,10 @@
 [package]
 name = "intrax-client"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
-repository = "https://github.com/mankong-rs/intrax"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "intrax-client"
@@ -15,6 +15,6 @@ intrax-core = { workspace = true }
 intrax-control = { workspace = true }
 intrax-io = { workspace = true }
 intrax-client-dashboard = { workspace = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "time", "signal"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "macros", "time", "signal", "sync"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

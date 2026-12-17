@@ -1,9 +1,9 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
@@ -29,24 +29,21 @@ pub fn generate_test_certs() -> TestCerts {
     .push(DnType::CommonName, "intrax-test-ca");
   ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
   let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+  let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
 
   let server_key = KeyPair::generate().unwrap();
   let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
   server_params
     .distinguished_name
     .push(DnType::CommonName, "intrax-test-server");
-  let server_cert = server_params
-    .signed_by(&server_key, &ca_cert, &ca_key)
-    .unwrap();
+  let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
 
   let client_key = KeyPair::generate().unwrap();
   let mut client_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
   client_params
     .distinguished_name
     .push(DnType::CommonName, "intrax-test-client");
-  let client_cert = client_params
-    .signed_by(&client_key, &ca_cert, &ca_key)
-    .unwrap();
+  let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
 
   TestCerts {
     ca_der: ca_cert.der().clone(),
@@ -63,16 +60,23 @@ fn root_store(certs: &TestCerts) -> RootCertStore {
   roots
 }
 
-fn ensure_provider() {
-  if rustls::crypto::CryptoProvider::get_default().is_none() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-  }
+/// 项目统一使用 ring（避免 aws-lc-rs 的 cmake/C 构建依赖）。
+/// rustls 0.23.48+ 将 ring provider 标记为 deprecated（缺少后量子算法），
+/// 这里显式传入配置并复用同一实例，避免依赖进程级默认 provider。
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+  static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+  PROVIDER
+    .get_or_init(|| {
+      #[allow(deprecated)]
+      Arc::new(rustls::crypto::ring::default_provider())
+    })
+    .clone()
 }
 
 pub fn client_tls_config(certs: &TestCerts, alpn: &[u8]) -> Result<Arc<ClientConfig>, IoError> {
-  ensure_provider();
   let roots = root_store(certs);
-  let mut config = ClientConfig::builder()
+  let mut config = ClientConfig::builder_with_provider(crypto_provider())
+    .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_client_auth_cert(
       vec![certs.client_cert.clone()],
@@ -83,12 +87,14 @@ pub fn client_tls_config(certs: &TestCerts, alpn: &[u8]) -> Result<Arc<ClientCon
 }
 
 pub fn server_tls_config(certs: &TestCerts) -> Result<Arc<ServerConfig>, IoError> {
-  ensure_provider();
+  let provider = crypto_provider();
   let roots = Arc::new(root_store(certs));
-  let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
-    .build()
-    .map_err(|e| IoError::Tls(e.to_string()))?;
-  let mut config = ServerConfig::builder()
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+  let mut config = ServerConfig::builder_with_provider(provider)
+    .with_safe_default_protocol_versions()?
     .with_client_cert_verifier(verifier)
     .with_single_cert(
       vec![certs.server_cert.clone()],
@@ -101,10 +107,8 @@ pub fn server_tls_config(certs: &TestCerts) -> Result<Arc<ServerConfig>, IoError
 pub fn quic_client_config(certs: &TestCerts) -> Result<quinn::ClientConfig, IoError> {
   use quinn::crypto::rustls::QuicClientConfig;
 
-  ensure_provider();
-  let provider = rustls::crypto::ring::default_provider();
   let roots = root_store(certs);
-  let mut inner = ClientConfig::builder_with_provider(provider.into())
+  let mut inner = ClientConfig::builder_with_provider(crypto_provider())
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(roots)
     .with_client_auth_cert(
@@ -121,13 +125,13 @@ pub fn quic_client_config(certs: &TestCerts) -> Result<quinn::ClientConfig, IoEr
 pub fn quic_server_config(certs: &TestCerts) -> Result<quinn::ServerConfig, IoError> {
   use quinn::crypto::rustls::QuicServerConfig;
 
-  ensure_provider();
-  let provider = rustls::crypto::ring::default_provider();
+  let provider = crypto_provider();
   let roots = Arc::new(root_store(certs));
-  let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
-    .build()
-    .map_err(|e| IoError::Tls(e.to_string()))?;
-  let mut inner = ServerConfig::builder_with_provider(provider.into())
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+  let mut inner = ServerConfig::builder_with_provider(provider)
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_client_cert_verifier(verifier)
     .with_single_cert(
@@ -174,11 +178,11 @@ pub fn client_tls_config_from_pem(
   key_path: &Path,
   alpn: &[u8],
 ) -> Result<Arc<ClientConfig>, IoError> {
-  ensure_provider();
   let roots = root_store_from_path(ca_path)?;
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
-  let mut config = ClientConfig::builder()
+  let mut config = ClientConfig::builder_with_provider(crypto_provider())
+    .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_client_auth_cert(certs, key)?;
   config.alpn_protocols = vec![alpn.to_vec()];
@@ -190,14 +194,16 @@ pub fn server_tls_config_from_pem(
   cert_path: &Path,
   key_path: &Path,
 ) -> Result<Arc<ServerConfig>, IoError> {
-  ensure_provider();
+  let provider = crypto_provider();
   let roots = Arc::new(root_store_from_path(ca_path)?);
-  let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
-    .build()
-    .map_err(|e| IoError::Tls(e.to_string()))?;
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
-  let mut config = ServerConfig::builder()
+  let mut config = ServerConfig::builder_with_provider(provider)
+    .with_safe_default_protocol_versions()?
     .with_client_cert_verifier(verifier)
     .with_single_cert(certs, key)?;
   config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
@@ -209,13 +215,12 @@ pub fn server_tls_config_visitor_from_pem(
   cert_path: &Path,
   key_path: &Path,
 ) -> Result<Arc<ServerConfig>, IoError> {
-  ensure_provider();
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
-  let config = ServerConfig::builder()
+  let config = ServerConfig::builder_with_provider(crypto_provider())
+    .with_safe_default_protocol_versions()?
     .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| IoError::Tls(e.to_string()))?;
+    .with_single_cert(certs, key)?;
   Ok(Arc::new(config))
 }
 
@@ -235,12 +240,10 @@ pub fn quic_client_config_from_pem(
 ) -> Result<quinn::ClientConfig, IoError> {
   use quinn::crypto::rustls::QuicClientConfig;
 
-  ensure_provider();
-  let provider = rustls::crypto::ring::default_provider();
   let roots = root_store_from_path(ca_path)?;
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
-  let mut inner = ClientConfig::builder_with_provider(provider.into())
+  let mut inner = ClientConfig::builder_with_provider(crypto_provider())
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(roots)
     .with_client_auth_cert(certs, key)?;
@@ -258,15 +261,15 @@ pub fn quic_server_config_from_pem(
 ) -> Result<quinn::ServerConfig, IoError> {
   use quinn::crypto::rustls::QuicServerConfig;
 
-  ensure_provider();
-  let provider = rustls::crypto::ring::default_provider();
+  let provider = crypto_provider();
   let roots = Arc::new(root_store_from_path(ca_path)?);
-  let verifier = rustls::server::WebPkiClientVerifier::builder(roots)
-    .build()
-    .map_err(|e| IoError::Tls(e.to_string()))?;
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
-  let mut inner = ServerConfig::builder_with_provider(provider.into())
+  let mut inner = ServerConfig::builder_with_provider(provider)
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_client_cert_verifier(verifier)
     .with_single_cert(certs, key)?;

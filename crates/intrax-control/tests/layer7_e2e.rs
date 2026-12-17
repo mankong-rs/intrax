@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
 use intrax_io::cert::{
-  ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
+  ALPN_CONTROL, ALPN_DATA, client_tls_config, crypto_provider, generate_test_certs,
+  server_tls_config,
 };
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
 use rustls::pki_types::ServerName;
@@ -157,12 +158,13 @@ async fn http_unknown_host_returns_404() {
 
 #[tokio::test]
 async fn https_pass_through_tunnel() {
-  let _ = rustls::crypto::ring::default_provider().install_default();
   let certs = generate_test_certs();
   // 本地 TLS echo 服务（用 server 证书，不要求客户端证书）
   let local_addr: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
   let local_server_cfg = Arc::new(
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(crypto_provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
       .with_no_client_auth()
       .with_single_cert(
         vec![certs.server_cert.clone()],
@@ -224,7 +226,9 @@ async fn https_pass_through_tunnel() {
   let mut roots = rustls::RootCertStore::empty();
   roots.add(certs.ca_der.clone()).unwrap();
   let ext_cfg = Arc::new(
-    rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder_with_provider(crypto_provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
       .with_root_certificates(roots)
       .with_no_client_auth(),
   );
@@ -257,7 +261,6 @@ async fn https_pass_through_tunnel() {
 
 #[tokio::test]
 async fn https_terminate_tunnel() {
-  let _ = rustls::crypto::ring::default_provider().install_default();
   let certs = generate_test_certs();
   let server_tls = server_tls_config(&certs).unwrap();
   let (c, d, _addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
@@ -283,7 +286,9 @@ async fn https_terminate_tunnel() {
   };
   // 服务端持有证书，面向公网访客终止 TLS（不要求客户端证书）
   let visitor_cfg = Arc::new(
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(crypto_provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
       .with_no_client_auth()
       .with_single_cert(
         vec![certs.server_cert.clone()],
@@ -323,7 +328,9 @@ async fn https_terminate_tunnel() {
   let mut roots = rustls::RootCertStore::empty();
   roots.add(certs.ca_der.clone()).unwrap();
   let ext_cfg = Arc::new(
-    rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder_with_provider(crypto_provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
       .with_root_certificates(roots)
       .with_no_client_auth(),
   );

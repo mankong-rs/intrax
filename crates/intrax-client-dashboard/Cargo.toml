@@ -1,15 +1,15 @@
 [package]
 name = "intrax-client-dashboard"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-tracing = "0.1"
+tracing = { workspace = true }
 intrax-control = { workspace = true }
 intrax-core = { workspace = true }
 intrax-dashboard-web = { workspace = true }
-axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+axum = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

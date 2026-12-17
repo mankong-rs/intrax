@@ -1,7 +1,13 @@
 # intrax 使用指南
 
 本文覆盖 **服务端 / 客户端 / Web 面板** 的完整使用方法。配置字段的逐项说明见
-`packaging/server.toml.example` 与 `packaging/client.toml.example`。
+[server.toml.example](../packaging/server.toml.example) 与
+[client.toml.example](../packaging/client.toml.example)。
+
+> **构建与依赖**：从源码构建需 **Rust 1.88+** 与 C 编译器（构建 `ring`）；依赖版本统一在根目录
+> `[workspace.dependencies]` 管理，CI 与发布使用 `--locked`。完整环境要求、构建与交叉编译命令见
+> [README 第 1 节](../README.md#1-构建)。运行时无额外系统依赖；Linux 的 kTLS 与 io_uring 为可选增强
+> （见 [README 第 5 节](../README.md#5-linux-部署要点)）。
 
 ## 0. 角色与拓扑
 
@@ -58,7 +64,8 @@ token = "change-me"
 
 按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
 `dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
-`[limits.*]`（配额与限速）。完整字段见示例文件。
+`[limits.*]`（配额与限速）。完整字段见 [server.toml.example](../packaging/server.toml.example)
+或 [README 第 3 节](../README.md#3-服务端配置servertoml)。
 
 ### 2.2 启动
 
@@ -69,7 +76,7 @@ intrax-server server.toml
 #   2026-... INFO intrax-dashboard listening on http://127.0.0.1:7500   （如启用面板）
 ```
 
-后台方式：systemd 或 pm2，见 README 第 5 节。
+后台方式：systemd 或 pm2，见 [README 第 5 节](../README.md#5-linux-部署要点)。
 
 ### 2.3 验证
 
@@ -88,6 +95,9 @@ curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/sessions
 ```bash
 cp packaging/client.toml.example client.toml
 ```
+
+完整字段见 [client.toml.example](../packaging/client.toml.example) 或
+[README 第 4 节](../README.md#4-客户端配置与端口转发clienttoml)。
 
 最小可用：
 
@@ -237,6 +247,7 @@ intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 
 | 现象 | 排查 |
 |------|------|
+| 从源码构建失败 | 确认 Rust ≥ 1.88 且可用的 C 编译器（`ring`）；需要构建面板时确认 Node/npm 或 Vite+ 可用（见 README 第 1、7 节） |
 | 客户端一直重连 | 服务端 `control_port` 可达？token 一致？证书/CA 正确？ |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
 | 服务端拒绝启动（dashboard_token） | `dashboard_bind` 非 loopback 必须配 `dashboard_token` |

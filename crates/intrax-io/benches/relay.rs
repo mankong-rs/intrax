@@ -1,6 +1,8 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
+
+use criterion::{Criterion, criterion_group, criterion_main};
 
 use async_trait::async_trait;
 use intrax_io::error::IoError;

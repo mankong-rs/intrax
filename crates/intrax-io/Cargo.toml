@@ -1,24 +1,24 @@
 [package]
 name = "intrax-io"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 intrax-core = { workspace = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-quinn = "0.11"
-rcgen = "0.13"
-rustls-pemfile = "2"
-pem = "3"
-async-trait = "0.1"
-bytes = "1"
-tracing = "0.1"
-serde = { version = "1", features = ["derive"] }
-libc = "0.2"
-io-uring = { version = "0.7", optional = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls-pemfile = { workspace = true }
+pem = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+libc = { workspace = true }
+io-uring = { workspace = true, optional = true }
 
 [features]
 # io_uring 零拷贝转发（仅 Linux 启用，对其他平台无副作用）
@@ -29,5 +29,5 @@ name = "relay"
 harness = false
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["async_tokio"] }
-tokio = { version = "1", features = ["full", "macros", "test-util"] }
+criterion = { workspace = true, features = ["async_tokio"] }
+tokio = { workspace = true, features = ["full", "macros", "test-util"] }

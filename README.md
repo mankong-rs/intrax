@@ -7,20 +7,34 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 增强：kTLS Phase A（内核 TLS ULP 激活）、可选 io_uring splice 零拷贝
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [路线图](docs/roadmap.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
 ## 1. 构建
 
+环境要求：
+
+- **Rust 1.88+**（MSRV 见根 `Cargo.toml` 的 `[workspace.package]`；`rust-toolchain.toml` 默认使用 stable）
+- C 编译器（`cc`），用于构建 `ring`；不依赖 `aws-lc-rs` / `cmake`
+- 首次构建或前端输入有变更时需 Node.js + npm（或 Vite+ `vp`）自动构建 `web/`；已有最新 `web/dist` 时可跳过
+- 依赖版本与共用特性统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 管理，CI 与发布统一带 `--locked`
+
 ```bash
 # 本机原生构建
-cargo build --release -p intrax-server -p intrax-client
+cargo build --release --locked -p intrax-server -p intrax-client
+
+# 本机检查（与 CI 一致）
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 
 # macOS → Linux 交叉编译（需 zig + cargo-zigbuild）
-cargo zigbuild --release --target x86_64-unknown-linux-gnu -p intrax-server -p intrax-client
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu -p intrax-server -p intrax-client
 # 启用 io_uring splice 卸载（feature 定义在 intrax-io）
-cargo zigbuild --release --target x86_64-unknown-linux-gnu -p intrax-server --features intrax-io/io-uring
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
+  -p intrax-server -p intrax-client --features intrax-io/io-uring
+# 或直接使用脚本：scripts/cross-build.sh
 
 # 发布（cargo-dist，见第 6 节）
 cargo dist build --tag=v0.1.0
@@ -55,25 +69,25 @@ intrax-server gencert ./certs
 
 字段（严格模式，`deny_unknown_fields`，只允许下列键）：
 
-| 字段              | 类型    | 说明                                     |
-| ----------------- | ------- | ---------------------------------------- |
-| `bind`            | string  | 监听地址，如 `0.0.0.0`                   |
-| `control_port`    | u16     | 控制/数据复用端口（TLS，ALPN 区分）      |
-| `tls_cert_path`   | string  | 服务端证书                               |
-| `tls_key_path`    | string  | 服务端私钥                               |
-| `ca_cert_path`    | string  | 根 CA（用于校验客户端证书，强制 mTLS）   |
-| `token`           | string  | 注册 Token，须与客户端一致               |
-| `transport`       | string  | `tcp`（默认）或 `quic`                   |
-| `http_port`       | u16?    | 访客侧 HTTP 监听端口（域名路由用）       |
-| `https_port`      | u16?    | 访客侧 HTTPS 监听端口（TLS 终结用）      |
-| `https_cert_path` | string? | HTTPS 终结证书；缺省复用 `tls_cert_path` |
-| `https_key_path`  | string? | HTTPS 终结私钥；缺省复用 `tls_key_path`  |
-| `dashboard_port`  | u16?    | metrics 仪表盘端口                       |
-| `ledger_dir`      | string? | 流量账本目录；缺省则仅进程内计量（不持久化） |
-| `ledger_flush_secs` | u64?  | 账本 flush 周期（秒），默认 60             |
-| `ledger_retain_days` | u32? | 账本保留天数；缺省不自动清理               |
-| `dashboard_bind`  | string? | 面板绑定地址，默认 `127.0.0.1`            |
-| `dashboard_token` | string? | 面板鉴权 Token；非 loopback 绑定时必填      |
+| 字段                 | 类型    | 说明                                         |
+| -------------------- | ------- | -------------------------------------------- |
+| `bind`               | string  | 监听地址，如 `0.0.0.0`                       |
+| `control_port`       | u16     | 控制/数据复用端口（TLS，ALPN 区分）          |
+| `tls_cert_path`      | string  | 服务端证书                                   |
+| `tls_key_path`       | string  | 服务端私钥                                   |
+| `ca_cert_path`       | string  | 根 CA（用于校验客户端证书，强制 mTLS）       |
+| `token`              | string  | 注册 Token，须与客户端一致                   |
+| `transport`          | string  | `tcp`（默认）或 `quic`                       |
+| `http_port`          | u16?    | 访客侧 HTTP 监听端口（域名路由用）           |
+| `https_port`         | u16?    | 访客侧 HTTPS 监听端口（TLS 终结用）          |
+| `https_cert_path`    | string? | HTTPS 终结证书；缺省复用 `tls_cert_path`     |
+| `https_key_path`     | string? | HTTPS 终结私钥；缺省复用 `tls_key_path`      |
+| `dashboard_port`     | u16?    | metrics 仪表盘端口                           |
+| `dashboard_bind`     | string? | 面板绑定地址，默认 `127.0.0.1`               |
+| `dashboard_token`    | string? | 面板鉴权 Token；非 loopback 绑定时必填       |
+| `ledger_dir`         | string? | 流量账本目录；缺省则仅进程内计量（不持久化） |
+| `ledger_flush_secs`  | u64?    | 账本 flush 周期（秒），默认 60               |
+| `ledger_retain_days` | u32?    | 账本保留天数；缺省不自动清理                 |
 
 示例：
 
@@ -99,6 +113,7 @@ transport = "tcp"
 # [limits.default]
 # daily_egress_bytes = 0   # 字节/日；0 = 不限
 # egress_bps = 0           # 字节/秒；0 = 不限
+# burst_bytes = 0          # 令牌桶突发；0 = 取 egress_bps
 #
 # [limits.tunnels."tcp:2222"]
 # daily_egress_bytes = 1073741824
@@ -140,16 +155,19 @@ intrax-server server.toml
 
 字段：
 
-| 字段               | 类型   | 说明                   |
-| ------------------ | ------ | ---------------------- |
-| `server_addr`      | string | 服务端地址/IP          |
-| `server_port`      | u16    | 服务端 `control_port`  |
-| `token`            | string | 与服务端一致           |
-| `client_cert_path` | string | 客户端证书             |
-| `client_key_path`  | string | 客户端私钥             |
-| `ca_cert_path`     | string | 根 CA                  |
-| `transport`        | string | `tcp`（默认）或 `quic` |
-| `tunnels`          | list   | 见下                   |
+| 字段               | 类型    | 说明                                   |
+| ------------------ | ------- | -------------------------------------- |
+| `server_addr`      | string  | 服务端地址/IP                          |
+| `server_port`      | u16     | 服务端 `control_port`                  |
+| `token`            | string  | 与服务端一致                           |
+| `client_cert_path` | string  | 客户端证书                             |
+| `client_key_path`  | string  | 客户端私钥                             |
+| `ca_cert_path`     | string  | 根 CA                                  |
+| `transport`        | string  | `tcp`（默认）或 `quic`                 |
+| `tunnels`          | list    | 见下                                   |
+| `dashboard_port`   | u16?    | 本地面板端口（可选；见第 7 节）        |
+| `dashboard_bind`   | string? | 面板绑定地址，默认 `127.0.0.1`         |
+| `dashboard_token`  | string? | 面板鉴权 Token；非 loopback 绑定时必填 |
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
 
@@ -266,6 +284,8 @@ tls_terminate = true
 - **特权端口（<1024）**：以 root 运行、前置反向代理，或 `setcap`。
 
 ### systemd 单元（示例）
+
+仓库提供带加固选项的示例：[packaging/intrax-server.service](packaging/intrax-server.service)。最小示例：
 
 ```ini
 [Unit]
@@ -387,7 +407,13 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-CI（`.github/workflows/ci.yml`）在每次 PR/推送到 `main` 时跑 `fmt` / `clippy -D warnings` / `test`；
+CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`
+- `cargo-deny`（advisories / bans / licenses / sources）
+- Linux `io-uring` feature 测试：`cargo test -p intrax-io --features io-uring --locked`
+- 前端：`npm ci && npm run check && npm run test && npm run build`
+
 Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和。
 
 > **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 `kTLS`（Phase A）与 `io_uring` splice 为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。
@@ -396,43 +422,28 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 
 ## 7. Dashboard 前端
 
-前端工程在 `web/`，技术栈：React 19 + TypeScript + **Vite+**（`vp`，Vite 8 / Rolldown）+ Tailwind CSS v4 + Zustand + React Router + Recharts。构建产物 `web/dist` 由 `intrax-dashboard` 的 `build.rs` 按需自动构建，并由 `rust-embed` 嵌入二进制，axum 提供静态资源与 SPA fallback。
+前端工程在 `web/`，技术栈：React 19 + TypeScript + **Vite+**（`vp`，Vite 8 / Rolldown）+ Tailwind CSS v4 + Zustand + React Router + Recharts。构建产物 `web/dist` 由 `intrax-dashboard-web` 的 `build.rs` 按需自动构建，并由 `rust-embed` 嵌入二进制，axum 提供静态资源与 SPA fallback。
+
+### 开发与构建
 
 - **开发**：
   - 终端 A：`cargo run -p intrax-server server.toml`（提供 API/WS）
-  - 终端 B：`cd web && npm install && npm run dev`（`vp dev`，proxy `/api`、`/ws`、`/metrics` 到 `dashboard_port`，默认 7500）
-- **构建**：`cd web && npm run build`。之后 `cargo build` 会通过 `build.rs` 自动构建前端（需要 `vp` 或 Node+包管理器）。
+  - 终端 B：`cd web && npm ci && npm run dev`（`vp dev`，proxy `/api`、`/ws`、`/metrics` 到 `dashboard_port`，默认 7500）
+- **构建**：`cd web && npm run build`。`cargo build` 也会在 `web/dist` 缺失或前端输入变更时通过 `build.rs` 自动构建（需要 `vp` 或 Node + 包管理器）。
 - **检查/测试**：`cd web && npm run check`（`vp check`：Oxlint + Oxfmt + tsgo）、`npm run test`（`vp test`，Vitest）。
-- **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`。两端共用同一前端，按角色渲染：
-  - **服务端**：Overview（KPI/实时吞吐）· Tunnels（排序/过滤/配额）· Clients（在线会话，可断开）· Traffic（区间报表）· Limits（在线编辑并热应用）· Settings（token）。
-  - **客户端**：Overview（连接状态/流量/事件）· Tunnels（增删改隧道、重连）· Logs（WARN/ERROR）· Settings（token）。
+- **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`；客户端面板同理配置 `dashboard_port`（如 7600）。
+- 安装 Vite+（可选，若已有 Node + 包管理器可跳过）：`curl -fsSL https://vite.plus | bash`，或使用 `web/node_modules/.bin/vp`（`npm run` 会自动使用它）。
 
-> 完整的服务端/客户端/Web 面板使用说明见 **[docs/usage.md](docs/usage.md)**。
+### 面板要点
 
-> 安装 Vite+（可选，若已有 Node+包管理器可跳过）：`curl -fsSL https://vite.plus | bash`，或使用 `web/` 内 `node_modules/.bin/vp`（`npm run` 会自动使用它）。
+两端共用同一前端产物，由 `GET /api/v1/meta` 返回 `{role: "server" | "client"}` 决定渲染：
 
-### 客户端面板
+- **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Settings；支持在线编辑 `[limits]`（写回 `server.toml` 并热应用）、查看在线会话并断开。
+- **客户端面板**：Overview / Tunnels / Logs / Settings；支持增删改隧道（热应用并写回 `client.toml`）、手动重连。
+- **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。
+- **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 
-`intrax-client` 可开启本地面板：在 `client.toml` 配置 `dashboard_port`（如 7600）与可选 `dashboard_bind`（默认 `127.0.0.1`）。
-
-```toml
-dashboard_port = 7600
-dashboard_bind = "127.0.0.1"
-```
-
-- 访问 `http://<host>:<dashboard_port>`：Overview（连接状态 / 实时流量 / 最近事件）、Tunnels（只读）、Logs（WARN/ERROR）。
-- 页面按角色渲染：服务端面板与客户端面板共用**同一前端产物**，由 `GET /api/v1/meta` 返回 `{role: "server"|"client"}` 区分。
-- `dashboard_bind` 非 loopback 时必须配置 `dashboard_token`，否则拒绝启动；鉴权已在阶段 2 生效（401 时前端提示输入 token）。
-- 面板支持**增删改隧道**（热应用 + 写回 `client.toml`）与**手动重连**。
-
-### 服务端面板鉴权与在线管理
-
-- `dashboard_bind`（默认 `127.0.0.1`）与 `dashboard_token`：绑定非 loopback 时必须配置 token，否则拒绝启动。
-- 面板（server 角色）支持：编辑 `[limits]`（写回 `server.toml` 并热应用）、查看在线会话并断开。
-- 配置了 token 时，`/metrics`、`/api/*`、`/ws` 均需 `Authorization: Bearer`；面板 **Settings** 页可设置 token（存于浏览器，刷新生效）。
-- 进程支持 SIGINT/SIGTERM 优雅关闭（含账本最终 flush）。
-
-> **行为变更**：服务端 dashboard 默认绑定由 `0.0.0.0` 改为 `127.0.0.1`。远程访问请显式设置 `dashboard_bind = "0.0.0.0"` 且配置 `dashboard_token`。
+> 页面说明、典型操作与故障排查见 **[docs/usage.md](docs/usage.md)**。
 
 ---
 
