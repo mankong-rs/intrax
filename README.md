@@ -485,7 +485,7 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
   - 终端 A：`cargo run -p intrax-server server.toml`（提供 API/WS）
   - 终端 B：`cd web && npm ci && npm run dev`（`vp dev`，proxy `/api`、`/ws`、`/metrics` 到 `dashboard_port`，默认 7500）
 - **构建**：`cd web && npm run build`。`cargo build` 也会在 `web/dist` 缺失或前端输入变更时通过 `build.rs` 自动构建（需要 `vp` 或 Node + 包管理器）。
-- **检查/测试**：`cd web && npm run check`（`vp check`：Oxlint + Oxfmt + tsgo）、`npm run test`（`vp test`，Vitest）。
+- **检查/测试**：`cd web && npm run check`（`vp check`：Oxlint + Oxfmt + tsgo）、`npm run test`（`vp test`，Vitest）、`npm run test:e2e`（Playwright；首次需 `npx playwright install chromium`）。
 - **访问**：启动服务端后打开 `http://<host>:<dashboard_port>`；客户端面板同理配置 `dashboard_port`（如 7600）。
 - 安装 Vite+（可选，若已有 Node + 包管理器可跳过）：`curl -fsSL https://vite.plus | bash`，或使用 `web/node_modules/.bin/vp`（`npm run` 会自动使用它）。
 
