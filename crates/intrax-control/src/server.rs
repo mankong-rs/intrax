@@ -424,6 +424,13 @@ impl ServerCore {
           };
           let res =
             intrax_io::linux::splice_relay::relay_splice(ktls, tcp_socket, prefix, meters).await;
+          if let Ok(outcome) = &res
+            && outcome.fell_back
+          {
+            self
+              .runtime
+              .linux_fastpath_fallback(LinuxFallbackReason::SpliceUnsupported);
+          }
           if let Some(c) = &tcounters {
             c.flow_ended(res.is_err());
           }

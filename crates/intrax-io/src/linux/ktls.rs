@@ -61,6 +61,46 @@ pub enum HandoffStage {
   Rx,
 }
 
+#[cfg(debug_assertions)]
+mod fault {
+  use super::HandoffStage;
+  use std::sync::atomic::{AtomicU8, Ordering};
+
+  static STAGE: AtomicU8 = AtomicU8::new(0);
+
+  fn code(stage: HandoffStage) -> u8 {
+    match stage {
+      HandoffStage::Ulp => 1,
+      HandoffStage::Extract => 2,
+      HandoffStage::Tx => 3,
+      HandoffStage::Rx => 4,
+    }
+  }
+
+  pub fn inject(stage: HandoffStage) {
+    STAGE.store(code(stage), Ordering::Release);
+  }
+
+  pub fn take(stage: HandoffStage) -> bool {
+    let want = code(stage);
+    STAGE
+      .compare_exchange(want, 0, Ordering::AcqRel, Ordering::Relaxed)
+      .is_ok()
+  }
+}
+
+/// 测试辅助：在指定移交阶段注入一次失败。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn testing_inject_handoff_fault(stage: HandoffStage) {
+  fault::inject(stage);
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn take_handoff_fault(stage: HandoffStage) -> bool {
+  fault::take(stage)
+}
+
 #[derive(Debug)]
 pub struct HandoffError {
   pub stage: HandoffStage,
@@ -223,16 +263,32 @@ fn install_one(
 
 /// 在已连接的 TCP socket 上开启 tls ULP。返回 `Ok(false)` 表示内核不支持（安全回落）。
 pub fn enable_ulp(fd: RawFd) -> Result<bool, IoError> {
+  #[cfg(debug_assertions)]
+  if take_handoff_fault(HandoffStage::Ulp) {
+    return Err(IoError::Io(io::Error::other("injected kTLS ULP failure")));
+  }
   crate::ktls::try_enable_ktls_ulp(fd)
 }
 
 /// 安装 TX 方向密钥（TLS 1.3 AES-GCM / ChaCha20）。
 pub fn install_tx(fd: RawFd, secrets: &ConnectionTrafficSecrets, seq: u64) -> Result<(), IoError> {
+  #[cfg(debug_assertions)]
+  if take_handoff_fault(HandoffStage::Tx) {
+    return Err(IoError::Io(io::Error::other(
+      "injected kTLS TX install failure",
+    )));
+  }
   install_one(fd, TLS_TX, secrets, seq)
 }
 
 /// 安装 RX 方向密钥（TLS 1.3 AES-GCM / ChaCha20）。
 pub fn install_rx(fd: RawFd, secrets: &ConnectionTrafficSecrets, seq: u64) -> Result<(), IoError> {
+  #[cfg(debug_assertions)]
+  if take_handoff_fault(HandoffStage::Rx) {
+    return Err(IoError::Io(io::Error::other(
+      "injected kTLS RX install failure",
+    )));
+  }
   install_one(fd, TLS_RX, secrets, seq)
 }
 

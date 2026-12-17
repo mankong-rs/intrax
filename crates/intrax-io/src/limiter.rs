@@ -46,6 +46,8 @@ pub struct LimitStatus {
 struct TunnelState {
   day: u64,
   used_egress: u64,
+  /// 已在途、尚未提交的 egress 预留字节（仅当前 day 有效）。
+  reserved_egress: u64,
   tokens: f64,
   last_refill: tokio::time::Instant,
 }
@@ -66,6 +68,7 @@ impl TunnelHandle {
       state: Mutex::new(TunnelState {
         day: now_secs / 86_400,
         used_egress: 0,
+        reserved_egress: 0,
         tokens: burst,
         last_refill: tokio::time::Instant::now(),
       }),
@@ -93,23 +96,24 @@ impl TunnelHandle {
     self.spec().egress_bps > 0
   }
 
-  fn roll_day(&self, st: &mut TunnelState, now_secs: u64) {
+  fn roll_day(st: &mut TunnelState, now_secs: u64) {
     let day = now_secs / 86_400;
     if st.day != day {
       st.day = day;
       st.used_egress = 0;
+      st.reserved_egress = 0;
     }
   }
 
-  /// 是否已超当日配额（无限额恒 false，免加锁）。
+  /// 是否已无当日剩余额度（已用 + 在途预留 >= 配额；无限额恒 false）。
   pub fn over_quota(&self, now_secs: u64) -> bool {
     let spec = self.spec();
     if spec.daily_egress_bytes == 0 {
       return false;
     }
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    self.roll_day(&mut st, now_secs);
-    st.used_egress >= spec.daily_egress_bytes
+    Self::roll_day(&mut st, now_secs);
+    st.used_egress.saturating_add(st.reserved_egress) >= spec.daily_egress_bytes
   }
 
   /// 记录 egress 字节（无限额时免加锁）。
@@ -118,7 +122,7 @@ impl TunnelHandle {
       return;
     }
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    self.roll_day(&mut st, now_secs);
+    Self::roll_day(&mut st, now_secs);
     st.used_egress = st.used_egress.saturating_add(n);
   }
 
@@ -135,18 +139,19 @@ impl TunnelHandle {
   pub fn status(&self, now_secs: u64) -> LimitStatus {
     let spec = self.spec();
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    self.roll_day(&mut st, now_secs);
+    Self::roll_day(&mut st, now_secs);
     let quota = spec.daily_egress_bytes;
+    let committed = st.used_egress.saturating_add(st.reserved_egress);
     LimitStatus {
       daily_quota: quota,
       used_today: st.used_egress,
       remaining: if quota == 0 {
         0
       } else {
-        quota.saturating_sub(st.used_egress)
+        quota.saturating_sub(committed)
       },
       egress_bps: spec.egress_bps,
-      limited: quota > 0 && st.used_egress >= quota,
+      limited: quota > 0 && committed >= quota,
     }
   }
 
@@ -174,6 +179,84 @@ impl TunnelHandle {
       st.tokens = 0.0;
       st.last_refill = now + wait;
       wait
+    }
+  }
+}
+
+/// 多作用域 egress 额度预留守护。
+///
+/// 取数前按固定顺序锁住所有句柄，计算共同可用额度并写入 reserved；实际读取后
+/// `commit(actual)` 将实际字节转为 used 并释放剩余预留；EOF/错误/取消时 Drop 释放预留。
+/// 预留按 UTC day 归属：跨日后旧日预留不占用新日额度。
+pub struct EgressReservation {
+  handles: Vec<Arc<TunnelHandle>>,
+  day: u64,
+  reserved: u64,
+}
+
+impl EgressReservation {
+  pub fn acquire(handles: &[Arc<TunnelHandle>], max: usize, now_secs: u64) -> Self {
+    let day = now_secs / 86_400;
+    let mut ordered: Vec<Arc<TunnelHandle>> = Vec::with_capacity(handles.len());
+    for h in handles {
+      if !ordered.iter().any(|x| Arc::as_ptr(x) == Arc::as_ptr(h)) {
+        ordered.push(h.clone());
+      }
+    }
+    // 全局固定锁序（按句柄地址）避免双作用域并发预留死锁。
+    ordered.sort_by_key(|h| Arc::as_ptr(h) as usize);
+    let specs: Vec<LimitSpec> = ordered.iter().map(|h| h.spec()).collect();
+    let mut limit = max as u64;
+    {
+      let mut guards = Vec::with_capacity(ordered.len());
+      for (h, spec) in ordered.iter().zip(specs.iter()) {
+        let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+        TunnelHandle::roll_day(&mut st, now_secs);
+        if spec.daily_egress_bytes > 0 {
+          let committed = st.used_egress.saturating_add(st.reserved_egress);
+          limit = limit.min(spec.daily_egress_bytes.saturating_sub(committed));
+        }
+        guards.push(st);
+      }
+      for st in &mut guards {
+        st.reserved_egress = st.reserved_egress.saturating_add(limit);
+      }
+    }
+    Self {
+      handles: ordered,
+      day,
+      reserved: limit,
+    }
+  }
+
+  pub fn amount(&self) -> usize {
+    self.reserved as usize
+  }
+
+  pub fn commit(mut self, actual: usize) {
+    let actual = (actual as u64).min(self.reserved);
+    let reserved = self.reserved;
+    self.reserved = 0;
+    for h in &self.handles {
+      let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+      if st.day == self.day {
+        st.reserved_egress = st.reserved_egress.saturating_sub(reserved);
+        st.used_egress = st.used_egress.saturating_add(actual);
+      }
+    }
+  }
+}
+
+impl Drop for EgressReservation {
+  fn drop(&mut self) {
+    if self.reserved == 0 {
+      return;
+    }
+    for h in &self.handles {
+      let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+      if st.day == self.day {
+        st.reserved_egress = st.reserved_egress.saturating_sub(self.reserved);
+      }
     }
   }
 }
@@ -473,14 +556,20 @@ impl LimitedRead {
 #[async_trait]
 impl DataRead for LimitedRead {
   async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    if buf.is_empty() {
+      return Ok(0);
+    }
     let now = now_unix();
-    if self.handles.iter().any(|h| h.over_quota(now)) {
+    let reservation = EgressReservation::acquire(&self.handles, buf.len(), now);
+    let cap = reservation.amount();
+    if cap == 0 {
       return Err(IoError::Closed);
     }
-    let n = self.inner.read(buf).await?;
+    let n = self.inner.read(&mut buf[..cap]).await?;
     if n == 0 {
       return Ok(0);
     }
+    reservation.commit(n);
     for t in &self.targets {
       t.fetch_add(n as u64, Ordering::Relaxed);
     }
@@ -493,9 +582,6 @@ impl DataRead for LimitedRead {
     }
     if !wait.is_zero() {
       tokio::time::sleep(wait).await;
-    }
-    for h in &self.handles {
-      h.record_egress(n as u64, now);
     }
     Ok(n)
   }
@@ -776,6 +862,88 @@ mod tests {
     assert_eq!(client_h.status(now_unix()).used_today, 5);
     // 客户端配额用尽 → 关流（即便隧道仍有额度）
     assert!(r.read(&mut buf).await.is_err());
+  }
+
+  #[tokio::test]
+  async fn limited_read_truncates_to_remaining_quota() {
+    let lim = Limiter::new(spec(5), BTreeMap::new());
+    let h = lim.handle("tcp:1", now_unix());
+    let mut r = LimitedRead::new(
+      Box::new(FixedRead {
+        data: vec![9u8; 8],
+        pos: 0,
+      }),
+      vec![h.clone()],
+      Vec::new(),
+    );
+    let mut buf = [0u8; 8];
+    assert_eq!(r.read(&mut buf).await.unwrap(), 5);
+    assert_eq!(h.status(now_unix()).used_today, 5);
+    assert!(r.read(&mut buf).await.is_err());
+  }
+
+  #[test]
+  fn reservation_shared_by_scopes_releases_on_drop_and_commit() {
+    let lim = Limiter::from_limits(LimitsConfig {
+      default: spec(100),
+      tunnels: BTreeMap::new(),
+      client_default: spec(5),
+      clients: BTreeMap::new(),
+    });
+    let now = 10;
+    let th = lim.handle_tunnel("tcp:1", now);
+    let ch = lim.handle_client("c1", now);
+    let handles = vec![th.clone(), ch.clone()];
+
+    let res = EgressReservation::acquire(&handles, 8, now);
+    assert_eq!(res.amount(), 5);
+    assert_eq!(ch.status(now).remaining, 0);
+    assert_eq!(ch.status(now).used_today, 0);
+    // 在途预留阻止第二次超额预留
+    let res2 = EgressReservation::acquire(&handles, 4, now);
+    assert_eq!(res2.amount(), 0);
+    drop(res2);
+    res.commit(3);
+    assert_eq!(th.status(now).used_today, 3);
+    assert_eq!(ch.status(now).used_today, 3);
+    assert_eq!(ch.status(now).remaining, 2);
+
+    // Drop 释放未消费预留，不增加 used
+    let res3 = EgressReservation::acquire(&handles, 9, now);
+    assert_eq!(res3.amount(), 2);
+    drop(res3);
+    assert_eq!(ch.status(now).used_today, 3);
+    assert_eq!(ch.status(now).remaining, 2);
+  }
+
+  #[test]
+  fn reservation_day_rollover_and_hot_lower_quota() {
+    let lim = Limiter::new(spec(10), BTreeMap::new());
+    let day1 = 86_400 * 3 + 10;
+    let day2 = 86_400 * 4 + 10;
+    let h = lim.handle("tcp:1", day1);
+    let handles = vec![h.clone()];
+    let res = EgressReservation::acquire(&handles, 10, day1);
+    assert_eq!(res.amount(), 10);
+    assert_eq!(h.status(day1).remaining, 0);
+    // 新的一天不受旧日预留影响
+    let res2 = EgressReservation::acquire(&handles, 10, day2);
+    assert_eq!(res2.amount(), 10);
+    res.commit(4); // 跨日提交不污染新日 used
+    assert_eq!(h.status(day2).used_today, 0);
+    res2.commit(6);
+    assert_eq!(h.status(day2).used_today, 6);
+
+    // 热降低配额到已用量以下，拒绝新预留
+    lim.set_tunnel(
+      "tcp:1",
+      LimitSpec {
+        daily_egress_bytes: 3,
+        ..Default::default()
+      },
+    );
+    let res3 = EgressReservation::acquire(&handles, 4, day2);
+    assert_eq!(res3.amount(), 0);
   }
 
   #[test]

@@ -25,6 +25,8 @@ use crate::linux::record::{
 };
 
 const MAX_HANDSHAKE_BUF: usize = 16 * 1024;
+const MAX_CONTROL_MESSAGES_PER_RECORD: usize = 32;
+const MAX_CONTROL_RECORDS_PER_READ: usize = 64;
 const READ_BUF_SIZE: usize = 18 * 1024;
 const TX_REKEY_NUMERATOR: u64 = 1;
 const TX_REKEY_DENOMINATOR: u64 = 2;
@@ -235,6 +237,7 @@ impl Shared {
             "post-handshake control buffer exceeded".into(),
           ));
         }
+        let mut messages = 0usize;
         loop {
           if rx.hs_buf.len() < 4 {
             break;
@@ -248,6 +251,12 @@ impl Shared {
           }
           if rx.hs_buf.len() < 4 + len {
             break;
+          }
+          messages += 1;
+          if messages > MAX_CONTROL_MESSAGES_PER_RECORD {
+            return Err(IoError::Tls(
+              "too many post-handshake messages in one record".into(),
+            ));
           }
           let body: Vec<u8> = rx.hs_buf.drain(..4 + len).skip(4).collect();
           match msg_type {
@@ -272,7 +281,7 @@ impl Shared {
                 return Err(IoError::Tls("empty NewSessionTicket".into()));
               }
               let mut kernel = self.kernel.lock().unwrap_or_else(|e| e.into_inner());
-              let _ = kernel.handle_new_session_ticket(&body);
+              kernel.handle_new_session_ticket(&body)?;
             }
             other => {
               return Err(IoError::Tls(format!(
@@ -301,6 +310,7 @@ impl Shared {
 
   async fn read_app(&self, buf: &mut [u8]) -> Result<usize, IoError> {
     let mut rx = self.rx.lock().await;
+    let mut control_records = 0usize;
     loop {
       if rx.pending_pos < rx.pending.len() {
         let n = (rx.pending.len() - rx.pending_pos).min(buf.len());
@@ -339,6 +349,12 @@ impl Shared {
           record_type,
           payload,
         } => {
+          control_records += 1;
+          if control_records > MAX_CONTROL_RECORDS_PER_READ {
+            return Err(IoError::Tls(
+              "too many TLS control records without application data".into(),
+            ));
+          }
           self.handle_control(&mut rx, record_type, payload).await?;
         }
       }
@@ -506,6 +522,7 @@ impl KtlsTcpStream {
     max: usize,
   ) -> Result<SpliceRead, IoError> {
     let mut rx = self.shared.rx.lock().await;
+    let mut control_records = 0usize;
     loop {
       if rx.peer_closed {
         return Ok(SpliceRead::Eof);
@@ -518,7 +535,9 @@ impl KtlsTcpStream {
         })
         .await;
       match res {
-        Ok(0) => return Ok(SpliceRead::Eof),
+        Ok(0) => {
+          return Err(IoError::Tls("peer closed without TLS close_notify".into()));
+        }
         Ok(n) => {
           if self.shared.confidentiality_limit != 0 && self.shared.confidentiality_limit != u64::MAX
           {
@@ -549,6 +568,12 @@ impl KtlsTcpStream {
               record_type,
               payload,
             } => {
+              control_records += 1;
+              if control_records > MAX_CONTROL_RECORDS_PER_READ {
+                return Err(IoError::Tls(
+                  "too many TLS control records during splice read".into(),
+                ));
+              }
               self
                 .shared
                 .handle_control(&mut rx, record_type, payload)
@@ -584,7 +609,10 @@ impl KtlsTcpStream {
         splice_raw(pipe_r, inner.as_raw_fd(), max)
       })
       .await
-      .map_err(IoError::Io)?;
+      .map_err(|e| match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => IoError::Unsupported,
+        _ => IoError::Io(e),
+      })?;
     self.shared.maybe_rekey_tx().await?;
     Ok(n)
   }

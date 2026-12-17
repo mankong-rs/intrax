@@ -241,6 +241,12 @@ pub async fn client_handshake(
       )));
     }
   }
+  #[cfg(debug_assertions)]
+  if crate::linux::ktls::take_handoff_fault(crate::linux::ktls::HandoffStage::Extract) {
+    return Err(IoError::Tls(
+      "injected kTLS secret extraction failure".into(),
+    ));
+  }
   let (secrets, kernel) = conn
     .dangerous_into_kernel_connection()
     .map_err(|e| IoError::Tls(format!("secret extraction failed: {e}")))?;
@@ -273,6 +279,12 @@ pub async fn server_handshake_prefixed(
         "cannot hand off: {n} bytes of buffered tls input"
       )));
     }
+  }
+  #[cfg(debug_assertions)]
+  if crate::linux::ktls::take_handoff_fault(crate::linux::ktls::HandoffStage::Extract) {
+    return Err(IoError::Tls(
+      "injected kTLS secret extraction failure".into(),
+    ));
   }
   let (secrets, kernel) = conn
     .dangerous_into_kernel_connection()

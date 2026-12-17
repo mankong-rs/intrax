@@ -130,6 +130,12 @@ pub fn try_recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> 
     let rc = unsafe { libc::recvmsg(fd, &mut msg, 0) };
     if rc >= 0 {
       let n = rc as usize;
+      if n == 0 {
+        return Err(io::Error::new(
+          io::ErrorKind::UnexpectedEof,
+          "peer closed without TLS close_notify",
+        ));
+      }
       if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(io::Error::other("kTLS control message truncated"));
       }

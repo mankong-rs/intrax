@@ -31,6 +31,7 @@ pub enum LinuxFastpathMode {
 pub enum LinuxFallbackReason {
   RateLimited,
   ZeroCopyOff,
+  SpliceUnsupported,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +54,7 @@ struct Inner {
   linux_userspace_flows: AtomicU64,
   linux_fallback_rate_limited: AtomicU64,
   linux_fallback_zero_copy_off: AtomicU64,
+  linux_fallback_splice_unsupported: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
@@ -152,6 +154,7 @@ impl RuntimeMetrics {
     let c = match reason {
       LinuxFallbackReason::RateLimited => &self.inner.linux_fallback_rate_limited,
       LinuxFallbackReason::ZeroCopyOff => &self.inner.linux_fallback_zero_copy_off,
+      LinuxFallbackReason::SpliceUnsupported => &self.inner.linux_fallback_splice_unsupported,
     };
     c.fetch_add(1, Ordering::Relaxed);
   }
@@ -255,6 +258,10 @@ impl RuntimeMetrics {
     for (reason, c) in [
       ("rate_limited", &self.inner.linux_fallback_rate_limited),
       ("zero_copy_off", &self.inner.linux_fallback_zero_copy_off),
+      (
+        "splice_unsupported",
+        &self.inner.linux_fallback_splice_unsupported,
+      ),
     ] {
       out.push_str(&format!(
         "intrax_linux_fastpath_fallbacks_total{{reason=\"{reason}\"}} {}\n",
@@ -295,6 +302,7 @@ mod tests {
     m.linux_fastpath_flow(LinuxFastpathMode::Userspace);
     m.linux_fastpath_fallback(LinuxFallbackReason::RateLimited);
     m.linux_fastpath_fallback(LinuxFallbackReason::ZeroCopyOff);
+    m.linux_fastpath_fallback(LinuxFallbackReason::SpliceUnsupported);
 
     let snap = m.snapshot();
     assert_eq!(snap.sessions_online, 1);
@@ -326,6 +334,7 @@ mod tests {
       "intrax_linux_fastpath_flows_total{mode=\"userspace\"} 1",
       "intrax_linux_fastpath_fallbacks_total{reason=\"rate_limited\"} 1",
       "intrax_linux_fastpath_fallbacks_total{reason=\"zero_copy_off\"} 1",
+      "intrax_linux_fastpath_fallbacks_total{reason=\"splice_unsupported\"} 1",
     ] {
       assert!(text.contains(needle), "missing {needle}\n{text}");
     }

@@ -200,6 +200,16 @@ pub struct TcpControlChannel {
   writer: FramedWriter<WriteHalf>,
   server_addr: Option<SocketAddr>,
   data_config: Option<Arc<rustls::ClientConfig>>,
+  #[cfg(target_os = "linux")]
+  ktls_failures: u32,
+  #[cfg(target_os = "linux")]
+  ktls_retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "linux")]
+fn ktls_backoff_delay(failures: u32) -> Duration {
+  let shift = failures.saturating_sub(1).min(6);
+  Duration::from_secs((1u64 << shift).min(60))
 }
 
 impl TcpControlChannel {
@@ -214,6 +224,10 @@ impl TcpControlChannel {
       writer: FramedWriter::new(w),
       server_addr: Some(server_addr),
       data_config: Some(data_config),
+      #[cfg(target_os = "linux")]
+      ktls_failures: 0,
+      #[cfg(target_os = "linux")]
+      ktls_retry_at: None,
     }
   }
 
@@ -224,6 +238,10 @@ impl TcpControlChannel {
       writer: FramedWriter::new(w),
       server_addr: None,
       data_config: None,
+      #[cfg(target_os = "linux")]
+      ktls_failures: 0,
+      #[cfg(target_os = "linux")]
+      ktls_retry_at: None,
     }
   }
 }
@@ -258,10 +276,27 @@ impl ControlChannel for TcpControlChannel {
 
     #[cfg(target_os = "linux")]
     if config.enable_secret_extraction {
-      match Self::open_data_ktls(addr, config.clone(), stream_id, key, _tunnel_type).await {
-        Ok(stream) => return Ok(stream),
-        Err(e) => {
-          tracing::warn!("kTLS data connection failed; falling back to userspace TLS: {e}");
+      let now = std::time::Instant::now();
+      let in_backoff = self.ktls_retry_at.is_some_and(|at| now < at);
+      if in_backoff {
+        tracing::debug!("kTLS data connection skipped during failure backoff");
+      } else {
+        match Self::open_data_ktls(addr, config.clone(), stream_id, key, _tunnel_type).await {
+          Ok(stream) => {
+            self.ktls_failures = 0;
+            self.ktls_retry_at = None;
+            return Ok(stream);
+          }
+          Err(e) => {
+            self.ktls_failures = self.ktls_failures.saturating_add(1);
+            let delay = ktls_backoff_delay(self.ktls_failures);
+            self.ktls_retry_at = Some(now + delay);
+            tracing::warn!(
+              "kTLS data connection failed (consecutive={}, backoff={}s); falling back to userspace TLS: {e}",
+              self.ktls_failures,
+              delay.as_secs()
+            );
+          }
         }
       }
     }
@@ -573,6 +608,16 @@ impl TcpAcceptor {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn ktls_backoff_is_bounded() {
+    assert_eq!(ktls_backoff_delay(1), Duration::from_secs(1));
+    assert_eq!(ktls_backoff_delay(2), Duration::from_secs(2));
+    assert_eq!(ktls_backoff_delay(6), Duration::from_secs(32));
+    assert_eq!(ktls_backoff_delay(7), Duration::from_secs(60));
+    assert_eq!(ktls_backoff_delay(100), Duration::from_secs(60));
+  }
 
   #[tokio::test]
   async fn tune_socket_enables_nodelay() {
