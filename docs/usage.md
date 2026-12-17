@@ -197,9 +197,12 @@ tls_terminate = true
 - **鉴权**：`dashboard_bind` 为 loopback 时免登录；非 loopback 必须在配置里设置
   `dashboard_token`，否则进程拒绝启动。配置了 token 时，`/api/*`、`/ws`、`/metrics`
   都需要 `Authorization: Bearer <token>`。
+- **鉴权失败限速**：同一来源 IP 在 60 秒内连续 10 次 token 校验失败后，封禁该 IP 60 秒，
+  受保护路径返回 `429 Too Many Requests` 与 `Retry-After` 秒数（封禁期间即使 token 正确也返回 429）；
+  其他 IP 不受影响；认证成功清除该 IP 记录，轮换 `dashboard_token` 清空全部限速状态。
 - 浏览器里设置 token：进入 **Settings** 页填写并保存（存于 `localStorage`，刷新后生效）。
   未授权时接口返回 401，页面会提示。
-- 健康检查：`/healthz`、`/readyz`（公开，无需 token）。`/healthz` 仅表示进程存活；`/readyz` 深度检查依赖——服务端检查 config 可读、ledger 目录可写、audit 父目录可写/已有文件可追加，客户端检查 config 可读与 `server_addr`/`server_port` 有效；失败返回 503 与 `{ready:false, checks:{...}, errors:[...]}`。
+- 健康检查：`/healthz`、`/readyz`（公开，无需 token）。`/healthz` 仅表示进程存活；`/readyz` 深度检查依赖——服务端检查 config 可读、ledger 目录可写、audit 父目录可写/已有文件可追加、证书未过期/可解析，客户端检查 config 可读、`server_addr`/`server_port` 有效与证书未过期/可解析；失败返回 503 与 `{ready:false, checks:{...}, errors:[...]}`。
 
 ### 4.2 服务端面板（server）
 
@@ -211,7 +214,7 @@ tls_terminate = true
 | **Traffic** | 按区间的账本报表（需 `ledger_dir`）：总 egress/ingress/flows/errors、Top 隧道图与表、客户端表 | 今日/7 天/30 天/自定义区间、导出 CSV |
 | **Limits** | 实时用量（quota/used/reserved/remaining/limited）+ `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
 | **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载 |
-| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布 | 复制版本、查看兼容性/降级原因（不展示 token/证书/私钥路径） |
+| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
 | **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、重载配置 | 保存 token、重载配置并查看 warnings |
 
 典型操作：
@@ -234,7 +237,7 @@ dashboard_bind = "127.0.0.1"
 | **Overview** | 连接状态、`client_id`、服务端地址/版本/平台/协议/session/连接时长/重连倒计时、RTT/last pong、版本偏差提示、上/下行速率与总量、uptime、Linux fastpath 探针摘要、吞吐图、结构化最近事件 | 观察连接与流量 |
 | **Tunnels** | 已配置隧道（类型、本地目标、public/domain、TLS 终结、active/total flows、上下行总量、errors） | **新增 / 编辑 / 删除**隧道；**重连** |
 | **Logs** | 最近事件（级别/时间/target/message） | 级别过滤、行数选择、关键词搜索、暂停/继续刷新 |
-| **System** | 版本/构建、主机/进程资源、脱敏配置摘要、Linux 探针能力与降级原因、对端服务端版本/协议/session | 查看客户端运行态与兼容性 |
+| **System** | 版本/构建、主机/进程资源、脱敏配置摘要、Linux 探针能力与降级原因、对端服务端版本/协议/session、客户端/CA 证书有效期状态 | 查看客户端运行态、兼容性与证书健康 |
 | **Settings** | 版本与构建摘要、dashboard token 设置 | 保存 |
 
 - 增删改隧道会**热应用**（走现有控制通道，无需重启）并**写回 `client.toml`**，重启后仍生效。
@@ -309,6 +312,12 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
   `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，
   客户端另含 `ktls_unavailable`）；客户端 `/metrics` 另含 `intrax_client_connected{state}`、`intrax_client_reconnects_total`、
   `intrax_client_heartbeat_rtt_ms`、`intrax_client_uptime_seconds`。
+- **证书与存储指标（v0.5）**：两端 `/metrics` 输出 `intrax_certificate_expiry_seconds{kind}`（剩余秒数，可为负）、
+  `intrax_certificate_expired{kind}`、`intrax_certificate_expiring_soon{kind}`；服务端另输出
+  `intrax_storage_bytes{kind="ledger|audit"}` 与 `intrax_storage_files{kind="ledger|audit"}`。
+  证书剩余 <= 30 天启动时输出 warning，已过期或无法解析时 `/readyz` 返回 503；临期不阻止就绪。
+  `/api/v1/system` 的 `certificates` 返回 kind/subject/issuer/not_before/not_after/days_remaining/expired/expiring_soon/error，
+  `storage` 返回账本/审计文件数、字节数与 audit 备份数（不含路径/内容）。
 
 **导出报表**
 
@@ -328,6 +337,9 @@ intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
 | 热加载无变化/提示 warnings | 仅 `limits` 与 `dashboard_token` 可热更新；bind/端口/证书/ledger/audit_log 需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
+| 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
+| `/readyz` 503 且 `checks.certificates=false` | 证书已过期或无法解析；更新证书文件并重启进程，查看启动日志/System 证书表 |
+| 证书即将到期通知 | 查看 `/metrics` 的 `intrax_certificate_expiry_seconds`/`intrax_certificate_expiring_soon` 或 System 证书卡片；默认 30 天内启动 warning |
 | 服务端拒绝启动（dashboard_token） | `dashboard_bind` 非 loopback 必须配 `dashboard_token` |
 | 端口冲突 / 隧道被拒 | 该 `public_port` 已被占用（含旧会话残留）；换端口或稍后重试 |
 | HTTP 隧道 404 | `domain` 与 `Host` 不匹配（注意 Host 端口的处理）或服务端未开 `http_port` |
@@ -340,4 +352,5 @@ intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 - 面板绑定非 loopback 时务必设置强 `dashboard_token`，并用防火墙限制来源。
 - `*.key` 与 `token.txt` 权限 `600`。
 - 定期轮换证书与 token；`gencert` 生成的为自签名测试证书，生产请用正规 PKI。
+- 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换（证书路径变更需重启）。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。

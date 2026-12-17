@@ -7,7 +7,7 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
-- 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归
+- 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板鉴权失败限速、账本/审计存储占用观测与前端路由拆包
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
 文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
@@ -325,6 +325,7 @@ tls_terminate = true
   - 回退与安全边界：握手缓冲未清空或单连接 ULP 不可用时，在消费 rustls 连接对象前改用同一 unbuffered 连接继续用户态 TLS，不重新握手、不丢弃已收数据；密钥提取/安装失败（不可逆移交点之后）关闭该数据连接并记录阶段错误，客户端对新流做有界退避（1s→60s）后回退用户态 TLS。splice 运行期遇到已分类“不支持 splice”错误时排空 pipe 后在同一连接降级为 kTLS copy（不丢已读数据、不重复计量/扣额度）；热启用速率限制也会切到 copy+pacer 并唤醒校验。
   - 限制：仅 TLS1.3 AES-GCM、数据连接禁用会话票据/0-RTT；自动按内核 `rec_seq` 在 TLS 机密性预算一半时主动更新密钥，RX 达到上限即关闭连接；控制记录（KeyUpdate/NewSessionTicket/alert）做长度与消息数上限校验，裸 TCP FIN 不视为 close_notify；egress 配额按隧道+客户端双作用域原子预留（chunk 前预留、读后提交、取消 Drop 释放，按预留 UTC day 归属）；内核 `EKEYEXPIRED`（等待 RX KeyUpdate）会主动派生/安装 RX 密钥并保守回应 KeyUpdate 后继续传输。尚未完成跨平台性能基准与默认值决策；`[linux]` 需重启生效。
   - Prometheus 指标：两端均输出 `intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与 `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，客户端另含 `ktls_unavailable`）；客户端 `/metrics` 还包含连接状态/重连/RTT/uptime 指标。
+  - 证书与存储观测（v0.5）：两端 `/metrics` 输出 `intrax_certificate_expiry_seconds{kind}`、`intrax_certificate_expired{kind}`、`intrax_certificate_expiring_soon{kind}`；服务端另输出 `intrax_storage_bytes{kind="ledger|audit"}` 与 `intrax_storage_files{kind}`。`/api/v1/system` 对应返回 `certificates` 与 `storage`。
   - 发布门禁（性能基准、ARM64 Linux 实机验证、默认值启用）通过前，发行版保持默认 `off`。
 - **io_uring feature**：`--features intrax-io/io-uring` 仍为实验模块，不参与生产数据面；生产 splice 使用非阻塞 `splice(2)` + Tokio `AsyncFd`。
 - **特权端口（<1024）**：以 root 运行、前置反向代理，或 `setcap`。
@@ -474,7 +475,7 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 
 ## 7. Dashboard 前端
 
-前端工程在 `web/`，技术栈：React 19 + TypeScript + **Vite+**（`vp`，Vite 8 / Rolldown）+ Tailwind CSS v4 + Zustand + React Router + Recharts。构建产物 `web/dist` 由 `intrax-dashboard-web` 的 `build.rs` 按需自动构建，并由 `rust-embed` 嵌入二进制，axum 提供静态资源与 SPA fallback。
+前端工程在 `web/`，技术栈：React 19 + TypeScript + **Vite+**（`vp`，Vite 8 / Rolldown）+ Tailwind CSS v4 + Zustand + React Router + Recharts。构建产物 `web/dist` 由 `intrax-dashboard-web` 的 `build.rs` 按需自动构建，并由 `rust-embed` 嵌入二进制，axum 提供静态资源与 SPA fallback。v0.5 起页面按路由 `React.lazy` 拆包，首屏不再加载全部页面与图表代码。
 
 ### 开发与构建
 
@@ -491,12 +492,13 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 两端共用同一前端产物，由 `GET /api/v1/meta` 返回 `{role: "server" | "client", version, protocol_version, build, ...}` 决定渲染：
 
 - **全局版本信息（v0.4）**：Sidebar/Header 显示角色、版本与协议徽标；`/system` 页面展示构建信息（版本/协议/git sha/target/profile/features）、主机与进程资源、脱敏配置摘要、Linux 探针能力细分（basic kTLS / online rekey / splice / 启用状态 / 降级原因）、流模式/回退计数、在线客户端版本分布或对端服务端版本。
+- **证书与存储观测（v0.5）**：`/system` 展示各叶子证书 subject/有效期/剩余天数/状态（正常、即将到期 <=30 天、已过期、解析失败），以及服务端账本/审计文件数、备份数与磁盘占用；启动日志对过期/临期/无法解析证书输出 warning；过期或无法解析证书使 `/readyz` 返回 503（临期仅告警）。
 - **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings；Overview 显示服务端版本/平台/协议/session/重连状态/uptime/Linux 加速摘要与结构化事件；Tunnels 支持增删改（热应用并写回 `client.toml`）；Logs 支持级别/关键词过滤、行数选择与暂停刷新；支持手动重连。
 - **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；默认单文件 64 MiB、保留 5 个文件（`.1..N` 轮转，`audit_max_bytes=0` 关闭轮转），启动时从备份环回填最近事件；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤。
 - **限速热更新**：限制策略变更会递增策略版本并即时唤醒等待中的限速读取/splice pacer，无需等旧等待到期。
-- **健康检查**：`/healthz` 始终返回 200；`/readyz` 深度检查配置路径、ledger 目录与 audit 路径可写性（服务端）或配置路径与 server endpoint（客户端），就绪返回 200，否则 503 JSON `{ready, checks, errors}`。
-- **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。
+- **健康检查**：`/healthz` 始终返回 200；`/readyz` 深度检查配置路径、ledger 目录、audit 路径可写性与证书有效期（服务端）或配置路径、server endpoint 与证书有效期（客户端），就绪返回 200，否则 503 JSON `{ready, checks, errors}`。
+- **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。v0.5 起按来源 IP 对鉴权失败限速：60 秒内连续 10 次失败封禁 60 秒并返回 429 + `Retry-After`（封禁期间正确 token 也返回 429）；认证成功或轮换 token 会清除限速状态。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 
 > 页面说明、典型操作与故障排查见 **[docs/usage.md](docs/usage.md)**。
