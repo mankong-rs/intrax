@@ -19,7 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { fetchAudit, type AuditEvent } from "@/lib/api";
+import { fetchAudit, fetchAuditExport, type AuditEvent } from "@/lib/api";
 
 const ALL_ACTIONS = "all";
 
@@ -44,6 +44,7 @@ export function Audit() {
   const [outcome, setOutcome] = useState("all");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [hasMore, setHasMore] = useState(false);
 
   const load = useCallback(
@@ -70,6 +71,26 @@ export function Audit() {
   useEffect(() => {
     void load(true);
   }, [load]);
+
+  const exportCsv = async () => {
+    setExporting(true);
+    try {
+      const blob = await fetchAuditExport("csv", {
+        action: action === ALL_ACTIONS ? undefined : action,
+        outcome: outcome === "all" ? undefined : outcome,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "intrax-audit.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   if (error) return <ErrorState message={error} />;
   const visible = outcome === "all" ? events : events.filter((e) => e.outcome === outcome);
@@ -106,6 +127,9 @@ export function Audit() {
           <Badge variant="outline">{visible.length} events</Badge>
           <Button variant="outline" onClick={() => void load(true)} disabled={loading}>
             刷新
+          </Button>
+          <Button variant="outline" onClick={() => void exportCsv()} disabled={exporting}>
+            {exporting ? "导出中…" : "导出 CSV"}
           </Button>
         </div>
       </CardHeader>

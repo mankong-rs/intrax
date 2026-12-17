@@ -7,13 +7,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Body;
 use axum::extract::ws::Message;
 use axum::extract::{Extension, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use intrax_control::audit::{AuditEvent, AuditLog};
+use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
 use intrax_control::state::LinuxProbeDetail;
 use intrax_core::ServerConfig;
 use intrax_dashboard_web::{with_assets, with_auth};
@@ -164,6 +165,7 @@ pub async fn serve(
       .route("/healthz", get(|| async { StatusCode::OK }))
       .route("/readyz", get(readyz_handler))
       .route("/api/v1/audit", get(audit_handler))
+      .route("/api/v1/audit/export", get(audit_export_handler))
       .route("/api/v1/config/reload", axum::routing::post(reload_handler))
       .route("/api/v1/sessions", get(sessions_handler))
       .route(
@@ -1001,6 +1003,94 @@ async fn audit_handler(State(state): State<AppState>, Query(q): Query<AuditQuery
   Json(audit.query(q.action.as_deref(), q.before_ts, limit)).into_response()
 }
 
+#[derive(Deserialize)]
+struct AuditExportQuery {
+  format: Option<String>,
+  action: Option<String>,
+  outcome: Option<String>,
+  before_ts: Option<u64>,
+  limit: Option<usize>,
+}
+
+fn csv_escape(field: &str) -> String {
+  if field.contains([',', '"', '\n', '\r']) {
+    format!("\"{}\"", field.replace('"', "\"\""))
+  } else {
+    field.to_string()
+  }
+}
+
+async fn audit_export_handler(
+  State(state): State<AppState>,
+  Query(q): Query<AuditExportQuery>,
+) -> Response {
+  let Some(audit) = &state.audit else {
+    return (StatusCode::NOT_IMPLEMENTED, "audit not enabled").into_response();
+  };
+  let format = q.format.as_deref().unwrap_or("csv");
+  if !matches!(format, "csv" | "jsonl") {
+    return (StatusCode::BAD_REQUEST, "format must be csv or jsonl").into_response();
+  }
+  let limit = q.limit.unwrap_or(RING_MAX);
+  if limit == 0 || limit > RING_MAX {
+    return (
+      StatusCode::BAD_REQUEST,
+      format!("limit must be 1..={RING_MAX}"),
+    )
+      .into_response();
+  }
+  let events = audit.export(
+    q.action.as_deref(),
+    q.outcome.as_deref(),
+    q.before_ts,
+    limit,
+  );
+  if format == "jsonl" {
+    let mut body = String::new();
+    for e in &events {
+      if let Ok(line) = serde_json::to_string(e) {
+        body.push_str(&line);
+        body.push('\n');
+      }
+    }
+    return Response::builder()
+      .status(StatusCode::OK)
+      .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+      .header(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"intrax-audit.jsonl\"",
+      )
+      .body(Body::from(body))
+      .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+  }
+  let mut body = String::from("ts,action,actor,target,outcome,detail\n");
+  for e in &events {
+    let detail = e
+      .detail
+      .as_ref()
+      .map(serde_json::Value::to_string)
+      .unwrap_or_default();
+    body.push_str(&format!(
+      "{},{},{},{},{},{}\n",
+      e.ts,
+      csv_escape(&e.action),
+      csv_escape(&e.actor),
+      csv_escape(&e.target),
+      csv_escape(&e.outcome),
+      csv_escape(&detail)
+    ));
+  }
+  Response::builder()
+    .status(StatusCode::OK)
+    .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+    .header(
+      header::CONTENT_DISPOSITION,
+      "attachment; filename=\"intrax-audit.csv\"",
+    )
+    .body(Body::from(body))
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn reload_handler(State(state): State<AppState>) -> Response {
   let Some(runtime) = state.runtime.clone() else {
     return (StatusCode::NOT_IMPLEMENTED, "config reload not enabled").into_response();
@@ -1124,6 +1214,86 @@ mod tests {
     assert!(text.contains("\"storage\""));
     assert!(!text.contains("super-secret-token"));
     assert!(!text.contains("/secret/server.key"));
+  }
+
+  #[tokio::test]
+  async fn audit_export_csv_jsonl_filters_and_rejects_bad_format() {
+    let tmp = TempDir::new("audit-export");
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let mut e1 = AuditEvent::new("tunnel.open", "admin, \"root\"", "tunnel:tcp:1", "ok")
+      .with_detail(serde_json::json!({"note": "a,b", "n": 1}));
+    e1.ts = 10;
+    let mut e2 = AuditEvent::new("session.kick", "admin", "session:1", "denied");
+    e2.ts = 20;
+    audit.record(e1).unwrap();
+    audit.record(e2).unwrap();
+    let mut s = state(None, None);
+    s.audit = Some(audit);
+
+    let resp = audit_export_handler(
+      State(s.clone()),
+      Query(AuditExportQuery {
+        format: None,
+        action: None,
+        outcome: None,
+        before_ts: None,
+        limit: None,
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "text/csv; charset=utf-8"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("ts,action,actor,target,outcome,detail"));
+    assert!(lines[1].starts_with("10,tunnel.open,\"admin, \"\"root\"\"\",tunnel:tcp:1,ok,"));
+
+    let resp = audit_export_handler(
+      State(s.clone()),
+      Query(AuditExportQuery {
+        format: Some("jsonl".into()),
+        action: None,
+        outcome: Some("denied".into()),
+        before_ts: None,
+        limit: Some(10),
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "application/x-ndjson; charset=utf-8"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let events: Vec<AuditEvent> = String::from_utf8(bytes.to_vec())
+      .unwrap()
+      .lines()
+      .map(|l| serde_json::from_str(l).unwrap())
+      .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, "session.kick");
+
+    let bad = audit_export_handler(
+      State(s),
+      Query(AuditExportQuery {
+        format: Some("xml".into()),
+        action: None,
+        outcome: None,
+        before_ts: None,
+        limit: None,
+      }),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
   }
 
   #[tokio::test]

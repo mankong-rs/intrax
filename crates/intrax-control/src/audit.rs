@@ -182,6 +182,33 @@ impl AuditLog {
       .cloned()
       .collect()
   }
+
+  /// 导出用查询：按时间正序（旧→新），可按 action/outcome 精确过滤；最多返回 `RING_MAX` 条。
+  pub fn export(
+    &self,
+    action: Option<&str>,
+    outcome: Option<&str>,
+    before_ts: Option<u64>,
+    limit: usize,
+  ) -> Vec<AuditEvent> {
+    let limit = limit.min(RING_MAX);
+    if limit == 0 {
+      return Vec::new();
+    }
+    let guard = self.inner.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<AuditEvent> = guard
+      .ring
+      .iter()
+      .rev()
+      .filter(|e| action.is_none_or(|a| e.action == a))
+      .filter(|e| outcome.is_none_or(|o| e.outcome == o))
+      .filter(|e| before_ts.is_none_or(|ts| e.ts < ts))
+      .take(limit)
+      .cloned()
+      .collect();
+    out.reverse();
+    out
+  }
 }
 
 fn backup_path(path: &Path, index: u32) -> PathBuf {
@@ -423,5 +450,37 @@ mod tests {
     let events = reopened.query(None, None, 500);
     assert!(!events.is_empty());
     assert!(events.iter().any(|e| e.target == "target-29"));
+  }
+
+  #[test]
+  fn export_is_chronological_and_filters_action_outcome() {
+    let tmp = TempPath::new("export");
+    let log = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let mut e1 = AuditEvent::new("tunnel.open", "a", "t1", "ok");
+    e1.ts = 10;
+    let mut e2 = AuditEvent::new("tunnel.close", "a", "t1", "denied");
+    e2.ts = 20;
+    let mut e3 = AuditEvent::new("tunnel.open", "b", "t2", "ok");
+    e3.ts = 30;
+    for e in [e1, e2, e3] {
+      log.record(e).unwrap();
+    }
+    let all = log.export(None, None, None, 10);
+    assert_eq!(
+      all.iter().map(|e| e.ts).collect::<Vec<_>>(),
+      vec![10, 20, 30]
+    );
+    let denied = log.export(None, Some("denied"), None, 10);
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].ts, 20);
+    let opens = log.export(Some("tunnel.open"), Some("ok"), None, 10);
+    assert_eq!(opens.iter().map(|e| e.ts).collect::<Vec<_>>(), vec![10, 30]);
+    let limited = log.export(None, None, None, 1);
+    assert_eq!(limited.iter().map(|e| e.ts).collect::<Vec<_>>(), vec![30]);
+    let before = log.export(None, None, Some(30), 10);
+    assert_eq!(
+      before.iter().map(|e| e.ts).collect::<Vec<_>>(),
+      vec![10, 20]
+    );
   }
 }

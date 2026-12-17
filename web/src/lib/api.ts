@@ -430,6 +430,25 @@ export function fetchAudit(params: AuditQuery = {}): Promise<AuditEvent[]> {
   return getJson(`/api/v1/audit${suffix ? `?${suffix}` : ""}`);
 }
 
+export interface AuditExportQuery extends AuditQuery {
+  outcome?: string;
+}
+
+export async function fetchAuditExport(
+  format: "csv" | "jsonl" = "csv",
+  params: AuditExportQuery = {},
+): Promise<Blob> {
+  const q = new URLSearchParams({ format });
+  if (params.limit != null) q.set("limit", String(params.limit));
+  if (params.action) q.set("action", params.action);
+  if (params.outcome) q.set("outcome", params.outcome);
+  if (params.before_ts != null) q.set("before_ts", String(params.before_ts));
+  const res = await fetch(`/api/v1/audit/export?${q.toString()}`, { headers: authHeaders() });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`audit export -> ${res.status}`);
+  return await res.blob();
+}
+
 export interface SessionInfo {
   owner: string;
   session_id: number;
