@@ -5,6 +5,8 @@ use std::sync::Arc;
 use intrax_core::Transport;
 use intrax_io::transport::{ControlAcceptor, DataAcceptor};
 
+mod backup;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   tracing_subscriber::fmt()
     .with_env_filter(
@@ -36,6 +38,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let report = ledger.aggregate(from, to)?;
     print_report(&report);
+    return Ok(());
+  }
+  if args.len() >= 2 && args[1] == "backup" {
+    let cfg_path = args
+      .get(2)
+      .ok_or("usage: intrax-server backup <server.toml> <out-dir> [--force]")?;
+    let out = args
+      .get(3)
+      .ok_or("usage: intrax-server backup <server.toml> <out-dir> [--force]")?;
+    let force = args.iter().any(|a| a == "--force");
+    let (cfg, _) =
+      intrax_control::config_file::parse_server_toml(&std::fs::read_to_string(cfg_path)?)?;
+    backup::backup(&cfg, Path::new(out), force)?;
+    println!("backup written to {out}");
+    return Ok(());
+  }
+  if args.len() >= 2 && args[1] == "restore" {
+    let bdir = args
+      .get(2)
+      .ok_or("usage: intrax-server restore <backup-dir> <server.toml> [--force]")?;
+    let cfg_path = args
+      .get(3)
+      .ok_or("usage: intrax-server restore <backup-dir> <server.toml> [--force]")?;
+    let force = args.iter().any(|a| a == "--force");
+    let (cfg, _) =
+      intrax_control::config_file::parse_server_toml(&std::fs::read_to_string(cfg_path)?)?;
+    backup::restore(Path::new(bdir), &cfg, force)?;
+    println!("restore completed from {bdir}");
     return Ok(());
   }
   let config_path = args.get(1).cloned().unwrap_or_else(|| "server.toml".into());

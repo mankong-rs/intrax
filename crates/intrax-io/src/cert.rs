@@ -83,15 +83,20 @@ fn inspect_certificate_at(kind: &str, path: &Path, now: i64) -> CertificateInfo 
   }
 }
 
-/// 计算 DER 证书的 SHA-256 指纹（64 位小写 hex）。
-pub fn fingerprint_sha256_der(der: &[u8]) -> String {
-  let digest = ring::digest::digest(&ring::digest::SHA256, der);
+/// 计算任意字节的 SHA-256（64 位小写 hex）。
+pub fn sha256_hex(data: &[u8]) -> String {
+  let digest = ring::digest::digest(&ring::digest::SHA256, data);
   let mut out = String::with_capacity(64);
   for b in digest.as_ref() {
     use std::fmt::Write as _;
     let _ = write!(out, "{b:02x}");
   }
   out
+}
+
+/// 计算 DER 证书的 SHA-256 指纹（64 位小写 hex）。
+pub fn fingerprint_sha256_der(der: &[u8]) -> String {
+  sha256_hex(der)
 }
 
 /// 从证书链取叶子证书 SHA-256 指纹。

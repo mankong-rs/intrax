@@ -339,7 +339,9 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
   `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，
   客户端另含 `ktls_unavailable`）；客户端 `/metrics` 另含 `intrax_client_connected{state}`、`intrax_client_reconnects_total`、
   `intrax_client_heartbeat_rtt_ms`、`intrax_client_uptime_seconds`。服务端握手失败指标新增 `reason="rate_limit"`。
-- **基准脚本（P0 辅助）**：在 Linux 仓库根目录运行
+- **基准脚本（P0 辅助）**：单次测量用 `scripts/bench-linux-fastpath.py`，矩阵/重复/soak 编排用
+  `python3 scripts/bench-linux-fastpath-matrix.py --bin-dir target/release --modes userspace,ktls_copy,splice --workloads download,upload,latency --connections 1,32,128 --repeats 5 --seconds 60 --warmup 10 [--soak] --out matrix.json`。
+  在 Linux 仓库根目录运行
   `python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --out bench.json`；
   支持 `userspace|ktls_copy|splice` 与 `download|upload|latency`，可配 `--connections/--chunk`，输出吞吐、两端 CPU 秒/GiB、
   RSS/fd/上下文切换、延迟 p50/p99 与实际 probe/flows；脚本不替代 §7.2 完整门禁，默认值仍保持 `off`。
@@ -355,6 +357,21 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
 ```bash
 intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 ```
+
+**备份与恢复（v0.6）**
+
+```bash
+# 建议先停止服务后备份；默认不覆盖非空目标目录
+intrax-server backup /var/lib/intrax/server.toml /var/backups/intrax-2026-12-18
+# 恢复到配置指向的 ledger_dir / audit_log（默认拒绝已存在目标；--force 覆盖）
+intrax-server restore /var/backups/intrax-2026-12-18 /var/lib/intrax/server.toml --force
+```
+
+备份目录包含 `manifest.json`（format_version/时间/版本/文件清单/sha256/大小）以及 `ledger/`、`audit/`
+文件；**不包含** token、证书、私钥或配置。恢复前完整校验 manifest/大小/SHA-256 与路径安全
+（拒绝 `..`/绝对路径/非 ledger|audit 前缀），校验失败不会写入任何文件；恢复后重启服务并检查
+`/readyz`、`/api/v1/audit` 与账本报表。**降配额语义**：新预留严格不超过新 remaining；
+已发出的在途 chunk（≤ 当前读取块，约 64 KiB）允许完成，下一块立即拒绝。
 
 **导出审计（API）**
 

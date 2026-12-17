@@ -165,6 +165,7 @@ intrax-server server.toml
 - 实时：dashboard（`dashboard_port`）的 tunnels/clients 表显示累计与速率；`/metrics` 提供 Prometheus 序列。
 - 持久化：配置 `ledger_dir` 后，每 `ledger_flush_secs` 秒将增量写入 `YYYY-MM-DD.jsonl`，累计写入 `totals.json`；重启自动恢复。提交期间使用 `pending.json` 保存恢复信息，写盘失败后重试或重启会重放未完成提交，避免增量漏记或重复追加。账本目录仅供一个服务端进程写入，请勿手动删除未完成的 `pending.json`。
 - 报表：`intrax-server report <ledger_dir> [from] [to]`（`from`/`to` 为 unix 秒或 `YYYY-MM-DD`，缺省为当日起始至今）。
+- 备份/恢复（v0.6）：`intrax-server backup <server.toml> <out-dir> [--force]` 备份 ledger/audit 与 `manifest.json`（含 sha256；不含 token/证书/私钥/配置）；`intrax-server restore <backup-dir> <server.toml> [--force]` 校验后恢复（默认拒绝非空/已存在目标，建议停服操作）。
 
 ### 配额与限速
 
@@ -500,7 +501,7 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 - **限速热更新**：限制策略变更会递增策略版本并即时唤醒等待中的限速读取/splice pacer，无需等旧等待到期。
 - **健康检查**：`/healthz` 始终返回 200；`/readyz` 深度检查配置路径、ledger 目录、audit 路径可写性与证书有效期（服务端）或配置路径、server endpoint 与证书有效期（客户端），就绪返回 200，否则 503 JSON `{ready, checks, errors}`。
 - **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。v0.5 起按来源 IP 对鉴权失败限速：60 秒内连续 10 次失败封禁 60 秒并返回 429 + `Retry-After`（封禁期间正确 token 也返回 429）；认证成功或轮换 token 会清除限速状态。控制端口握手 token 失败也按对端 IP 限速（60s/10 次 -> 封禁 60s，返回 HelloResponse 错误码 10，指标 `reason="rate_limit"`）。
-- **Linux 基准脚本（P0 辅助）**：`python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --out bench.json`；测量吞吐/CPU 秒每 GiB/资源与两端实际 fastpath 模式。完整 §7.2 门禁完成前 `[linux]` 默认仍为 `off`。
+- **Linux 基准脚本（P0 辅助）**：`python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --out bench.json`；矩阵/重复聚合使用 `scripts/bench-linux-fastpath-matrix.py`（支持 modes/workloads/connections/repeats、`--soak` 追加 128 并发 1800s soak）。完整 §7.2 门禁完成前 `[linux]` 默认仍为 `off`。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 
 > 页面说明、典型操作与故障排查见 **[docs/usage.md](docs/usage.md)**。

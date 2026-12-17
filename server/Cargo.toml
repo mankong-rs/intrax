@@ -20,6 +20,8 @@ intrax-metrics = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "macros", "time", "signal", "sync"] }
 tokio-rustls = { workspace = true }
 tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [package.metadata.dist]
 [[package.metadata.dist.extra-artifacts]]

@@ -202,6 +202,9 @@ impl TunnelHandle {
 /// 取数前按固定顺序锁住所有句柄，计算共同可用额度并写入 reserved；实际读取后
 /// `commit(actual)` 将实际字节转为 used 并释放剩余预留；EOF/错误/取消时 Drop 释放预留。
 /// 预留按 UTC day 归属：跨日后旧日预留不占用新日额度。
+///
+/// 热降低配额后：新预留严格不超过新 remaining；已经发出的在途 chunk 允许提交完成，
+/// 因此瞬时 used 最多超出新配额一个读取 chunk（约 64 KiB），下一块即被拒绝。
 pub struct EgressReservation {
   handles: Vec<Arc<TunnelHandle>>,
   day: u64,
@@ -1048,6 +1051,57 @@ mod tests {
       .expect("policy change should wake sleeping read")
       .unwrap();
     assert_eq!(n, 50);
+  }
+
+  struct PendingRead;
+
+  #[async_trait::async_trait]
+  impl DataRead for PendingRead {
+    async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, crate::error::IoError> {
+      std::future::pending().await
+    }
+  }
+
+  #[tokio::test]
+  async fn limited_read_cancel_releases_egress_reservation() {
+    let lim = Limiter::new(spec(100), BTreeMap::new());
+    let h = lim.handle("tcp:1", now_unix());
+    let mut r = LimitedRead::new(Box::new(PendingRead), vec![h.clone()], Vec::new());
+    let mut buf = [0u8; 64];
+    let res = tokio::time::timeout(Duration::from_millis(20), r.read(&mut buf)).await;
+    assert!(
+      res.is_err(),
+      "pending read should time out and be cancelled"
+    );
+    let st = h.status(now_unix());
+    assert_eq!(st.reserved, 0);
+    assert_eq!(st.used_today, 0);
+    assert_eq!(st.remaining, 100);
+  }
+
+  #[test]
+  fn quota_lowering_bounds_in_flight_chunk_and_blocks_next_reservation() {
+    let lim = Limiter::new(spec(100), BTreeMap::new());
+    let now = now_unix();
+    let h = lim.handle("tcp:1", now);
+    let in_flight = EgressReservation::acquire(std::slice::from_ref(&h), 64, now);
+    assert_eq!(in_flight.amount(), 64);
+    lim.set_tunnel(
+      "tcp:1",
+      LimitSpec {
+        daily_egress_bytes: 10,
+        ..Default::default()
+      },
+    );
+    // 已授予的在途 chunk 可完成；超出新配额部分不超过该 chunk
+    in_flight.commit(64);
+    let st = h.status(now);
+    assert_eq!(st.used_today, 64);
+    assert!(st.used_today.saturating_sub(10) <= 64);
+    // 新预留严格被拒绝
+    let next = EgressReservation::acquire(std::slice::from_ref(&h), 1, now);
+    assert_eq!(next.amount(), 0);
+    drop(next);
   }
 
   #[test]
