@@ -8,13 +8,12 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 use crate::error::IoError;
-use crate::limiter::{EgressReservation, TunnelHandle, now_unix};
+use crate::limiter::{EgressReservation, TunnelHandle, now_unix, pace_egress};
 use crate::linux::stream::{KtlsTcpStream, SpliceRead};
 
 const CHUNK: usize = 32 * 1024;
@@ -63,22 +62,6 @@ pub struct SpliceMeters {
 fn add_targets(targets: &[Arc<AtomicU64>], n: u64) {
   for t in targets {
     t.fetch_add(n, Ordering::Relaxed);
-  }
-}
-
-async fn pace_egress(handles: &[Arc<TunnelHandle>], n: u64) {
-  if n == 0 || handles.is_empty() {
-    return;
-  }
-  let mut wait = Duration::ZERO;
-  for h in handles {
-    let delay = h.acquire_delay(n);
-    if delay > wait {
-      wait = delay;
-    }
-  }
-  if !wait.is_zero() {
-    tokio::time::sleep(wait).await;
   }
 }
 

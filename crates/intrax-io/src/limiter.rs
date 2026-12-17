@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
+use tokio::sync::watch;
 
 use intrax_core::config::{LimitSpec, LimitsConfig};
 
@@ -59,10 +60,11 @@ pub struct TunnelHandle {
   id: String,
   spec: RwLock<LimitSpec>,
   state: Mutex<TunnelState>,
+  policy_tx: Arc<watch::Sender<u64>>,
 }
 
 impl TunnelHandle {
-  fn new(id: String, spec: LimitSpec, now_secs: u64) -> Self {
+  fn new(id: String, spec: LimitSpec, now_secs: u64, policy_tx: Arc<watch::Sender<u64>>) -> Self {
     let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
     Self {
       id,
@@ -74,6 +76,7 @@ impl TunnelHandle {
         tokens: burst,
         last_refill: tokio::time::Instant::now(),
       }),
+      policy_tx,
     }
   }
 
@@ -85,8 +88,16 @@ impl TunnelHandle {
   pub fn set_spec(&self, spec: LimitSpec) {
     let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
     *self.spec.write().unwrap_or_else(|e| e.into_inner()) = spec;
-    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.tokens = st.tokens.min(burst);
+    {
+      let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      st.tokens = st.tokens.min(burst);
+    }
+    // 递增策略版本并唤醒正在按旧策略等待的 pump。
+    self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
+  }
+
+  pub fn subscribe_policy(&self) -> watch::Receiver<u64> {
+    self.policy_tx.subscribe()
   }
 
   pub fn id(&self) -> &str {
@@ -269,14 +280,20 @@ struct ScopeLimits {
   default: RwLock<LimitSpec>,
   overrides: RwLock<BTreeMap<String, LimitSpec>>,
   handles: Mutex<HashMap<String, Arc<TunnelHandle>>>,
+  policy_tx: Arc<watch::Sender<u64>>,
 }
 
 impl ScopeLimits {
-  fn new(default: LimitSpec, overrides: BTreeMap<String, LimitSpec>) -> Self {
+  fn new(
+    default: LimitSpec,
+    overrides: BTreeMap<String, LimitSpec>,
+    policy_tx: Arc<watch::Sender<u64>>,
+  ) -> Self {
     Self {
       default: RwLock::new(default),
       overrides: RwLock::new(overrides),
       handles: Mutex::new(HashMap::new()),
+      policy_tx,
     }
   }
 
@@ -297,13 +314,25 @@ impl ScopeLimits {
               .unwrap_or_else(|e| e.into_inner())
               .clone()
           });
-        Arc::new(TunnelHandle::new(id.to_string(), spec, now_secs))
+        Arc::new(TunnelHandle::new(
+          id.to_string(),
+          spec,
+          now_secs,
+          self.policy_tx.clone(),
+        ))
       })
       .clone()
   }
 
   fn set_default(&self, spec: LimitSpec) {
-    *self.default.write().unwrap_or_else(|e| e.into_inner()) = spec;
+    *self.default.write().unwrap_or_else(|e| e.into_inner()) = spec.clone();
+    let overrides = self.overrides.read().unwrap_or_else(|e| e.into_inner());
+    let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, h) in handles.iter() {
+      if !overrides.contains_key(id) {
+        h.set_spec(spec.clone());
+      }
+    }
   }
 
   fn set_override(&self, id: &str, spec: LimitSpec) {
@@ -363,22 +392,29 @@ impl ScopeLimits {
 pub struct Limiter {
   tunnels: ScopeLimits,
   clients: ScopeLimits,
+  _policy_keep: watch::Receiver<u64>,
 }
 
 impl Limiter {
   /// 兼容构造：客户端作用域默认无限（client_default=0、clients 为空）。
   pub fn new(default: LimitSpec, tunnels: BTreeMap<String, LimitSpec>) -> Self {
+    let (policy_tx, policy_keep) = watch::channel(0u64);
+    let policy_tx = Arc::new(policy_tx);
     Self {
-      tunnels: ScopeLimits::new(default, tunnels),
-      clients: ScopeLimits::new(LimitSpec::default(), BTreeMap::new()),
+      tunnels: ScopeLimits::new(default, tunnels, policy_tx.clone()),
+      clients: ScopeLimits::new(LimitSpec::default(), BTreeMap::new(), policy_tx),
+      _policy_keep: policy_keep,
     }
   }
 
   /// 按完整配置构造双作用域。
   pub fn from_limits(cfg: LimitsConfig) -> Self {
+    let (policy_tx, policy_keep) = watch::channel(0u64);
+    let policy_tx = Arc::new(policy_tx);
     Self {
-      tunnels: ScopeLimits::new(cfg.default, cfg.tunnels),
-      clients: ScopeLimits::new(cfg.client_default, cfg.clients),
+      tunnels: ScopeLimits::new(cfg.default, cfg.tunnels, policy_tx.clone()),
+      clients: ScopeLimits::new(cfg.client_default, cfg.clients, policy_tx),
+      _policy_keep: policy_keep,
     }
   }
 
@@ -535,6 +571,41 @@ impl Limiter {
   }
 }
 
+/// 多作用域限速等待：等待期间监听策略版本变化，热更新后立即按新规格重算等待。
+///
+/// 注意：`acquire_delay` 可能已在旧策略下预扣令牌；唤醒重算时可能短暂偏保守，
+/// 但不会绕过新限速，后续 chunk 恢复正常。
+pub async fn pace_egress(handles: &[Arc<TunnelHandle>], n: u64) {
+  if n == 0 || handles.is_empty() {
+    return;
+  }
+  let mut rx = handles.first().map(|h| h.subscribe_policy());
+  loop {
+    let mut wait = Duration::ZERO;
+    for h in handles {
+      let delay = h.acquire_delay(n);
+      if delay > wait {
+        wait = delay;
+      }
+    }
+    if wait.is_zero() {
+      return;
+    }
+    let Some(rx) = rx.as_mut() else {
+      tokio::time::sleep(wait).await;
+      return;
+    };
+    let changed = tokio::select! {
+      _ = tokio::time::sleep(wait) => return,
+      res = rx.changed() => res,
+    };
+    if changed.is_err() {
+      tokio::time::sleep(wait).await;
+      return;
+    }
+  }
+}
+
 /// egress 方向装饰器：计数 + 多作用域配额越线关流 + 令牌桶背压。
 pub struct LimitedRead {
   inner: Box<dyn DataRead>,
@@ -576,16 +647,7 @@ impl DataRead for LimitedRead {
     for t in &self.targets {
       t.fetch_add(n as u64, Ordering::Relaxed);
     }
-    let mut wait = Duration::ZERO;
-    for h in &self.handles {
-      let delay = h.acquire_delay(n as u64);
-      if delay > wait {
-        wait = delay;
-      }
-    }
-    if !wait.is_zero() {
-      tokio::time::sleep(wait).await;
-    }
+    pace_egress(&self.handles, n as u64).await;
     Ok(n)
   }
 }
@@ -947,6 +1009,45 @@ mod tests {
     );
     let res3 = EgressReservation::acquire(&handles, 4, day2);
     assert_eq!(res3.amount(), 0);
+  }
+
+  #[tokio::test]
+  async fn policy_change_wakes_rate_limited_read() {
+    let lim = Arc::new(Limiter::new(
+      LimitSpec {
+        egress_bps: 1,
+        burst_bytes: 1,
+        ..Default::default()
+      },
+      BTreeMap::new(),
+    ));
+    let h = lim.handle("tcp:1", now_unix());
+    let mut r = LimitedRead::new(
+      Box::new(FixedRead {
+        data: vec![1u8; 50],
+        pos: 0,
+      }),
+      vec![h],
+      Vec::new(),
+    );
+    let task = tokio::spawn(async move {
+      let mut buf = [0u8; 50];
+      r.read(&mut buf).await.unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    lim.set_tunnel(
+      "tcp:1",
+      LimitSpec {
+        egress_bps: 1_000_000,
+        burst_bytes: 1_000_000,
+        ..Default::default()
+      },
+    );
+    let n = tokio::time::timeout(Duration::from_secs(2), task)
+      .await
+      .expect("policy change should wake sleeping read")
+      .unwrap();
+    assert_eq!(n, 50);
   }
 
   #[test]
