@@ -6,6 +6,8 @@ pub mod forward;
 pub mod framed;
 pub mod ktls;
 pub mod limiter;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod quic;
 pub mod splice;
 pub mod tcp;
