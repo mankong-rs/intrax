@@ -152,6 +152,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let mut server = intrax_control::server::Server::new(config)
     .with_metrics(metrics.clone())
     .with_limiter(limiter.clone());
+  if let Some(ledger) = &ledger {
+    server = server.with_ledger(ledger.clone());
+  }
   // HTTPS 终结模式：面向公网访客的 TLS 接受器（不要求客户端证书）
   let (https_port, https_cert, https_key) = server.https_termination_params();
   if let Some(port) = https_port {

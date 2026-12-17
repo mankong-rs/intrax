@@ -35,6 +35,20 @@ fn acc_delta(cur: &Acc, prev: &Acc) -> Acc {
   }
 }
 
+/// 当前计数是否仍延续同一累计基线（恢复后的计数器从 persisted 值继续增长）。
+fn acc_dominates(cur: &Acc, prev: &Acc) -> bool {
+  cur.egress >= prev.egress
+    && cur.ingress >= prev.ingress
+    && cur.flows >= prev.flows
+    && cur.errors >= prev.errors
+}
+
+#[derive(Debug, Clone)]
+struct Observed {
+  generation: u64,
+  acc: Acc,
+}
+
 fn acc_add(dst: &mut Acc, src: &Acc) {
   dst.egress = dst.egress.saturating_add(src.egress);
   dst.ingress = dst.ingress.saturating_add(src.ingress);
@@ -139,6 +153,8 @@ impl From<serde_json::Error> for LedgerError {
 struct LedgerState {
   last: Totals,
   last_flush_at: u64,
+  tunnel_seen: BTreeMap<String, Observed>,
+  client_seen: BTreeMap<String, Observed>,
 }
 
 /// 文件账本：`totals.json`（累计）+ `YYYY-MM-DD.jsonl`（增量）。
@@ -236,6 +252,8 @@ impl Ledger {
       state: Mutex::new(LedgerState {
         last,
         last_flush_at: now,
+        tunnel_seen: BTreeMap::new(),
+        client_seen: BTreeMap::new(),
       }),
     })
   }
@@ -269,6 +287,9 @@ impl Ledger {
     if recovering && let Ok(Some(totals)) = read_totals(&self.dir) {
       state.last_flush_at = totals.updated_at;
       state.last = totals;
+      // 恢复后的累计已包含暂存增量，清空观测基线避免下次重复计算。
+      state.tunnel_seen.clear();
+      state.client_seen.clear();
     }
     result.map(|_| ())
   }
@@ -278,10 +299,12 @@ impl Ledger {
   pub fn flush(&self, registry: &MetricsRegistry, now: u64) -> Result<(), LedgerError> {
     let mut committed = self.state.lock().unwrap();
     self.recover_state(&mut committed)?;
-    let snap = registry.snapshot();
+    let snap = registry.accounting_snapshot();
     let mut st = LedgerState {
       last: committed.last.clone(),
       last_flush_at: committed.last_flush_at,
+      tunnel_seen: committed.tunnel_seen.clone(),
+      client_seen: committed.client_seen.clone(),
     };
     let interval_secs = now.saturating_sub(st.last_flush_at);
     let mut rec = Record {
@@ -292,32 +315,69 @@ impl Ledger {
     };
 
     for t in &snap.tunnels {
-      let prev = st.last.tunnels.get(&t.id).cloned().unwrap_or_default();
       let cur = Acc {
         egress: t.bytes_egress,
         ingress: t.bytes_ingress,
         flows: t.total_flows,
         errors: t.errors,
       };
-      let delta = acc_delta(&cur, &prev);
+      let prev_total = st.last.tunnels.get(&t.id).cloned();
+      let delta = match st.tunnel_seen.get(&t.id) {
+        Some(obs) if obs.generation == t.generation => acc_delta(&cur, &obs.acc),
+        // 同 id 的新计数器实例：当前累计全部是新建后的增量。
+        Some(_) => cur.clone(),
+        None => match &prev_total {
+          // 恢复后的计数器从持久化累计继续增长。
+          Some(prev) if acc_dominates(&cur, prev) => acc_delta(&cur, prev),
+          // 无观测基线且低于历史累计：视为新计数器重新开始。
+          Some(_) => cur.clone(),
+          None => cur.clone(),
+        },
+      };
       if !delta.is_zero() {
-        rec.tunnels.insert(t.id.clone(), delta);
+        rec.tunnels.insert(t.id.clone(), delta.clone());
       }
-      st.last.tunnels.insert(t.id.clone(), cur);
+      let mut total = prev_total.unwrap_or_default();
+      acc_add(&mut total, &delta);
+      st.last.tunnels.insert(t.id.clone(), total);
+      st.tunnel_seen.insert(
+        t.id.clone(),
+        Observed {
+          generation: t.generation,
+          acc: cur,
+        },
+      );
     }
     for c in &snap.clients {
-      let prev = st.last.clients.get(&c.id).cloned().unwrap_or_default();
       let cur = Acc {
         egress: c.bytes_egress,
         ingress: c.bytes_ingress,
         flows: c.total_flows,
         errors: c.errors,
       };
-      let delta = acc_delta(&cur, &prev);
+      let prev_total = st.last.clients.get(&c.id).cloned();
+      let delta = match st.client_seen.get(&c.id) {
+        Some(obs) if obs.generation == c.generation => acc_delta(&cur, &obs.acc),
+        Some(_) => cur.clone(),
+        None => match &prev_total {
+          Some(prev) if acc_dominates(&cur, prev) => acc_delta(&cur, prev),
+          Some(_) => cur.clone(),
+          None => cur.clone(),
+        },
+      };
       if !delta.is_zero() {
-        rec.clients.insert(c.id.clone(), delta);
+        rec.clients.insert(c.id.clone(), delta.clone());
       }
-      st.last.clients.insert(c.id.clone(), cur);
+      let mut total = prev_total.unwrap_or_default();
+      acc_add(&mut total, &delta);
+      st.last.clients.insert(c.id.clone(), total);
+      st.client_seen.insert(
+        c.id.clone(),
+        Observed {
+          generation: c.generation,
+          acc: cur,
+        },
+      );
     }
 
     // Build membership sets once instead of scanning the snapshot for every ID.
@@ -330,6 +390,10 @@ impl Ledger {
       .retain(|id, _| tunnel_ids.contains(id.as_str()));
     st.last
       .clients
+      .retain(|id, _| client_ids.contains(id.as_str()));
+    st.tunnel_seen
+      .retain(|id, _| tunnel_ids.contains(id.as_str()));
+    st.client_seen
       .retain(|id, _| client_ids.contains(id.as_str()));
 
     st.last.updated_at = now;
@@ -378,6 +442,8 @@ impl Ledger {
     write_json_atomic(&self.dir, "pending.json", &pending)?;
     self.recover_state(&mut committed)?;
     *committed = st;
+    drop(committed);
+    registry.sweep_retired(&snap);
     Ok(())
   }
 
@@ -860,5 +926,138 @@ mod tests {
     assert_eq!(rep2.tunnels["tcp:2222"].egress, 5);
     // 空区间
     assert!(ledger.aggregate(200, 300).unwrap().tunnels.is_empty());
+  }
+
+  #[test]
+  fn retired_counters_are_flushed_until_idle_and_reclaimed() {
+    use std::sync::atomic::Ordering;
+    let dir = TestDir::new();
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("http:disc.test");
+    reg.register_client("session-1");
+    let t = reg.tunnel("http:disc.test").unwrap();
+    let c = reg.client("session-1").unwrap();
+    t.flow_started();
+    t.bytes_egress.store(120, Ordering::Relaxed);
+    t.bytes_ingress.store(30, Ordering::Relaxed);
+    c.flow_started();
+    c.bytes_egress.store(120, Ordering::Relaxed);
+    c.bytes_ingress.store(30, Ordering::Relaxed);
+    let ledger = Ledger::open(&dir.0).unwrap();
+
+    reg.retire_tunnel("http:disc.test");
+    reg.retire_client("session-1");
+    ledger.flush(&reg, 1_000).unwrap();
+    assert_eq!(ledger.totals().tunnels["http:disc.test"].egress, 120);
+    assert_eq!(ledger.totals().clients["session-1"].egress, 120);
+    // 在途流未结束：实时视图已隐藏，但账本视角仍保留计数。
+    assert!(reg.snapshot().tunnels.is_empty());
+    assert_eq!(reg.accounting_snapshot().tunnels.len(), 1);
+
+    t.bytes_egress.fetch_add(10, Ordering::Relaxed);
+    t.flow_ended(false);
+    c.flow_ended(false);
+    ledger.flush(&reg, 1_060).unwrap();
+    assert_eq!(ledger.totals().tunnels["http:disc.test"].egress, 130);
+    assert_eq!(
+      ledger.aggregate(0, 2_000).unwrap().tunnels["http:disc.test"].egress,
+      130
+    );
+    assert!(reg.accounting_snapshot().tunnels.is_empty());
+    assert!(reg.accounting_snapshot().clients.is_empty());
+  }
+
+  #[test]
+  fn recreated_counter_after_reclaim_keeps_cumulative_totals() {
+    use std::sync::atomic::Ordering;
+    let dir = TestDir::new();
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2222");
+    reg
+      .tunnel("tcp:2222")
+      .unwrap()
+      .bytes_egress
+      .store(100, Ordering::Relaxed);
+    let ledger = Ledger::open(&dir.0).unwrap();
+
+    reg.retire_tunnel("tcp:2222");
+    ledger.flush(&reg, 1_000).unwrap();
+    assert_eq!(ledger.totals().tunnels["tcp:2222"].egress, 100);
+    assert!(reg.accounting_snapshot().tunnels.is_empty());
+
+    // 重新注册得到新代次计数器；历史累计与新增量应继续累加而非丢失。
+    reg.register_tunnel("tcp:2222");
+    let fresh = reg.tunnel("tcp:2222").unwrap();
+    assert_eq!(fresh.bytes_egress.load(Ordering::Relaxed), 0);
+    fresh.bytes_egress.store(30, Ordering::Relaxed);
+    reg.retire_tunnel("tcp:2222");
+    ledger.flush(&reg, 1_060).unwrap();
+
+    assert_eq!(ledger.totals().tunnels["tcp:2222"].egress, 130);
+    assert_eq!(
+      ledger.aggregate(0, 2_000).unwrap().tunnels["tcp:2222"].egress,
+      130
+    );
+  }
+
+  #[test]
+  fn failed_flush_keeps_retired_counters_for_retry() {
+    use std::sync::atomic::Ordering;
+    let dir = TestDir::new();
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:1");
+    reg
+      .tunnel("tcp:1")
+      .unwrap()
+      .bytes_egress
+      .store(80, Ordering::Relaxed);
+    let ledger = Ledger::open(&dir.0).unwrap();
+    reg.retire_tunnel("tcp:1");
+    // 用目录占位目标文件名，强制落账失败。
+    fs::create_dir(day_path(&dir.0, 1_000)).unwrap();
+    assert!(ledger.flush(&reg, 1_000).is_err());
+    assert!(ledger.totals().tunnels.is_empty());
+    assert_eq!(reg.accounting_snapshot().tunnels.len(), 1);
+
+    fs::remove_dir(day_path(&dir.0, 1_000)).unwrap();
+    ledger.flush(&reg, 1_060).unwrap();
+    assert_eq!(ledger.totals().tunnels["tcp:1"].egress, 80);
+    assert_eq!(
+      ledger.aggregate(0, 2_000).unwrap().tunnels["tcp:1"].egress,
+      80
+    );
+    assert!(reg.accounting_snapshot().tunnels.is_empty());
+  }
+
+  #[test]
+  fn restored_counter_continues_without_double_counting() {
+    use std::sync::atomic::Ordering;
+    let dir = TestDir::new();
+    let reg = MetricsRegistry::new();
+    reg.register_tunnel("tcp:2");
+    reg
+      .tunnel("tcp:2")
+      .unwrap()
+      .bytes_egress
+      .store(100, Ordering::Relaxed);
+    {
+      let ledger = Ledger::open(&dir.0).unwrap();
+      ledger.flush(&reg, 1_000).unwrap();
+    }
+
+    // 模拟重启：新账本实例 + restore_into 恢复累计，再产生增量。
+    let ledger = Ledger::open(&dir.0).unwrap();
+    let restored = MetricsRegistry::new();
+    ledger.restore_into(&restored).unwrap();
+    let c = restored.tunnel("tcp:2").unwrap();
+    assert_eq!(c.bytes_egress.load(Ordering::Relaxed), 100);
+    c.bytes_egress.fetch_add(50, Ordering::Relaxed);
+    ledger.flush(&restored, 1_060).unwrap();
+
+    assert_eq!(ledger.totals().tunnels["tcp:2"].egress, 150);
+    assert_eq!(
+      ledger.aggregate(0, 2_000).unwrap().tunnels["tcp:2"].egress,
+      150
+    );
   }
 }
