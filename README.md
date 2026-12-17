@@ -6,6 +6,7 @@
 - 传输层：`tcp` 或 `quic`（QUIC 下 UDP 隧道走原生 datagram，零额外封装）
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
+- 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
 文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
@@ -38,7 +39,7 @@ cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
 # 或直接使用脚本：scripts/cross-build.sh
 
 # 发布（cargo-dist，见第 6 节）
-cargo dist build --tag=v0.3.1
+cargo dist build --tag=v0.4.0
 ```
 
 产物：`target/{debug,release}/intrax-server` 与 `target/{debug,release}/intrax-client`。
@@ -446,8 +447,8 @@ pm2 logs intrax-server   # 查看日志
 仓库已配置 cargo-dist（`dist-workspace.toml`）。推送版本 tag 即触发 GitHub Release 构建：
 
 ```bash
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
@@ -460,7 +461,7 @@ CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
 Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和。
 
 - **配置示例附件**：`cargo-dist` 额外构建平台无关的 `intrax-config-examples.tar.gz` 及 `.sha256` 校验文件（由 `scripts/package-config-examples.sh` 生成，仅挂在服务端发布产物上避免重复），包含与版本一致的 `server.toml.example`、`client.toml.example`、`intrax-server.service`、`intrax-client.service`、`README.md` 与 `VERSION`。本地生成需要 GNU tar（macOS 可 `brew install gnu-tar` 后 `TAR=gtar sh scripts/package-config-examples.sh`）。
-- 发布前本地校验：`cargo fmt --all --check`、`cargo clippy ...`、`cargo test --workspace --locked`、`cargo deny check`、`cargo dist host --tag=vX.Y.Z` 与前端 `npm run check && npm run test && npm run build`。
+- 发布前本地校验：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo deny check`、`cargo dist plan --tag=vX.Y.Z`、`cargo dist generate --check` 与前端 `npm run check && npm run test && npm run build`。
 
 > **Windows 支持**：代码无 Unix 专属假设，Windows 可原生构建运行。仅 Linux kTLS/splice 平台加速为 Linux 专有，在 Windows 上安全回退（用户态 TLS / 普通拷贝），功能不受影响。
 
@@ -482,10 +483,11 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 
 ### 面板要点
 
-两端共用同一前端产物，由 `GET /api/v1/meta` 返回 `{role: "server" | "client"}` 决定渲染：
+两端共用同一前端产物，由 `GET /api/v1/meta` 返回 `{role: "server" | "client", version, protocol_version, build, ...}` 决定渲染：
 
-- **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / Settings；Clients 显示稳定 `client_id`，支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）、查看在线会话并断开；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
-- **客户端面板**：Overview / Tunnels / Logs / Settings；显示 `client_id`（未配置时提示风险），支持增删改隧道（热应用并写回 `client.toml`）、手动重连。
+- **全局版本信息（v0.4）**：Sidebar/Header 显示角色、版本与协议徽标；`/system` 页面展示构建信息（版本/协议/git sha/target/profile/features）、主机与进程资源、脱敏配置摘要、Linux 探针能力细分（basic kTLS / online rekey / splice / 启用状态 / 降级原因）、流模式/回退计数、在线客户端版本分布或对端服务端版本。
+- **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
+- **客户端面板**：Overview / Tunnels / Logs / System / Settings；Overview 显示服务端版本/平台/协议/session/重连状态/uptime/Linux 加速摘要与结构化事件；Tunnels 支持增删改（热应用并写回 `client.toml`）；Logs 支持级别/关键词过滤、行数选择与暂停刷新；支持手动重连。
 - **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤。
 - **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。

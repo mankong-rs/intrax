@@ -184,7 +184,7 @@ tls_terminate = true
 ## 4. Web 面板使用
 
 两端共用同一套前端，访问后自动按角色渲染：服务端面板（server）与客户端面板（client）。
-角色由 `GET /api/v1/meta` 返回。
+角色及版本/构建信息由 `GET /api/v1/meta` 返回（v0.4 起包含 `version`、`protocol_version`、`build`、`started_at`、`uptime_secs`）。
 
 ### 4.1 通用
 
@@ -200,13 +200,14 @@ tls_terminate = true
 
 | 页面 | 内容 | 可做的操作 |
 |------|------|-----------|
-| **Overview** | 4 个 KPI（egress/s、ingress/s、活跃流、uptime）、实时吞吐曲线、Top 隧道、客户端 | 观察实时负载 |
-| **Tunnels** | 全部隧道：类型、流、上/下行字节与速率、配额进度、`limited` 状态 | 排序、按 id 过滤 |
-| **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、session、连接时长、该会话的隧道 | **断开**某会话（踢下线） |
-| **Traffic** | 按区间的账本报表（需 `ledger_dir`）+ 图 + 表 | 选日期区间、查看汇总 |
-| **Limits** | `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client（daily_egress_bytes / egress_bps / burst_bytes） | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
-| **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action 过滤、翻页加载 |
-| **Settings** | dashboard token 设置；重载配置（热更新 limits 与 dashboard_token） | 保存 token、重载配置并查看 warnings |
+| **Overview** | 4 个 KPI（egress/s、ingress/s、活跃流/在线会话、真实进程 uptime）、构建/系统摘要、Linux fastpath 探针与计数、吞吐曲线、Top 隧道（速率/流量/配额/错误）、客户端摘要（版本） | 观察实时负载，跳转 System |
+| **Tunnels** | 全部隧道：类型/路由/本地目标/owner/client 版本/流/速率/累计流量/配额/错误/`limited` 状态 | 排序、按 id/type/route/client 过滤 |
+| **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown） | 过滤、刷新、**断开**某会话（踢下线） |
+| **Traffic** | 按区间的账本报表（需 `ledger_dir`）：总 egress/ingress/flows/errors、Top 隧道图与表、客户端表 | 今日/7 天/30 天/自定义区间、导出 CSV |
+| **Limits** | 实时用量（quota/used/reserved/remaining/limited）+ `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
+| **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载 |
+| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布 | 复制版本、查看兼容性/降级原因（不展示 token/证书/私钥路径） |
+| **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、重载配置 | 保存 token、重载配置并查看 warnings |
 
 典型操作：
 
@@ -225,10 +226,11 @@ dashboard_bind = "127.0.0.1"
 
 | 页面 | 内容 | 可做的操作 |
 |------|------|-----------|
-| **Overview** | 连接状态、`client_id`（未配置时提示风险）、服务端地址/传输、重连次数、RTT、上/下行速率、吞吐图、最近事件 | 观察连接与流量 |
-| **Tunnels** | 已配置隧道（本地映射、public/domain、tls、流量） | **新增 / 编辑 / 删除**隧道；**重连** |
-| **Logs** | 最近 WARN/ERROR 事件 | 级别过滤（all/warn/error） |
-| **Settings** | dashboard token 设置 | 保存 |
+| **Overview** | 连接状态、`client_id`、服务端地址/版本/平台/协议/session/连接时长/重连倒计时、RTT/last pong、版本偏差提示、上/下行速率与总量、uptime、Linux fastpath 探针摘要、吞吐图、结构化最近事件 | 观察连接与流量 |
+| **Tunnels** | 已配置隧道（类型、本地目标、public/domain、TLS 终结、active/total flows、上下行总量、errors） | **新增 / 编辑 / 删除**隧道；**重连** |
+| **Logs** | 最近事件（级别/时间/target/message） | 级别过滤、行数选择、关键词搜索、暂停/继续刷新 |
+| **System** | 版本/构建、主机/进程资源、脱敏配置摘要、Linux 探针能力与降级原因、对端服务端版本/协议/session | 查看客户端运行态与兼容性 |
+| **Settings** | 版本与构建摘要、dashboard token 设置 | 保存 |
 
 - 增删改隧道会**热应用**（走现有控制通道，无需重启）并**写回 `client.toml`**，重启后仍生效。
 - 校验：`tcp`/`udp` 需 `public_port`；`http`/`https` 需 `domain`；端口/域名冲突会被拒绝。
