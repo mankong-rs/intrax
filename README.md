@@ -10,7 +10,7 @@
 - 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）与 CSV/JSONL 导出、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板与控制端口握手鉴权失败限速、账本/审计存储占用观测、前端路由拆包与 Linux 基准脚本
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [变更日志](CHANGELOG.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6 安全边界与性能门禁设计](docs/superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [变更日志](CHANGELOG.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 

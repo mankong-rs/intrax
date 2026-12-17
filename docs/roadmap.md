@@ -2,7 +2,7 @@
 
 - 日期：2026-09-11
 - 定位回顾：**把内网服务安全地暴露给外部访客**的反向隧道（ngrok/frp 类），**不做 P2P**（对端是任意公网访客，无法打洞）。
-- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md)
+- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6.0 安全边界、热轮换与性能门禁设计](superpowers/specs/2026-12-18-v0.6-security-perf-design.md)
 
 ---
 
