@@ -1,0 +1,33 @@
+name: Release Notes
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  update-release-notes:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Render CHANGELOG section
+        id: notes
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          if sh scripts/render-release-notes.sh "$TAG" > "$NOTES" && [ -s "$NOTES" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "file=$NOTES" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::CHANGELOG section for $TAG not found; keeping dist release notes"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Update release body from CHANGELOG
+        if: steps.notes.outputs.ok == 'true'
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          gh release edit "$TAG" --notes-file "${{ steps.notes.outputs.file }}"
