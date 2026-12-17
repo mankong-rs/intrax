@@ -27,6 +27,11 @@ transport = "tcp"            # tcp 或 quic
 # dashboard_port = 7600
 # dashboard_bind = "127.0.0.1"   # 非 loopback 时必须配置 dashboard_token
 # dashboard_token = "change-me-too"
+# v0.6：多身份面板 token（legacy dashboard_token 等价 admin；角色为 viewer|admin）
+# [[dashboard_tokens]]
+# name = "viewer"
+# role = "viewer"
+# token = "change-me-viewer"
 
 [[tunnels]]
 type = "tcp"                 # tcp | udp | http | https

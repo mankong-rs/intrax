@@ -80,6 +80,27 @@ audit_log = "/var/lib/intrax/audit.jsonl"   # 可选；JSONL 追加，创建权�
 审计默认按大小轮转（当前文件 + `.1..N` 备份，超出保留数的旧备份删除）；启动时会按从旧到新顺序
 扫描备份与当前文件回填最近事件供 Audit 页查询，损坏行会跳过。
 
+v0.6 可选配置（默认关闭/兼容旧行为）：
+
+```toml
+# 多身份面板 token（legacy dashboard_token 视为 admin；viewer 只读，写操作返回 403）
+[[dashboard_tokens]]
+name = "audit-viewer"
+role = "viewer"   # viewer | admin
+token = "${VIEWER_TOKEN}"
+
+# 客户端身份绑定：client_id -> 客户端叶子证书 SHA-256（64 位小写 hex）
+[identity]
+bind = "enforce"  # off | warn | enforce；warn 仅审计/指标，enforce 拒绝握手（错误码 11）
+[identity.clients."office-nas"]
+fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+`server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA 证书、注册 token、identity 配置与面板 tokens，
+新连接生效、旧连接保持；失败保留旧运行态并写错误审计。客户端 SIGHUP 会重新读取证书/CA/token 与面板
+tokens，成功后触发重连并写日志；transport/`[linux]` 变更仍需重启。QUIC 控制连接的证书热轮换限制见
+System/reload warnings（需重启）。
+
 ### 2.2 启动
 
 ```bash
@@ -197,6 +218,9 @@ tls_terminate = true
 - **鉴权**：`dashboard_bind` 为 loopback 时免登录；非 loopback 必须在配置里设置
   `dashboard_token`，否则进程拒绝启动。配置了 token 时，`/api/*`、`/ws`、`/metrics`
   都需要 `Authorization: Bearer <token>`。
+- **角色**：v0.6 起支持多 token 与 `viewer`/`admin` 角色；viewer 仅可读（GET/metrics/ws），写操作
+  （修改 limits、reload、断开会话、客户端隧道增删改/reconnect）返回 403。legacy `dashboard_token`
+  视为 `admin`。`/api/v1/auth` 返回当前 `{name, role}`，审计 actor 记录真实操作者。
 - **鉴权失败限速**：同一来源 IP 在 60 秒内连续 10 次 token 校验失败后，封禁该 IP 60 秒，
   受保护路径返回 `429 Too Many Requests` 与 `Retry-After` 秒数（封禁期间即使 token 正确也返回 429）；
   其他 IP 不受影响；认证成功清除该 IP 记录，轮换 `dashboard_token` 清空全部限速状态。

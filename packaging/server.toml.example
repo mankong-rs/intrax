@@ -22,6 +22,17 @@ dashboard_port = 7500
 # 面板绑定地址，默认 127.0.0.1；非 loopback 时 dashboard_token 必填。
 dashboard_bind = "127.0.0.1"
 # dashboard_token = "change-me-too"
+# v0.6：多身份面板 token（legacy dashboard_token 等价 admin；角色为 viewer|admin）
+# [[dashboard_tokens]]
+# name = "viewer"
+# role = "viewer"
+# token = "change-me-viewer"
+
+# v0.6：客户端身份绑定（默认 off 兼容旧行为；warn 仅审计/指标；enforce 拒绝不匹配）
+# [identity]
+# bind = "off"            # off | warn | enforce
+# [identity.clients."office-nas"]
+# fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 # 访客侧 HTTP/HTTPS 终结（可选）。
 # http_port = 8080
