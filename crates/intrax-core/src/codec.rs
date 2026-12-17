@@ -114,6 +114,7 @@ mod tests {
       version: ProtocolVersion::CURRENT,
       token: "t".into(),
       capabilities: caps,
+      client_id: None,
     })
   }
 

@@ -1,6 +1,17 @@
 import { useEffect, useState } from "react";
 import { type Column, DataTable } from "@/components/DataTable";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   addTunnel,
   fetchClientTunnels,
@@ -47,68 +58,91 @@ function TunnelForm({
   };
 
   return (
-    <div className="flex flex-wrap items-end gap-3 rounded-xl border border-[var(--border)] bg-white p-3 text-sm">
-      <label className="flex flex-col gap-1">
-        type
-        <select
-          className="rounded-lg border border-[var(--border)] px-2 py-1"
-          value={form.type}
-          onChange={(e) => setForm({ ...form, type: e.target.value })}
-        >
-          {["tcp", "udp", "http", "https"].map((t) => (
-            <option key={t}>{t}</option>
-          ))}
-        </select>
-      </label>
-      <label className="flex flex-col gap-1">
-        local_host
-        <input
-          className="rounded-lg border border-[var(--border)] px-2 py-1"
-          value={form.local_host}
-          onChange={(e) => setForm({ ...form, local_host: e.target.value })}
-        />
-      </label>
-      <label className="flex flex-col gap-1">
-        local_port
-        <input
-          type="number"
-          className="w-28 rounded-lg border border-[var(--border)] px-2 py-1"
-          value={form.local_port || ""}
-          onChange={(e) => setForm({ ...form, local_port: Number(e.target.value) || 0 })}
-        />
-      </label>
-      {isDomain ? (
-        <label className="flex flex-col gap-1">
-          domain
-          <input
-            className="rounded-lg border border-[var(--border)] px-2 py-1"
-            value={form.domain ?? ""}
-            onChange={(e) => setForm({ ...form, domain: e.target.value })}
+    <Card>
+      <CardContent className="flex flex-wrap items-end gap-3 p-4 text-sm">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="tunnel-type" className="text-xs">
+            type
+          </Label>
+          <Select value={form.type} onValueChange={(value) => setForm({ ...form, type: value })}>
+            <SelectTrigger id="tunnel-type" className="w-28">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["tcp", "udp", "http", "https"].map((t) => (
+                <SelectItem key={t} value={t}>
+                  {t}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="tunnel-local-host" className="text-xs">
+            local_host
+          </Label>
+          <Input
+            id="tunnel-local-host"
+            className="w-40"
+            value={form.local_host}
+            onChange={(e) => setForm({ ...form, local_host: e.target.value })}
           />
-        </label>
-      ) : (
-        <label className="flex flex-col gap-1">
-          public_port
-          <input
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="tunnel-local-port" className="text-xs">
+            local_port
+          </Label>
+          <Input
+            id="tunnel-local-port"
             type="number"
-            className="w-28 rounded-lg border border-[var(--border)] px-2 py-1"
-            value={form.public_port ?? ""}
-            onChange={(e) => setForm({ ...form, public_port: Number(e.target.value) || null })}
+            className="w-28"
+            value={form.local_port || ""}
+            onChange={(e) => setForm({ ...form, local_port: Number(e.target.value) || 0 })}
           />
-        </label>
-      )}
-      <label className="flex items-center gap-1">
-        <input
-          type="checkbox"
-          checked={form.tls_terminate}
-          onChange={(e) => setForm({ ...form, tls_terminate: e.target.checked })}
-        />
-        tls_terminate
-      </label>
-      <Button onClick={submit}>保存</Button>
-      <Button onClick={onCancel}>取消</Button>
-      {error ? <span className="text-red-700">{error}</span> : null}
-    </div>
+        </div>
+        {isDomain ? (
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="tunnel-domain" className="text-xs">
+              domain
+            </Label>
+            <Input
+              id="tunnel-domain"
+              className="w-40"
+              value={form.domain ?? ""}
+              onChange={(e) => setForm({ ...form, domain: e.target.value })}
+            />
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="tunnel-public-port" className="text-xs">
+              public_port
+            </Label>
+            <Input
+              id="tunnel-public-port"
+              type="number"
+              className="w-28"
+              value={form.public_port ?? ""}
+              onChange={(e) => setForm({ ...form, public_port: Number(e.target.value) || null })}
+            />
+          </div>
+        )}
+        <div className="flex items-center gap-2 pb-2">
+          <Checkbox
+            id="tunnel-tls-terminate"
+            checked={form.tls_terminate}
+            onCheckedChange={(checked) => setForm({ ...form, tls_terminate: checked === true })}
+          />
+          <Label htmlFor="tunnel-tls-terminate" className="text-xs">
+            tls_terminate
+          </Label>
+        </div>
+        <Button onClick={submit}>保存</Button>
+        <Button variant="outline" onClick={onCancel}>
+          取消
+        </Button>
+        {error ? <span className="text-destructive">{error}</span> : null}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -149,8 +183,16 @@ export function ClientTunnels() {
       header: "actions",
       render: (t) => (
         <div className="flex gap-2">
-          <Button onClick={() => setEditing({ id: t.id, form: toInput(t) })}>编辑</Button>
           <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setEditing({ id: t.id, form: toInput(t) })}
+          >
+            编辑
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
             onClick={async () => {
               await removeTunnel(t.id).catch(() => {});
               refresh();
@@ -168,6 +210,7 @@ export function ClientTunnels() {
       <div className="flex gap-2">
         <Button onClick={() => setEditing({ id: null, form: emptyForm })}>新增隧道</Button>
         <Button
+          variant="outline"
           onClick={async () => {
             await reconnectClient().catch(() => {});
           }}
@@ -178,6 +221,7 @@ export function ClientTunnels() {
 
       {editing ? (
         <TunnelForm
+          key={editing.id ?? "new"}
           initial={editing.form}
           onCancel={() => setEditing(null)}
           onSubmit={async (form) => {

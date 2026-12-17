@@ -3,6 +3,7 @@
 pub mod ledger;
 pub mod prometheus;
 pub mod registry;
+pub mod runtime;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,7 @@ use intrax_io::error::IoError;
 use intrax_io::transport::{DataRead, DataStream, DataWrite};
 
 pub use registry::{ClientSnap, Counters, MetricsRegistry, Snapshot, TunnelSnap};
+pub use runtime::{AdmissionDenied, HandshakeFailure, RuntimeMetrics, RuntimeSnapshot};
 
 /// 读半部字节计数装饰器（egress 方向：从隧道读到、写向访客）。
 pub struct CountingRead {

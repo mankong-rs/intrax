@@ -1,6 +1,14 @@
 import type { ReactNode } from "react";
 import { Empty } from "@/components/Empty";
-import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/table";
+import { Button } from "@/components/ui/button";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 export interface Column<T> {
   key: string;
@@ -31,40 +39,42 @@ export function DataTable<T extends { id: string }>({
   if (rows.length === 0) return <Empty title={emptyTitle ?? "暂无数据"} />;
   return (
     <Table>
-      <THead>
-        <TR>
+      <TableHeader>
+        <TableRow>
           {columns.map((c) => {
             const active = sort?.key === c.key;
             const ariaSort =
               active && sort ? (sort.dir === "asc" ? "ascending" : "descending") : undefined;
             return (
-              <TH key={c.key} aria-sort={ariaSort}>
+              <TableHead key={c.key} aria-sort={ariaSort}>
                 {c.sortable ? (
-                  <button
+                  <Button
                     type="button"
-                    className="inline-flex select-none items-center gap-1"
+                    variant="ghost"
+                    size="sm"
+                    className="-ml-2 h-7 gap-1 px-2 text-xs font-medium"
                     onClick={() => onSort?.(c.key)}
                   >
                     {c.header}
                     {active && sort ? (sort.dir === "asc" ? "↑" : "↓") : null}
-                  </button>
+                  </Button>
                 ) : (
                   c.header
                 )}
-              </TH>
+              </TableHead>
             );
           })}
-        </TR>
-      </THead>
-      <TBody>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
         {rows.map((row) => (
-          <TR key={row.id}>
+          <TableRow key={row.id}>
             {columns.map((c) => (
-              <TD key={c.key}>{c.render(row)}</TD>
+              <TableCell key={c.key}>{c.render(row)}</TableCell>
             ))}
-          </TR>
+          </TableRow>
         ))}
-      </TBody>
+      </TableBody>
     </Table>
   );
 }

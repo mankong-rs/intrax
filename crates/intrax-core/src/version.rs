@@ -1,5 +1,5 @@
 pub const PROTO_MAJOR: u8 = 1;
-pub const PROTO_MINOR: u8 = 0;
+pub const PROTO_MINOR: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion {
@@ -61,6 +61,17 @@ mod tests {
       b.negotiated(a),
       Some(ProtocolVersion { major: 1, minor: 0 })
     );
+  }
+
+  #[test]
+  fn current_is_v1_1_and_negotiates_down_to_v1_0() {
+    assert_eq!(
+      ProtocolVersion::CURRENT,
+      ProtocolVersion { major: 1, minor: 1 }
+    );
+    let old = ProtocolVersion { major: 1, minor: 0 };
+    assert_eq!(ProtocolVersion::CURRENT.negotiated(old), Some(old));
+    assert_eq!(old.negotiated(ProtocolVersion::CURRENT), Some(old));
   }
 
   #[test]

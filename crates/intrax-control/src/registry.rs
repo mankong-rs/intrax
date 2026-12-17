@@ -10,6 +10,10 @@ pub struct TunnelState {
   pub key: TunnelKey,
   pub spec: TunnelSpec,
   pub owner: String,
+  /// 稳定计量身份：稳定 client_id 或遗留 session owner。
+  pub client_key: String,
+  /// 稳定客户端身份（仅配置了 client_id 的会话有值）。
+  pub client_id: Option<String>,
   pub active_flows: u64,
 }
 
@@ -29,6 +33,17 @@ impl TunnelRegistry {
   }
 
   pub fn register(&mut self, spec: &TunnelSpec, owner: &str) -> Result<TunnelKey, IntraxError> {
+    self.register_with_client(spec, owner, owner, None)
+  }
+
+  /// 注册隧道并记录稳定客户端计量键/身份（与 owner 解耦）。
+  pub fn register_with_client(
+    &mut self,
+    spec: &TunnelSpec,
+    owner: &str,
+    client_key: &str,
+    client_id: Option<&str>,
+  ) -> Result<TunnelKey, IntraxError> {
     spec.validate()?;
     match spec.tunnel_type {
       TunnelType::Tcp | TunnelType::Udp => {
@@ -56,6 +71,8 @@ impl TunnelRegistry {
             key: key.clone(),
             spec: spec.clone(),
             owner: owner.into(),
+            client_key: client_key.into(),
+            client_id: client_id.map(str::to_string),
             active_flows: 0,
           },
         );
@@ -80,6 +97,8 @@ impl TunnelRegistry {
             key: key.clone(),
             spec: spec.clone(),
             owner: owner.into(),
+            client_key: client_key.into(),
+            client_id: client_id.map(str::to_string),
             active_flows: 0,
           },
         );

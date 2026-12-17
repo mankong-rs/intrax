@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let (config, _) = intrax_control::config_file::parse_client_toml(&input)?;
 
   let state = Arc::new(ClientState::new());
+  state.set_client_id(config.client_id.clone());
   state.set_endpoint(
     &config.server_addr,
     config.server_port,

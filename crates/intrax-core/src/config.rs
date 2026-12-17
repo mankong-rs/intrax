@@ -4,6 +4,29 @@ use crate::capability::Transport;
 use crate::error::IntraxError;
 use crate::tunnel::TunnelSpec;
 
+/// 稳定客户端身份格式：1..=64 字节，仅 `[A-Za-z0-9._-]`，首字符为字母或数字。
+pub fn validate_client_id(id: &str) -> Result<(), IntraxError> {
+  if id.is_empty() || id.len() > 64 {
+    return Err(IntraxError::InvalidData(
+      "client_id must be 1..=64 bytes".into(),
+    ));
+  }
+  let mut bytes = id.bytes();
+  let first = bytes.next().expect("non-empty client_id");
+  if !first.is_ascii_alphanumeric() {
+    return Err(IntraxError::InvalidData(
+      "client_id must start with an ASCII letter or digit".into(),
+    ));
+  }
+  if let Some(bad) = bytes.find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+  {
+    return Err(IntraxError::InvalidData(format!(
+      "client_id contains invalid byte {bad:#04x}"
+    )));
+  }
+  Ok(())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LimitSpec {
   /// 每日 egress 配额（字节）；0 = 不限。
@@ -16,15 +39,26 @@ pub struct LimitSpec {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LimitsConfig {
+  /// 隧道默认限额。
   pub default: LimitSpec,
+  /// 按隧道 id 覆盖。
   pub tunnels: BTreeMap<String, LimitSpec>,
+  /// 稳定客户端默认限额（仅配置了 client_id 的会话生效）。
+  pub client_default: LimitSpec,
+  /// 按客户端 client_id 覆盖。
+  pub clients: BTreeMap<String, LimitSpec>,
 }
 
 impl LimitsConfig {
   /// TOML integers are signed 64-bit; reject values that cannot round-trip.
   pub fn validate(&self) -> Result<(), IntraxError> {
+    for id in self.clients.keys() {
+      validate_client_id(id)?;
+    }
     for (id, spec) in std::iter::once(("default", &self.default))
+      .chain(std::iter::once(("client_default", &self.client_default)))
       .chain(self.tunnels.iter().map(|(id, spec)| (id.as_str(), spec)))
+      .chain(self.clients.iter().map(|(id, spec)| (id.as_str(), spec)))
     {
       for (field, value) in [
         ("daily_egress_bytes", spec.daily_egress_bytes),
@@ -70,6 +104,8 @@ pub struct ServerConfig {
   pub dashboard_bind: Option<String>,
   /// 面板鉴权 Token；绑定非 loopback 时必填。
   pub dashboard_token: Option<String>,
+  /// 审计日志路径（可选；缺省关闭审计）。
+  pub audit_log: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -94,6 +130,7 @@ impl Default for ServerConfig {
       limits: LimitsConfig::default(),
       dashboard_bind: None,
       dashboard_token: None,
+      audit_log: None,
     }
   }
 }
@@ -147,6 +184,8 @@ impl ServerConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
+  /// 稳定客户端身份（可选）；未配置则服务端按 `session-N` 计量。
+  pub client_id: Option<String>,
   pub server_addr: String,
   pub server_port: u16,
   pub token: String,
@@ -166,6 +205,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
   fn default() -> Self {
     Self {
+      client_id: None,
       server_addr: String::new(),
       server_port: 0,
       token: String::new(),
@@ -183,6 +223,9 @@ impl Default for ClientConfig {
 
 impl ClientConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
+    if let Some(id) = &self.client_id {
+      validate_client_id(id)?;
+    }
     if self.server_addr.is_empty() {
       return Err(IntraxError::InvalidData(
         "client: server_addr required".into(),
@@ -284,6 +327,24 @@ mod tests {
   #[test]
   fn server_valid_config_passes() {
     assert!(server().validate().is_ok());
+  }
+
+  #[test]
+  fn validate_client_id_rules() {
+    for good in ["a", "office-nas_1.2", &"A".repeat(64)] {
+      assert!(super::validate_client_id(good).is_ok(), "good={good:?}");
+    }
+    for bad in [
+      "",
+      "-leading",
+      ".dot",
+      "has space",
+      "a/b",
+      "中文",
+      &"a".repeat(65),
+    ] {
+      assert!(super::validate_client_id(bad).is_err(), "bad={bad:?}");
+    }
   }
 
   #[test]

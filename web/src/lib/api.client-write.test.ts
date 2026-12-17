@@ -5,7 +5,9 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("addTunnel", () => {
   it("posts to /api/v1/tunnels", async () => {
-    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 204 }));
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 204 }));
     await addTunnel({
       type: "tcp",
       local_host: "127.0.0.1",

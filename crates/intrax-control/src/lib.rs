@@ -1,5 +1,6 @@
 //! intrax-control：intrax 控制面（握手/鉴权/注册表/隧道编排），传输无关。
 
+pub mod audit;
 pub mod client;
 pub mod config_file;
 pub mod handshake;

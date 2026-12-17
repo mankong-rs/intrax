@@ -7,7 +7,7 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 增强：kTLS Phase A（内核 TLS ULP 激活）、可选 io_uring splice 零拷贝
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [路线图](docs/roadmap.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [路线图](docs/roadmap.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
@@ -37,7 +37,7 @@ cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
 # 或直接使用脚本：scripts/cross-build.sh
 
 # 发布（cargo-dist，见第 6 节）
-cargo dist build --tag=v0.1.0
+cargo dist build --tag=v0.2.0
 ```
 
 产物：`target/{debug,release}/intrax-server` 与 `target/{debug,release}/intrax-client`。
@@ -88,6 +88,9 @@ intrax-server gencert ./certs
 | `ledger_dir`         | string? | 流量账本目录；缺省则仅进程内计量（不持久化） |
 | `ledger_flush_secs`  | u64?    | 账本 flush 周期（秒），默认 60               |
 | `ledger_retain_days` | u32?    | 账本保留天数；缺省不自动清理                 |
+| `audit_log`          | string? | 审计日志 JSONL 路径；缺省关闭审计            |
+
+> `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。`limits` 与 `dashboard_token` 支持 SIGHUP 或面板 reload 热更新。
 
 示例：
 
@@ -109,13 +112,24 @@ transport = "tcp"
 # ledger_dir = "/var/lib/intrax/ledger"
 # ledger_flush_secs = 60
 
-# 可选：配额与限速（per-tunnel + 全局默认）
+# 可选：审计日志（JSONL，权限 0600）
+# audit_log = "/var/lib/intrax/audit.jsonl"
+
+# 可选：配额与限速（隧道 + 客户端双作用域）
 # [limits.default]
 # daily_egress_bytes = 0   # 字节/日；0 = 不限
 # egress_bps = 0           # 字节/秒；0 = 不限
 # burst_bytes = 0          # 令牌桶突发；0 = 取 egress_bps
 #
 # [limits.tunnels."tcp:2222"]
+# daily_egress_bytes = 1073741824
+# egress_bps = 10485760
+#
+# [limits.client_default]  # 仅稳定 client_id 生效
+# daily_egress_bytes = 0
+# egress_bps = 0
+#
+# [limits.clients."office-nas"]
 # daily_egress_bytes = 1073741824
 # egress_bps = 10485760
 ```
@@ -141,8 +155,9 @@ intrax-server server.toml
 
 - 每隧道每日 **egress 字节配额**：用尽后拒绝新流（HTTP/HTTPS 返回 429，TCP 直接关闭，UDP 丢弃数据报），UTC 次日自动恢复。
 - 每隧道 **egress 速率上限**（令牌桶）：超限对 TCP 背压延迟（不丢数据），UDP 丢弃。
+- 按稳定客户端（`client_id`）的每日配额/速率上限：`[limits.client_default]` 与 `[limits.clients."<client_id>"]`，与隧道作用域同时生效，任一超限即拒绝/限速。
 - 未单独配置的隧道套用 `[limits.default]`；启用 `ledger_dir` 时当日已用量跨重启继承。
-- dashboard 的 tunnels 表显示 `quota / used / remaining / limited`；`/api/v1/limits` 提供 JSON；`/metrics` 输出 `intrax_tunnel_quota_used_bytes` / `intrax_tunnel_quota_limit_bytes`。
+- dashboard 的 tunnels 表显示 `quota / used / remaining / limited`；`/api/v1/limits` 提供 JSON；`/metrics` 输出 `intrax_tunnel_quota_*` / `intrax_client_quota_*` 指标。
 
 ---
 
@@ -157,6 +172,7 @@ intrax-server server.toml
 
 | 字段               | 类型    | 说明                                   |
 | ------------------ | ------- | -------------------------------------- |
+| `client_id`        | string? | 稳定客户端身份（1..64，`[A-Za-z0-9._-]`）；建议配置 |
 | `server_addr`      | string  | 服务端地址/IP                          |
 | `server_port`      | u16     | 服务端 `control_port`                  |
 | `token`            | string  | 与服务端一致                           |
@@ -171,6 +187,8 @@ intrax-server server.toml
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
 
+> **客户端身份**：配置 `client_id` 后，重连保持同一计量/配额/审计身份；同一服务端上相同 `client_id` 的新连接会接管旧会话（旧会话被踢并先完成账本落账清理）。未配置时按 `session-N` 计量（重连会分段，且不套用客户端配额）。
+
 启动：
 
 ```bash
@@ -182,6 +200,7 @@ intrax-client client.toml
 ### 示例 1：TCP 端口转发（暴露本地 SSH）
 
 ```toml
+client_id = "office-nas"   # 建议配置的稳定身份
 server_addr = "203.0.113.10"
 server_port = 7000
 token = "粘贴 token.txt 的内容"
@@ -302,6 +321,8 @@ User=intrax
 WantedBy=multi-user.target
 ```
 
+> 启用 `ledger_dir` 或 `audit_log` 时，确保对应目录对运行用户可写（打包的 `intrax-server.service` 已设置 `ReadWritePaths=/var/lib/intrax`）。
+
 ### pm2 启动脚本（示例）
 
 用 pm2 托管两端二进制（适合无 root/systemd 的环境，pm2 会自动拉起崩溃进程并支持开机自启）。
@@ -403,8 +424,8 @@ pm2 logs intrax-server   # 查看日志
 仓库已配置 cargo-dist（`dist-workspace.toml`）。推送版本 tag 即触发 GitHub Release 构建：
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
@@ -438,8 +459,9 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 
 两端共用同一前端产物，由 `GET /api/v1/meta` 返回 `{role: "server" | "client"}` 决定渲染：
 
-- **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Settings；支持在线编辑 `[limits]`（写回 `server.toml` 并热应用）、查看在线会话并断开。
-- **客户端面板**：Overview / Tunnels / Logs / Settings；支持增删改隧道（热应用并写回 `client.toml`）、手动重连。
+- **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / Settings；Clients 显示稳定 `client_id`，支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）、查看在线会话并断开；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
+- **客户端面板**：Overview / Tunnels / Logs / Settings；显示 `client_id`（未配置时提示风险），支持增删改隧道（热应用并写回 `client.toml`）、手动重连。
+- **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤。
 - **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 

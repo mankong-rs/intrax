@@ -1,4 +1,6 @@
+import { CircleAlert } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state = { error: null as Error | null };
@@ -14,8 +16,12 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: E
   render() {
     if (this.state.error) {
       return (
-        <div className="m-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-          页面渲染出错：{this.state.error.message}
+        <div className="m-6">
+          <Alert variant="destructive">
+            <CircleAlert className="h-4 w-4" />
+            <AlertTitle>页面渲染出错</AlertTitle>
+            <AlertDescription>{this.state.error.message}</AlertDescription>
+          </Alert>
         </div>
       );
     }

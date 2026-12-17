@@ -10,6 +10,7 @@ fn hello() -> Message {
     version: ProtocolVersion::CURRENT,
     token: "test-token".into(),
     capabilities: Capabilities::default(),
+    client_id: None,
   })
 }
 

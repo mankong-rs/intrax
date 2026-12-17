@@ -1,4 +1,4 @@
-//! 配额与限流：按隧道维护每日 egress 用量与令牌桶。
+//! 配额与限流：按隧道/客户端维护每日 egress 用量与令牌桶。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Serialize;
 
-use intrax_core::config::LimitSpec;
+use intrax_core::config::{LimitSpec, LimitsConfig};
 
 use crate::error::IoError;
 use crate::transport::DataRead;
@@ -27,6 +27,13 @@ pub enum Admission {
   DenyQuota,
 }
 
+/// 配额作用域：隧道（tcp:2222 等）或稳定客户端身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitScope {
+  Tunnel,
+  Client,
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct LimitStatus {
   pub daily_quota: u64,
@@ -43,7 +50,7 @@ struct TunnelState {
   last_refill: tokio::time::Instant,
 }
 
-/// 单隧道限额句柄：独立锁，避免热路径争用全局表。
+/// 单作用域限额句柄：独立锁，避免热路径争用全局表。
 pub struct TunnelHandle {
   id: String,
   spec: RwLock<LimitSpec>,
@@ -166,30 +173,30 @@ impl TunnelHandle {
   }
 }
 
-/// 限额器：解析规格、按 id 分发 `TunnelHandle`。
-pub struct Limiter {
+/// 单作用域：默认规格 + 覆盖表 + 活跃句柄表。
+struct ScopeLimits {
   default: RwLock<LimitSpec>,
-  tunnels: RwLock<BTreeMap<String, LimitSpec>>,
+  overrides: RwLock<BTreeMap<String, LimitSpec>>,
   handles: Mutex<HashMap<String, Arc<TunnelHandle>>>,
 }
 
-impl Limiter {
-  pub fn new(default: LimitSpec, tunnels: BTreeMap<String, LimitSpec>) -> Self {
+impl ScopeLimits {
+  fn new(default: LimitSpec, overrides: BTreeMap<String, LimitSpec>) -> Self {
     Self {
       default: RwLock::new(default),
-      tunnels: RwLock::new(tunnels),
+      overrides: RwLock::new(overrides),
       handles: Mutex::new(HashMap::new()),
     }
   }
 
-  pub fn handle(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
+  fn handle(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
     let mut m = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     m.entry(id.to_string())
       .or_insert_with(|| {
         let spec = self
-          .tunnels
+          .overrides
           .read()
-          .unwrap()
+          .unwrap_or_else(|e| e.into_inner())
           .get(id)
           .cloned()
           .unwrap_or_else(|| {
@@ -204,17 +211,15 @@ impl Limiter {
       .clone()
   }
 
-  /// 运行时更新全局默认规格。
-  pub fn set_default(&self, spec: LimitSpec) {
+  fn set_default(&self, spec: LimitSpec) {
     *self.default.write().unwrap_or_else(|e| e.into_inner()) = spec;
   }
 
-  /// 运行时更新某隧道规格并热应用到已存在句柄。
-  pub fn set_tunnel(&self, id: &str, spec: LimitSpec) {
+  fn set_override(&self, id: &str, spec: LimitSpec) {
     self
-      .tunnels
+      .overrides
       .write()
-      .unwrap()
+      .unwrap_or_else(|e| e.into_inner())
       .insert(id.to_string(), spec.clone());
     if let Some(h) = self
       .handles
@@ -227,16 +232,12 @@ impl Limiter {
     }
   }
 
-  /// 整体热应用限额配置：更新 default/overrides，并同步所有已存在句柄
-  /// （被删除的 override 回落到新的 default）。
-  pub fn apply_limits(&self, cfg: intrax_core::config::LimitsConfig) {
-    let default = cfg.default.clone();
+  fn apply(&self, default: LimitSpec, overrides: BTreeMap<String, LimitSpec>) {
     *self.default.write().unwrap_or_else(|e| e.into_inner()) = default.clone();
-    *self.tunnels.write().unwrap_or_else(|e| e.into_inner()) = cfg.tunnels.clone();
+    *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = overrides.clone();
     let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     for (id, h) in handles.iter() {
-      let spec = cfg
-        .tunnels
+      let spec = overrides
         .get(id)
         .cloned()
         .unwrap_or_else(|| default.clone());
@@ -244,91 +245,221 @@ impl Limiter {
     }
   }
 
-  /// 当前限额配置快照。
-  pub fn limits_config(&self) -> intrax_core::config::LimitsConfig {
-    intrax_core::config::LimitsConfig {
-      default: self
+  fn snapshot(&self) -> (LimitSpec, BTreeMap<String, LimitSpec>) {
+    (
+      self
         .default
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone(),
-      tunnels: self
-        .tunnels
+      self
+        .overrides
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone(),
-    }
+    )
   }
 
-  pub fn check_admission(&self, id: &str, now_secs: u64) -> Admission {
-    if self.handle(id, now_secs).over_quota(now_secs) {
-      Admission::DenyQuota
-    } else {
-      Admission::Allow
-    }
-  }
-
-  pub fn seed_today(&self, id: &str, used: u64, now_secs: u64) {
-    self.handle(id, now_secs).seed_today(used, now_secs);
-  }
-
-  pub fn status_for(&self, id: &str, now_secs: u64) -> LimitStatus {
-    self.handle(id, now_secs).status(now_secs)
-  }
-
-  pub fn all_status(&self, now_secs: u64) -> Vec<(String, LimitStatus)> {
+  fn all_status(&self, now_secs: u64) -> Vec<(String, LimitStatus)> {
     let m = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     m.values()
       .map(|h| (h.id().to_string(), h.status(now_secs)))
       .collect()
   }
+}
 
-  /// 输出 Prometheus gauge（仅限有配额的隧道）。
-  pub fn render_prometheus(&self, now_secs: u64) -> String {
-    let mut out = String::new();
-    let items = self.all_status(now_secs);
-    let has_any = items.iter().any(|(_, s)| s.daily_quota > 0);
-    if !has_any {
-      return out;
+/// 限额器：隧道与稳定客户端双作用域。
+pub struct Limiter {
+  tunnels: ScopeLimits,
+  clients: ScopeLimits,
+}
+
+impl Limiter {
+  /// 兼容构造：客户端作用域默认无限（client_default=0、clients 为空）。
+  pub fn new(default: LimitSpec, tunnels: BTreeMap<String, LimitSpec>) -> Self {
+    Self {
+      tunnels: ScopeLimits::new(default, tunnels),
+      clients: ScopeLimits::new(LimitSpec::default(), BTreeMap::new()),
     }
-    out.push_str("# TYPE intrax_tunnel_quota_used_bytes gauge\n");
-    for (id, s) in &items {
-      if s.daily_quota > 0 {
-        out.push_str(&format!(
-          "intrax_tunnel_quota_used_bytes{{id=\"{id}\"}} {}\n",
-          s.used_today
-        ));
+  }
+
+  /// 按完整配置构造双作用域。
+  pub fn from_limits(cfg: LimitsConfig) -> Self {
+    Self {
+      tunnels: ScopeLimits::new(cfg.default, cfg.tunnels),
+      clients: ScopeLimits::new(cfg.client_default, cfg.clients),
+    }
+  }
+
+  /// 兼容 API：隧道作用域句柄。
+  pub fn handle(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
+    self.tunnels.handle(id, now_secs)
+  }
+
+  pub fn handle_tunnel(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
+    self.tunnels.handle(id, now_secs)
+  }
+
+  pub fn handle_client(&self, id: &str, now_secs: u64) -> Arc<TunnelHandle> {
+    self.clients.handle(id, now_secs)
+  }
+
+  /// 运行时更新隧道全局默认规格。
+  pub fn set_default(&self, spec: LimitSpec) {
+    self.tunnels.set_default(spec);
+  }
+
+  /// 运行时更新某隧道规格并热应用到已存在句柄。
+  pub fn set_tunnel(&self, id: &str, spec: LimitSpec) {
+    self.tunnels.set_override(id, spec);
+  }
+
+  pub fn set_client_default(&self, spec: LimitSpec) {
+    self.clients.set_default(spec);
+  }
+
+  pub fn set_client(&self, id: &str, spec: LimitSpec) {
+    self.clients.set_override(id, spec);
+  }
+
+  /// 整体热应用限额配置：更新双作用域默认/覆盖，并同步所有已存在句柄
+  /// （被删除的 override 回落到对应作用域的新默认）。
+  pub fn apply_limits(&self, cfg: LimitsConfig) {
+    self.tunnels.apply(cfg.default, cfg.tunnels);
+    self.clients.apply(cfg.client_default, cfg.clients);
+  }
+
+  /// 当前限额配置快照。
+  pub fn limits_config(&self) -> LimitsConfig {
+    let (default, tunnels) = self.tunnels.snapshot();
+    let (client_default, clients) = self.clients.snapshot();
+    LimitsConfig {
+      default,
+      tunnels,
+      client_default,
+      clients,
+    }
+  }
+
+  /// 兼容 API：仅检查隧道作用域。
+  pub fn check_admission(&self, id: &str, now_secs: u64) -> Admission {
+    self.admission(id, None, now_secs)
+  }
+
+  /// 检查隧道与（可选稳定）客户端作用域；任一超配额即拒绝。
+  pub fn admission(&self, tunnel_id: &str, client_id: Option<&str>, now_secs: u64) -> Admission {
+    if self
+      .tunnels
+      .handle(tunnel_id, now_secs)
+      .over_quota(now_secs)
+    {
+      return Admission::DenyQuota;
+    }
+    if let Some(cid) = client_id
+      && self.clients.handle(cid, now_secs).over_quota(now_secs)
+    {
+      return Admission::DenyQuota;
+    }
+    Admission::Allow
+  }
+
+  pub fn seed_today(&self, scope: LimitScope, id: &str, used: u64, now_secs: u64) {
+    match scope {
+      LimitScope::Tunnel => self.tunnels.handle(id, now_secs).seed_today(used, now_secs),
+      LimitScope::Client => self.clients.handle(id, now_secs).seed_today(used, now_secs),
+    }
+  }
+
+  pub fn status_for(&self, id: &str, now_secs: u64) -> LimitStatus {
+    self.tunnels.handle(id, now_secs).status(now_secs)
+  }
+
+  pub fn status_for_client(&self, id: &str, now_secs: u64) -> LimitStatus {
+    self.clients.handle(id, now_secs).status(now_secs)
+  }
+
+  pub fn all_status(&self, now_secs: u64) -> Vec<(String, LimitStatus)> {
+    self.tunnels.all_status(now_secs)
+  }
+
+  pub fn all_client_status(&self, now_secs: u64) -> Vec<(String, LimitStatus)> {
+    self.clients.all_status(now_secs)
+  }
+
+  /// 输出 Prometheus gauge（仅限有配额的隧道/客户端）。
+  pub fn render_prometheus(&self, now_secs: u64) -> String {
+    fn escape(v: &str) -> String {
+      v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+    }
+    let mut out = String::new();
+    let tunnel_items = self.all_status(now_secs);
+    if tunnel_items.iter().any(|(_, s)| s.daily_quota > 0) {
+      out.push_str("# TYPE intrax_tunnel_quota_used_bytes gauge\n");
+      for (id, s) in &tunnel_items {
+        if s.daily_quota > 0 {
+          out.push_str(&format!(
+            "intrax_tunnel_quota_used_bytes{{id=\"{}\"}} {}\n",
+            escape(id),
+            s.used_today
+          ));
+        }
+      }
+      out.push_str("# TYPE intrax_tunnel_quota_limit_bytes gauge\n");
+      for (id, s) in &tunnel_items {
+        if s.daily_quota > 0 {
+          out.push_str(&format!(
+            "intrax_tunnel_quota_limit_bytes{{id=\"{}\"}} {}\n",
+            escape(id),
+            s.daily_quota
+          ));
+        }
       }
     }
-    out.push_str("# TYPE intrax_tunnel_quota_limit_bytes gauge\n");
-    for (id, s) in &items {
-      if s.daily_quota > 0 {
-        out.push_str(&format!(
-          "intrax_tunnel_quota_limit_bytes{{id=\"{id}\"}} {}\n",
-          s.daily_quota
-        ));
+    let client_items = self.all_client_status(now_secs);
+    if client_items.iter().any(|(_, s)| s.daily_quota > 0) {
+      out.push_str("# TYPE intrax_client_quota_used_bytes gauge\n");
+      for (id, s) in &client_items {
+        if s.daily_quota > 0 {
+          out.push_str(&format!(
+            "intrax_client_quota_used_bytes{{client_id=\"{}\"}} {}\n",
+            escape(id),
+            s.used_today
+          ));
+        }
+      }
+      out.push_str("# TYPE intrax_client_quota_limit_bytes gauge\n");
+      for (id, s) in &client_items {
+        if s.daily_quota > 0 {
+          out.push_str(&format!(
+            "intrax_client_quota_limit_bytes{{client_id=\"{}\"}} {}\n",
+            escape(id),
+            s.daily_quota
+          ));
+        }
       }
     }
     out
   }
 }
 
-/// egress 方向装饰器：计数 + 配额越线关流 + 令牌桶背压。
+/// egress 方向装饰器：计数 + 多作用域配额越线关流 + 令牌桶背压。
 pub struct LimitedRead {
   inner: Box<dyn DataRead>,
-  handle: Arc<TunnelHandle>,
+  handles: Vec<Arc<TunnelHandle>>,
   targets: Vec<Arc<AtomicU64>>,
 }
 
 impl LimitedRead {
   pub fn new(
     inner: Box<dyn DataRead>,
-    handle: Arc<TunnelHandle>,
+    handles: Vec<Arc<TunnelHandle>>,
     targets: Vec<Arc<AtomicU64>>,
   ) -> Self {
     Self {
       inner,
-      handle,
+      handles,
       targets,
     }
   }
@@ -338,7 +469,7 @@ impl LimitedRead {
 impl DataRead for LimitedRead {
   async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
     let now = now_unix();
-    if self.handle.over_quota(now) {
+    if self.handles.iter().any(|h| h.over_quota(now)) {
       return Err(IoError::Closed);
     }
     let n = self.inner.read(buf).await?;
@@ -348,11 +479,19 @@ impl DataRead for LimitedRead {
     for t in &self.targets {
       t.fetch_add(n as u64, Ordering::Relaxed);
     }
-    let wait = self.handle.acquire_delay(n as u64);
+    let mut wait = Duration::ZERO;
+    for h in &self.handles {
+      let delay = h.acquire_delay(n as u64);
+      if delay > wait {
+        wait = delay;
+      }
+    }
     if !wait.is_zero() {
       tokio::time::sleep(wait).await;
     }
-    self.handle.record_egress(n as u64, now);
+    for h in &self.handles {
+      h.record_egress(n as u64, now);
+    }
     Ok(n)
   }
 }
@@ -482,7 +621,7 @@ mod tests {
         data: vec![7u8; 8],
         pos: 0,
       }),
-      h,
+      vec![h],
       vec![counter.clone()],
     );
     let mut buf = [0u8; 8];
@@ -541,13 +680,119 @@ mod tests {
     let h = lim.handle("tcp:1", 0);
     h.record_egress(50, 0);
     assert_eq!(lim.check_admission("tcp:1", 0), Admission::DenyQuota);
-    lim.apply_limits(intrax_core::config::LimitsConfig {
+    lim.apply_limits(LimitsConfig {
       default: LimitSpec {
         daily_egress_bytes: 100,
         ..Default::default()
       },
-      tunnels: BTreeMap::new(),
+      ..Default::default()
     });
     assert_eq!(lim.check_admission("tcp:1", 0), Admission::Allow);
+  }
+
+  #[test]
+  fn dual_scope_admission_and_client_override_hot_apply() {
+    let mut clients = BTreeMap::new();
+    clients.insert("office-nas".to_string(), spec(10));
+    let lim = Limiter::from_limits(LimitsConfig {
+      default: spec(100),
+      tunnels: BTreeMap::new(),
+      client_default: LimitSpec::default(),
+      clients,
+    });
+    let now = 10;
+    assert_eq!(
+      lim.admission("tcp:1", Some("office-nas"), now),
+      Admission::Allow
+    );
+    lim.handle_client("office-nas", now).record_egress(10, now);
+    assert_eq!(
+      lim.admission("tcp:1", Some("office-nas"), now),
+      Admission::DenyQuota
+    );
+    // 其他客户端/未配置身份不受影响
+    assert_eq!(lim.admission("tcp:1", Some("other"), now), Admission::Allow);
+    assert_eq!(lim.admission("tcp:1", None, now), Admission::Allow);
+    // 热应用移除 override 后回落到 client_default（0 不限）
+    lim.apply_limits(LimitsConfig {
+      default: spec(100),
+      tunnels: BTreeMap::new(),
+      client_default: LimitSpec::default(),
+      clients: BTreeMap::new(),
+    });
+    assert_eq!(
+      lim.admission("tcp:1", Some("office-nas"), now),
+      Admission::Allow
+    );
+  }
+
+  #[test]
+  fn client_default_policy_and_prometheus_metrics() {
+    let lim = Limiter::from_limits(LimitsConfig {
+      default: LimitSpec::default(),
+      tunnels: BTreeMap::new(),
+      client_default: spec(50),
+      clients: BTreeMap::new(),
+    });
+    let now = 20;
+    lim.handle_client("node-1", now).record_egress(50, now);
+    assert_eq!(
+      lim.admission("tcp:1", Some("node-1"), now),
+      Admission::DenyQuota
+    );
+    let text = lim.render_prometheus(now);
+    assert!(text.contains("intrax_client_quota_used_bytes{client_id=\"node-1\"} 50"));
+    assert!(text.contains("intrax_client_quota_limit_bytes{client_id=\"node-1\"} 50"));
+  }
+
+  #[tokio::test]
+  async fn limited_read_enforces_both_scopes_and_counts_both() {
+    let lim = Limiter::from_limits(LimitsConfig {
+      default: spec(100),
+      tunnels: BTreeMap::new(),
+      client_default: spec(5),
+      clients: BTreeMap::new(),
+    });
+    let tunnel_h = lim.handle_tunnel("tcp:1", now_unix());
+    let client_h = lim.handle_client("node-1", now_unix());
+    let counter = Arc::new(AtomicU64::new(0));
+    let mut r = LimitedRead::new(
+      Box::new(FixedRead {
+        data: vec![1u8; 5],
+        pos: 0,
+      }),
+      vec![tunnel_h.clone(), client_h.clone()],
+      vec![counter.clone()],
+    );
+    let mut buf = [0u8; 5];
+    assert_eq!(r.read(&mut buf).await.unwrap(), 5);
+    assert_eq!(counter.load(AtomOrd::Relaxed), 5);
+    assert_eq!(tunnel_h.status(now_unix()).used_today, 5);
+    assert_eq!(client_h.status(now_unix()).used_today, 5);
+    // 客户端配额用尽 → 关流（即便隧道仍有额度）
+    assert!(r.read(&mut buf).await.is_err());
+  }
+
+  #[test]
+  fn seed_today_scopes_are_independent() {
+    let lim = Limiter::from_limits(LimitsConfig {
+      default: spec(100),
+      tunnels: BTreeMap::new(),
+      client_default: spec(100),
+      clients: BTreeMap::new(),
+    });
+    let now = 86_500;
+    lim.seed_today(LimitScope::Tunnel, "tcp:1", 90, now);
+    lim.seed_today(LimitScope::Client, "node-1", 100, now);
+    assert_eq!(lim.status_for("tcp:1", now).used_today, 90);
+    assert_eq!(lim.status_for_client("node-1", now).used_today, 100);
+    assert_eq!(
+      lim.admission("tcp:1", Some("node-1"), now),
+      Admission::DenyQuota
+    );
+    assert_eq!(
+      lim.admission("tcp:1", Some("node-2"), now),
+      Admission::Allow
+    );
   }
 }

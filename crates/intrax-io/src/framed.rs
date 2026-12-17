@@ -126,6 +126,7 @@ mod tests {
       version: ProtocolVersion::CURRENT,
       token: "t".into(),
       capabilities: Capabilities::default(),
+      client_id: Some("client-a".into()),
     });
     writer.send(&hello).await.unwrap();
 

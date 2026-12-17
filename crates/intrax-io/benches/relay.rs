@@ -85,6 +85,8 @@ fn bench_relay_echo_1mib(c: &mut Criterion) {
     let addr = listener.local_addr().unwrap();
     let external = TcpStream::connect(addr).await.unwrap();
     let (server_sock, _) = listener.accept().await.unwrap();
+    intrax_io::tcp::tune_socket(&external);
+    intrax_io::tcp::tune_socket(&server_sock);
 
     tokio::spawn(relay(Box::new(ds), server_sock));
 

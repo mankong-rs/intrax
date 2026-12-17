@@ -120,6 +120,7 @@ export interface LogEntry {
 }
 
 export interface ClientStatus {
+  client_id: string | null;
   connection: ClientConnection;
   heartbeat_rtt_ms: number | null;
   reconnect_count: number;
@@ -152,6 +153,8 @@ export interface LimitSpec {
 export interface LimitsConfig {
   default: LimitSpec;
   tunnels: Record<string, LimitSpec>;
+  client_default: LimitSpec;
+  clients: Record<string, LimitSpec>;
 }
 
 export function fetchLimitsConfig(): Promise<LimitsConfig> {
@@ -169,9 +172,49 @@ export async function saveLimitsConfig(cfg: LimitsConfig): Promise<LimitsConfig>
   return (await res.json()) as LimitsConfig;
 }
 
+export interface ReloadReport {
+  changed: string[];
+  warnings: string[];
+}
+
+export async function reloadConfig(): Promise<ReloadReport> {
+  const res = await fetch("/api/v1/config/reload", {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`reload config -> ${res.status}`);
+  return (await res.json()) as ReloadReport;
+}
+
+export interface AuditEvent {
+  ts: number;
+  action: string;
+  actor: string;
+  target: string;
+  outcome: string;
+  detail?: Record<string, unknown> | null;
+}
+
+export interface AuditQuery {
+  limit?: number;
+  action?: string;
+  before_ts?: number;
+}
+
+export function fetchAudit(params: AuditQuery = {}): Promise<AuditEvent[]> {
+  const q = new URLSearchParams();
+  if (params.limit != null) q.set("limit", String(params.limit));
+  if (params.action) q.set("action", params.action);
+  if (params.before_ts != null) q.set("before_ts", String(params.before_ts));
+  const suffix = q.toString();
+  return getJson(`/api/v1/audit${suffix ? `?${suffix}` : ""}`);
+}
+
 export interface SessionInfo {
   owner: string;
   session_id: number;
+  client_id: string | null;
   connected_since: number;
   tunnels: string[];
 }

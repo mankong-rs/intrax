@@ -17,6 +17,8 @@ pub const MTYPE_EXT_BASE: u16 = 0x0100;
 pub const HELLO_VERSION: u16 = 1;
 pub const HELLO_TOKEN: u16 = 2;
 pub const HELLO_CAPABILITIES: u16 = 3;
+/// 可选稳定客户端身份（协议 v1.1，非 critical）；UTF-8 字符串，1..=64 字节。
+pub const HELLO_CLIENT_ID: u16 = 4;
 
 // HelloResponse
 pub const HR_NEGOTIATED_VERSION: u16 = 1;

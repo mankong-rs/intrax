@@ -1,7 +1,12 @@
+import { CircleAlert } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+
 export function ErrorState({ message }: { message: string }) {
   return (
-    <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-      出错了：{message}
-    </div>
+    <Alert variant="destructive">
+      <CircleAlert className="h-4 w-4" />
+      <AlertTitle>出错了</AlertTitle>
+      <AlertDescription>{message}</AlertDescription>
+    </Alert>
   );
 }

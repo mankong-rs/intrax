@@ -51,6 +51,7 @@ pub struct TunnelStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientStatus {
+  pub client_id: Option<String>,
   pub connection: ConnectionState,
   pub heartbeat_rtt_ms: Option<u64>,
   pub reconnect_count: u64,
@@ -69,6 +70,7 @@ pub fn now_unix() -> u64 {
 }
 
 pub struct ClientState {
+  client_id: RwLock<Option<String>>,
   connection: RwLock<ConnectionState>,
   heartbeat_rtt_ms: AtomicU64,
   reconnect_count: AtomicU64,
@@ -83,6 +85,7 @@ pub struct ClientState {
 impl ClientState {
   pub fn new() -> Self {
     Self {
+      client_id: RwLock::new(None),
       connection: RwLock::new(ConnectionState::default()),
       heartbeat_rtt_ms: AtomicU64::new(0),
       reconnect_count: AtomicU64::new(0),
@@ -97,6 +100,10 @@ impl ClientState {
 
   pub fn metrics(&self) -> Arc<MetricsRegistry> {
     self.metrics.clone()
+  }
+
+  pub fn set_client_id(&self, client_id: Option<String>) {
+    *self.client_id.write().unwrap_or_else(|e| e.into_inner()) = client_id;
   }
 
   pub fn set_endpoint(&self, addr: &str, port: u16, transport: &str) {
@@ -199,6 +206,11 @@ impl ClientState {
       .collect();
     let rtt = self.heartbeat_rtt_ms.load(Ordering::Relaxed);
     ClientStatus {
+      client_id: self
+        .client_id
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
       connection: self
         .connection
         .read()

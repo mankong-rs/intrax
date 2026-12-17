@@ -1,21 +1,27 @@
 //! intrax-dashboard：axum 服务——/metrics、/api/v1/*、/ws 实时推送、内嵌 SPA。
 
+pub mod runtime;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::Message;
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{Extension, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use intrax_control::audit::{AuditEvent, AuditLog};
 use intrax_dashboard_web::{with_assets, with_auth};
 use intrax_io::limiter::{Limiter, now_unix};
 use intrax_metrics::ledger::Ledger;
-use intrax_metrics::{MetricsRegistry, Snapshot};
+use intrax_metrics::{MetricsRegistry, RuntimeMetrics, Snapshot};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+
+pub use intrax_dashboard_web::AuthState;
+pub use runtime::{ReloadReport, RuntimeConfig};
 
 /// 历史采样点。
 #[derive(Serialize, Clone)]
@@ -39,6 +45,9 @@ struct AppState {
   config_path: Option<std::path::PathBuf>,
   config_write: Arc<Mutex<()>>,
   core: Option<intrax_control::server::ServerCore>,
+  audit: Option<AuditLog>,
+  runtime: Option<Arc<RuntimeConfig>>,
+  runtime_metrics: Arc<RuntimeMetrics>,
 }
 
 fn now_ts() -> u64 {
@@ -55,6 +64,9 @@ pub struct DashboardCtx {
   pub limiter: Option<Arc<Limiter>>,
   pub config_path: Option<std::path::PathBuf>,
   pub core: Option<intrax_control::server::ServerCore>,
+  pub audit: Option<AuditLog>,
+  pub runtime: Option<Arc<RuntimeConfig>>,
+  pub runtime_metrics: Arc<RuntimeMetrics>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -62,7 +74,7 @@ pub async fn serve(
   bind: &str,
   port: u16,
   ctx: DashboardCtx,
-  token: Option<String>,
+  auth: AuthState,
   mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
   let state = AppState {
@@ -73,6 +85,9 @@ pub async fn serve(
     config_path: ctx.config_path,
     config_write: Arc::new(Mutex::new(())),
     core: ctx.core,
+    audit: ctx.audit,
+    runtime: ctx.runtime,
+    runtime_metrics: ctx.runtime_metrics,
   };
 
   let hs = state.clone();
@@ -108,6 +123,8 @@ pub async fn serve(
       .route("/api/v1/meta", get(meta_handler))
       .route("/healthz", get(|| async { StatusCode::OK }))
       .route("/readyz", get(|| async { StatusCode::OK }))
+      .route("/api/v1/audit", get(audit_handler))
+      .route("/api/v1/config/reload", axum::routing::post(reload_handler))
       .route("/api/v1/sessions", get(sessions_handler))
       .route(
         "/api/v1/sessions/{owner}/disconnect",
@@ -115,7 +132,7 @@ pub async fn serve(
       )
       .route("/ws", get(ws_handler)),
   );
-  let app = with_auth(app, token).with_state(state);
+  let app = with_auth(app, auth).with_state(state);
 
   let addr = format!("{bind}:{port}");
   let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -132,6 +149,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   if let Some(l) = &state.limiter {
     text.push_str(&l.render_prometheus(now_unix()));
   }
+  text.push_str(&state.runtime_metrics.render_prometheus());
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -256,23 +274,35 @@ fn live_view(
   }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_handler(
+  ws: WebSocketUpgrade,
+  Extension(auth): Extension<AuthState>,
+  State(state): State<AppState>,
+) -> Response {
   ws.on_upgrade(move |mut socket| async move {
+    let mut epoch_rx = auth.subscribe_epoch();
     let mut last = state.registry.snapshot();
     let mut last_at = std::time::Instant::now();
     loop {
-      tokio::time::sleep(WS_PUSH_INTERVAL).await;
-      let cur = state.registry.snapshot();
-      let now = std::time::Instant::now();
-      let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
-      let view = live_view(&cur, &last, dt, state.limiter.as_deref(), now_unix());
-      last = cur;
-      last_at = now;
-      let Ok(text) = serde_json::to_string(&view) else {
-        break;
-      };
-      if socket.send(Message::Text(text.into())).await.is_err() {
-        break;
+      tokio::select! {
+        _ = tokio::time::sleep(WS_PUSH_INTERVAL) => {
+          let cur = state.registry.snapshot();
+          let now = std::time::Instant::now();
+          let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
+          let view = live_view(&cur, &last, dt, state.limiter.as_deref(), now_unix());
+          last = cur;
+          last_at = now;
+          let Ok(text) = serde_json::to_string(&view) else {
+            break;
+          };
+          if socket.send(Message::Text(text.into())).await.is_err() {
+            break;
+          }
+        }
+        _ = epoch_rx.changed() => {
+          let _ = socket.send(Message::Close(None)).await;
+          break;
+        }
       }
     }
   })
@@ -341,6 +371,10 @@ struct LimitsDto {
   default: LimitDto,
   #[serde(default)]
   tunnels: std::collections::BTreeMap<String, LimitDto>,
+  #[serde(default)]
+  client_default: LimitDto,
+  #[serde(default)]
+  clients: std::collections::BTreeMap<String, LimitDto>,
 }
 
 async fn get_limits_config(State(state): State<AppState>) -> Response {
@@ -351,6 +385,12 @@ async fn get_limits_config(State(state): State<AppState>) -> Response {
         default: cfg.default.into(),
         tunnels: cfg
           .tunnels
+          .into_iter()
+          .map(|(k, v)| (k, v.into()))
+          .collect(),
+        client_default: cfg.client_default.into(),
+        clients: cfg
+          .clients
           .into_iter()
           .map(|(k, v)| (k, v.into()))
           .collect(),
@@ -369,6 +409,12 @@ async fn put_limits_config(State(state): State<AppState>, Json(body): Json<Limit
     default: body.default.into(),
     tunnels: body
       .tunnels
+      .into_iter()
+      .map(|(k, v)| (k, v.into()))
+      .collect(),
+    client_default: body.client_default.into(),
+    clients: body
+      .clients
       .into_iter()
       .map(|(k, v)| (k, v.into()))
       .collect(),
@@ -394,10 +440,27 @@ async fn put_limits_config(State(state): State<AppState>, Json(body): Json<Limit
     Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
   }
+  if let Some(runtime) = &state.runtime {
+    runtime.note_limits_applied(&cfg);
+  }
+  if let Some(audit) = &state.audit {
+    let event =
+      AuditEvent::new("limits.update", "admin", "limits", "ok").with_detail(serde_json::json!({
+        "tunnels": cfg.tunnels.len(),
+        "clients": cfg.clients.len(),
+      }));
+    let _ = audit.record(event);
+  }
   Json(LimitsDto {
     default: cfg.default.into(),
     tunnels: cfg
       .tunnels
+      .into_iter()
+      .map(|(k, v)| (k, v.into()))
+      .collect(),
+    client_default: cfg.client_default.into(),
+    clients: cfg
+      .clients
       .into_iter()
       .map(|(k, v)| (k, v.into()))
       .collect(),
@@ -418,6 +481,35 @@ pub fn meta_json() -> Meta {
   }
 }
 
+#[derive(Deserialize)]
+struct AuditQuery {
+  limit: Option<usize>,
+  action: Option<String>,
+  before_ts: Option<u64>,
+}
+
+async fn audit_handler(State(state): State<AppState>, Query(q): Query<AuditQuery>) -> Response {
+  let Some(audit) = &state.audit else {
+    return (StatusCode::NOT_IMPLEMENTED, "audit not enabled").into_response();
+  };
+  let limit = q.limit.unwrap_or(100);
+  if limit == 0 || limit > 500 {
+    return (StatusCode::BAD_REQUEST, "limit must be 1..=500").into_response();
+  }
+  Json(audit.query(q.action.as_deref(), q.before_ts, limit)).into_response()
+}
+
+async fn reload_handler(State(state): State<AppState>) -> Response {
+  let Some(runtime) = state.runtime.clone() else {
+    return (StatusCode::NOT_IMPLEMENTED, "config reload not enabled").into_response();
+  };
+  match tokio::task::spawn_blocking(move || runtime.reload("admin")).await {
+    Ok(Ok(report)) => Json(report).into_response(),
+    Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
 async fn sessions_handler(State(state): State<AppState>) -> Response {
   match &state.core {
     Some(core) => Json(core.sessions().await).into_response(),
@@ -432,6 +524,14 @@ async fn disconnect_handler(
   match &state.core {
     Some(core) => {
       core.disconnect_session(&owner).await;
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(AuditEvent::new(
+          "session.kick",
+          "admin",
+          format!("session:{owner}"),
+          "ok",
+        ));
+      }
       StatusCode::NO_CONTENT.into_response()
     }
     None => (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response(),
@@ -463,6 +563,9 @@ mod tests {
       config_path: Some(std::path::PathBuf::from("not-used.toml")),
       config_write: Arc::new(Mutex::new(())),
       core: None,
+      audit: None,
+      runtime: None,
+      runtime_metrics: Arc::new(RuntimeMetrics::new()),
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -474,5 +577,188 @@ mod tests {
     let response = put_limits_config(State(state), Json(body)).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(limiter.limits_config().default.daily_egress_bytes, 0);
+  }
+
+  struct TempDir(std::path::PathBuf);
+  impl TempDir {
+    fn new(tag: &str) -> Self {
+      static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+      let dir = std::env::temp_dir().join(format!(
+        "intrax-dash-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+      ));
+      let _ = std::fs::remove_dir_all(&dir);
+      std::fs::create_dir_all(&dir).unwrap();
+      Self(dir)
+    }
+  }
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn state(limiter: Option<Arc<Limiter>>, config_path: Option<std::path::PathBuf>) -> AppState {
+    AppState {
+      registry: Arc::new(MetricsRegistry::new()),
+      history: Arc::new(Mutex::new(VecDeque::new())),
+      ledger: None,
+      limiter,
+      config_path,
+      config_write: Arc::new(Mutex::new(())),
+      core: None,
+      audit: None,
+      runtime: None,
+      runtime_metrics: Arc::new(RuntimeMetrics::new()),
+    }
+  }
+
+  #[tokio::test]
+  async fn audit_handler_filters_limits_and_handles_disabled() {
+    let tmp = TempDir::new("audit");
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let mut e1 = AuditEvent::new("tunnel.open", "client:a", "tunnel:tcp:1", "ok");
+    e1.ts = 10;
+    audit.record(e1).unwrap();
+    let mut e2 = AuditEvent::new("tunnel.close", "client:a", "tunnel:tcp:1", "ok");
+    e2.ts = 20;
+    audit.record(e2).unwrap();
+
+    let mut s = state(None, None);
+    s.audit = Some(audit);
+    let resp = audit_handler(
+      State(s.clone()),
+      Query(AuditQuery {
+        limit: Some(1),
+        action: None,
+        before_ts: Some(20),
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let events: Vec<AuditEvent> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].ts, 10);
+
+    let filtered = audit_handler(
+      State(s.clone()),
+      Query(AuditQuery {
+        limit: None,
+        action: Some("tunnel.close".into()),
+        before_ts: None,
+      }),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(filtered.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let events: Vec<AuditEvent> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, "tunnel.close");
+
+    for bad in [0usize, 501] {
+      let resp = audit_handler(
+        State(s.clone()),
+        Query(AuditQuery {
+          limit: Some(bad),
+          action: None,
+          before_ts: None,
+        }),
+      )
+      .await;
+      assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let disabled = audit_handler(
+      State(state(None, None)),
+      Query(AuditQuery {
+        limit: None,
+        action: None,
+        before_ts: None,
+      }),
+    )
+    .await;
+    assert_eq!(disabled.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn put_limits_config_audits_update_and_applies_client_scopes() {
+    let tmp = TempDir::new("limits");
+    let path = tmp.0.join("server.toml");
+    std::fs::write(
+      &path,
+      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"x\"\n",
+    )
+    .unwrap();
+    let limiter = Arc::new(Limiter::new(Default::default(), Default::default()));
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let mut s = state(Some(limiter.clone()), Some(path.clone()));
+    s.audit = Some(audit.clone());
+    let body = LimitsDto {
+      client_default: LimitDto {
+        daily_egress_bytes: 100,
+        ..Default::default()
+      },
+      clients: [(
+        "office-nas".to_string(),
+        LimitDto {
+          daily_egress_bytes: 50,
+          ..Default::default()
+        },
+      )]
+      .into_iter()
+      .collect(),
+      ..Default::default()
+    };
+    let resp = put_limits_config(State(s), Json(body)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg = limiter.limits_config();
+    assert_eq!(cfg.client_default.daily_egress_bytes, 100);
+    assert_eq!(cfg.clients["office-nas"].daily_egress_bytes, 50);
+    let events = audit.query(Some("limits.update"), None, 10);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].detail.as_ref().unwrap()["clients"], 1);
+  }
+
+  #[tokio::test]
+  async fn reload_handler_reloads_runtime_config() {
+    let tmp = TempDir::new("reload");
+    let path = tmp.0.join("server.toml");
+    let text = "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"x\"\ndashboard_token = \"t1\"\n[limits.default]\ndaily_egress_bytes = 1\n";
+    std::fs::write(&path, text).unwrap();
+    let (initial, _) = intrax_control::config_file::parse_server_toml(text).unwrap();
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = AuthState::new(initial.dashboard_token.clone());
+    let metrics = Arc::new(RuntimeMetrics::new());
+    let runtime = Arc::new(RuntimeConfig::new(
+      &path,
+      initial,
+      limiter.clone(),
+      auth.clone(),
+      None,
+      metrics,
+    ));
+    let mut s = state(Some(limiter.clone()), Some(path.clone()));
+    s.runtime = Some(runtime);
+    std::fs::write(
+      &path,
+      text.replace("daily_egress_bytes = 1", "daily_egress_bytes = 9"),
+    )
+    .unwrap();
+    let resp = reload_handler(State(s)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let report: ReloadReport = serde_json::from_slice(&bytes).unwrap();
+    assert!(report.changed.contains(&"limits".to_string()));
+    assert_eq!(limiter.limits_config().default.daily_egress_bytes, 9);
+
+    let disabled = reload_handler(State(state(None, None))).await;
+    assert_eq!(disabled.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

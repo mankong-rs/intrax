@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { type Column, DataTable, compare } from "@/components/DataTable";
 import { QuotaBar } from "@/components/QuotaBar";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import type { TunnelView } from "@/lib/api";
 import { formatBps, formatBytes } from "@/lib/format";
 import { useLiveStore } from "@/store/live";
@@ -59,7 +60,16 @@ export function Tunnels() {
       key: "limited",
       header: "state",
       render: (t) =>
-        t.limited ? <Badge variant="danger">limited</Badge> : <Badge variant="ok">ok</Badge>,
+        t.limited ? (
+          <Badge variant="destructive">limited</Badge>
+        ) : (
+          <Badge
+            variant="outline"
+            className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+          >
+            ok
+          </Badge>
+        ),
     },
     { key: "errors", header: "errors", render: (t) => t.errors, sortValue: (t) => t.errors },
   ];
@@ -76,9 +86,9 @@ export function Tunnels() {
 
   return (
     <div className="flex flex-col gap-3">
-      <input
+      <Input
         aria-label="按 id 过滤隧道"
-        className="w-64 rounded-lg border border-[var(--border)] bg-white px-3 py-1.5 text-sm"
+        className="w-64"
         placeholder="按 id 过滤…"
         value={filter}
         onChange={(e) => setFilter(e.target.value)}

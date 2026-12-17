@@ -1,25 +1,30 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
 use intrax_core::{
-  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType,
+  ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_INVALID_CLIENT_ID, IntraxError, Message, ProtocolVersion,
+  ServerConfig, TunnelKey, TunnelSelector, TunnelType, validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
-use intrax_io::limiter::{Admission, LimitedRead, Limiter, now_unix};
+use intrax_io::limiter::{LimitedRead, Limiter, now_unix};
 use intrax_io::transport::{
   ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite,
 };
 use intrax_metrics::ledger::Ledger;
-use intrax_metrics::{CountingRead, CountingWrite, MetricsRegistry};
+use intrax_metrics::{
+  AdmissionDenied, CountingRead, CountingWrite, HandshakeFailure, MetricsRegistry, RuntimeMetrics,
+};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 
+use crate::audit::{AuditEvent, AuditLog};
 use crate::handshake::negotiate_hello;
 use crate::registry::TunnelRegistry;
 use crate::udp::udp_tunnel_server;
@@ -36,6 +41,22 @@ pub fn metrics_id(key: &TunnelKey) -> String {
     TunnelSelector::Port(p) => format!("{t}:{p}"),
     TunnelSelector::Domain(d) => format!("{t}:{d}"),
   }
+}
+
+fn tunnel_type_str(t: TunnelType) -> &'static str {
+  match t {
+    TunnelType::Tcp => "tcp",
+    TunnelType::Udp => "udp",
+    TunnelType::Http => "http",
+    TunnelType::Https => "https",
+    TunnelType::Ext(_) => "ext",
+  }
+}
+
+fn client_actor(client_id: Option<&str>) -> String {
+  client_id
+    .map(|id| format!("client:{id}"))
+    .unwrap_or_else(|| "system".into())
 }
 
 /// 收集一条流需要累加计数的目标（隧道 + 客户端）。
@@ -58,17 +79,44 @@ type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
 /// 一个在线客户端会话。
 pub struct Session {
   pub session_id: u64,
+  /// 稳定客户端身份（未配置则为 None，属遗留会话）。
+  pub client_id: Option<String>,
+  /// 计量/配额使用的客户端 key：稳定 client_id 或遗留 owner。
+  pub client_key: String,
   pub connected_since: u64,
   pub outbound: mpsc::UnboundedSender<Message>,
   pub kick: Arc<tokio::sync::Notify>,
+  /// 会话清理完成后置 true（供同 client_id 接管等待）。
+  pub done: tokio::sync::watch::Sender<bool>,
 }
 type Clients = Arc<RwLock<HashMap<String, Arc<Session>>>>;
+
+const CLIENT_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 等待旧会话完成清理（返回 false 表示超时）。
+async fn wait_session_done(session: &Session, timeout: Duration) -> bool {
+  let mut done = session.done.subscribe();
+  tokio::time::timeout(timeout, async {
+    if *done.borrow() {
+      return true;
+    }
+    while done.changed().await.is_ok() {
+      if *done.borrow() {
+        return true;
+      }
+    }
+    false
+  })
+  .await
+  .unwrap_or(false)
+}
 
 /// 会话快照（面板用）。
 #[derive(serde::Serialize)]
 pub struct SessionInfo {
   pub owner: String,
   pub session_id: u64,
+  pub client_id: Option<String>,
   pub connected_since: u64,
   pub tunnels: Vec<String>,
 }
@@ -81,6 +129,10 @@ pub struct ServerCore {
   stream_id: Arc<AtomicU64>,
   session_id: Arc<AtomicU64>,
   clients: Clients,
+  /// client_id -> 当前会话 owner（仅稳定身份会话）。
+  client_index: Arc<Mutex<HashMap<String, String>>>,
+  /// 串行化同/跨 client_id 的握手接管窗口（不用于清理路径）。
+  client_attach: Arc<Mutex<()>>,
   routes: Routes,
   http_port: Option<u16>,
   https_port: Option<u16>,
@@ -89,6 +141,10 @@ pub struct ServerCore {
   metrics: Option<Arc<MetricsRegistry>>,
   /// 持久化账本；存在时断线回收会先把计数落账再清理。
   ledger: Option<Arc<Ledger>>,
+  /// 审计日志（可选）。
+  audit: Option<AuditLog>,
+  /// 运行态指标。
+  runtime: Arc<RuntimeMetrics>,
   /// HTTPS 终结模式的 TLS 接受器（公网访客无客户端证书，独立于控制面配置）。
   terminator: Option<Arc<TlsAcceptor>>,
   limiter: Option<Arc<Limiter>>,
@@ -116,6 +172,23 @@ impl Drop for FlowGuard {
 }
 
 impl ServerCore {
+  fn audit(
+    &self,
+    action: &str,
+    actor: impl Into<String>,
+    target: impl Into<String>,
+    outcome: &str,
+    detail: Option<serde_json::Value>,
+  ) {
+    if let Some(log) = &self.audit {
+      let mut event = AuditEvent::new(action, actor, target, outcome);
+      if let Some(detail) = detail {
+        event = event.with_detail(detail);
+      }
+      let _ = log.record(event);
+    }
+  }
+
   /// 回收隧道指标：有账本时先移入待回收区并由账本 flush 落账，无账本时直接移除。
   fn retire_tunnel_metrics(&self, key: &TunnelKey) {
     let id = metrics_id(key);
@@ -160,15 +233,29 @@ impl ServerCore {
     self.routes.read().await.get(host).cloned()
   }
 
-  /// 该隧道是否因配额被拒。
-  pub fn admission_denied(&self, key: &TunnelKey) -> bool {
-    match &self.limiter {
-      Some(l) => matches!(
-        l.check_admission(&metrics_id(key), now_unix()),
-        Admission::DenyQuota
-      ),
-      None => false,
+  /// 该隧道是否因配额被拒（隧道 + 稳定客户端双作用域），并记录拒绝原因指标。
+  pub async fn admission_denied(&self, key: &TunnelKey) -> bool {
+    let Some(l) = &self.limiter else {
+      return false;
+    };
+    let client_id = self
+      .registry
+      .read()
+      .await
+      .get(key)
+      .and_then(|s| s.client_id.clone());
+    let now = now_unix();
+    if l.handle_tunnel(&metrics_id(key), now).over_quota(now) {
+      self.runtime.admission_denied(AdmissionDenied::TunnelQuota);
+      return true;
     }
+    if let Some(cid) = client_id.as_deref()
+      && l.handle_client(cid, now).over_quota(now)
+    {
+      self.runtime.admission_denied(AdmissionDenied::ClientQuota);
+      return true;
+    }
+    false
   }
 
   /// 分配流 ID、登记 pending、经客户端 outbound 发 OpenFlow，返回 (sid, outbound, rx)。
@@ -213,25 +300,27 @@ impl ServerCore {
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
   {
     let id = metrics_id(&key);
-    if self.admission_denied(&key) {
+    if self.admission_denied(&key).await {
       tracing::warn!("admission denied (quota) for {id}");
       return;
     }
-    let owner = self
+    let (owner, client_key, client_id) = self
       .registry
       .read()
       .await
       .get(&key)
-      .map(|s| s.owner.clone());
-    let Some(owner) = owner else {
+      .map(|s| (s.owner.clone(), s.client_key.clone(), s.client_id.clone()))
+      .unwrap_or_else(|| (String::new(), String::new(), None));
+    if owner.is_empty() {
       tracing::warn!("flow for unregistered tunnel {id}");
       return;
-    };
+    }
     {
       let mut a = self.active_flows.lock().unwrap();
       let n = a.entry(owner.clone()).or_insert(0);
       if *n as usize >= self.max_flows_per_client {
         tracing::warn!("flow cap reached for {owner}");
+        self.runtime.admission_denied(AdmissionDenied::FlowCap);
         return;
       }
       *n += 1;
@@ -248,7 +337,7 @@ impl ServerCore {
       }
     };
     let (tcounters, ccounters) = match self.metrics.as_ref() {
-      Some(m) => (m.tunnel(&id), m.client(&owner)),
+      Some(m) => (m.tunnel(&id), m.client(&client_key)),
       None => (None, None),
     };
     if let Some(c) = &tcounters {
@@ -274,13 +363,21 @@ impl ServerCore {
     let (dr, dw) = stream.split();
     let (egress_targets, ingress_targets) =
       count_targets(tcounters.as_deref(), ccounters.as_deref());
-    let dr: Box<dyn DataRead> = match &self.limiter {
-      Some(l) => Box::new(LimitedRead::new(
-        dr,
-        l.handle(&id, now_unix()),
-        egress_targets,
-      )),
-      None => Box::new(CountingRead::new(dr, egress_targets)),
+    let limit_handles = match &self.limiter {
+      Some(l) => {
+        let now = now_unix();
+        let mut handles = vec![l.handle_tunnel(&id, now)];
+        if let Some(cid) = client_id.as_deref() {
+          handles.push(l.handle_client(cid, now));
+        }
+        handles
+      }
+      None => Vec::new(),
+    };
+    let dr: Box<dyn DataRead> = if limit_handles.is_empty() {
+      Box::new(CountingRead::new(dr, egress_targets))
+    } else {
+      Box::new(LimitedRead::new(dr, limit_handles, egress_targets))
     };
     let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
     let res = relay_halves(dr, dw, socket, prefix).await;
@@ -305,6 +402,11 @@ impl ServerCore {
     let (version, _caps) = match negotiate_hello(&self.token, &hello) {
       Ok(r) => (r.version, r.capabilities),
       Err(e) => {
+        let reason = match e {
+          IntraxError::VersionMismatch { .. } => HandshakeFailure::Version,
+          _ => HandshakeFailure::Auth,
+        };
+        self.runtime.handshake_failure(reason);
         let _ = control
           .send(&Message::HelloResponse(HelloResponse {
             negotiated_version: ProtocolVersion::CURRENT,
@@ -318,9 +420,63 @@ impl ServerCore {
         return Ok(());
       }
     };
+    if let Some(cid) = &hello.client_id
+      && let Err(e) = validate_client_id(cid)
+    {
+      self.runtime.handshake_failure(HandshakeFailure::ClientId);
+      let _ = control
+        .send(&Message::HelloResponse(HelloResponse {
+          negotiated_version: ProtocolVersion::CURRENT,
+          session_id: 0,
+          error: Some(OpError {
+            code: ERR_INVALID_CLIENT_ID,
+            message: e.to_string(),
+          }),
+        }))
+        .await;
+      return Ok(());
+    }
+    let client_id = hello.client_id.clone();
+    let attach_guard = if client_id.is_some() {
+      Some(self.client_attach.lock().await)
+    } else {
+      None
+    };
+    let mut takeover_from = None;
+    if let Some(cid) = &client_id {
+      let old_owner = self.client_index.lock().await.get(cid).cloned();
+      if let Some(old_owner) = old_owner {
+        let old = self.clients.read().await.get(&old_owner).cloned();
+        if let Some(old) = old {
+          old.kick.notify_one();
+          if !wait_session_done(&old, CLIENT_TAKEOVER_TIMEOUT).await {
+            self.runtime.handshake_failure(HandshakeFailure::Limit);
+            let _ = control
+              .send(&Message::HelloResponse(HelloResponse {
+                negotiated_version: ProtocolVersion::CURRENT,
+                session_id: 0,
+                error: Some(OpError {
+                  code: ERR_CLIENT_TAKEOVER_TIMEOUT,
+                  message: "client takeover timeout: old session did not close".into(),
+                }),
+              }))
+              .await;
+            return Ok(());
+          }
+          takeover_from = Some(old_owner.clone());
+        }
+        let mut index = self.client_index.lock().await;
+        if index.get(cid).map(String::as_str) == Some(old_owner.as_str())
+          && !self.clients.read().await.contains_key(&old_owner)
+        {
+          index.remove(cid);
+        }
+      }
+    }
     let session_id = self.session_id.fetch_add(1, Ordering::Relaxed);
     let permit = self.client_slots.clone().try_acquire_owned();
     if permit.is_err() {
+      self.runtime.handshake_failure(HandshakeFailure::Limit);
       let _ = control
         .send(&Message::HelloResponse(HelloResponse {
           negotiated_version: ProtocolVersion::CURRENT,
@@ -333,7 +489,9 @@ impl ServerCore {
         .await;
       return Ok(());
     }
-    let _client_slot = permit.map_err(|_| IoError::Closed)?;
+    let client_slot = permit.map_err(|_| IoError::Closed)?;
+    let owner = format!("session-{session_id}");
+    let client_key = client_id.clone().unwrap_or_else(|| owner.clone());
     control
       .send(&Message::HelloResponse(HelloResponse {
         negotiated_version: version,
@@ -342,22 +500,53 @@ impl ServerCore {
       }))
       .await?;
 
-    let owner = format!("session-{session_id}");
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
     let kick = Arc::new(tokio::sync::Notify::new());
+    let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+    if let Some(cid) = &client_id {
+      self
+        .client_index
+        .lock()
+        .await
+        .insert(cid.clone(), owner.clone());
+    }
     self.clients.write().await.insert(
       owner.clone(),
       Arc::new(Session {
         session_id,
+        client_id: client_id.clone(),
+        client_key: client_key.clone(),
         connected_since: crate::state::now_unix(),
         outbound: outbound_tx.clone(),
         kick: kick.clone(),
+        done: done_tx.clone(),
       }),
     );
     if let Some(m) = &self.metrics {
-      m.register_client(owner.clone());
+      m.register_client(client_key.clone());
     }
+    self.runtime.session_online(1);
+    let actor = client_actor(client_id.as_deref());
+    self.audit(
+      "session.connect",
+      actor.clone(),
+      format!("session:{owner}"),
+      "ok",
+      Some(serde_json::json!({"legacy": client_id.is_none()})),
+    );
+    if let Some(old_owner) = &takeover_from {
+      self.runtime.session_takeover();
+      self.audit(
+        "session.takeover",
+        actor.clone(),
+        format!("session:{owner}"),
+        "ok",
+        Some(serde_json::json!({"old_owner": old_owner})),
+      );
+    }
+    drop(attach_guard);
 
+    let mut kicked = false;
     let result: Result<(), IoError> = async {
       loop {
         tokio::select! {
@@ -365,7 +554,13 @@ impl ServerCore {
             let msg = match incoming { Ok(m) => m, Err(_) => break };
             match msg {
               Message::OpenTunnel(OpenTunnel { spec }) => {
-                match self.registry.write().await.register(&spec, &owner) {
+                let ty = tunnel_type_str(spec.tunnel_type);
+                match self.registry.write().await.register_with_client(
+                  &spec,
+                  &owner,
+                  &client_key,
+                  client_id.as_deref(),
+                ) {
                   Ok(key) => {
                     let spawn: Result<(), IoError> = match &key.selector {
                       TunnelSelector::Port(port) => {
@@ -389,6 +584,13 @@ impl ServerCore {
                         if let Some(m) = &self.metrics {
                           m.register_tunnel(metrics_id(&key));
                         }
+                        self.audit(
+                          "tunnel.open",
+                          actor.clone(),
+                          format!("tunnel:{}", metrics_id(&key)),
+                          "ok",
+                          Some(serde_json::json!({"type": ty})),
+                        );
                         control
                           .send(&Message::TunnelOpened(TunnelOpened {
                             tunnel_key: Some(key),
@@ -401,6 +603,13 @@ impl ServerCore {
                           self.routes.write().await.remove(&d.to_ascii_lowercase());
                         }
                         self.registry.write().await.unregister(&key);
+                        self.audit(
+                          "tunnel.reject",
+                          actor.clone(),
+                          format!("tunnel:{}", metrics_id(&key)),
+                          "denied",
+                          Some(serde_json::json!({"code": 5, "message": e.to_string()})),
+                        );
                         control
                           .send(&Message::TunnelOpened(TunnelOpened {
                             tunnel_key: None,
@@ -414,6 +623,13 @@ impl ServerCore {
                     }
                   }
                   Err(e) => {
+                    self.audit(
+                      "tunnel.reject",
+                      actor.clone(),
+                      format!("tunnel:{ty}"),
+                      "denied",
+                      Some(serde_json::json!({"code": e.code(), "message": e.to_string()})),
+                    );
                     control.send(&Message::TunnelOpened(TunnelOpened {
                       tunnel_key: None,
                       error: Some(OpError { code: e.code(), message: e.to_string() }),
@@ -437,6 +653,13 @@ impl ServerCore {
                   }
                   self.abort_listener(&tunnel_key).await;
                   self.registry.write().await.unregister(&tunnel_key);
+                  self.audit(
+                    "tunnel.close",
+                    actor.clone(),
+                    format!("tunnel:{}", metrics_id(&tunnel_key)),
+                    "ok",
+                    None,
+                  );
                   self.retire_tunnel_metrics(&tunnel_key);
                   self.flush_ledger_after_retire();
                 }
@@ -455,6 +678,7 @@ impl ServerCore {
           }
           _ = kick.notified() => {
             tracing::info!("session {owner} kicked by admin");
+            kicked = true;
             break;
           }
         }
@@ -465,6 +689,12 @@ impl ServerCore {
 
     // 会话断连：清理 clients / pending / 注册表 / 路由表
     self.clients.write().await.remove(&owner);
+    if let Some(cid) = &client_id {
+      let mut index = self.client_index.lock().await;
+      if index.get(cid).map(String::as_str) == Some(owner.as_str()) {
+        index.remove(cid);
+      }
+    }
     self.pending.lock().await.retain(|_, (o, _)| o != &owner);
     let removed = self.registry.write().await.unregister_owner(&owner);
     for key in removed {
@@ -478,10 +708,34 @@ impl ServerCore {
         }
       }
       self.abort_listener(&key).await;
+      self.audit(
+        "tunnel.close",
+        actor.clone(),
+        format!("tunnel:{}", metrics_id(&key)),
+        "ok",
+        Some(serde_json::json!({"reason": "session_disconnect"})),
+      );
       self.retire_tunnel_metrics(&key);
     }
-    self.retire_client_metrics(&owner);
+    self.retire_client_metrics(&client_key);
     self.flush_ledger_after_retire();
+    self.runtime.session_online(-1);
+    let reason = if kicked {
+      "kicked"
+    } else if result.is_err() {
+      "error"
+    } else {
+      "eof"
+    };
+    self.audit(
+      "session.disconnect",
+      "system",
+      format!("session:{owner}"),
+      "ok",
+      Some(serde_json::json!({"reason": reason})),
+    );
+    drop(client_slot);
+    let _ = done_tx.send(true);
     result
   }
 
@@ -494,6 +748,7 @@ impl ServerCore {
       .map(|(owner, s)| SessionInfo {
         owner: owner.clone(),
         session_id: s.session_id,
+        client_id: s.client_id.clone(),
         connected_since: s.connected_since,
         tunnels: registry.tunnels_of(owner).iter().map(metrics_id).collect(),
       })
@@ -553,11 +808,19 @@ impl ServerCore {
           return;
         }
       };
-      let owner = core.registry.read().await.get(&k).map(|s| s.owner.clone());
+      let (client_key, client_id) = core
+        .registry
+        .read()
+        .await
+        .get(&k)
+        .map(|s| (s.client_key.clone(), s.client_id.clone()))
+        .unwrap_or((String::new(), None));
       let (tcounters, ccounters) = match core.metrics.as_ref() {
         Some(m) => (
           m.tunnel(&metrics_id(&k)),
-          owner.as_deref().and_then(|o| m.client(o)),
+          (!client_key.is_empty())
+            .then(|| m.client(&client_key))
+            .flatten(),
         ),
         None => (None, None),
       };
@@ -586,11 +849,18 @@ impl ServerCore {
         Box::new(CountingRead::new(dr, egress_targets)) as Box<dyn DataRead>,
         Box::new(CountingWrite::new(dw, ingress_targets)) as Box<dyn DataWrite>,
       );
-      let limit_handle = core
-        .limiter
-        .as_ref()
-        .map(|l| l.handle(&metrics_id(&k), now_unix()));
-      let res = udp_tunnel_server(udp, dr, dw, limit_handle).await;
+      let limit_handles = match core.limiter.as_ref() {
+        Some(l) => {
+          let now = now_unix();
+          let mut handles = vec![l.handle_tunnel(&metrics_id(&k), now)];
+          if let Some(cid) = client_id.as_deref() {
+            handles.push(l.handle_client(cid, now));
+          }
+          handles
+        }
+        None => Vec::new(),
+      };
+      let res = udp_tunnel_server(udp, dr, dw, limit_handles).await;
       if let Some(c) = &tcounters {
         c.flow_ended(res.is_err());
       }
@@ -620,6 +890,8 @@ impl Server {
         stream_id: Arc::new(AtomicU64::new(1)),
         session_id: Arc::new(AtomicU64::new(1)),
         clients: Arc::new(RwLock::new(HashMap::new())),
+        client_index: Arc::new(Mutex::new(HashMap::new())),
+        client_attach: Arc::new(Mutex::new(())),
         routes: Arc::new(RwLock::new(HashMap::new())),
         http_port: config.http_port,
         https_port: config.https_port,
@@ -627,6 +899,8 @@ impl Server {
         https_key_path: config.https_key_path,
         metrics: None,
         ledger: None,
+        audit: None,
+        runtime: Arc::new(RuntimeMetrics::new()),
         terminator: None,
         limiter: None,
         listeners: Arc::new(Mutex::new(HashMap::new())),
@@ -654,6 +928,23 @@ impl Server {
   pub fn with_ledger(mut self, ledger: Arc<Ledger>) -> Self {
     self.core.ledger = Some(ledger);
     self
+  }
+
+  /// 挂载审计日志。
+  pub fn with_audit(mut self, audit: AuditLog) -> Self {
+    self.core.audit = Some(audit);
+    self
+  }
+
+  /// 挂载运行态指标（与 dashboard 共享同一实例）。
+  pub fn with_runtime_metrics(mut self, runtime: Arc<RuntimeMetrics>) -> Self {
+    self.core.runtime = runtime;
+    self
+  }
+
+  /// 分享核心持有的运行态指标句柄。
+  pub fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {
+    self.core.runtime.clone()
   }
 
   /// 暴露核心句柄（供面板读取/操作会话）。
@@ -767,6 +1058,8 @@ mod session_tests {
       stream_id: Arc::new(AtomicU64::new(1)),
       session_id: Arc::new(AtomicU64::new(1)),
       clients: Arc::new(RwLock::new(HashMap::new())),
+      client_index: Arc::new(Mutex::new(HashMap::new())),
+      client_attach: Arc::new(Mutex::new(())),
       routes: Arc::new(RwLock::new(HashMap::new())),
       http_port: None,
       https_port: None,
@@ -774,6 +1067,8 @@ mod session_tests {
       https_key_path: String::new(),
       metrics: None,
       ledger: None,
+      audit: None,
+      runtime: Arc::new(RuntimeMetrics::new()),
       terminator: None,
       limiter: None,
       listeners: Arc::new(Mutex::new(HashMap::new())),
@@ -809,6 +1104,7 @@ mod session_tests {
         version: ProtocolVersion::CURRENT,
         token: "t".into(),
         capabilities: crate::handshake::client_capabilities(),
+        client_id: None,
       }))
     }
     async fn open_data(
@@ -906,12 +1202,17 @@ mod session_tests {
     (in_tx, out_rx, task)
   }
 
-  fn hello() -> Message {
+  fn hello_with_client_id(client_id: Option<&str>) -> Message {
     Message::Hello(intrax_core::msg::Hello {
       version: ProtocolVersion::CURRENT,
       token: "t".into(),
       capabilities: crate::handshake::client_capabilities(),
+      client_id: client_id.map(str::to_string),
     })
+  }
+
+  fn hello() -> Message {
+    hello_with_client_id(None)
   }
 
   #[tokio::test]
@@ -1022,22 +1323,367 @@ mod session_tests {
   }
 
   #[tokio::test]
+  async fn client_id_metrics_are_stable_across_reconnect() {
+    use std::sync::atomic::Ordering;
+    let dir = std::env::temp_dir().join(format!("intrax-client-id-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let metrics = Arc::new(MetricsRegistry::new());
+    let ledger = Arc::new(Ledger::open(&dir).unwrap());
+    let mut core = test_core();
+    core.metrics = Some(metrics.clone());
+    core.ledger = Some(ledger.clone());
+
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 80,
+      public_port: None,
+      domain: Some("stable.test".into()),
+      tls_terminate: false,
+      extra: vec![],
+    };
+
+    let (tx, mut rx, task) = spawn_session(&core);
+    tx.send(hello_with_client_id(Some("office-nas"))).unwrap();
+    match rx.recv().await.unwrap() {
+      Message::HelloResponse(r) => assert!(r.error.is_none(), "error={:?}", r.error),
+      other => panic!("unexpected {other:?}"),
+    }
+    tx.send(Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
+      .unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Message::TunnelOpened(t) if t.error.is_none()));
+    let owner1 = core.sessions().await[0].owner.clone();
+    assert_eq!(
+      core.sessions().await[0].client_id.as_deref(),
+      Some("office-nas")
+    );
+    assert!(metrics.client("office-nas").is_some());
+    assert!(metrics.client(&owner1).is_none());
+    metrics
+      .client("office-nas")
+      .unwrap()
+      .bytes_egress
+      .fetch_add(100, Ordering::Relaxed);
+
+    drop(tx);
+    task.await.unwrap().unwrap();
+    assert_eq!(ledger.totals().clients["office-nas"].egress, 100);
+
+    let (tx2, mut rx2, task2) = spawn_session(&core);
+    tx2.send(hello_with_client_id(Some("office-nas"))).unwrap();
+    match rx2.recv().await.unwrap() {
+      Message::HelloResponse(r) => assert!(r.error.is_none(), "error={:?}", r.error),
+      other => panic!("unexpected {other:?}"),
+    }
+    tx2.send(Message::OpenTunnel(OpenTunnel { spec })).unwrap();
+    assert!(matches!(rx2.recv().await.unwrap(), Message::TunnelOpened(t) if t.error.is_none()));
+    let owner2 = core.sessions().await[0].owner.clone();
+    assert_ne!(owner1, owner2);
+    metrics
+      .client("office-nas")
+      .unwrap()
+      .bytes_egress
+      .fetch_add(50, Ordering::Relaxed);
+    drop(tx2);
+    task2.await.unwrap().unwrap();
+
+    assert_eq!(ledger.totals().clients["office-nas"].egress, 150);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[tokio::test]
+  async fn client_id_takeover_kicks_old_and_cleans_before_accepting() {
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut core = test_core();
+    core.metrics = Some(metrics);
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 80,
+      public_port: None,
+      domain: Some("takeover.test".into()),
+      tls_terminate: false,
+      extra: vec![],
+    };
+
+    let (tx1, mut rx1, task1) = spawn_session(&core);
+    tx1.send(hello_with_client_id(Some("node-a"))).unwrap();
+    match rx1.recv().await.unwrap() {
+      Message::HelloResponse(r) => assert!(r.error.is_none()),
+      other => panic!("unexpected {other:?}"),
+    }
+    tx1
+      .send(Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
+      .unwrap();
+    let key = match rx1.recv().await.unwrap() {
+      Message::TunnelOpened(t) => {
+        assert!(t.error.is_none(), "error={:?}", t.error);
+        t.tunnel_key.unwrap()
+      }
+      other => panic!("unexpected {other:?}"),
+    };
+    let owner1 = core.sessions().await[0].owner.clone();
+
+    let (tx2, mut rx2, task2) = spawn_session(&core);
+    tx2.send(hello_with_client_id(Some("node-a"))).unwrap();
+    let resp2 = tokio::time::timeout(std::time::Duration::from_secs(2), rx2.recv())
+      .await
+      .expect("takeover response timeout")
+      .unwrap();
+    match resp2 {
+      Message::HelloResponse(r) => assert!(r.error.is_none(), "error={:?}", r.error),
+      other => panic!("unexpected {other:?}"),
+    }
+    task1.await.unwrap().unwrap();
+    let list = core.sessions().await;
+    assert_eq!(list.len(), 1);
+    assert_ne!(list[0].owner, owner1);
+    assert_eq!(list[0].client_id.as_deref(), Some("node-a"));
+    assert!(core.registry.read().await.get(&key).is_none());
+
+    // 旧会话清理完成后，新会话可立即复用同一隧道键。
+    tx2.send(Message::OpenTunnel(OpenTunnel { spec })).unwrap();
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(2), rx2.recv())
+      .await
+      .expect("tunnel open timeout")
+      .unwrap();
+    assert!(matches!(opened, Message::TunnelOpened(t) if t.error.is_none()));
+    drop(tx1);
+    drop(tx2);
+    task2.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn invalid_client_id_returns_stable_error_code() {
+    let mut core = test_core();
+    core.metrics = Some(Arc::new(MetricsRegistry::new()));
+    let (tx, mut rx, task) = spawn_session(&core);
+    tx.send(hello_with_client_id(Some("bad id"))).unwrap();
+    match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+      .await
+      .expect("error response timeout")
+      .unwrap()
+    {
+      Message::HelloResponse(r) => {
+        assert_eq!(
+          r.error.as_ref().map(|e| e.code),
+          Some(ERR_INVALID_CLIENT_ID)
+        );
+      }
+      other => panic!("unexpected {other:?}"),
+    }
+    task.await.unwrap().unwrap();
+    drop(tx);
+  }
+
+  #[tokio::test]
+  async fn wait_session_done_reports_timeout_and_completion() {
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let kick = Arc::new(tokio::sync::Notify::new());
+    let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+    let session = Session {
+      session_id: 9,
+      client_id: Some("node-x".into()),
+      client_key: "node-x".into(),
+      connected_since: 0,
+      outbound: out_tx,
+      kick,
+      done: done_tx.clone(),
+    };
+    assert!(!wait_session_done(&session, Duration::from_millis(20)).await);
+    done_tx.send(true).unwrap();
+    assert!(wait_session_done(&session, Duration::from_millis(20)).await);
+  }
+
+  #[tokio::test]
+  async fn audit_and_runtime_metrics_track_lifecycle() {
+    let dir = std::env::temp_dir().join(format!("intrax-audit-lifecycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let audit = AuditLog::open(dir.join("audit.jsonl"), None).unwrap();
+    let runtime = Arc::new(RuntimeMetrics::new());
+    let mut core = test_core();
+    core.metrics = Some(Arc::new(MetricsRegistry::new()));
+    core.audit = Some(audit.clone());
+    core.runtime = runtime.clone();
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 80,
+      public_port: None,
+      domain: Some("audit.test".into()),
+      tls_terminate: false,
+      extra: vec![],
+    };
+
+    // 握手鉴权失败
+    let (bad_tx, mut bad_rx, bad_task) = spawn_session(&core);
+    bad_tx
+      .send(Message::Hello(intrax_core::msg::Hello {
+        version: ProtocolVersion::CURRENT,
+        token: "bad".into(),
+        capabilities: crate::handshake::client_capabilities(),
+        client_id: None,
+      }))
+      .unwrap();
+    match bad_rx.recv().await.unwrap() {
+      Message::HelloResponse(r) => assert_eq!(r.error.unwrap().code, 1),
+      other => panic!("unexpected {other:?}"),
+    }
+    bad_task.await.unwrap().unwrap();
+    // 非法 client_id 错误码 8
+    let (id_tx, mut id_rx, id_task) = spawn_session(&core);
+    id_tx.send(hello_with_client_id(Some("bad id"))).unwrap();
+    match id_rx.recv().await.unwrap() {
+      Message::HelloResponse(r) => assert_eq!(r.error.unwrap().code, ERR_INVALID_CLIENT_ID),
+      other => panic!("unexpected {other:?}"),
+    }
+    id_task.await.unwrap().unwrap();
+    let snap = runtime.snapshot();
+    assert_eq!(snap.handshake_failures_total, 2);
+    let rendered = runtime.render_prometheus();
+    assert!(rendered.contains("intrax_handshake_failures_total{reason=\"auth\"} 1"));
+    assert!(rendered.contains("intrax_handshake_failures_total{reason=\"client_id\"} 1"));
+
+    // 会话 + 隧道生命周期
+    let (tx, mut rx, task) = spawn_session(&core);
+    tx.send(hello_with_client_id(Some("node-a"))).unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Message::HelloResponse(r) if r.error.is_none()));
+    assert_eq!(runtime.snapshot().sessions_online, 1);
+    tx.send(Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
+      .unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Message::TunnelOpened(t) if t.error.is_none()));
+    drop(tx);
+    task.await.unwrap().unwrap();
+    assert_eq!(runtime.snapshot().sessions_online, 0);
+    let actions: Vec<String> = audit
+      .query(None, None, 100)
+      .into_iter()
+      .map(|e| e.action)
+      .collect();
+    for expected in [
+      "session.connect",
+      "tunnel.open",
+      "tunnel.close",
+      "session.disconnect",
+    ] {
+      assert!(
+        actions.iter().any(|a| a == expected),
+        "missing {expected}: {actions:?}"
+      );
+    }
+
+    // 同 client_id 接管
+    let (tx1, mut rx1, task1) = spawn_session(&core);
+    tx1.send(hello_with_client_id(Some("node-b"))).unwrap();
+    assert!(matches!(rx1.recv().await.unwrap(), Message::HelloResponse(r) if r.error.is_none()));
+    let (tx2, mut rx2, task2) = spawn_session(&core);
+    tx2.send(hello_with_client_id(Some("node-b"))).unwrap();
+    match tokio::time::timeout(std::time::Duration::from_secs(2), rx2.recv())
+      .await
+      .expect("takeover timeout")
+      .unwrap()
+    {
+      Message::HelloResponse(r) => assert!(r.error.is_none()),
+      other => panic!("unexpected {other:?}"),
+    }
+    task1.await.unwrap().unwrap();
+    assert_eq!(runtime.snapshot().sessions_online, 1);
+    assert_eq!(runtime.snapshot().session_takeovers_total, 1);
+    let takeover = audit.query(Some("session.takeover"), None, 10);
+    assert_eq!(takeover.len(), 1);
+    let disconnect = audit.query(Some("session.disconnect"), None, 10);
+    assert!(
+      disconnect
+        .iter()
+        .any(|e| e.detail.as_ref().unwrap()["reason"] == "kicked")
+    );
+    drop(tx2);
+    task2.await.unwrap().unwrap();
+    assert_eq!(runtime.snapshot().sessions_online, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[tokio::test]
+  async fn admission_denied_records_quota_reason_metrics() {
+    let runtime = Arc::new(RuntimeMetrics::new());
+    let limiter = Arc::new(Limiter::from_limits(intrax_core::config::LimitsConfig {
+      default: intrax_core::config::LimitSpec {
+        daily_egress_bytes: 1,
+        ..Default::default()
+      },
+      client_default: intrax_core::config::LimitSpec::default(),
+      clients: [(
+        "node-q".to_string(),
+        intrax_core::config::LimitSpec {
+          daily_egress_bytes: 1,
+          ..Default::default()
+        },
+      )]
+      .into_iter()
+      .collect(),
+      ..Default::default()
+    }));
+    let mut core = test_core();
+    core.limiter = Some(limiter.clone());
+    core.runtime = runtime.clone();
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 80,
+      public_port: None,
+      domain: Some("quota.test".into()),
+      tls_terminate: false,
+      extra: vec![],
+    };
+    let (tx, mut rx, task) = spawn_session(&core);
+    tx.send(hello_with_client_id(Some("node-q"))).unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Message::HelloResponse(r) if r.error.is_none()));
+    tx.send(Message::OpenTunnel(OpenTunnel { spec })).unwrap();
+    let key = match rx.recv().await.unwrap() {
+      Message::TunnelOpened(t) => t.tunnel_key.unwrap(),
+      other => panic!("unexpected {other:?}"),
+    };
+    let now = now_unix();
+    let tunnel_handle = limiter.handle_tunnel(&metrics_id(&key), now);
+    assert_eq!(tunnel_handle.status(now).used_today, 0);
+    tunnel_handle.record_egress(1, now);
+    assert!(core.admission_denied(&key).await);
+    let text = runtime.render_prometheus();
+    assert!(text.contains("intrax_admission_denied_total{reason=\"tunnel_quota\"} 1"));
+    // 客户端配额单独命中（隧道仍有额度时由客户端默认/覆盖限制）
+    limiter.set_tunnel(&metrics_id(&key), intrax_core::config::LimitSpec::default());
+    let client_handle = limiter.handle_client("node-q", now);
+    client_handle.record_egress(1, now);
+    assert!(core.admission_denied(&key).await);
+    let text = runtime.render_prometheus();
+    assert!(text.contains("intrax_admission_denied_total{reason=\"client_quota\"} 1"));
+    drop(tx);
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
   async fn sessions_list_and_disconnect_notifies() {
     let core = test_core();
     let (tx, _rx) = mpsc::unbounded_channel();
     let kick = Arc::new(tokio::sync::Notify::new());
+    let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
     core.clients.write().await.insert(
       "session-1".into(),
       Arc::new(Session {
         session_id: 1,
+        client_id: None,
+        client_key: "session-1".into(),
         connected_since: 0,
         outbound: tx,
         kick: kick.clone(),
+        done: done_tx,
       }),
     );
     let list = core.sessions().await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].owner, "session-1");
+    assert_eq!(list[0].client_id, None);
 
     let notified = kick.notified();
     tokio::pin!(notified);

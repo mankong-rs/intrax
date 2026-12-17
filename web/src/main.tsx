@@ -5,7 +5,10 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { fetchMeta } from "./lib/api";
 import { connectLive } from "./lib/ws";
 import { useAppStore } from "./store/app";
+import { initTheme } from "./store/theme";
 import "./styles/index.css";
+
+initTheme();
 
 fetchMeta()
   .then((m) => {

@@ -51,7 +51,7 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
           return;
         }
       };
-      if core.admission_denied(&key) {
+      if core.admission_denied(&key).await {
         let _ = socket
           .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
           .await;

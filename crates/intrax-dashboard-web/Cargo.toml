@@ -9,6 +9,7 @@ axum = { workspace = true }
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }
 serde = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 tower = { workspace = true }

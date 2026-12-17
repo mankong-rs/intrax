@@ -61,7 +61,7 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
             Ok(Ok(v)) => v,
             _ => return,
           };
-        if core.admission_denied(&key) {
+        if core.admission_denied(&key).await {
           let _ = tls
             .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -72,7 +72,7 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
         core.handle_flow(key, tls, prefix).await;
       } else {
         // 透传模式：整段 TLS 字节原样转发
-        if core.admission_denied(&key) {
+        if core.admission_denied(&key).await {
           return;
         }
         core.handle_flow(key, socket, buf).await;

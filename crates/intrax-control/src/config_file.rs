@@ -39,6 +39,8 @@ pub struct ServerToml {
   pub dashboard_bind: Option<String>,
   #[serde(default)]
   pub dashboard_token: Option<String>,
+  #[serde(default)]
+  pub audit_log: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -48,6 +50,10 @@ pub struct LimitsToml {
   pub default: LimitToml,
   #[serde(default)]
   pub tunnels: std::collections::BTreeMap<String, LimitToml>,
+  #[serde(default)]
+  pub client_default: LimitToml,
+  #[serde(default)]
+  pub clients: std::collections::BTreeMap<String, LimitToml>,
 }
 
 #[derive(Deserialize, Default)]
@@ -74,6 +80,8 @@ impl From<LimitToml> for intrax_core::config::LimitSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientToml {
+  #[serde(default)]
+  pub client_id: Option<String>,
   pub server_addr: String,
   pub server_port: u16,
   pub token: String,
@@ -158,11 +166,19 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     ledger_retain_days: t.ledger_retain_days,
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
+    audit_log: t.audit_log,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
         .limits
         .tunnels
+        .into_iter()
+        .map(|(k, v)| (k, v.into()))
+        .collect(),
+      client_default: t.limits.client_default.into(),
+      clients: t
+        .limits
+        .clients
         .into_iter()
         .map(|(k, v)| (k, v.into()))
         .collect(),
@@ -183,6 +199,7 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     .collect::<Result<Vec<_>, _>>()
     .map_err(|e| e.to_string())?;
   let config = ClientConfig {
+    client_id: t.client_id,
     server_addr: t.server_addr,
     server_port: t.server_port,
     token: t.token,
@@ -246,11 +263,17 @@ pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Res
     .map_err(|e| e.to_string())?;
   let mut limits_tbl = toml_edit::Table::new();
   limits_tbl.insert("default", limit_to_inline(&limits.default));
+  limits_tbl.insert("client_default", limit_to_inline(&limits.client_default));
   let mut tunnels = toml_edit::Table::new();
   for (id, spec) in &limits.tunnels {
     tunnels.insert(id, limit_to_inline(spec));
   }
   limits_tbl.insert("tunnels", toml_edit::Item::Table(tunnels));
+  let mut clients = toml_edit::Table::new();
+  for (id, spec) in &limits.clients {
+    clients.insert(id, limit_to_inline(spec));
+  }
+  limits_tbl.insert("clients", toml_edit::Item::Table(clients));
   doc["limits"] = toml_edit::Item::Table(limits_tbl);
   write_atomic(path, &doc.to_string())
 }
@@ -421,9 +444,59 @@ dashboard_bind = "0.0.0.0"
     assert_eq!(cfg.limits.default.egress_bps, 200);
     assert_eq!(cfg.limits.tunnels["tcp:2222"].daily_egress_bytes, 5000);
     assert_eq!(cfg.limits.tunnels["tcp:2222"].egress_bps, 0);
+    assert_eq!(cfg.limits.client_default.daily_egress_bytes, 0);
+    assert!(cfg.limits.clients.is_empty());
     let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
     assert_eq!(def.limits.default.daily_egress_bytes, 0);
     assert!(def.limits.tunnels.is_empty());
+  }
+
+  const SERVER_TOML_WITH_CLIENT_LIMITS: &str = r#"
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "certs/server.crt"
+tls_key_path = "certs/server.key"
+ca_cert_path = "certs/ca.crt"
+token = "secret"
+
+[limits.client_default]
+daily_egress_bytes = 2000
+egress_bps = 300
+
+[limits.clients."office-nas"]
+daily_egress_bytes = 9000
+egress_bps = 500
+burst_bytes = 1000
+"#;
+
+  #[test]
+  fn parse_and_write_client_limits_preserves_other_sections() {
+    let (cfg, _) = parse_server_toml(SERVER_TOML_WITH_CLIENT_LIMITS).unwrap();
+    assert_eq!(cfg.limits.client_default.daily_egress_bytes, 2000);
+    assert_eq!(cfg.limits.clients["office-nas"].burst_bytes, 1000);
+
+    let dir = std::env::temp_dir().join(format!("intrax-climits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("server.toml");
+    std::fs::write(
+      &path,
+      "# top\nbind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"x\"\n",
+    )
+    .unwrap();
+    write_server_limits(&path, &cfg.limits).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# top"));
+    assert!(text.contains("client_default"));
+    assert!(text.contains("office-nas"));
+    let reparsed = parse_server_toml(&text).unwrap().0;
+    assert_eq!(reparsed.limits, cfg.limits);
+
+    let mut bad = cfg.limits.clone();
+    bad.clients.insert("bad id".into(), Default::default());
+    assert!(bad.validate().is_err());
+    assert!(write_server_limits(&path, &bad).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]
@@ -479,6 +552,7 @@ dashboard_bind = "0.0.0.0"
       )]
       .into_iter()
       .collect(),
+      ..Default::default()
     };
     write_server_limits(&path, &limits).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
@@ -496,7 +570,7 @@ dashboard_bind = "0.0.0.0"
     let path = dir.join("client.toml");
     std::fs::write(
       &path,
-      "# client\nserver_addr = \"s\"\ntunnels = []\n# tail\n",
+      "# client\nserver_addr = \"s\"\nclient_id = \"office-nas\"\ntunnels = []\n# tail\n",
     )
     .unwrap();
     let spec = TunnelSpec {
@@ -512,6 +586,7 @@ dashboard_bind = "0.0.0.0"
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("# client"));
     assert!(text.contains("# tail"));
+    assert!(text.contains("client_id = \"office-nas\""), "text={text}");
     assert!(text.contains("[[tunnels]]"), "text={text}");
     assert!(text.contains("public_port = 2222"), "text={text}");
   }
@@ -558,5 +633,15 @@ dashboard_token = "panel-secret"
     assert_eq!(cfg.dashboard_token.as_deref(), Some("panel-secret"));
     let (def, _) = parse_client_toml(CLIENT_TOML).unwrap();
     assert!(def.dashboard_port.is_none());
+    assert!(def.client_id.is_none());
+  }
+
+  #[test]
+  fn parse_client_id_optional_and_validated() {
+    let with_id = format!("client_id = \"office-nas\"\n{CLIENT_TOML}");
+    let (cfg, _) = parse_client_toml(&with_id).unwrap();
+    assert_eq!(cfg.client_id.as_deref(), Some("office-nas"));
+    let bad = format!("client_id = \"bad id\"\n{CLIENT_TOML}");
+    assert!(parse_client_toml(&bad).is_err());
   }
 }

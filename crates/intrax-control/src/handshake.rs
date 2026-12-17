@@ -52,6 +52,7 @@ mod tests {
       version,
       token: token.into(),
       capabilities: client_capabilities(),
+      client_id: None,
     }
   }
 

@@ -2,6 +2,10 @@
 # 路径可为绝对或相对（相对进程运行目录）；私钥文件建议 chmod 600。
 # 完整使用说明见 docs/usage.md。
 
+# 稳定客户端身份（可选但建议配置）：1..64 字节，仅 [A-Za-z0-9._-]。
+# 同一服务端唯一；相同 id 的新连接会接管旧会话。未配置时按 session 分段计量。
+# client_id = "office-nas"
+
 server_addr = "your-server.example.com"
 server_port = 7000
 token = "change-me"          # 与服务端一致

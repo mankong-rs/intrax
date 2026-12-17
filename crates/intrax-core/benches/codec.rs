@@ -13,6 +13,7 @@ fn hello_msg() -> Message {
     version: ProtocolVersion::CURRENT,
     token: "bench-token".into(),
     capabilities: caps,
+    client_id: Some("bench-client".into()),
   })
 }
 

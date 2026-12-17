@@ -64,8 +64,15 @@ token = "change-me"
 
 按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
 `dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
-`[limits.*]`（配额与限速）。完整字段见 [server.toml.example](../packaging/server.toml.example)
+`audit_log`（审计 JSONL）、`[limits.*]`（隧道/客户端配额与限速，含 `[limits.client_default]`、
+`[limits.clients."office-nas"]`）。完整字段见 [server.toml.example](../packaging/server.toml.example)
 或 [README 第 3 节](../README.md#3-服务端配置servertoml)。
+
+审计示例：
+
+```toml
+audit_log = "/var/lib/intrax/audit.jsonl"   # 可选；JSONL 追加，创建权限 0600
+```
 
 ### 2.2 启动
 
@@ -88,6 +95,21 @@ curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/sessions
 
 `SIGINT`/`SIGTERM` 会优雅关闭（含账本最终 flush）。
 
+### 2.4 热加载与 Token 轮换
+
+修改 `server.toml` 后，以下字段可免重启热应用：`[limits]`（含隧道/客户端作用域）、`dashboard_token`。
+
+```bash
+# Unix：向进程发送 SIGHUP；或调用面板 API（需 token）
+kill -HUP <intrax-server-pid>
+curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/config/reload
+```
+
+- 返回 `{"changed": [...], "warnings": [...]}`；`warnings` 列出需重启才生效的字段（bind/端口/证书/ledger/audit_log 等）。
+- 配置解析或校验失败时保持旧运行态，返回 400（SIGHUP 仅记录日志），并写 `config.reload` 错误审计。
+- 轮换 `dashboard_token` 后旧 token 立即对新请求失效，已有 `/ws` 连接会收到关闭帧；请在面板 Settings 更新 token。
+- 面板 Limits 页保存该页时已自动写回并热应用，无需额外 reload。
+
 ## 3. 客户端
 
 ### 3.1 配置文件
@@ -102,6 +124,7 @@ cp packaging/client.toml.example client.toml
 最小可用：
 
 ```toml
+client_id = "office-nas"     # 可选但建议：稳定身份（1..64，字母/数字/._-）
 server_addr = "your-server.example.com"
 server_port = 7000
 token = "change-me"
@@ -115,6 +138,9 @@ local_host = "127.0.0.1"
 local_port = 22
 public_port = 2222
 ```
+
+- `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。
+- 同一服务端上相同 `client_id` 的新连接会**接管**旧会话：旧会话被踢并完成账本落账/资源清理后新会话才注册；接管超时返回错误码 `9`（客户端按退避重试）。请勿在多台设备复用同一 `client_id`。
 
 ### 3.2 启动
 
@@ -174,10 +200,11 @@ tls_terminate = true
 |------|------|-----------|
 | **Overview** | 4 个 KPI（egress/s、ingress/s、活跃流、uptime）、实时吞吐曲线、Top 隧道、客户端 | 观察实时负载 |
 | **Tunnels** | 全部隧道：类型、流、上/下行字节与速率、配额进度、`limited` 状态 | 排序、按 id 过滤 |
-| **Clients** | 在线会话：session、连接时长、该会话的隧道 | **断开**某会话（踢下线） |
+| **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、session、连接时长、该会话的隧道 | **断开**某会话（踢下线） |
 | **Traffic** | 按区间的账本报表（需 `ledger_dir`）+ 图 + 表 | 选日期区间、查看汇总 |
-| **Limits** | `[limits]` 编辑：`default` 与 per-tunnel（daily_egress_bytes / egress_bps / burst_bytes） | 保存并**热应用**（同时写回 `server.toml`） |
-| **Settings** | dashboard token 设置 | 保存 |
+| **Limits** | `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client（daily_egress_bytes / egress_bps / burst_bytes） | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
+| **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action 过滤、翻页加载 |
+| **Settings** | dashboard token 设置；重载配置（热更新 limits 与 dashboard_token） | 保存 token、重载配置并查看 warnings |
 
 典型操作：
 
@@ -196,7 +223,7 @@ dashboard_bind = "127.0.0.1"
 
 | 页面 | 内容 | 可做的操作 |
 |------|------|-----------|
-| **Overview** | 连接状态、服务端地址/传输、重连次数、RTT、上/下行速率、吞吐图、最近事件 | 观察连接与流量 |
+| **Overview** | 连接状态、`client_id`（未配置时提示风险）、服务端地址/传输、重连次数、RTT、上/下行速率、吞吐图、最近事件 | 观察连接与流量 |
 | **Tunnels** | 已配置隧道（本地映射、public/domain、tls、流量） | **新增 / 编辑 / 删除**隧道；**重连** |
 | **Logs** | 最近 WARN/ERROR 事件 | 级别过滤（all/warn/error） |
 | **Settings** | dashboard token 设置 | 保存 |
@@ -235,7 +262,14 @@ tls_terminate = true
 [limits.default]
 daily_egress_bytes = 1073741824   # 1 GiB/日
 egress_bps = 10485760             # 10 MiB/s
+
+# 客户端维度（仅配置了 client_id 的会话生效）
+[limits.clients."office-nas"]
+daily_egress_bytes = 536870912    # 512 MiB/日
+egress_bps = 5242880              # 5 MiB/s
 ```
+
+> 隧道与客户端配额同时生效，任一超限即拒绝/限速；修改后可在面板 Limits 保存或 `kill -HUP` / reload API 热应用。
 
 **导出报表**
 
@@ -245,10 +279,15 @@ intrax-server report /var/lib/intrax/ledger 2026-09-01 2026-09-30
 
 ## 6. 故障排查
 
-| 现象 | 排查 |
-|------|------|
+| 故障现象 | 排查 |
+|----------|------|
 | 从源码构建失败 | 确认 Rust ≥ 1.88 且可用的 C 编译器（`ring`）；需要构建面板时确认 Node/npm 或 Vite+ 可用（见 README 第 1、7 节） |
 | 客户端一直重连 | 服务端 `control_port` 可达？token 一致？证书/CA 正确？ |
+| 新客户端报接管超时（code=9） | 旧会话被其他设备占用/清理慢；确认 `client_id` 唯一并稍后重试（旧会话清理通常 <5s） |
+| 客户端计量每次重连分段 | 未配置 `client_id`：在 `client.toml` 设置稳定 `client_id` 并重启客户端 |
+| 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
+| Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
+| 热加载无变化/提示 warnings | 仅 `limits` 与 `dashboard_token` 可热更新；bind/端口/证书/ledger/audit_log 需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
 | 服务端拒绝启动（dashboard_token） | `dashboard_bind` 非 loopback 必须配 `dashboard_token` |
 | 端口冲突 / 隧道被拒 | 该 `public_port` 已被占用（含旧会话残留）；换端口或稍后重试 |

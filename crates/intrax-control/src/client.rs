@@ -126,6 +126,11 @@ impl Client {
 
   /// 永不放弃的运行循环：会话失败后指数退避重连（1s→2s→…→30s 封顶），握手成功即重置。
   pub async fn run(mut self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
+    if self.config.client_id.is_none() {
+      tracing::warn!(
+        "client_id 未配置：重连后计量将按 session 分段，建议在 client.toml 设置稳定 client_id"
+      );
+    }
     let mut backoff = Duration::from_secs(1);
     let mut cmd_rx = self.cmd_rx.take();
     let connected = Arc::new(AtomicBool::new(false));
@@ -169,6 +174,7 @@ impl Client {
       version: ProtocolVersion::CURRENT,
       token: self.config.token.clone(),
       capabilities: client_capabilities(),
+      client_id: self.config.client_id.clone(),
     });
     control.send(&hello).await?;
     let resp = match control.recv().await? {

@@ -3,11 +3,11 @@ use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
 use crate::tags::{
   DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ,
-  HELLO_CAPABILITIES, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION,
-  HR_SESSION_ID, MTYPE_DATA_OPEN, MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO,
-  MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG,
-  MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ,
-  TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
+  HELLO_CAPABILITIES, HELLO_CLIENT_ID, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG,
+  HR_NEGOTIATED_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN, MTYPE_ERROR, MTYPE_FLOW_CLOSED,
+  MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL,
+  MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC,
+  PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
 };
 use crate::tlv::{Tlv, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
@@ -56,15 +56,22 @@ pub struct Hello {
   pub version: ProtocolVersion,
   pub token: String,
   pub capabilities: Capabilities,
+  /// 可选稳定客户端身份（协议 v1.1）；`None` 表示遗留会话。
+  pub client_id: Option<String>,
 }
 
 impl ToTlvs for Hello {
   fn to_tlvs(&self) -> Vec<Tlv> {
-    vec![
+    let mut out = vec![
       Tlv::new(HELLO_VERSION, vec_u8(self.version.to_byte())),
       Tlv::new(HELLO_TOKEN, vec_str(&self.token)),
       Tlv::new(HELLO_CAPABILITIES, self.capabilities.to_bytes()),
-    ]
+    ];
+    if let Some(client_id) = &self.client_id {
+      // 非 critical：旧服务端可忽略未知 tag 保持兼容。
+      out.push(Tlv::new(HELLO_CLIENT_ID, vec_str(client_id)));
+    }
+    out
   }
 }
 
@@ -82,10 +89,19 @@ impl FromTlvs for Hello {
       Some(t) => Capabilities::from_bytes(&t.value)?,
       None => Capabilities::default(),
     };
+    let client_id = match find_tlv(tlvs, HELLO_CLIENT_ID)? {
+      Some(t) => {
+        let id = Reader::new(&t.value).read_str()?.to_string();
+        crate::config::validate_client_id(&id)?;
+        Some(id)
+      }
+      None => None,
+    };
     Ok(Hello {
       version,
       token,
       capabilities,
+      client_id,
     })
   }
 }
@@ -497,6 +513,7 @@ mod tests {
       version: ProtocolVersion::CURRENT,
       token: "tok-123".into(),
       capabilities: caps,
+      client_id: None,
     }
   }
 
@@ -512,6 +529,43 @@ mod tests {
   #[test]
   fn hello_round_trip() {
     round_trip(Message::Hello(hello()));
+    let mut with_id = hello();
+    with_id.client_id = Some("office-nas".into());
+    round_trip(Message::Hello(with_id));
+  }
+
+  #[test]
+  fn hello_legacy_without_client_id_decodes_none() {
+    let h = hello();
+    let tlvs: Vec<Tlv> = h
+      .to_tlvs()
+      .into_iter()
+      .filter(|t| t.tag != crate::tags::HELLO_CLIENT_ID)
+      .collect();
+    let decoded = Hello::from_tlvs(&tlvs).unwrap();
+    assert_eq!(decoded.client_id, None);
+  }
+
+  #[test]
+  fn hello_rejects_invalid_client_id() {
+    for bad in ["", " leading", "a/b", "中文", &"a".repeat(65)] {
+      let mut tlvs = hello().to_tlvs();
+      tlvs.push(Tlv::new(crate::tags::HELLO_CLIENT_ID, vec_str(bad)));
+      assert!(Hello::from_tlvs(&tlvs).is_err(), "bad={bad:?}");
+    }
+    for good in ["a", "office-nas_1.2", &"A".repeat(64)] {
+      let mut tlvs = hello().to_tlvs();
+      tlvs.push(Tlv::new(crate::tags::HELLO_CLIENT_ID, vec_str(good)));
+      let decoded = Hello::from_tlvs(&tlvs).unwrap();
+      assert_eq!(decoded.client_id.as_deref(), Some(good));
+    }
+  }
+
+  #[test]
+  fn hello_ignores_unknown_non_critical_tlv_for_forward_compat() {
+    let mut tlvs = hello().to_tlvs();
+    tlvs.push(Tlv::new(0x00FF, vec![1, 2, 3]));
+    assert!(Hello::from_tlvs(&tlvs).is_ok());
   }
 
   #[test]

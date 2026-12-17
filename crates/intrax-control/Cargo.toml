@@ -11,6 +11,7 @@ intrax-metrics = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 serde = { workspace = true }
+serde_json = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }

@@ -47,12 +47,34 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let input = std::fs::read_to_string(config_path)?;
   let (config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
+  let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
+  let audit = match &config.audit_log {
+    Some(path) => Some(intrax_control::audit::AuditLog::open(
+      path,
+      Some(runtime_metrics.clone()),
+    )?),
+    None => None,
+  };
   let dashboard_port = config.dashboard_port;
   let dashboard_bind = config
     .dashboard_bind
     .clone()
     .unwrap_or_else(|| "127.0.0.1".to_string());
-  let dashboard_token = config.dashboard_token.clone();
+  let auth_audit = audit.clone();
+  let auth_metrics = runtime_metrics.clone();
+  let auth = intrax_dashboard::AuthState::new(config.dashboard_token.clone()).with_failure_hook(
+    move |path| {
+      auth_metrics.dashboard_auth_failure();
+      if let Some(audit) = &auth_audit {
+        let _ = audit.record(intrax_control::audit::AuditEvent::new(
+          "dashboard.auth_failed",
+          "system",
+          path.to_string(),
+          "denied",
+        ));
+      }
+    },
+  );
 
   let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
   tokio::spawn(async move {
@@ -106,17 +128,48 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     None
   };
 
-  let limiter = Arc::new(intrax_io::limiter::Limiter::new(
-    config.limits.default.clone(),
-    config.limits.tunnels.clone(),
+  let limiter = Arc::new(intrax_io::limiter::Limiter::from_limits(
+    config.limits.clone(),
   ));
   if let Some(ledger) = &ledger {
     let now = now_unix();
     if let Ok(rep) = ledger.aggregate(intrax_metrics::ledger::day_start_utc(now), now) {
       for (id, acc) in rep.tunnels {
-        limiter.seed_today(&id, acc.egress, now);
+        limiter.seed_today(intrax_io::limiter::LimitScope::Tunnel, &id, acc.egress, now);
+      }
+      for (id, acc) in rep.clients {
+        limiter.seed_today(intrax_io::limiter::LimitScope::Client, &id, acc.egress, now);
       }
     }
+  }
+
+  let runtime = Arc::new(intrax_dashboard::RuntimeConfig::new(
+    config_path,
+    config.clone(),
+    limiter.clone(),
+    auth.clone(),
+    audit.clone(),
+    runtime_metrics.clone(),
+  ));
+  #[cfg(unix)]
+  {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup())?;
+    let rt = runtime.clone();
+    tokio::spawn(async move {
+      while hup.recv().await.is_some() {
+        let rt = rt.clone();
+        match tokio::task::spawn_blocking(move || rt.reload("system")).await {
+          Ok(Ok(report)) => tracing::info!(
+            "config reloaded: changed={:?} warnings={:?}",
+            report.changed,
+            report.warnings
+          ),
+          Ok(Err(e)) => tracing::warn!("config reload failed: {e}"),
+          Err(e) => tracing::error!("config reload task failed: {e}"),
+        }
+      }
+    });
   }
 
   let (control_acc, data_acc, addr) = match transport {
@@ -151,9 +204,13 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   };
   let mut server = intrax_control::server::Server::new(config)
     .with_metrics(metrics.clone())
-    .with_limiter(limiter.clone());
+    .with_limiter(limiter.clone())
+    .with_runtime_metrics(runtime_metrics.clone());
   if let Some(ledger) = &ledger {
     server = server.with_ledger(ledger.clone());
+  }
+  if let Some(audit) = &audit {
+    server = server.with_audit(audit.clone());
   }
   // HTTPS 终结模式：面向公网访客的 TLS 接受器（不要求客户端证书）
   let (https_port, https_cert, https_key) = server.https_termination_params();
@@ -174,11 +231,13 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       limiter: Some(limiter.clone()),
       config_path: Some(std::path::PathBuf::from(config_path)),
       core: Some(server.core_handle()),
+      audit: audit.clone(),
+      runtime: Some(runtime.clone()),
+      runtime_metrics: runtime_metrics.clone(),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, dashboard_token, sr).await
-      {
+      if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, auth, sr).await {
         tracing::error!("dashboard error: {e}");
       }
     });

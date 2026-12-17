@@ -2,7 +2,15 @@ import { useEffect, useState } from "react";
 import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
 import { Button } from "@/components/ui/button";
-import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/table";
+import { Card, CardContent } from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { disconnectSession, fetchSessions, type SessionInfo } from "@/lib/api";
 import { formatDuration } from "@/lib/format";
 
@@ -34,27 +42,39 @@ export function Clients() {
 
   const now = Math.floor(Date.now() / 1000);
   return (
-    <Table>
-      <THead>
-        <TR>
-          <TH>session</TH>
-          <TH>connected</TH>
-          <TH>tunnels</TH>
-          <TH>actions</TH>
-        </TR>
-      </THead>
-      <TBody>
-        {sessions.map((s) => (
-          <TR key={s.owner}>
-            <TD className="font-medium">{s.owner}</TD>
-            <TD>{formatDuration(now - s.connected_since)}</TD>
-            <TD>{s.tunnels.length === 0 ? "—" : s.tunnels.join(", ")}</TD>
-            <TD>
-              <Button onClick={() => onDisconnect(s.owner)}>断开</Button>
-            </TD>
-          </TR>
-        ))}
-      </TBody>
-    </Table>
+    <Card>
+      <CardContent className="p-0">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>client</TableHead>
+              <TableHead>session</TableHead>
+              <TableHead>connected</TableHead>
+              <TableHead>tunnels</TableHead>
+              <TableHead>actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {sessions.map((s) => (
+              <TableRow key={s.owner}>
+                <TableCell className="font-medium">
+                  {s.client_id ?? (
+                    <span className="text-muted-foreground">legacy（未配置 client_id）</span>
+                  )}
+                </TableCell>
+                <TableCell>{s.owner}</TableCell>
+                <TableCell>{formatDuration(now - s.connected_since)}</TableCell>
+                <TableCell>{s.tunnels.length === 0 ? "—" : s.tunnels.join(", ")}</TableCell>
+                <TableCell>
+                  <Button variant="destructive" size="sm" onClick={() => onDisconnect(s.owner)}>
+                    断开
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </CardContent>
+    </Card>
   );
 }

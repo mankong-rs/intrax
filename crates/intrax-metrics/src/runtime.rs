@@ -1,0 +1,267 @@
+//! 运行态指标：连接、握手失败、接管、准入拒绝、审计写入、配置重载、面板鉴权失败。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeFailure {
+  Auth,
+  Version,
+  Limit,
+  ClientId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionDenied {
+  TunnelQuota,
+  ClientQuota,
+  FlowCap,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+  sessions_online: AtomicI64,
+  handshake_auth: AtomicU64,
+  handshake_version: AtomicU64,
+  handshake_limit: AtomicU64,
+  handshake_client_id: AtomicU64,
+  session_takeovers: AtomicU64,
+  admission_tunnel_quota: AtomicU64,
+  admission_client_quota: AtomicU64,
+  admission_flow_cap: AtomicU64,
+  audit_write_errors: AtomicU64,
+  config_reload_ok: AtomicU64,
+  config_reload_error: AtomicU64,
+  dashboard_auth_failures: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct RuntimeSnapshot {
+  pub sessions_online: i64,
+  pub handshake_failures_total: u64,
+  pub session_takeovers_total: u64,
+  pub admission_denied_total: u64,
+  pub audit_write_errors_total: u64,
+  pub config_reload_ok_total: u64,
+  pub config_reload_error_total: u64,
+  pub dashboard_auth_failures_total: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeMetrics {
+  inner: Arc<Inner>,
+}
+
+impl RuntimeMetrics {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// 在线会话数增减（结果不会低于 0）。
+  pub fn session_online(&self, delta: i64) {
+    if delta == 0 {
+      return;
+    }
+    let counter = &self.inner.sessions_online;
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+      let next = (cur + delta).max(0);
+      match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => break,
+        Err(actual) => cur = actual,
+      }
+    }
+  }
+
+  pub fn handshake_failure(&self, reason: HandshakeFailure) {
+    let c = match reason {
+      HandshakeFailure::Auth => &self.inner.handshake_auth,
+      HandshakeFailure::Version => &self.inner.handshake_version,
+      HandshakeFailure::Limit => &self.inner.handshake_limit,
+      HandshakeFailure::ClientId => &self.inner.handshake_client_id,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn session_takeover(&self) {
+    self.inner.session_takeovers.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn admission_denied(&self, reason: AdmissionDenied) {
+    let c = match reason {
+      AdmissionDenied::TunnelQuota => &self.inner.admission_tunnel_quota,
+      AdmissionDenied::ClientQuota => &self.inner.admission_client_quota,
+      AdmissionDenied::FlowCap => &self.inner.admission_flow_cap,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn audit_write_error(&self) {
+    self
+      .inner
+      .audit_write_errors
+      .fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn config_reload(&self, ok: bool) {
+    let c = if ok {
+      &self.inner.config_reload_ok
+    } else {
+      &self.inner.config_reload_error
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn dashboard_auth_failure(&self) {
+    self
+      .inner
+      .dashboard_auth_failures
+      .fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn snapshot(&self) -> RuntimeSnapshot {
+    let handshake = [
+      &self.inner.handshake_auth,
+      &self.inner.handshake_version,
+      &self.inner.handshake_limit,
+      &self.inner.handshake_client_id,
+    ]
+    .into_iter()
+    .map(|c| c.load(Ordering::Relaxed))
+    .sum();
+    let admission = [
+      &self.inner.admission_tunnel_quota,
+      &self.inner.admission_client_quota,
+      &self.inner.admission_flow_cap,
+    ]
+    .into_iter()
+    .map(|c| c.load(Ordering::Relaxed))
+    .sum();
+    RuntimeSnapshot {
+      sessions_online: self.inner.sessions_online.load(Ordering::Relaxed),
+      handshake_failures_total: handshake,
+      session_takeovers_total: self.inner.session_takeovers.load(Ordering::Relaxed),
+      admission_denied_total: admission,
+      audit_write_errors_total: self.inner.audit_write_errors.load(Ordering::Relaxed),
+      config_reload_ok_total: self.inner.config_reload_ok.load(Ordering::Relaxed),
+      config_reload_error_total: self.inner.config_reload_error.load(Ordering::Relaxed),
+      dashboard_auth_failures_total: self.inner.dashboard_auth_failures.load(Ordering::Relaxed),
+    }
+  }
+
+  pub fn render_prometheus(&self) -> String {
+    let mut out = String::new();
+    out.push_str("# TYPE intrax_sessions_online gauge\n");
+    out.push_str(&format!(
+      "intrax_sessions_online {}\n",
+      self.inner.sessions_online.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_handshake_failures_total counter\n");
+    for (reason, c) in [
+      ("auth", &self.inner.handshake_auth),
+      ("version", &self.inner.handshake_version),
+      ("limit", &self.inner.handshake_limit),
+      ("client_id", &self.inner.handshake_client_id),
+    ] {
+      out.push_str(&format!(
+        "intrax_handshake_failures_total{{reason=\"{reason}\"}} {}\n",
+        c.load(Ordering::Relaxed)
+      ));
+    }
+    out.push_str("# TYPE intrax_session_takeovers_total counter\n");
+    out.push_str(&format!(
+      "intrax_session_takeovers_total {}\n",
+      self.inner.session_takeovers.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_admission_denied_total counter\n");
+    for (reason, c) in [
+      ("tunnel_quota", &self.inner.admission_tunnel_quota),
+      ("client_quota", &self.inner.admission_client_quota),
+      ("flow_cap", &self.inner.admission_flow_cap),
+    ] {
+      out.push_str(&format!(
+        "intrax_admission_denied_total{{reason=\"{reason}\"}} {}\n",
+        c.load(Ordering::Relaxed)
+      ));
+    }
+    out.push_str("# TYPE intrax_audit_write_errors_total counter\n");
+    out.push_str(&format!(
+      "intrax_audit_write_errors_total {}\n",
+      self.inner.audit_write_errors.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_config_reload_total counter\n");
+    out.push_str(&format!(
+      "intrax_config_reload_total{{result=\"ok\"}} {}\n",
+      self.inner.config_reload_ok.load(Ordering::Relaxed)
+    ));
+    out.push_str(&format!(
+      "intrax_config_reload_total{{result=\"error\"}} {}\n",
+      self.inner.config_reload_error.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_dashboard_auth_failures_total counter\n");
+    out.push_str(&format!(
+      "intrax_dashboard_auth_failures_total {}\n",
+      self.inner.dashboard_auth_failures.load(Ordering::Relaxed)
+    ));
+    out
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn counters_and_gauge_are_rendered_with_expected_labels() {
+    let m = RuntimeMetrics::new();
+    m.session_online(1);
+    m.session_online(1);
+    m.session_online(-1);
+    m.session_online(-1);
+    m.session_online(-1); // 不落到负数
+    m.session_online(1);
+    m.handshake_failure(HandshakeFailure::Auth);
+    m.handshake_failure(HandshakeFailure::Version);
+    m.handshake_failure(HandshakeFailure::Limit);
+    m.handshake_failure(HandshakeFailure::ClientId);
+    m.session_takeover();
+    m.admission_denied(AdmissionDenied::TunnelQuota);
+    m.admission_denied(AdmissionDenied::ClientQuota);
+    m.admission_denied(AdmissionDenied::FlowCap);
+    m.audit_write_error();
+    m.config_reload(true);
+    m.config_reload(false);
+    m.dashboard_auth_failure();
+
+    let snap = m.snapshot();
+    assert_eq!(snap.sessions_online, 1);
+    assert_eq!(snap.handshake_failures_total, 4);
+    assert_eq!(snap.session_takeovers_total, 1);
+    assert_eq!(snap.admission_denied_total, 3);
+    assert_eq!(snap.audit_write_errors_total, 1);
+    assert_eq!(snap.config_reload_ok_total, 1);
+    assert_eq!(snap.config_reload_error_total, 1);
+    assert_eq!(snap.dashboard_auth_failures_total, 1);
+
+    let text = m.render_prometheus();
+    for needle in [
+      "intrax_sessions_online 1",
+      "intrax_handshake_failures_total{reason=\"auth\"} 1",
+      "intrax_handshake_failures_total{reason=\"version\"} 1",
+      "intrax_handshake_failures_total{reason=\"limit\"} 1",
+      "intrax_handshake_failures_total{reason=\"client_id\"} 1",
+      "intrax_session_takeovers_total 1",
+      "intrax_admission_denied_total{reason=\"tunnel_quota\"} 1",
+      "intrax_admission_denied_total{reason=\"client_quota\"} 1",
+      "intrax_admission_denied_total{reason=\"flow_cap\"} 1",
+      "intrax_audit_write_errors_total 1",
+      "intrax_config_reload_total{result=\"ok\"} 1",
+      "intrax_config_reload_total{result=\"error\"} 1",
+      "intrax_dashboard_auth_failures_total 1",
+    ] {
+      assert!(text.contains(needle), "missing {needle}\n{text}");
+    }
+  }
+}

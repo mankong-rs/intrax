@@ -38,7 +38,7 @@
 
 | mtype | 名称 | 方向 | 说明 |
 |-------|------|------|------|
-| 0x0001 | `Hello` | C→S | version、token、capabilities |
+| 0x0001 | `Hello` | C→S | version、token、capabilities、可选 client_id（tag 4，v1.1 非 critical） |
 | 0x0002 | `HelloResponse` | S→C | 协商版本、session id、可选 error |
 | 0x0003 | `OpenTunnel` | C→S | 隧道规格 `spec` |
 | 0x0004 | `TunnelOpened` | S→C | `tunnel_key` 或 error（如端口冲突 code=4） |
@@ -63,7 +63,9 @@
 ## 5. 版本与能力协商
 
 - `Hello.version`（major.minor）与服务端取：major 必须相等，minor 取较小值；否则 `VersionMismatch`。
+- 当前协议版本：`1.1`（`PROTO_MINOR = 1`）。v1.1 仅新增可选 `Hello.client_id`（TLV tag 4，非 critical，UTF-8 1..64 字节，字符集 `[A-Za-z0-9._-]`，首字符字母/数字）；v1.0 对端协商为 `1.0` 并忽略该未知 tag。
 - `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
+- `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
 
 ## 6. ALPN
 

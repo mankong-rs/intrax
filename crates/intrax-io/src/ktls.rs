@@ -90,14 +90,20 @@ mod tests {
   #[cfg(target_os = "linux")]
   #[test]
   fn enable_ulp_is_safe_on_linux() {
-    // Linux 上用真实 TCP socket；无论内核是否支持 kTLS，都应安全返回 Ok
-    // （不支持时回退为 Ok(false)，而非返回错误）。
+    // Linux 上用已连接的真实 TCP socket；监听 socket 上调用 TCP_ULP 会返回 ENOTCONN。
+    // 内核支持 kTLS 时返回 Ok(true)，无模块时安全回落 Ok(false)，两者都算成功。
+    use std::net::{TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
-    let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let r = try_enable_ktls_ulp(s.as_raw_fd());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = std::thread::spawn(move || TcpStream::connect(addr).unwrap());
+    let (accepted, _) = listener.accept().unwrap();
+    let _client = client.join().unwrap();
+    let r = try_enable_ktls_ulp(accepted.as_raw_fd());
+    eprintln!("ktls_ulp_probe={r:?}");
     assert!(
       r.is_ok(),
-      "try_enable_ktls_ulp 不应在 Linux 上返回错误: {r:?}"
+      "try_enable_ktls_ulp 不应在已连接 socket 上返回错误: {r:?}"
     );
   }
 }

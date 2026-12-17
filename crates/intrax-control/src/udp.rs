@@ -55,22 +55,23 @@ struct ServerSession {
   last_active: Instant,
 }
 
-/// 判定一个 egress 数据报是否应丢弃，以及限速需等待的时长。
+/// 判定一个 egress 数据报是否应丢弃，以及限速需等待的时长（多作用域取最大）。
 pub(crate) fn udp_egress_gate(
-  handle: Option<&TunnelHandle>,
+  handles: &[Arc<TunnelHandle>],
   len: u64,
   now_secs: u64,
 ) -> (bool, Duration) {
-  match handle {
-    None => (false, Duration::ZERO),
-    Some(h) => {
-      if h.over_quota(now_secs) {
-        (true, Duration::ZERO)
-      } else {
-        (false, h.acquire_delay(len))
-      }
+  let mut wait = Duration::ZERO;
+  for h in handles {
+    if h.over_quota(now_secs) {
+      return (true, Duration::ZERO);
+    }
+    let delay = h.acquire_delay(len);
+    if delay > wait {
+      wait = delay;
     }
   }
+  (false, wait)
 }
 
 /// 每隧道 UDP 会话上限（防伪造源地址耗尽内存/任务）。
@@ -92,7 +93,7 @@ pub async fn udp_tunnel_server(
   udp: UdpSocket,
   mut dr: Box<dyn DataRead>,
   mut dw: Box<dyn DataWrite>,
-  handle: Option<Arc<TunnelHandle>>,
+  handles: Vec<Arc<TunnelHandle>>,
 ) -> Result<(), IoError> {
   let state = Arc::new(Mutex::new(ServerUdp {
     sessions: HashMap::new(),
@@ -140,15 +141,16 @@ pub async fn udp_tunnel_server(
         if let Some(s) = state.lock().await.sessions.get_mut(&sid) {
           s.last_active = Instant::now();
         }
-        let (drop, wait) = udp_egress_gate(handle.as_deref(), payload.len() as u64, now_unix());
+        let now = now_unix();
+        let (drop, wait) = udp_egress_gate(&handles, payload.len() as u64, now);
         if drop {
           continue;
         }
         if !wait.is_zero() {
           tokio::time::sleep(wait).await;
         }
-        if let Some(h) = handle.as_deref() {
-          h.record_egress(payload.len() as u64, now_unix());
+        for h in &handles {
+          h.record_egress(payload.len() as u64, now);
         }
         if udp.send_to(&payload, ext).await.is_err() {
           break;
@@ -339,14 +341,15 @@ mod tests {
     let now = now_unix();
     let h = lim.handle("udp:1", now);
     h.record_egress(10, now);
-    let (drop, wait) = udp_egress_gate(Some(&h), 4, now);
+    let handles = vec![h];
+    let (drop, wait) = udp_egress_gate(&handles, 4, now);
     assert!(drop);
     assert_eq!(wait, Duration::ZERO);
   }
 
   #[test]
   fn udp_egress_gate_passes_without_limit() {
-    let (drop, wait) = udp_egress_gate(None, 4, now_unix());
+    let (drop, wait) = udp_egress_gate(&[], 4, now_unix());
     assert!(!drop);
     assert_eq!(wait, Duration::ZERO);
   }
