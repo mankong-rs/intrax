@@ -49,7 +49,8 @@ impl AuditEvent {
 }
 
 struct AuditInner {
-  file: File,
+  file: Option<File>,
+  size: u64,
   ring: VecDeque<AuditEvent>,
 }
 
@@ -62,26 +63,55 @@ pub struct AuditLog {
 struct Inner {
   inner: Mutex<AuditInner>,
   runtime: Option<Arc<RuntimeMetrics>>,
+  path: PathBuf,
+  max_bytes: u64,
+  max_files: u32,
 }
 
 impl AuditLog {
-  /// 打开（或创建）审计文件，并回填最近 `RING_MAX` 条有效事件。
+  /// 打开（或创建）审计文件，并回填最近 `RING_MAX` 条有效事件（默认 64 MiB × 5 文件轮转）。
   pub fn open(
     path: impl Into<PathBuf>,
     runtime: Option<Arc<RuntimeMetrics>>,
   ) -> std::io::Result<Self> {
+    Self::open_with_rotation(
+      path,
+      runtime,
+      intrax_core::config::DEFAULT_AUDIT_MAX_BYTES,
+      intrax_core::config::DEFAULT_AUDIT_MAX_FILES,
+    )
+  }
+
+  /// 打开（或创建）审计文件并配置按大小轮转。
+  ///
+  /// `max_bytes=0` 关闭轮转；`max_files` 为保留文件总数（含当前文件，最小 1）。
+  pub fn open_with_rotation(
+    path: impl Into<PathBuf>,
+    runtime: Option<Arc<RuntimeMetrics>>,
+    max_bytes: u64,
+    max_files: u32,
+  ) -> std::io::Result<Self> {
     let path = path.into();
+    let max_files = max_files.max(1);
     if let Some(parent) = path.parent()
       && !parent.as_os_str().is_empty()
     {
       std::fs::create_dir_all(parent)?;
     }
     let file = open_append(&path)?;
-    let ring = load_tail(&path, RING_MAX);
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let ring = load_tail_with_rotation(&path, RING_MAX, max_files);
     Ok(Self {
       inner: Arc::new(Inner {
-        inner: Mutex::new(AuditInner { file, ring }),
+        inner: Mutex::new(AuditInner {
+          file: Some(file),
+          size,
+          ring,
+        }),
         runtime,
+        path,
+        max_bytes,
+        max_files,
       }),
     })
   }
@@ -96,8 +126,28 @@ impl AuditLog {
     let result = (|| -> std::io::Result<()> {
       let line = serde_json::to_vec(&event)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-      guard.file.write_all(&line)?;
-      guard.file.write_all(b"\n")?;
+      let line_len = line.len() as u64 + 1;
+      if self.inner.max_bytes > 0
+        && guard.size > 0
+        && guard.size.saturating_add(line_len) > self.inner.max_bytes
+        && let Err(e) = rotate_locked(&self.inner.path, &mut guard, self.inner.max_files)
+      {
+        // 轮转中途失败后尽量恢复活跃句柄，避免后续审计写入全部失效。
+        if guard.file.is_none()
+          && let Ok(file) = open_append(&self.inner.path)
+        {
+          guard.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+          guard.file = Some(file);
+        }
+        return Err(e);
+      }
+      let file = guard
+        .file
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other("audit log file not open"))?;
+      file.write_all(&line)?;
+      file.write_all(b"\n")?;
+      guard.size = guard.size.saturating_add(line_len);
       Ok(())
     })();
     drop(guard);
@@ -134,21 +184,51 @@ impl AuditLog {
   }
 }
 
-fn open_append(path: &Path) -> std::io::Result<File> {
-  let mut opts = OpenOptions::new();
-  opts.create(true).append(true);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt;
-    opts.mode(0o600);
-  }
-  opts.open(path)
+fn backup_path(path: &Path, index: u32) -> PathBuf {
+  let mut name = path.file_name().unwrap_or_default().to_os_string();
+  name.push(format!(".{index}"));
+  path.with_file_name(name)
 }
 
-fn load_tail(path: &Path, max: usize) -> VecDeque<AuditEvent> {
-  let mut ring = VecDeque::new();
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+  match std::fs::remove_file(path) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(e),
+  }
+}
+
+fn rotate_locked(path: &Path, guard: &mut AuditInner, max_files: u32) -> std::io::Result<()> {
+  // 先关闭旧活跃文件句柄，Windows 才能重命名。
+  guard.file.take();
+  if max_files <= 1 {
+    remove_if_exists(path)?;
+  } else {
+    let oldest = backup_path(path, max_files - 1);
+    remove_if_exists(&oldest)?;
+    for i in (1..max_files - 1).rev() {
+      let src = backup_path(path, i);
+      if src.exists() {
+        let dst = backup_path(path, i + 1);
+        remove_if_exists(&dst)?;
+        std::fs::rename(&src, &dst)?;
+      }
+    }
+    if path.exists() {
+      let dst = backup_path(path, 1);
+      remove_if_exists(&dst)?;
+      std::fs::rename(path, &dst)?;
+    }
+  }
+  let file = open_append(path)?;
+  guard.file = Some(file);
+  guard.size = 0;
+  Ok(())
+}
+
+fn load_events(path: &Path, ring: &mut VecDeque<AuditEvent>, max: usize) {
   let Ok(file) = File::open(path) else {
-    return ring;
+    return;
   };
   for line in BufReader::new(file).lines() {
     let Ok(line) = line else {
@@ -165,7 +245,42 @@ fn load_tail(path: &Path, max: usize) -> VecDeque<AuditEvent> {
       ring.pop_front();
     }
   }
+}
+
+fn load_tail_with_rotation(path: &Path, max: usize, max_files: u32) -> VecDeque<AuditEvent> {
+  let mut ring = VecDeque::new();
+  if let (Some(name), Some(parent)) = (path.file_name().and_then(|s| s.to_str()), path.parent()) {
+    let prefix = format!("{name}.");
+    let mut indices: Vec<u32> = std::fs::read_dir(parent)
+      .ok()
+      .into_iter()
+      .flatten()
+      .flatten()
+      .filter_map(|entry| {
+        let fname = entry.file_name();
+        let s = fname.to_str()?;
+        let idx = s.strip_prefix(&prefix)?.parse::<u32>().ok()?;
+        (idx >= 1 && idx < max_files).then_some(idx)
+      })
+      .collect();
+    indices.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in indices {
+      load_events(&backup_path(path, idx), &mut ring, max);
+    }
+  }
+  load_events(path, &mut ring, max);
   ring
+}
+
+fn open_append(path: &Path) -> std::io::Result<File> {
+  let mut opts = OpenOptions::new();
+  opts.create(true).append(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  opts.open(path)
 }
 
 #[cfg(test)]
@@ -280,5 +395,33 @@ mod tests {
     assert_eq!(log.query(None, None, 0).len(), 0);
     // ring 最多保留 RING_MAX
     assert_eq!(log.query(None, None, 500).len(), 500);
+  }
+  #[test]
+  fn audit_log_rotates_and_limits_files() {
+    let tmp = TempPath::new("rotate");
+    let path = tmp.0.join("audit.jsonl");
+    let log = AuditLog::open_with_rotation(&path, None, 180, 3).unwrap();
+    for i in 0..30 {
+      log
+        .record(AuditEvent::new(
+          "test.action",
+          "actor",
+          format!("target-{i}"),
+          "ok",
+        ))
+        .unwrap();
+    }
+    assert!(path.exists());
+    assert!(backup_path(&path, 1).exists());
+    assert!(backup_path(&path, 2).exists());
+    assert!(
+      !backup_path(&path, 3).exists(),
+      "max_files=3 keeps active + .1 + .2"
+    );
+    drop(log);
+    let reopened = AuditLog::open_with_rotation(&path, None, 180, 3).unwrap();
+    let events = reopened.query(None, None, 500);
+    assert!(!events.is_empty());
+    assert!(events.iter().any(|e| e.target == "target-29"));
   }
 }

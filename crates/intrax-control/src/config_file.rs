@@ -1,4 +1,6 @@
-use intrax_core::config::{LimitsConfig, LinuxConfig, LinuxToggle};
+use intrax_core::config::{
+  DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, LimitsConfig, LinuxConfig, LinuxToggle,
+};
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
 
@@ -67,6 +69,10 @@ pub struct ServerToml {
   pub dashboard_token: Option<String>,
   #[serde(default)]
   pub audit_log: Option<String>,
+  #[serde(default)]
+  pub audit_max_bytes: Option<u64>,
+  #[serde(default)]
+  pub audit_max_files: Option<u32>,
   #[serde(default)]
   pub linux: LinuxToml,
 }
@@ -197,6 +203,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
     audit_log: t.audit_log,
+    audit_max_bytes: t.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES),
+    audit_max_files: t.audit_max_files.unwrap_or(DEFAULT_AUDIT_MAX_FILES),
     linux: parse_linux(t.linux)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
@@ -529,6 +537,24 @@ burst_bytes = 1000
     assert!(bad.validate().is_err());
     assert!(write_server_limits(&path, &bad).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn parse_server_audit_rotation_fields() {
+    let cfg_text = format!(
+      "{SERVER_TOML}\naudit_log = \"/tmp/audit.jsonl\"\naudit_max_bytes = 1024\naudit_max_files = 3\n"
+    );
+    let (cfg, _) = parse_server_toml(&cfg_text).unwrap();
+    assert_eq!(cfg.audit_log.as_deref(), Some("/tmp/audit.jsonl"));
+    assert_eq!(cfg.audit_max_bytes, 1024);
+    assert_eq!(cfg.audit_max_files, 3);
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert_eq!(def.audit_max_bytes, DEFAULT_AUDIT_MAX_BYTES);
+    assert_eq!(def.audit_max_files, DEFAULT_AUDIT_MAX_FILES);
+    let bad = format!("{SERVER_TOML}\naudit_max_files = 0\n");
+    assert!(parse_server_toml(&bad).is_err());
+    let bad = format!("{SERVER_TOML}\naudit_max_files = 101\n");
+    assert!(parse_server_toml(&bad).is_err());
   }
 
   #[test]

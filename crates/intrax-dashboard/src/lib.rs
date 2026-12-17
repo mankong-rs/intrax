@@ -156,7 +156,7 @@ pub async fn serve(
       )
       .route("/api/v1/meta", get(meta_handler))
       .route("/healthz", get(|| async { StatusCode::OK }))
-      .route("/readyz", get(|| async { StatusCode::OK }))
+      .route("/readyz", get(readyz_handler))
       .route("/api/v1/audit", get(audit_handler))
       .route("/api/v1/config/reload", axum::routing::post(reload_handler))
       .route("/api/v1/sessions", get(sessions_handler))
@@ -186,6 +186,90 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   text.push_str(&state.runtime_metrics.render_prometheus());
   text.push_str(&intrax_metrics::prometheus::render_build_info());
   ([("content-type", "text/plain; version=0.0.4")], text)
+}
+
+#[derive(Serialize)]
+struct ReadyChecks {
+  config: bool,
+  ledger: bool,
+  audit: bool,
+}
+
+#[derive(Serialize)]
+struct ReadyResponse {
+  ready: bool,
+  checks: ReadyChecks,
+  errors: Vec<String>,
+}
+
+fn dir_ready(path: &std::path::Path) -> bool {
+  let Ok(meta) = std::fs::metadata(path) else {
+    return false;
+  };
+  meta.is_dir() && !meta.permissions().readonly()
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> Response {
+  let mut errors = Vec::new();
+  let config_ok = match &state.config_path {
+    None => true,
+    Some(path) => match std::fs::File::open(path) {
+      Ok(_) => true,
+      Err(e) => {
+        errors.push(format!("config {}: {e}", path.display()));
+        false
+      }
+    },
+  };
+  let ledger_ok = match &state.config.ledger_dir {
+    None => true,
+    Some(dir) => {
+      let ok = dir_ready(std::path::Path::new(dir));
+      if !ok {
+        errors.push(format!("ledger_dir not ready: {dir}"));
+      }
+      ok
+    }
+  };
+  let audit_ok = match &state.config.audit_log {
+    None => true,
+    Some(file) => {
+      let path = std::path::Path::new(file);
+      let parent_ok = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => dir_ready(parent),
+        _ => true,
+      };
+      let file_ok = if path.exists() {
+        std::fs::OpenOptions::new().append(true).open(path).is_ok()
+      } else {
+        parent_ok
+      };
+      let ok = parent_ok && file_ok;
+      if !ok {
+        errors.push(format!("audit_log not ready: {file}"));
+      }
+      ok
+    }
+  };
+  let ready = config_ok && ledger_ok && audit_ok;
+  let status = if ready {
+    StatusCode::OK
+  } else {
+    StatusCode::SERVICE_UNAVAILABLE
+  };
+  (
+    status,
+    Json(ReadyResponse {
+      ready,
+      checks: ReadyChecks {
+        config: config_ok,
+        ledger: ledger_ok,
+        audit: audit_ok,
+      },
+      errors,
+    }),
+  )
+    .into_response()
 }
 
 async fn snapshot_handler(State(state): State<AppState>) -> Json<Snapshot> {
@@ -630,6 +714,8 @@ struct ServerConfigView {
   dashboard_port: Option<u16>,
   ledger_enabled: bool,
   audit_enabled: bool,
+  audit_max_bytes: u64,
+  audit_max_files: u32,
   limits_enabled: bool,
   max_clients: usize,
   max_connections_per_client: usize,
@@ -699,6 +785,8 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     dashboard_port: cfg.dashboard_port,
     ledger_enabled: cfg.ledger_dir.is_some(),
     audit_enabled: cfg.audit_log.is_some(),
+    audit_max_bytes: cfg.audit_max_bytes,
+    audit_max_files: cfg.audit_max_files,
     limits_enabled: true,
     max_clients: cfg.max_clients,
     max_connections_per_client: cfg.max_connections_per_client,
@@ -928,6 +1016,35 @@ mod tests {
   fn meta_declares_server_role() {
     let v = meta_json();
     assert_eq!(v.role, "server");
+  }
+
+  #[tokio::test]
+  async fn readyz_reports_dependency_state() {
+    let s = state(None, None);
+    let resp = readyz_handler(State(s)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["ready"], true);
+
+    let mut bad = state(
+      None,
+      Some(std::path::PathBuf::from("/nonexistent/server.toml")),
+    );
+    bad.config.ledger_dir = Some("/nonexistent/ledger".into());
+    bad.config.audit_log = Some("/nonexistent/audit/audit.jsonl".into());
+    let resp = readyz_handler(State(bad)).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["ready"], false);
+    assert_eq!(v["checks"]["config"], false);
+    assert_eq!(v["checks"]["ledger"], false);
+    assert_eq!(v["checks"]["audit"], false);
   }
 
   #[tokio::test]

@@ -4,6 +4,11 @@ use crate::capability::Transport;
 use crate::error::IntraxError;
 use crate::tunnel::TunnelSpec;
 
+/// 审计日志默认轮转大小（64 MiB，0 可关闭轮转）。
+pub const DEFAULT_AUDIT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// 审计日志默认保留文件总数（含当前活跃文件）。
+pub const DEFAULT_AUDIT_MAX_FILES: u32 = 5;
+
 /// Linux 平台加速开关：首版只允许 auto/off。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LinuxToggle {
@@ -139,6 +144,10 @@ pub struct ServerConfig {
   pub dashboard_token: Option<String>,
   /// 审计日志路径（可选；缺省关闭审计）。
   pub audit_log: Option<String>,
+  /// 审计日志轮转阈值（字节；0=不轮转）。
+  pub audit_max_bytes: u64,
+  /// 审计日志保留文件总数（含当前文件；1..=100）。
+  pub audit_max_files: u32,
   /// Linux 平台加速开关。
   pub linux: LinuxConfig,
 }
@@ -166,6 +175,8 @@ impl Default for ServerConfig {
       dashboard_bind: None,
       dashboard_token: None,
       audit_log: None,
+      audit_max_bytes: DEFAULT_AUDIT_MAX_BYTES,
+      audit_max_files: DEFAULT_AUDIT_MAX_FILES,
       linux: LinuxConfig::default(),
     }
   }
@@ -174,6 +185,11 @@ impl Default for ServerConfig {
 impl ServerConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     self.limits.validate()?;
+    if self.audit_max_files == 0 || self.audit_max_files > 100 {
+      return Err(IntraxError::InvalidData(
+        "server: audit_max_files must be 1..=100".into(),
+      ));
+    }
     if self.control_port == 0 {
       return Err(IntraxError::InvalidPort {
         port: self.control_port,

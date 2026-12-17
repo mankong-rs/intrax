@@ -56,9 +56,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
   let audit = match &config.audit_log {
-    Some(path) => Some(intrax_control::audit::AuditLog::open(
+    Some(path) => Some(intrax_control::audit::AuditLog::open_with_rotation(
       path,
       Some(runtime_metrics.clone()),
+      config.audit_max_bytes,
+      config.audit_max_files,
     )?),
     None => None,
   };
