@@ -24,7 +24,6 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
-import { VersionBadge } from "@/components/version-badge";
 import { useAppStore } from "@/store/app";
 
 const serverNav = [
@@ -50,11 +49,10 @@ const navSecondary = [{ title: "Metrics", url: "/metrics", icon: IconReport }];
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const role = useAppStore((s) => s.role);
-  const meta = useAppStore((s) => s.meta);
   const items = role === "client" ? clientNav : serverNav;
   const user = {
     name: "intrax",
-    email: `${role === "client" ? "client" : "server"} · v${meta?.version ?? "unknown"}`,
+    email: role === "client" ? "client dashboard" : "server dashboard",
     avatar: "",
   };
 
@@ -71,9 +69,6 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
-        <div className="px-2 pb-1 pt-1">
-          <VersionBadge className="w-full justify-center" />
-        </div>
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={items} />
