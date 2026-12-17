@@ -14,6 +14,24 @@ use rustls::server::ServerConfig;
 use rustls::{CipherSuite, RootCertStore};
 use tokio::net::{TcpListener, TcpStream};
 
+#[allow(dead_code)]
+async fn require_ktls() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+  }
+  probe.ktls
+}
+
+#[allow(dead_code)]
+async fn require_ktls_splice() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls || !probe.splice {
+    eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
+  }
+  probe.ktls && probe.splice
+}
+
 fn build_configs(certs: &TestCerts) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
   #[allow(deprecated)]
   let mut provider = rustls::crypto::ring::default_provider();
@@ -95,6 +113,9 @@ async fn assert_stage_failure(stage: HandoffStage, expected: &str) {
 
 #[tokio::test]
 async fn handoff_faults_report_stage_and_close_connection() {
+  if !require_ktls().await {
+    return;
+  }
   assert_stage_failure(HandoffStage::Ulp, "Ulp").await;
   assert_stage_failure(HandoffStage::Tx, "Tx").await;
   assert_stage_failure(HandoffStage::Rx, "Rx").await;

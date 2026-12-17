@@ -15,6 +15,24 @@ use tokio::net::{TcpListener, TcpStream};
 use intrax_control::client::Client;
 use intrax_control::server::Server;
 
+#[allow(dead_code)]
+async fn require_ktls() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+  }
+  probe.ktls
+}
+
+#[allow(dead_code)]
+async fn require_ktls_splice() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls || !probe.splice {
+    eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
+  }
+  probe.ktls && probe.splice
+}
+
 async fn free_port() -> u16 {
   let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = l.local_addr().unwrap().port();
@@ -43,6 +61,9 @@ async fn spawn_echo(addr: SocketAddr) {
 
 #[tokio::test]
 async fn ktls_splice_tunnel_e2e() {
+  if !require_ktls_splice().await {
+    return;
+  }
   let certs = generate_test_certs();
   let linux = LinuxConfig {
     ktls: LinuxToggle::Auto,

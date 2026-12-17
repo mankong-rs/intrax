@@ -43,6 +43,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Load kTLS module
+        if: runner.os == 'Linux'
+        run: sudo modprobe tls || true
+
       - name: Test
         run: cargo test --workspace --locked
 
@@ -115,6 +119,9 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: Load kTLS module
+        run: sudo modprobe tls || true
+
       - name: Test arm64
         run: cargo test --workspace --locked
 

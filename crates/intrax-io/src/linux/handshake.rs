@@ -3,6 +3,7 @@
 //! 仅用于验证 kTLS 移交边界：握手完成且收发缓冲为空时，消费连接对象提取密钥并返回
 //! `KernelConnection`。生产版本会在此基础上实现完整用户态回退与记录层驱动。
 
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use rustls::client::{ClientConnectionData, UnbufferedClientConnection};
@@ -15,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::IoError;
+use crate::linux::userspace::UnbufferedDataStream;
 
 const IN_BUF: usize = 64 * 1024;
 const OUT_BUF: usize = 64 * 1024;
@@ -56,7 +58,7 @@ async fn fill_one_record(
 
 enum LoopEnd {
   Ready,
-  Leftover(usize),
+  Leftover(Vec<u8>),
 }
 
 async fn pump_client_handshake(
@@ -126,7 +128,7 @@ async fn pump_client_handshake(
         return Err(IoError::Tls("pending tls output at handoff".into()));
       }
       if incoming_used != 0 {
-        return Ok(LoopEnd::Leftover(incoming_used));
+        return Ok(LoopEnd::Leftover(incoming[..incoming_used].to_vec()));
       }
       return Ok(LoopEnd::Ready);
     }
@@ -205,7 +207,7 @@ async fn pump_server_handshake(
         return Err(IoError::Tls("pending tls output at handoff".into()));
       }
       if incoming_used != 0 {
-        return Ok(LoopEnd::Leftover(incoming_used));
+        return Ok(LoopEnd::Leftover(incoming[..incoming_used].to_vec()));
       }
       return Ok(LoopEnd::Ready);
     }
@@ -217,6 +219,7 @@ pub struct ClientHandoff {
   pub secrets: ExtractedSecrets,
   pub kernel: KernelConnection<ClientConnectionData>,
   pub leftover: usize,
+  pub ulp_enabled: bool,
 }
 
 pub struct ServerHandoff {
@@ -224,22 +227,84 @@ pub struct ServerHandoff {
   pub secrets: ExtractedSecrets,
   pub kernel: KernelConnection<ServerConnectionData>,
   pub leftover: usize,
+  pub ulp_enabled: bool,
 }
 
-pub async fn client_handshake(
+#[cfg(debug_assertions)]
+static FORCE_USERSPACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 测试辅助：强制接下来 N 次数据握手回退到 unbuffered 用户态后端。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn testing_force_userspace_fallbacks(count: usize) {
+  FORCE_USERSPACE.store(count, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(debug_assertions)]
+fn take_force_userspace() -> bool {
+  let mut n = FORCE_USERSPACE.load(std::sync::atomic::Ordering::Acquire);
+  while n > 0 {
+    match FORCE_USERSPACE.compare_exchange_weak(
+      n,
+      n - 1,
+      std::sync::atomic::Ordering::AcqRel,
+      std::sync::atomic::Ordering::Relaxed,
+    ) {
+      Ok(_) => return true,
+      Err(actual) => n = actual,
+    }
+  }
+  false
+}
+
+pub enum ClientTls {
+  Ktls(Box<ClientHandoff>),
+  Userspace(Box<dyn crate::transport::DataStream>),
+}
+
+pub enum ServerTls {
+  Ktls(Box<ServerHandoff>),
+  Userspace(Box<dyn crate::transport::DataStream>),
+}
+
+async fn client_handshake_parts(
   mut stream: TcpStream,
   config: Arc<ClientConfig>,
-) -> Result<ClientHandoff, IoError> {
+) -> Result<(UnbufferedClientConnection, TcpStream, Option<Vec<u8>>), IoError> {
   let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
   let mut conn =
     UnbufferedClientConnection::new(config, name).map_err(|e| IoError::Tls(e.to_string()))?;
-  match pump_client_handshake(&mut conn, &mut stream).await? {
-    LoopEnd::Ready => {}
-    LoopEnd::Leftover(n) => {
-      return Err(IoError::Tls(format!(
-        "cannot hand off: {n} bytes of buffered tls input"
-      )));
-    }
+  let leftover = match pump_client_handshake(&mut conn, &mut stream).await? {
+    LoopEnd::Ready => None,
+    LoopEnd::Leftover(bytes) => Some(bytes),
+  };
+  Ok((conn, stream, leftover))
+}
+
+async fn server_handshake_parts(
+  mut stream: TcpStream,
+  config: Arc<ServerConfig>,
+  prefix: Vec<u8>,
+) -> Result<(UnbufferedServerConnection, TcpStream, Option<Vec<u8>>), IoError> {
+  let mut conn =
+    UnbufferedServerConnection::new(config).map_err(|e| IoError::Tls(e.to_string()))?;
+  let leftover = match pump_server_handshake(&mut conn, &mut stream, prefix).await? {
+    LoopEnd::Ready => None,
+    LoopEnd::Leftover(bytes) => Some(bytes),
+  };
+  Ok((conn, stream, leftover))
+}
+
+pub async fn client_handshake(
+  stream: TcpStream,
+  config: Arc<ClientConfig>,
+) -> Result<ClientHandoff, IoError> {
+  let (conn, stream, leftover) = client_handshake_parts(stream, config).await?;
+  if let Some(bytes) = leftover {
+    return Err(IoError::Tls(format!(
+      "cannot hand off: {} bytes of buffered tls input",
+      bytes.len()
+    )));
   }
   #[cfg(debug_assertions)]
   if crate::linux::ktls::take_handoff_fault(crate::linux::ktls::HandoffStage::Extract) {
@@ -255,7 +320,64 @@ pub async fn client_handshake(
     secrets,
     kernel,
     leftover: 0,
+    ulp_enabled: false,
   })
+}
+
+/// 客户端数据连接握手：优先在消费 rustls 对象前尝试 ULP 并移交 kTLS；
+/// 缓冲未清空或 ULP 不可用时，使用同一 unbuffered 对象继续用户态 TLS。
+pub async fn client_tls(
+  stream: TcpStream,
+  config: Arc<ClientConfig>,
+) -> Result<ClientTls, IoError> {
+  let (conn, stream, leftover) = client_handshake_parts(stream, config).await?;
+  if let Some(bytes) = leftover {
+    return Ok(ClientTls::Userspace(Box::new(UnbufferedDataStream::new(
+      conn, stream, bytes,
+    ))));
+  }
+  #[cfg(debug_assertions)]
+  if take_force_userspace() {
+    return Ok(ClientTls::Userspace(Box::new(UnbufferedDataStream::new(
+      conn,
+      stream,
+      Vec::new(),
+    ))));
+  }
+  match crate::linux::ktls::enable_ulp(stream.as_raw_fd()) {
+    Ok(true) => {}
+    Ok(false) => {
+      return Ok(ClientTls::Userspace(Box::new(UnbufferedDataStream::new(
+        conn,
+        stream,
+        Vec::new(),
+      ))));
+    }
+    Err(e) => {
+      tracing::warn!("kTLS ULP unavailable; continuing with userspace TLS: {e}");
+      return Ok(ClientTls::Userspace(Box::new(UnbufferedDataStream::new(
+        conn,
+        stream,
+        Vec::new(),
+      ))));
+    }
+  }
+  #[cfg(debug_assertions)]
+  if crate::linux::ktls::take_handoff_fault(crate::linux::ktls::HandoffStage::Extract) {
+    return Err(IoError::Tls(
+      "injected kTLS secret extraction failure".into(),
+    ));
+  }
+  let (secrets, kernel) = conn
+    .dangerous_into_kernel_connection()
+    .map_err(|e| IoError::Tls(format!("secret extraction failed: {e}")))?;
+  Ok(ClientTls::Ktls(Box::new(ClientHandoff {
+    stream,
+    secrets,
+    kernel,
+    leftover: 0,
+    ulp_enabled: true,
+  })))
 }
 
 pub async fn server_handshake(
@@ -266,19 +388,16 @@ pub async fn server_handshake(
 }
 
 pub async fn server_handshake_prefixed(
-  mut stream: TcpStream,
+  stream: TcpStream,
   config: Arc<ServerConfig>,
   prefix: Vec<u8>,
 ) -> Result<ServerHandoff, IoError> {
-  let mut conn =
-    UnbufferedServerConnection::new(config).map_err(|e| IoError::Tls(e.to_string()))?;
-  match pump_server_handshake(&mut conn, &mut stream, prefix).await? {
-    LoopEnd::Ready => {}
-    LoopEnd::Leftover(n) => {
-      return Err(IoError::Tls(format!(
-        "cannot hand off: {n} bytes of buffered tls input"
-      )));
-    }
+  let (conn, stream, leftover) = server_handshake_parts(stream, config, prefix).await?;
+  if let Some(bytes) = leftover {
+    return Err(IoError::Tls(format!(
+      "cannot hand off: {} bytes of buffered tls input",
+      bytes.len()
+    )));
   }
   #[cfg(debug_assertions)]
   if crate::linux::ktls::take_handoff_fault(crate::linux::ktls::HandoffStage::Extract) {
@@ -294,5 +413,62 @@ pub async fn server_handshake_prefixed(
     secrets,
     kernel,
     leftover: 0,
+    ulp_enabled: false,
   })
+}
+
+/// 服务端数据连接握手：优先 kTLS 移交；缓冲未清空或 ULP 不可用时继续用户态 TLS。
+pub async fn server_tls_prefixed(
+  stream: TcpStream,
+  config: Arc<ServerConfig>,
+  prefix: Vec<u8>,
+) -> Result<ServerTls, IoError> {
+  let (conn, stream, leftover) = server_handshake_parts(stream, config, prefix).await?;
+  if let Some(bytes) = leftover {
+    return Ok(ServerTls::Userspace(Box::new(UnbufferedDataStream::new(
+      conn, stream, bytes,
+    ))));
+  }
+  #[cfg(debug_assertions)]
+  if take_force_userspace() {
+    return Ok(ServerTls::Userspace(Box::new(UnbufferedDataStream::new(
+      conn,
+      stream,
+      Vec::new(),
+    ))));
+  }
+  match crate::linux::ktls::enable_ulp(stream.as_raw_fd()) {
+    Ok(true) => {}
+    Ok(false) => {
+      return Ok(ServerTls::Userspace(Box::new(UnbufferedDataStream::new(
+        conn,
+        stream,
+        Vec::new(),
+      ))));
+    }
+    Err(e) => {
+      tracing::warn!("kTLS ULP unavailable; continuing with userspace TLS: {e}");
+      return Ok(ServerTls::Userspace(Box::new(UnbufferedDataStream::new(
+        conn,
+        stream,
+        Vec::new(),
+      ))));
+    }
+  }
+  #[cfg(debug_assertions)]
+  if crate::linux::ktls::take_handoff_fault(crate::linux::ktls::HandoffStage::Extract) {
+    return Err(IoError::Tls(
+      "injected kTLS secret extraction failure".into(),
+    ));
+  }
+  let (secrets, kernel) = conn
+    .dangerous_into_kernel_connection()
+    .map_err(|e| IoError::Tls(format!("secret extraction failed: {e}")))?;
+  Ok(ServerTls::Ktls(Box::new(ServerHandoff {
+    stream,
+    secrets,
+    kernel,
+    leftover: 0,
+    ulp_enabled: true,
+  })))
 }

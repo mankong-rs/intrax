@@ -13,8 +13,29 @@ use intrax_io::transport::DataAcceptor;
 use intrax_io::transport::Dialer;
 use tokio::net::TcpListener;
 
+#[allow(dead_code)]
+async fn require_ktls() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+  }
+  probe.ktls
+}
+
+#[allow(dead_code)]
+async fn require_ktls_splice() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls || !probe.splice {
+    eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
+  }
+  probe.ktls && probe.splice
+}
+
 #[tokio::test]
 async fn ktls_transport_control_and_data_flow() {
+  if !require_ktls().await {
+    return;
+  }
   let certs = generate_test_certs();
   let client_control = client_tls_config(&certs, ALPN_CONTROL).unwrap();
   let client_data = client_data_tls_config(&certs).unwrap();
@@ -75,6 +96,80 @@ async fn ktls_transport_control_and_data_flow() {
     };
     let mut control = dialer.connect_control().await.unwrap();
     let mut stream = control.open_data(7, &key, TunnelType::Tcp).await.unwrap();
+    stream.write(b"hello").await.unwrap();
+    let mut buf = [0u8; 5];
+    let mut read = 0;
+    while read < buf.len() {
+      let n = stream.read(&mut buf[read..]).await.unwrap();
+      assert!(n > 0);
+      read += n;
+    }
+    assert_eq!(&buf, b"world");
+    stream.shutdown().await.unwrap();
+    control
+  };
+
+  let (_server, _client) = tokio::join!(server_fut, client_fut);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn userspace_fallback_transport_control_and_data_flow() {
+  let certs = generate_test_certs();
+  let client_control = client_tls_config(&certs, ALPN_CONTROL).unwrap();
+  let client_data = client_data_tls_config(&certs).unwrap();
+  let server_control = server_tls_config(&certs).unwrap();
+  let server_data = server_data_tls_config(&certs).unwrap();
+
+  let linux_cfg = LinuxConfig {
+    ktls: LinuxToggle::Auto,
+    zero_copy: LinuxToggle::Off,
+  };
+  let (mut control_acc, mut data_acc, bound) = TcpAcceptor::bind_with_linux(
+    "127.0.0.1:0".parse().unwrap(),
+    server_control,
+    Some(server_data),
+    linux_cfg,
+  )
+  .await
+  .unwrap();
+
+  let key = TunnelKey {
+    tunnel_type: TunnelType::Tcp,
+    selector: TunnelSelector::Port(12223),
+  };
+  let key_server = key.clone();
+
+  intrax_io::linux::handshake::testing_force_userspace_fallbacks(2);
+  let server_fut = async {
+    let _control = control_acc.accept_control().await.unwrap();
+    let (stream_id, tunnel_key, mut ds) = data_acc.accept_data().await.unwrap();
+    assert_eq!(stream_id, 8);
+    assert_eq!(tunnel_key, key_server);
+    assert!(
+      ds.ktls_stream().is_none(),
+      "forced fallback must not expose a kTLS stream"
+    );
+    let mut buf = [0u8; 5];
+    let mut read = 0;
+    while read < buf.len() {
+      let n = ds.read(&mut buf[read..]).await.unwrap();
+      assert!(n > 0);
+      read += n;
+    }
+    assert_eq!(&buf, b"hello");
+    ds.write(b"world").await.unwrap();
+    ds.shutdown().await.unwrap();
+  };
+
+  let client_fut = async {
+    let dialer = TcpDialer {
+      server_addr: bound,
+      control_config: client_control,
+      data_config: client_data,
+    };
+    let mut control = dialer.connect_control().await.unwrap();
+    let mut stream = control.open_data(8, &key, TunnelType::Tcp).await.unwrap();
     stream.write(b"hello").await.unwrap();
     let mut buf = [0u8; 5];
     let mut read = 0;

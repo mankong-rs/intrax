@@ -8,6 +8,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::Interest;
 use tokio::net::TcpStream;
@@ -62,6 +63,22 @@ pub struct SpliceMeters {
 fn add_targets(targets: &[Arc<AtomicU64>], n: u64) {
   for t in targets {
     t.fetch_add(n, Ordering::Relaxed);
+  }
+}
+
+async fn pace_egress(handles: &[Arc<TunnelHandle>], n: u64) {
+  if n == 0 || handles.is_empty() {
+    return;
+  }
+  let mut wait = Duration::ZERO;
+  for h in handles {
+    let delay = h.acquire_delay(n);
+    if delay > wait {
+      wait = delay;
+    }
+  }
+  if !wait.is_zero() {
+    tokio::time::sleep(wait).await;
   }
 }
 
@@ -232,6 +249,9 @@ async fn step_tunnel_to_socket(
       st.done = true;
       return Ok(Step::Done);
     }
+    if meters.egress_handles.iter().any(|h| h.has_rate_limit()) {
+      return Ok(Step::Fallback);
+    }
     let now = now_unix();
     let reservation = EgressReservation::acquire(&meters.egress_handles, CHUNK, now);
     let cap = reservation.amount();
@@ -340,6 +360,7 @@ async fn copy_tunnel_to_socket(
     }
     reservation.commit(n);
     add_targets(&meters.tunnel_to_socket, n as u64);
+    pace_egress(&meters.egress_handles, n as u64).await;
     socket_write_all(socket, &buf[..n]).await?;
   }
 }
@@ -373,8 +394,10 @@ async fn relay_copy_fallback(
   let s2t_eof = s2t.eof;
   let t2s_pending = t2s.pipe.drain_pending()?;
   let s2t_pending = s2t.pipe.drain_pending()?;
-  // pipe 中已计量的字节按原顺序排空，不再重复计数或扣额度。
+  // pipe 中已计量的字节按原顺序排空，不再重复计数或扣额度；若限额热更新启用了
+  // 速率限制，先按新 pacer 施加背压再送达。
   if !t2s_pending.is_empty() {
+    pace_egress(&meters.egress_handles, t2s_pending.len() as u64).await;
     socket_write_all(socket, &t2s_pending).await?;
   }
   if !s2t_pending.is_empty() {
@@ -419,9 +442,10 @@ pub async fn relay_splice(
     if reservation.amount() < pending.len() {
       return Err(IoError::Closed);
     }
-    socket_write_all(&socket, &pending).await?;
     reservation.commit(pending.len());
     add_targets(&meters.tunnel_to_socket, pending.len() as u64);
+    pace_egress(&meters.egress_handles, pending.len() as u64).await;
+    socket_write_all(&socket, &pending).await?;
   }
 
   let ext_fd = socket.as_raw_fd();

@@ -18,7 +18,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::IoError;
 use crate::linux::handshake::{ClientHandoff, ServerHandoff};
-use crate::linux::ktls::{get_rec_seq, install_ktls, install_rx, install_tx};
+use crate::linux::ktls::{
+  get_rec_seq, install_keys_after_ulp, install_ktls, install_rx, install_tx,
+};
 use crate::linux::record::{
   RECORD_TYPE_ALERT, RECORD_TYPE_HANDSHAKE, ReceivedRecord, key_update_message, parse_alert,
   try_recv_record, try_send_control_record,
@@ -422,9 +424,15 @@ impl KtlsTcpStream {
     stream: TcpStream,
     secrets: &rustls::ExtractedSecrets,
     kernel: KtlsKernel,
+    ulp_enabled: bool,
   ) -> Result<Self, IoError> {
     let fd = stream.as_raw_fd();
-    install_ktls(fd, secrets).map_err(|e| IoError::Tls(e.to_string()))?;
+    let result = if ulp_enabled {
+      install_keys_after_ulp(fd, secrets)
+    } else {
+      install_ktls(fd, secrets)
+    };
+    result.map_err(|e| IoError::Tls(e.to_string()))?;
     let suite = kernel.suite();
     let confidentiality_limit = kernel.confidentiality_limit();
     let io = into_async_fd(stream)?;
@@ -459,6 +467,7 @@ impl KtlsTcpStream {
       handoff.stream,
       &handoff.secrets,
       KtlsKernel::Client(handoff.kernel),
+      handoff.ulp_enabled,
     )
   }
 
@@ -473,6 +482,7 @@ impl KtlsTcpStream {
       handoff.stream,
       &handoff.secrets,
       KtlsKernel::Server(handoff.kernel),
+      handoff.ulp_enabled,
     )
   }
 

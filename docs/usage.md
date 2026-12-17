@@ -290,10 +290,14 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
   RX 达上限关闭连接；KeyUpdate、close_notify、ticket 控制记录由 record driver 处理。
 - `zero_copy=auto` 仅在 kTLS 生效且该 TCP 流无速率限制时走 `splice(2)` 零拷贝 relay；配置了限速的流或
   `zero_copy=off` 时走 kTLS copy；kTLS 握手/密钥提取失败会在新建连接时回退用户态 TLS 并重连。
-- 当前已知限制：数据连接建立后 splice 运行期出错不会透明降级为 copy（会关闭该连接）；`[linux]` 不支持热加载；
-  需要内核加载 `tls` 模块（`sudo modprobe tls`）。发行版默认值在性能/ARM64/故障注入门禁通过前保持 `off`。
+- 缓冲未清空或单连接 ULP 不可用时，连接在移交前改用同一 rustls unbuffered 连接继续用户态 TLS；移交后
+  提取/安装失败会关闭该数据连接，客户端对新流做 1s→60s 有界退避后回退用户态 TLS。splice 运行期遇到
+  不支持 splice 的错误会保留 pipe 中数据并在同一连接降级到 kTLS copy；热启用速率限制也会切到 copy+pacer。
+- 配额在 egress 分块前按隧道/客户端双作用域原子预留、读后提交，取消/错误释放未用预留。
+- 当前已知限制：尚未实现内核 `EKEYEXPIRED` 主动换钥路径，性能基准与默认 auto 决策待完成；`[linux]` 不支持热加载；
+  需要内核加载 `tls` 模块（`sudo modprobe tls`）。发行版默认值保持 `off`。
 - Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}`、
-  `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off"}`。
+  `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off|splice_unsupported"}`。
 
 **导出报表**
 

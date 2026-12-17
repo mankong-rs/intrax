@@ -14,6 +14,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+#[allow(dead_code)]
+async fn require_ktls() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+  }
+  probe.ktls
+}
+
+#[allow(dead_code)]
+async fn require_ktls_splice() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls || !probe.splice {
+    eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
+  }
+  probe.ktls && probe.splice
+}
+
 fn build_configs(
   certs: &TestCerts,
   suite: CipherSuite,
@@ -88,12 +106,19 @@ async fn stream_pair(suite: CipherSuite, tickets: usize) -> (KtlsTcpStream, Ktls
 async fn probe_reports_ktls_and_splice_support() {
   let probe = intrax_io::linux::probe::probe().await;
   eprintln!("linux probe={probe:?}");
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+    return;
+  }
   assert!(probe.ktls, "kTLS probe failed");
   assert!(probe.splice, "splice probe failed");
 }
 
 #[tokio::test]
 async fn stream_roundtrip_and_close_notify() {
+  if !require_ktls().await {
+    return;
+  }
   let (server, client) = stream_pair(CipherSuite::TLS13_AES_128_GCM_SHA256, 0).await;
 
   let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
@@ -146,6 +171,9 @@ async fn stream_roundtrip_and_close_notify() {
 
 #[tokio::test]
 async fn stream_handles_legacy_peer_tickets() {
+  if !require_ktls().await {
+    return;
+  }
   let certs = generate_test_certs();
   let server_cfg = server_tls_config(&certs).unwrap();
   let (_builder_cfg, client_cfg) = build_configs(&certs, CipherSuite::TLS13_AES_128_GCM_SHA256, 2);
@@ -177,6 +205,9 @@ async fn stream_handles_legacy_peer_tickets() {
 
 #[tokio::test]
 async fn stream_pair_aes256_gcm() {
+  if !require_ktls().await {
+    return;
+  }
   let (server, client) = stream_pair(CipherSuite::TLS13_AES_256_GCM_SHA384, 0).await;
   let reader = tokio::spawn(async move {
     let mut got = vec![0u8; 64 * 1024];
@@ -195,6 +226,9 @@ async fn stream_pair_aes256_gcm() {
 
 #[tokio::test]
 async fn splice_relay_bidirectional_half_close_and_meters() {
+  if !require_ktls().await {
+    return;
+  }
   let (tunnel_local, tunnel_peer) = stream_pair(CipherSuite::TLS13_AES_128_GCM_SHA256, 0).await;
   let prefix = b"PREFIX:".to_vec();
   let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();

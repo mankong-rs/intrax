@@ -26,6 +26,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+#[allow(dead_code)]
+async fn require_ktls() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+  }
+  probe.ktls
+}
+
+#[allow(dead_code)]
+async fn require_ktls_splice() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls || !probe.splice {
+    eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
+  }
+  probe.ktls && probe.splice
+}
+
 fn build_configs(certs: &TestCerts, suite: CipherSuite) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
   #[allow(deprecated)]
   let mut provider = rustls::crypto::ring::default_provider();
@@ -129,11 +147,17 @@ async fn run_ktls_handoff_roundtrip(suite: CipherSuite) {
 
 #[tokio::test]
 async fn ktls_handoff_loopback_aes128_gcm() {
+  if !require_ktls().await {
+    return;
+  }
   run_ktls_handoff_roundtrip(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
 }
 
 #[tokio::test]
 async fn ktls_handoff_loopback_aes256_gcm() {
+  if !require_ktls().await {
+    return;
+  }
   run_ktls_handoff_roundtrip(CipherSuite::TLS13_AES_256_GCM_SHA384).await;
 }
 
@@ -262,6 +286,9 @@ fn splice_exact(src: RawFd, dst: RawFd, len: usize) {
 
 #[tokio::test]
 async fn ktls_splice_bidirectional_aes128_gcm() {
+  if !require_ktls().await {
+    return;
+  }
   let (server_stream, _server_kernel, client_stream, _client_kernel) =
     ktls_pair(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
 
@@ -332,6 +359,9 @@ async fn ktls_splice_bidirectional_aes128_gcm() {
 
 #[tokio::test]
 async fn ktls_key_update_and_control_record() {
+  if !require_ktls().await {
+    return;
+  }
   let (mut server_stream, mut server_kernel, mut client_stream, mut client_kernel) =
     ktls_pair(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
   let server_fd = server_stream.as_raw_fd();
@@ -376,6 +406,9 @@ async fn ktls_key_update_and_control_record() {
 
 #[tokio::test]
 async fn ktls_key_update_requested_triggers_peer_response() {
+  if !require_ktls().await {
+    return;
+  }
   let (mut server_stream, mut server_kernel, mut client_stream, mut client_kernel) =
     ktls_pair(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
   let server_fd = server_stream.as_raw_fd();
@@ -447,6 +480,9 @@ async fn ktls_key_update_requested_triggers_peer_response() {
 
 #[tokio::test]
 async fn ktls_client_handles_legacy_peer_tickets_and_app_data() {
+  if !require_ktls().await {
+    return;
+  }
   let certs = generate_test_certs();
   let server_cfg = server_tls_config(&certs).unwrap();
   let (_server_cfg_from_builder, client_cfg) =
@@ -504,6 +540,9 @@ async fn ktls_client_handles_legacy_peer_tickets_and_app_data() {
 
 #[tokio::test]
 async fn ktls_rec_seq_exposes_record_budget_counter() {
+  if !require_ktls().await {
+    return;
+  }
   let (mut server_stream, _server_kernel, mut client_stream, _client_kernel) =
     ktls_pair(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
   let server_fd = server_stream.as_raw_fd();
@@ -528,6 +567,9 @@ async fn ktls_rec_seq_exposes_record_budget_counter() {
 
 #[tokio::test]
 async fn ktls_clienthello_split_replays_to_unbuffered_data_handshake() {
+  if !require_ktls().await {
+    return;
+  }
   let certs = generate_test_certs();
   let (server_cfg, client_cfg) = build_configs(&certs, CipherSuite::TLS13_AES_128_GCM_SHA256);
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -570,6 +612,9 @@ async fn ktls_clienthello_split_replays_to_unbuffered_data_handshake() {
 
 #[tokio::test]
 async fn ktls_clienthello_split_replays_to_tokio_rustls_control() {
+  if !require_ktls().await {
+    return;
+  }
   let certs = generate_test_certs();
   let server_cfg = server_tls_config(&certs).unwrap();
   let client_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
@@ -639,6 +684,9 @@ fn splice_to_pipe(src: RawFd, pipe_w: RawFd, len: usize) -> usize {
 
 #[tokio::test]
 async fn ktls_splice_rx_control_record_returns_einval_and_recovers() {
+  if !require_ktls().await {
+    return;
+  }
   let (mut server_stream, mut server_kernel, client_stream, mut client_kernel) =
     ktls_pair(CipherSuite::TLS13_AES_128_GCM_SHA256).await;
   let server_fd = server_stream.as_raw_fd();

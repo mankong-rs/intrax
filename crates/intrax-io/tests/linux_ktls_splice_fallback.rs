@@ -19,6 +19,24 @@ use rustls::{CipherSuite, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[allow(dead_code)]
+async fn require_ktls() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls {
+    eprintln!("skipping: kernel kTLS unavailable");
+  }
+  probe.ktls
+}
+
+#[allow(dead_code)]
+async fn require_ktls_splice() -> bool {
+  let probe = intrax_io::linux::probe::probe().await;
+  if !probe.ktls || !probe.splice {
+    eprintln!("skipping: kernel kTLS/splice unavailable ({probe:?})");
+  }
+  probe.ktls && probe.splice
+}
+
 fn build_configs(certs: &TestCerts) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
   #[allow(deprecated)]
   let mut provider = rustls::crypto::ring::default_provider();
@@ -164,6 +182,9 @@ async fn run_scenario(payload_len: usize, reply_len: usize, arm: impl FnOnce()) 
 
 #[tokio::test]
 async fn splice_relay_falls_back_to_ktls_copy_midstream_preserving_pipe_data() {
+  if !require_ktls().await {
+    return;
+  }
   // 两个方向分别注入“不支持 splice”：pipe 中已有未送达数据，验证排空后 copy 续传且计量/配额准确。
   run_scenario(220 * 1024, 180 * 1024, testing_force_t2s_fallback_once).await;
   run_scenario(230 * 1024, 170 * 1024, testing_force_s2t_fallback_once).await;

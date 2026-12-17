@@ -63,6 +63,8 @@ enum TcpDataInner {
   },
   #[cfg(target_os = "linux")]
   Ktls(KtlsTcpStream),
+  #[cfg(target_os = "linux")]
+  Unbuffered(Box<dyn DataStream>),
 }
 
 pub struct TcpDataStream {
@@ -80,6 +82,13 @@ impl TcpDataStream {
   fn ktls(stream: KtlsTcpStream) -> Self {
     Self {
       inner: TcpDataInner::Ktls(stream),
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  fn unbuffered(stream: Box<dyn DataStream>) -> Self {
+    Self {
+      inner: TcpDataInner::Unbuffered(stream),
     }
   }
 }
@@ -146,6 +155,8 @@ impl DataStream for TcpDataStream {
       TcpDataInner::Userspace { read, .. } => Ok(read.read(buf).await?),
       #[cfg(target_os = "linux")]
       TcpDataInner::Ktls(stream) => stream.read(buf).await,
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Unbuffered(stream) => stream.read(buf).await,
     }
   }
 
@@ -158,6 +169,8 @@ impl DataStream for TcpDataStream {
       }
       #[cfg(target_os = "linux")]
       TcpDataInner::Ktls(stream) => stream.write_all(buf).await,
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Unbuffered(stream) => stream.write(buf).await,
     }
   }
 
@@ -169,6 +182,8 @@ impl DataStream for TcpDataStream {
       }
       #[cfg(target_os = "linux")]
       TcpDataInner::Ktls(stream) => stream.shutdown().await,
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Unbuffered(stream) => stream.shutdown().await,
     }
   }
 
@@ -183,6 +198,8 @@ impl DataStream for TcpDataStream {
         let (r, w) = stream.split();
         (Box::new(KtlsReadAdapter(r)), Box::new(KtlsWriteAdapter(w)))
       }
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Unbuffered(stream) => stream.split(),
     }
   }
 
@@ -192,6 +209,99 @@ impl DataStream for TcpDataStream {
       TcpDataInner::Ktls(stream) => Some(stream),
       _ => None,
     }
+  }
+}
+
+#[cfg(target_os = "linux")]
+struct PrefixDataRead {
+  prefix: Vec<u8>,
+  pos: usize,
+  inner: Box<dyn DataRead>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl DataRead for PrefixDataRead {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    if self.pos < self.prefix.len() {
+      let n = (self.prefix.len() - self.pos).min(buf.len());
+      buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+      self.pos += n;
+      if self.pos == self.prefix.len() {
+        self.prefix.clear();
+        self.pos = 0;
+      }
+      return Ok(n);
+    }
+    self.inner.read(buf).await
+  }
+}
+
+/// 将已读出的明文余量（例如 DataOpen 后同包的业务数据）放回读取前端。
+#[cfg(target_os = "linux")]
+struct PrefixedDataStream {
+  prefix: Vec<u8>,
+  inner: Box<dyn DataStream>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl DataStream for PrefixedDataStream {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    if !self.prefix.is_empty() {
+      let n = self.prefix.len().min(buf.len());
+      buf[..n].copy_from_slice(&self.prefix[..n]);
+      self.prefix.drain(..n);
+      return Ok(n);
+    }
+    self.inner.read(buf).await
+  }
+
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    self.inner.write(buf).await
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    self.inner.shutdown().await
+  }
+
+  fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+    let (r, w) = self.inner.split();
+    (
+      Box::new(PrefixDataRead {
+        prefix: self.prefix,
+        pos: 0,
+        inner: r,
+      }),
+      w,
+    )
+  }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_data_open_from_stream(
+  stream: &mut dyn DataStream,
+) -> Result<(DataOpen, Vec<u8>), IoError> {
+  use intrax_core::{Message, StreamDecoder};
+  let mut dec = StreamDecoder::new();
+  let mut buf = [0u8; 4096];
+  loop {
+    if let Some(env) = dec.try_next()? {
+      let msg = Message::from_envelope(env)?;
+      match msg {
+        Message::DataOpen(open) => return Ok((open, dec.drain_buffered())),
+        other => {
+          return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
+            format!("expected DataOpen, got mtype {}", other.mtype()),
+          )));
+        }
+      }
+    }
+    let n = stream.read(&mut buf).await?;
+    if n == 0 {
+      return Err(IoError::Closed);
+    }
+    dec.push(&buf[..n]);
   }
 }
 
@@ -338,21 +448,29 @@ impl TcpControlChannel {
     tunnel_type: TunnelType,
   ) -> Result<Box<dyn DataStream>, IoError> {
     let tcp = connect_data_tcp(addr).await?;
-    let handoff = tokio::time::timeout(
+    let setup = tokio::time::timeout(
       HANDSHAKE_TIMEOUT,
-      crate::linux::handshake::client_handshake(tcp, config),
+      crate::linux::handshake::client_tls(tcp, config),
     )
     .await
     .map_err(|_| IoError::Tls("handshake timeout".into()))??;
-    let ktls = KtlsTcpStream::from_client(handoff)?;
     let open = Message::DataOpen(DataOpen {
       stream_id,
       tunnel_key: key.clone(),
       tunnel_type,
     });
     let bytes = Codec::encode(&open)?;
-    ktls.write_all(&bytes).await?;
-    Ok(Box::new(TcpDataStream::ktls(ktls)))
+    match setup {
+      crate::linux::handshake::ClientTls::Ktls(handoff) => {
+        let ktls = KtlsTcpStream::from_client(*handoff)?;
+        ktls.write_all(&bytes).await?;
+        Ok(Box::new(TcpDataStream::ktls(ktls)))
+      }
+      crate::linux::handshake::ClientTls::Userspace(mut stream) => {
+        stream.write(&bytes).await?;
+        Ok(Box::new(TcpDataStream::unbuffered(stream)))
+      }
+    }
   }
 }
 
@@ -433,13 +551,13 @@ async fn handle_linux_connection(
   let choose_control = sniff.offers(crate::cert::ALPN_CONTROL);
   let choose_data = sniff.offers(crate::cert::ALPN_DATA);
   if choose_data && !choose_control {
-    let handoff = match tokio::time::timeout_at(
+    let setup = match tokio::time::timeout_at(
       deadline,
-      crate::linux::handshake::server_handshake_prefixed(tcp, data_config, sniff.prefix),
+      crate::linux::handshake::server_tls_prefixed(tcp, data_config, sniff.prefix),
     )
     .await
     {
-      Ok(Ok(h)) => h,
+      Ok(Ok(s)) => s,
       Ok(Err(e)) => {
         let _ = data_tx.send(Err(e));
         return;
@@ -449,34 +567,67 @@ async fn handle_linux_connection(
         return;
       }
     };
-    let ktls = match KtlsTcpStream::from_server(handoff) {
-      Ok(s) => s,
-      Err(e) => {
-        let _ = data_tx.send(Err(e));
-        return;
+    match setup {
+      crate::linux::handshake::ServerTls::Ktls(handoff) => {
+        let ktls = match KtlsTcpStream::from_server(*handoff) {
+          Ok(s) => s,
+          Err(e) => {
+            let _ = data_tx.send(Err(e));
+            return;
+          }
+        };
+        let (open, leftover) = match tokio::time::timeout_at(deadline, ktls.read_data_open()).await
+        {
+          Ok(Ok(v)) => v,
+          Ok(Err(e)) => {
+            let _ = data_tx.send(Err(e));
+            return;
+          }
+          Err(_) => {
+            let _ = data_tx.send(Err(IoError::Tls("DataOpen timeout".into())));
+            return;
+          }
+        };
+        if let Err(e) = ktls.prepend_plaintext(leftover).await {
+          let _ = data_tx.send(Err(e));
+          return;
+        }
+        let ds = TcpDataStream::ktls(ktls);
+        let _ = data_tx.send(Ok((
+          open.stream_id,
+          open.tunnel_key,
+          Box::new(ds) as Box<dyn DataStream>,
+        )));
       }
-    };
-    let (open, leftover) = match tokio::time::timeout_at(deadline, ktls.read_data_open()).await {
-      Ok(Ok(v)) => v,
-      Ok(Err(e)) => {
-        let _ = data_tx.send(Err(e));
-        return;
+      crate::linux::handshake::ServerTls::Userspace(mut stream) => {
+        let (open, leftover) =
+          match tokio::time::timeout_at(deadline, read_data_open_from_stream(&mut *stream)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+              let _ = data_tx.send(Err(e));
+              return;
+            }
+            Err(_) => {
+              let _ = data_tx.send(Err(IoError::Tls("DataOpen timeout".into())));
+              return;
+            }
+          };
+        let stream = if leftover.is_empty() {
+          stream
+        } else {
+          Box::new(PrefixedDataStream {
+            prefix: leftover,
+            inner: stream,
+          })
+        };
+        let ds = TcpDataStream::unbuffered(stream);
+        let _ = data_tx.send(Ok((
+          open.stream_id,
+          open.tunnel_key,
+          Box::new(ds) as Box<dyn DataStream>,
+        )));
       }
-      Err(_) => {
-        let _ = data_tx.send(Err(IoError::Tls("DataOpen timeout".into())));
-        return;
-      }
-    };
-    if let Err(e) = ktls.prepend_plaintext(leftover).await {
-      let _ = data_tx.send(Err(e));
-      return;
     }
-    let ds = TcpDataStream::ktls(ktls);
-    let _ = data_tx.send(Ok((
-      open.stream_id,
-      open.tunnel_key,
-      Box::new(ds) as Box<dyn DataStream>,
-    )));
     return;
   }
 

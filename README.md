@@ -163,6 +163,7 @@ intrax-server server.toml
 
 - 每隧道每日 **egress 字节配额**：用尽后拒绝新流（HTTP/HTTPS 返回 429，TCP 直接关闭，UDP 丢弃数据报），UTC 次日自动恢复。
 - 每隧道 **egress 速率上限**（令牌桶）：超限对 TCP 背压延迟（不丢数据），UDP 丢弃。
+- egress 配额在每次分块取数前按隧道+客户端两层原子预留（上限为 chunk 与两层 remaining 最小值），读取后提交实际字节、释放未用预留；取消/出错通过 RAII 释放，copy 与 kTLS/splice 路径同口径，避免并发末块超额。
 - 按稳定客户端（`client_id`）的每日配额/速率上限：`[limits.client_default]` 与 `[limits.clients."<client_id>"]`，与隧道作用域同时生效，任一超限即拒绝/限速。
 - 未单独配置的隧道套用 `[limits.default]`；启用 `ledger_dir` 时当日已用量跨重启继承。
 - dashboard 的 tunnels 表显示 `quota / used / remaining / limited`；`/api/v1/limits` 提供 JSON；`/metrics` 输出 `intrax_tunnel_quota_*` / `intrax_client_quota_*` 指标。
@@ -315,9 +316,10 @@ tls_terminate = true
   ```
   启动时会在本机回环执行 kTLS + 双向 splice 探针，日志输出 `linux fastpath probe: ktls=... splice=...`。`ktls=auto` 仅对 TLS1.3 AES-128/256-GCM 数据连接启用内核 TLS，控制连接、HTTP/HTTPS TLS 终结与 TLS1.2 继续走用户态；探针或单连接握手失败会记录原因并回退用户态 TLS。`zero_copy=auto` 仅在 `ktls` 生效且流无速率限制的 TCP 数据面使用 `splice(2)` 零拷贝 relay；有速率限制或 `zero_copy=off` 时使用 kTLS copy 路径。
   - 需要内核 `tls` 模块（`sudo modprobe tls`）与 `splice(2)`；缺失时探针失败并安全回退。`[linux]` 变更需重启服务端/客户端，不能热加载。
-  - 限制：仅 TLS1.3 AES-GCM、数据连接禁用会话票据/0-RTT；自动按内核 `rec_seq` 在 TLS 机密性预算一半时主动更新密钥，RX 达到上限即关闭连接。当前尚未实现数据连接中途从 splice 降级到 copy 的透明迁移（出错会关闭该连接）；回退用户态覆盖连接建立阶段与失败重连。
-  - Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与 `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off"}`。
-  - 发布门禁（性能基准、ARM64 实机验证、故障注入矩阵、默认值启用）通过前，发行版保持默认 `off`。
+  - 回退与安全边界：握手缓冲未清空或单连接 ULP 不可用时，在消费 rustls 连接对象前改用同一 unbuffered 连接继续用户态 TLS，不重新握手、不丢弃已收数据；密钥提取/安装失败（不可逆移交点之后）关闭该数据连接并记录阶段错误，客户端对新流做有界退避（1s→60s）后回退用户态 TLS。splice 运行期遇到已分类“不支持 splice”错误时排空 pipe 后在同一连接降级为 kTLS copy（不丢已读数据、不重复计量/扣额度）；热启用速率限制也会切到 copy+pacer 并唤醒校验。
+  - 限制：仅 TLS1.3 AES-GCM、数据连接禁用会话票据/0-RTT；自动按内核 `rec_seq` 在 TLS 机密性预算一半时主动更新密钥，RX 达到上限即关闭连接；控制记录（KeyUpdate/NewSessionTicket/alert）做长度与消息数上限校验，裸 TCP FIN 不视为 close_notify；egress 配额按隧道+客户端双作用域原子预留（chunk 前预留、读后提交、取消 Drop 释放，按预留 UTC day 归属）。尚未完成内核 `EKEYEXPIRED` 主动推进路径、跨平台性能基准与默认值决策；`[linux]` 需重启生效。
+  - Prometheus 指标：`intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与 `intrax_linux_fastpath_fallbacks_total{reason="rate_limited|zero_copy_off|splice_unsupported"}`。
+  - 发布门禁（性能基准、ARM64 Linux 实机验证、默认值启用）通过前，发行版保持默认 `off`。
 - **io_uring feature**：`--features intrax-io/io-uring` 仍为实验模块，不参与生产数据面；生产 splice 使用非阻塞 `splice(2)` + Tokio `AsyncFd`。
 - **特权端口（<1024）**：以 root 运行、前置反向代理，或 `setcap`。
 

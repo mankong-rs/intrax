@@ -348,6 +348,19 @@ pub fn get_rec_seq(fd: RawFd, tx: bool) -> Result<u64, IoError> {
   Ok(u64::from_be_bytes(seq))
 }
 
+/// 在已成功开启 tls ULP 的 socket 上安装 TX/RX 密钥。
+pub fn install_keys_after_ulp(fd: RawFd, secrets: &ExtractedSecrets) -> Result<(), HandoffError> {
+  install_tx(fd, &secrets.tx.1, secrets.tx.0).map_err(|e| HandoffError {
+    stage: HandoffStage::Tx,
+    source: e,
+  })?;
+  install_rx(fd, &secrets.rx.1, secrets.rx.0).map_err(|e| HandoffError {
+    stage: HandoffStage::Rx,
+    source: e,
+  })?;
+  Ok(())
+}
+
 /// 完成一次完整 kTLS 移交：ULP + TX + RX。失败时通过 stage 标明阶段。
 pub fn install_ktls(fd: RawFd, secrets: &ExtractedSecrets) -> Result<(), HandoffError> {
   match enable_ulp(fd) {
@@ -365,15 +378,7 @@ pub fn install_ktls(fd: RawFd, secrets: &ExtractedSecrets) -> Result<(), Handoff
       });
     }
   }
-  install_tx(fd, &secrets.tx.1, secrets.tx.0).map_err(|e| HandoffError {
-    stage: HandoffStage::Tx,
-    source: e,
-  })?;
-  install_rx(fd, &secrets.rx.1, secrets.rx.0).map_err(|e| HandoffError {
-    stage: HandoffStage::Rx,
-    source: e,
-  })?;
-  Ok(())
+  install_keys_after_ulp(fd, secrets)
 }
 
 #[cfg(test)]
