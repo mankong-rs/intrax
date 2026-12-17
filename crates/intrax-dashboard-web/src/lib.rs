@@ -1,10 +1,13 @@
 //! 共享：前端产物嵌入、SPA 静态资源、Bearer 鉴权与热轮换鉴权状态。
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, Request};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request};
 use axum::http::{StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -14,12 +17,25 @@ use rust_embed::Embed;
 /// 鉴权失败回调（用于审计/指标埋点，收到请求 path）。
 pub type AuthFailureHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// 面板鉴权失败限速：窗口内连续失败达到阈值后临时封禁来源 IP。
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_FAILURE_LIMIT: u32 = 10;
+const AUTH_BLOCK_DURATION: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct FailureState {
+  window_start: Option<Instant>,
+  failures: u32,
+  blocked_until: Option<Instant>,
+}
+
 /// 共享鉴权状态：`dashboard_token` 可热更新，epoch 用于通知 WS 断开旧连接。
 #[derive(Clone)]
 pub struct AuthState {
   token: Arc<RwLock<Option<String>>>,
   epoch: Arc<tokio::sync::watch::Sender<u64>>,
   on_failure: Option<AuthFailureHook>,
+  throttle: Arc<Mutex<HashMap<IpAddr, FailureState>>>,
 }
 
 impl AuthState {
@@ -29,6 +45,7 @@ impl AuthState {
       token: Arc::new(RwLock::new(token)),
       epoch: Arc::new(epoch),
       on_failure: None,
+      throttle: Arc::new(Mutex::new(HashMap::new())),
     }
   }
 
@@ -51,6 +68,11 @@ impl AuthState {
 
   pub fn set_token(&self, token: Option<String>) {
     *self.token.write().unwrap_or_else(|e| e.into_inner()) = token;
+    self
+      .throttle
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clear();
     let next = *self.epoch.borrow() + 1;
     self.epoch.send_replace(next);
   }
@@ -68,6 +90,79 @@ impl AuthState {
       hook(path);
     }
   }
+
+  fn blocked_for(&self, ip: IpAddr) -> Option<Duration> {
+    let now = Instant::now();
+    let mut map = self.throttle.lock().unwrap_or_else(|e| e.into_inner());
+    let st = map.get_mut(&ip)?;
+    if let Some(until) = st.blocked_until {
+      if until > now {
+        return Some(until - now);
+      }
+      st.blocked_until = None;
+      st.failures = 0;
+      st.window_start = None;
+    }
+    if let Some(start) = st.window_start
+      && now.duration_since(start) > AUTH_FAILURE_WINDOW
+    {
+      *st = FailureState::default();
+    }
+    None
+  }
+
+  fn record_failure(&self, ip: IpAddr) {
+    let now = Instant::now();
+    let mut map = self.throttle.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 4096 {
+      map.retain(|_, st| {
+        st.blocked_until.is_some_and(|until| until > now)
+          || st
+            .window_start
+            .is_some_and(|start| now.duration_since(start) <= AUTH_FAILURE_WINDOW)
+      });
+    }
+    let st = map.entry(ip).or_default();
+    let within_window = st
+      .window_start
+      .is_some_and(|start| now.duration_since(start) <= AUTH_FAILURE_WINDOW);
+    if !within_window {
+      st.window_start = Some(now);
+      st.failures = 0;
+    }
+    st.failures = st.failures.saturating_add(1);
+    if st.failures >= AUTH_FAILURE_LIMIT {
+      st.blocked_until = Some(now + AUTH_BLOCK_DURATION);
+      st.failures = 0;
+      st.window_start = None;
+    }
+  }
+
+  fn record_success(&self, ip: IpAddr) {
+    self
+      .throttle
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&ip);
+  }
+}
+
+fn peer_ip(req: &Request) -> IpAddr {
+  req
+    .extensions()
+    .get::<ConnectInfo<SocketAddr>>()
+    .map(|c| c.0.ip())
+    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+fn too_many_failures(remaining: Duration) -> Response {
+  let secs = remaining.as_secs().max(1).to_string();
+  (
+    StatusCode::TOO_MANY_REQUESTS,
+    [(header::RETRY_AFTER, secs)],
+    "too many authentication failures",
+  )
+    .into_response()
 }
 
 impl From<Option<String>> for AuthState {
@@ -180,6 +275,10 @@ where
         let Some(expected) = auth.token() else {
           return next.run(req).await;
         };
+        let ip = peer_ip(&req);
+        if let Some(remaining) = auth.blocked_for(ip) {
+          return too_many_failures(remaining);
+        }
         let header = req
           .headers()
           .get(header::AUTHORIZATION)
@@ -188,9 +287,14 @@ where
           .ok()
           .and_then(|q| q.0.token);
         if token_ok(header, query.as_deref(), &expected) {
+          auth.record_success(ip);
           next.run(req).await
         } else {
+          auth.record_failure(ip);
           auth.report_failure(&path);
+          if let Some(remaining) = auth.blocked_for(ip) {
+            return too_many_failures(remaining);
+          }
           StatusCode::UNAUTHORIZED.into_response()
         }
       }
@@ -374,5 +478,58 @@ mod tests {
       .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(seen.lock().unwrap().as_slice(), ["/metrics"]);
+  }
+
+  #[tokio::test]
+  async fn auth_failure_rate_limits_per_ip_and_clears_on_rotation() {
+    use axum::http::Request;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    let auth = AuthState::new(Some("t".into()));
+    let app = with_auth(
+      Router::new().route("/api/v1/x", get(|| async { "ok" })),
+      auth.clone(),
+    );
+    let attempt = |ip: IpAddr, token: Option<&str>| {
+      let app = app.clone();
+      let token = token.map(str::to_string);
+      async move {
+        let mut req = Request::builder().uri("/api/v1/x");
+        if let Some(t) = token {
+          req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        req
+          .extensions_mut()
+          .insert(ConnectInfo(SocketAddr::new(ip, 12345)));
+        app.oneshot(req).await.unwrap()
+      }
+    };
+    let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    for _ in 0..AUTH_FAILURE_LIMIT - 1 {
+      assert_eq!(
+        attempt(ip1, Some("bad")).await.status(),
+        StatusCode::UNAUTHORIZED
+      );
+    }
+    let blocked = attempt(ip1, Some("bad")).await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key(header::RETRY_AFTER));
+    // 封禁期间即使 token 正确也返回 429
+    assert_eq!(
+      attempt(ip1, Some("t")).await.status(),
+      StatusCode::TOO_MANY_REQUESTS
+    );
+    // 其他来源 IP 不受影响
+    assert_eq!(attempt(ip2, Some("t")).await.status(), StatusCode::OK);
+    assert_eq!(
+      attempt(ip2, Some("bad")).await.status(),
+      StatusCode::UNAUTHORIZED
+    );
+    // 轮换 token 清除限速状态
+    auth.set_token(Some("new".into()));
+    assert_eq!(attempt(ip1, Some("new")).await.status(), StatusCode::OK);
   }
 }
