@@ -537,7 +537,7 @@ async fn ktls_clienthello_split_replays_to_unbuffered_data_handshake() {
   let server_fut = async {
     let (mut tcp, _) = listener.accept().await.unwrap();
     let sniffed = peek_client_hello(&mut tcp).await.unwrap();
-    assert_eq!(sniffed.alpn.as_deref(), Some(ALPN_DATA));
+    assert!(sniffed.offers(ALPN_DATA));
     let handoff = server_handshake_prefixed(tcp, server_cfg, sniffed.prefix)
       .await
       .unwrap();
@@ -579,7 +579,7 @@ async fn ktls_clienthello_split_replays_to_tokio_rustls_control() {
   let server_fut = async {
     let (mut tcp, _) = listener.accept().await.unwrap();
     let sniffed = peek_client_hello(&mut tcp).await.unwrap();
-    assert_eq!(sniffed.alpn.as_deref(), Some(ALPN_CONTROL));
+    assert!(sniffed.offers(ALPN_CONTROL));
     let prefixed = PrefixedStream::new(sniffed.prefix, tcp);
     let mut tls = TlsAcceptor::from(server_cfg)
       .accept(prefixed)

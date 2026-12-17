@@ -94,6 +94,22 @@ async fn run(
         Path::new(&config.client_key_path),
         intrax_io::cert::ALPN_CONTROL,
       )?;
+      #[cfg(target_os = "linux")]
+      let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
+        intrax_io::cert::client_data_tls_config_from_pem(
+          Path::new(&config.ca_cert_path),
+          Path::new(&config.client_cert_path),
+          Path::new(&config.client_key_path),
+        )?
+      } else {
+        intrax_io::cert::client_tls_config_from_pem(
+          Path::new(&config.ca_cert_path),
+          Path::new(&config.client_cert_path),
+          Path::new(&config.client_key_path),
+          intrax_io::cert::ALPN_DATA,
+        )?
+      };
+      #[cfg(not(target_os = "linux"))]
       let data_cfg = intrax_io::cert::client_tls_config_from_pem(
         Path::new(&config.ca_cert_path),
         Path::new(&config.client_cert_path),

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{CipherSuite, ClientConfig, RootCertStore, ServerConfig};
 
 use crate::error::IoError;
 
@@ -101,6 +101,44 @@ pub fn server_tls_config(certs: &TestCerts) -> Result<Arc<ServerConfig>, IoError
       certs.server_key.clone_key(),
     )?;
   config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  Ok(Arc::new(config))
+}
+
+/// 测试用 kTLS 数据连接客户端配置（TLS 1.3 AES-GCM + secret extraction）。
+pub fn client_data_tls_config(certs: &TestCerts) -> Result<Arc<ClientConfig>, IoError> {
+  let roots = root_store(certs);
+  let mut config = ClientConfig::builder_with_provider(ktls_data_provider())
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_client_auth_cert(
+      vec![certs.client_cert.clone()],
+      certs.client_key.clone_key(),
+    )?;
+  config.alpn_protocols = vec![ALPN_DATA.to_vec()];
+  config.enable_secret_extraction = true;
+  config.enable_early_data = false;
+  config.resumption = rustls::client::Resumption::disabled();
+  Ok(Arc::new(config))
+}
+
+/// 测试用 kTLS 数据连接服务端配置（TLS 1.3 AES-GCM + secret extraction）。
+pub fn server_data_tls_config(certs: &TestCerts) -> Result<Arc<ServerConfig>, IoError> {
+  let provider = ktls_data_provider();
+  let roots = Arc::new(root_store(certs));
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+  let mut config = ServerConfig::builder_with_provider(provider)
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(
+      vec![certs.server_cert.clone()],
+      certs.server_key.clone_key(),
+    )?;
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  config.enable_secret_extraction = true;
+  config.send_tls13_tickets = 0;
   Ok(Arc::new(config))
 }
 
@@ -206,6 +244,67 @@ pub fn server_tls_config_from_pem(
     .with_client_cert_verifier(verifier)
     .with_single_cert(certs, key)?;
   config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  Ok(Arc::new(config))
+}
+
+/// kTLS 数据连接专用 provider：只保留已验证的 TLS 1.3 AES-GCM 套件。
+fn ktls_data_provider() -> Arc<rustls::crypto::CryptoProvider> {
+  static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+  PROVIDER
+    .get_or_init(|| {
+      let mut provider = (*crypto_provider()).clone();
+      provider.cipher_suites.retain(|suite| {
+        matches!(
+          suite.suite(),
+          CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS13_AES_256_GCM_SHA384
+        )
+      });
+      Arc::new(provider)
+    })
+    .clone()
+}
+
+/// kTLS 数据连接服务端 TLS 配置：TLS 1.3 AES-GCM、开启 secret extraction、禁发票据。
+pub fn server_data_tls_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<Arc<ServerConfig>, IoError> {
+  let provider = ktls_data_provider();
+  let roots = Arc::new(root_store_from_path(ca_path)?);
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut config = ServerConfig::builder_with_provider(provider)
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(certs, key)?;
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  config.enable_secret_extraction = true;
+  config.send_tls13_tickets = 0;
+  Ok(Arc::new(config))
+}
+
+/// kTLS 数据连接客户端 TLS 配置：TLS 1.3 AES-GCM、开启 secret extraction、禁用恢复/0-RTT。
+pub fn client_data_tls_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<Arc<ClientConfig>, IoError> {
+  let roots = root_store_from_path(ca_path)?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut config = ClientConfig::builder_with_provider(ktls_data_provider())
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_client_auth_cert(certs, key)?;
+  config.alpn_protocols = vec![ALPN_DATA.to_vec()];
+  config.enable_secret_extraction = true;
+  config.enable_early_data = false;
+  config.resumption = rustls::client::Resumption::disabled();
   Ok(Arc::new(config))
 }
 

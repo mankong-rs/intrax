@@ -1,9 +1,12 @@
-//! kTLS 控制记录收发原语（M0 验证）。
+//! kTLS 控制记录收发原语。
 //!
 //! Linux kTLS 使用 `SOL_TLS` 控制消息区分应用数据与 handshake/alert 记录：
-//! - 发送：`sendmsg` + `SCM` `TLS_SET_RECORD_TYPE`（数据为未加密明文，由内核加密）；
+//! - 发送：`sendmsg` + `TLS_SET_RECORD_TYPE`（数据为未加密明文，由内核加密）；
 //! - 接收：`recvmsg` + `TLS_GET_RECORD_TYPE` 读取记录类型，内核会暂停 RX 直到 KeyUpdate
 //!   安装新密钥。
+//!
+//! `try_*` 路径只执行一次 syscall，遇到 `WouldBlock` 直接返回，供 Tokio `AsyncFd` 使用；
+//! 阻塞版本用于 M0 测试与不依赖 async runtime 的场景。
 
 use std::io;
 use std::mem::{align_of, size_of};
@@ -58,8 +61,8 @@ fn wait_fd(fd: RawFd, events: i16) -> io::Result<()> {
   }
 }
 
-/// 发送一条指定 TLS record type 的控制记录（明文 payload，内核负责加密）。
-pub fn send_control_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result<usize> {
+/// 单次 `sendmsg` 发送控制记录；返回 `WouldBlock` 时由调用方等待可写。
+pub fn try_send_control_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result<usize> {
   let mut cmsg_buf = AlignedCmsg([0u8; 64]);
   let space = cmsg_space(1);
   assert!(space <= cmsg_buf.0.len());
@@ -95,16 +98,23 @@ pub fn send_control_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Re
     if e.kind() == io::ErrorKind::Interrupted {
       continue;
     }
-    if e.kind() == io::ErrorKind::WouldBlock {
-      wait_fd(fd, libc::POLLOUT)?;
-      continue;
-    }
     return Err(e);
   }
 }
 
-/// 接收一条记录。`buf` 为应用/控制记录 payload 的接收缓冲。
-pub fn recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> {
+/// 阻塞发送一条指定 TLS record type 的控制记录（明文 payload，内核负责加密）。
+pub fn send_control_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result<usize> {
+  loop {
+    match try_send_control_record(fd, record_type, payload) {
+      Ok(n) => return Ok(n),
+      Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_fd(fd, libc::POLLOUT)?,
+      Err(e) => return Err(e),
+    }
+  }
+}
+
+/// 单次 `recvmsg` 接收一条记录；返回 `WouldBlock` 时由调用方等待可读。
+pub fn try_recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> {
   let mut cmsg_buf = AlignedCmsg([0u8; 64]);
   let mut iov = libc::iovec {
     iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -145,15 +155,22 @@ pub fn recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> {
     if e.kind() == io::ErrorKind::Interrupted {
       continue;
     }
-    if e.kind() == io::ErrorKind::WouldBlock {
-      wait_fd(fd, libc::POLLIN)?;
-      continue;
-    }
     return Err(e);
   }
 }
 
-/// 构造 TLS 1.3 KeyUpdate handshake 消息正文（不含 TLS record 头）。
+/// 阻塞接收一条记录。`buf` 为应用/控制记录 payload 的接收缓冲。
+pub fn recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> {
+  loop {
+    match try_recv_record(fd, buf) {
+      Ok(rec) => return Ok(rec),
+      Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_fd(fd, libc::POLLIN)?,
+      Err(e) => return Err(e),
+    }
+  }
+}
+
+/// 构造 TLS 1.3 KeyUpdate handshake 消息正文（含 handshake header）。
 /// `request_update=true` 表示要求对端也更新其 TX 密钥。
 pub fn key_update_message(request_update: bool) -> [u8; 5] {
   // handshake type 24 (key_update), length 1, request_update u8
@@ -165,6 +182,15 @@ pub fn key_update_message(request_update: bool) -> [u8; 5] {
 pub fn parse_key_update(message: &[u8]) -> Option<bool> {
   if message.len() >= 5 && message[0] == 24 && message[1..4] == [0, 0, 1] {
     Some(message[4] != 0)
+  } else {
+    None
+  }
+}
+
+/// TLS alert 记录正文解析：返回 (level, description)。
+pub fn parse_alert(payload: &[u8]) -> Option<(u8, u8)> {
+  if payload.len() == 2 {
+    Some((payload[0], payload[1]))
   } else {
     None
   }
@@ -184,5 +210,12 @@ mod tests {
   fn key_update_roundtrip() {
     assert_eq!(parse_key_update(&key_update_message(false)), Some(false));
     assert_eq!(parse_key_update(&key_update_message(true)), Some(true));
+  }
+
+  #[test]
+  fn alert_parse() {
+    assert_eq!(parse_alert(&[1, 0]), Some((1, 0)));
+    assert_eq!(parse_alert(&[2, 40]), Some((2, 40)));
+    assert_eq!(parse_alert(&[1]), None);
   }
 }

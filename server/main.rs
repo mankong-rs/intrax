@@ -179,8 +179,21 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         Path::new(&config.tls_cert_path),
         Path::new(&config.tls_key_path),
       )?;
+      #[cfg(target_os = "linux")]
+      let data_cfg = if config.linux.ktls == intrax_core::config::LinuxToggle::Auto {
+        Some(intrax_io::cert::server_data_tls_config_from_pem(
+          Path::new(&config.ca_cert_path),
+          Path::new(&config.tls_cert_path),
+          Path::new(&config.tls_key_path),
+        )?)
+      } else {
+        None
+      };
+      #[cfg(not(target_os = "linux"))]
+      let data_cfg = None;
       let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
-      let (c, d, a) = intrax_io::tcp::TcpAcceptor::bind(bind, cfg).await?;
+      let (c, d, a) =
+        intrax_io::tcp::TcpAcceptor::bind_with_linux(bind, cfg, data_cfg, config.linux).await?;
       (
         Box::new(c) as Box<dyn ControlAcceptor>,
         Box::new(d) as Box<dyn DataAcceptor>,

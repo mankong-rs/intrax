@@ -43,6 +43,12 @@ pub trait DataStream: Send {
   async fn write(&mut self, buf: &[u8]) -> Result<(), IoError>;
   async fn shutdown(&mut self) -> Result<(), IoError>;
   fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>);
+
+  /// Linux kTLS 数据流能力借用；非 kTLS/QUIC 返回 None。
+  #[cfg(target_os = "linux")]
+  fn ktls_stream(&mut self) -> Option<&mut crate::linux::stream::KtlsTcpStream> {
+    None
+  }
 }
 
 /// 客户端入口：建立控制连接。

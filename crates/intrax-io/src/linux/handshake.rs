@@ -19,6 +19,41 @@ use crate::error::IoError;
 const IN_BUF: usize = 64 * 1024;
 const OUT_BUF: usize = 64 * 1024;
 
+async fn fill_one_record(
+  stream: &mut TcpStream,
+  buf: &mut [u8],
+  used: &mut usize,
+) -> Result<(), IoError> {
+  loop {
+    if *used < 5 {
+      let n = stream.read(&mut buf[*used..5]).await.map_err(IoError::Io)?;
+      if n == 0 {
+        return Err(IoError::Closed);
+      }
+      *used += n;
+      continue;
+    }
+    let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if buf.len() < 5 + len {
+      return Err(IoError::Tls(
+        "TLS record too large for handshake buffer".into(),
+      ));
+    }
+    let total = 5 + len;
+    if *used >= total {
+      return Ok(());
+    }
+    let n = stream
+      .read(&mut buf[*used..total])
+      .await
+      .map_err(IoError::Io)?;
+    if n == 0 {
+      return Err(IoError::Closed);
+    }
+    *used += n;
+  }
+}
+
 enum LoopEnd {
   Ready,
   Leftover(usize),
@@ -64,17 +99,7 @@ async fn pump_client_handshake(
         s.done();
       }
       ConnectionState::BlockedHandshake { .. } => {
-        if incoming_used == incoming.len() {
-          return Err(IoError::Tls("handshake input buffer full".into()));
-        }
-        let n = stream
-          .read(&mut incoming[incoming_used..])
-          .await
-          .map_err(IoError::Io)?;
-        if n == 0 {
-          return Err(IoError::Closed);
-        }
-        incoming_used += n;
+        fill_one_record(stream, &mut incoming, &mut incoming_used).await?;
       }
       ConnectionState::ReadTraffic(mut s) => {
         while let Some(rec) = s.next_record() {
@@ -153,17 +178,7 @@ async fn pump_server_handshake(
         s.done();
       }
       ConnectionState::BlockedHandshake { .. } => {
-        if incoming_used == incoming.len() {
-          return Err(IoError::Tls("handshake input buffer full".into()));
-        }
-        let n = stream
-          .read(&mut incoming[incoming_used..])
-          .await
-          .map_err(IoError::Io)?;
-        if n == 0 {
-          return Err(IoError::Closed);
-        }
-        incoming_used += n;
+        fill_one_record(stream, &mut incoming, &mut incoming_used).await?;
       }
       ConnectionState::ReadTraffic(mut s) => {
         while let Some(rec) = s.next_record() {

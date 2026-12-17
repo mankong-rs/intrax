@@ -6,3 +6,4 @@ pub mod handshake;
 pub mod ktls;
 pub mod record;
 pub mod split;
+pub mod stream;

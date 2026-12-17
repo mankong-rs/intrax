@@ -19,7 +19,13 @@ pub const MAX_CLIENT_HELLO: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 pub struct SniffedClientHello {
   pub prefix: Vec<u8>,
-  pub alpn: Option<Vec<u8>>,
+  pub alpns: Vec<Vec<u8>>,
+}
+
+impl SniffedClientHello {
+  pub fn offers(&self, proto: &[u8]) -> bool {
+    self.alpns.iter().any(|p| p.as_slice() == proto)
+  }
 }
 
 /// 从 TCP 流中有界预读完整 ClientHello，返回原始字节前缀与客户端提供的首个 ALPN。
@@ -38,11 +44,12 @@ pub async fn peek_client_hello(stream: &mut TcpStream) -> Result<SniffedClientHe
     }
     match acceptor.accept() {
       Ok(Some(accepted)) => {
-        let alpn = accepted
+        let alpns = accepted
           .client_hello()
           .alpn()
-          .and_then(|mut it| it.next().map(|p| p.to_vec()));
-        return Ok(SniffedClientHello { prefix, alpn });
+          .map(|it| it.map(|p| p.to_vec()).collect())
+          .unwrap_or_default();
+        return Ok(SniffedClientHello { prefix, alpns });
       }
       Ok(None) => {}
       Err((err, _alert)) => return Err(IoError::Tls(err.to_string())),

@@ -4,17 +4,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use intrax_core::config::{LinuxConfig, LinuxToggle};
 use intrax_core::msg::DataOpen;
 use intrax_core::{Codec, Message, TunnelKey, TunnelType};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::cert::{ALPN_CONTROL, ALPN_DATA};
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
+#[cfg(target_os = "linux")]
+use crate::linux::split::PrefixedStream;
+#[cfg(target_os = "linux")]
+use crate::linux::stream::{KtlsRead, KtlsTcpStream, KtlsWrite};
 use crate::tcp::handshake::read_data_open;
 use crate::transport::{
   ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer,
@@ -49,9 +56,32 @@ fn split_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(s: S) -> (Re
   (Box::pin(r), Box::pin(w))
 }
 
+enum TcpDataInner {
+  Userspace {
+    read: PrefixReader<ReadHalf>,
+    write: WriteHalf,
+  },
+  #[cfg(target_os = "linux")]
+  Ktls(KtlsTcpStream),
+}
+
 pub struct TcpDataStream {
-  read: PrefixReader<ReadHalf>,
-  write: WriteHalf,
+  inner: TcpDataInner,
+}
+
+impl TcpDataStream {
+  fn userspace(read: PrefixReader<ReadHalf>, write: WriteHalf) -> Self {
+    Self {
+      inner: TcpDataInner::Userspace { read, write },
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  fn ktls(stream: KtlsTcpStream) -> Self {
+    Self {
+      inner: TcpDataInner::Ktls(stream),
+    }
+  }
 }
 
 struct TcpRead {
@@ -83,28 +113,85 @@ impl DataWrite for TcpWrite {
   }
 }
 
-#[async_trait]
-impl DataStream for TcpDataStream {
-  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-    Ok(self.read.read(buf).await?)
-  }
+#[cfg(target_os = "linux")]
+struct KtlsReadAdapter(KtlsRead);
 
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl DataRead for KtlsReadAdapter {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    self.0.read(buf).await
+  }
+}
+
+#[cfg(target_os = "linux")]
+struct KtlsWriteAdapter(KtlsWrite);
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl DataWrite for KtlsWriteAdapter {
   async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
-    self.write.write_all(buf).await?;
-    self.write.flush().await?;
-    Ok(())
+    self.0.write_all(buf).await
   }
 
   async fn shutdown(&mut self) -> Result<(), IoError> {
-    self.write.shutdown().await?;
-    Ok(())
+    self.0.shutdown().await
+  }
+}
+
+#[async_trait]
+impl DataStream for TcpDataStream {
+  async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    match &mut self.inner {
+      TcpDataInner::Userspace { read, .. } => Ok(read.read(buf).await?),
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Ktls(stream) => stream.read(buf).await,
+    }
+  }
+
+  async fn write(&mut self, buf: &[u8]) -> Result<(), IoError> {
+    match &mut self.inner {
+      TcpDataInner::Userspace { write, .. } => {
+        write.write_all(buf).await?;
+        write.flush().await?;
+        Ok(())
+      }
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Ktls(stream) => stream.write_all(buf).await,
+    }
+  }
+
+  async fn shutdown(&mut self) -> Result<(), IoError> {
+    match &mut self.inner {
+      TcpDataInner::Userspace { write, .. } => {
+        write.shutdown().await?;
+        Ok(())
+      }
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Ktls(stream) => stream.shutdown().await,
+    }
   }
 
   fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
-    (
-      Box::new(TcpRead { r: self.read }),
-      Box::new(TcpWrite { w: self.write }),
-    )
+    match self.inner {
+      TcpDataInner::Userspace { read, write } => (
+        Box::new(TcpRead { r: read }),
+        Box::new(TcpWrite { w: write }),
+      ),
+      #[cfg(target_os = "linux")]
+      TcpDataInner::Ktls(stream) => {
+        let (r, w) = stream.split();
+        (Box::new(KtlsReadAdapter(r)), Box::new(KtlsWriteAdapter(w)))
+      }
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  fn ktls_stream(&mut self) -> Option<&mut KtlsTcpStream> {
+    match &mut self.inner {
+      TcpDataInner::Ktls(stream) => Some(stream),
+      _ => None,
+    }
   }
 }
 
@@ -141,6 +228,15 @@ impl TcpControlChannel {
   }
 }
 
+#[cfg(target_os = "linux")]
+async fn connect_data_tcp(addr: SocketAddr) -> Result<TcpStream, IoError> {
+  let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    .await
+    .map_err(|_| timeout_err("connect"))??;
+  tune_socket(&tcp);
+  Ok(tcp)
+}
+
 #[async_trait]
 impl ControlChannel for TcpControlChannel {
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
@@ -159,6 +255,17 @@ impl ControlChannel for TcpControlChannel {
   ) -> Result<Box<dyn DataStream>, IoError> {
     let addr = self.server_addr.ok_or(IoError::Unsupported)?;
     let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
+
+    #[cfg(target_os = "linux")]
+    if config.enable_secret_extraction {
+      match Self::open_data_ktls(addr, config.clone(), stream_id, key, _tunnel_type).await {
+        Ok(stream) => return Ok(stream),
+        Err(e) => {
+          tracing::warn!("kTLS data connection failed; falling back to userspace TLS: {e}");
+        }
+      }
+    }
+
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
       .await
       .map_err(|_| timeout_err("connect"))??;
@@ -178,14 +285,39 @@ impl ControlChannel for TcpControlChannel {
     tls.write_all(&bytes).await?;
     tls.flush().await?;
     let (r, w) = split_stream(tls);
-    Ok(Box::new(TcpDataStream {
-      read: PrefixReader::new(r),
-      write: w,
-    }))
+    Ok(Box::new(TcpDataStream::userspace(PrefixReader::new(r), w)))
   }
 
   async fn close(&mut self) -> Result<(), IoError> {
     self.writer.shutdown().await
+  }
+}
+
+#[cfg(target_os = "linux")]
+impl TcpControlChannel {
+  async fn open_data_ktls(
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    stream_id: u32,
+    key: &TunnelKey,
+    tunnel_type: TunnelType,
+  ) -> Result<Box<dyn DataStream>, IoError> {
+    let tcp = connect_data_tcp(addr).await?;
+    let handoff = tokio::time::timeout(
+      HANDSHAKE_TIMEOUT,
+      crate::linux::handshake::client_handshake(tcp, config),
+    )
+    .await
+    .map_err(|_| IoError::Tls("handshake timeout".into()))??;
+    let ktls = KtlsTcpStream::from_client(handoff)?;
+    let open = Message::DataOpen(DataOpen {
+      stream_id,
+      tunnel_key: key.clone(),
+      tunnel_type,
+    });
+    let bytes = Codec::encode(&open)?;
+    ktls.write_all(&bytes).await?;
+    Ok(Box::new(TcpDataStream::ktls(ktls)))
   }
 }
 
@@ -240,15 +372,133 @@ impl DataAcceptor for TcpDataAcceptor {
 
 pub struct TcpAcceptor;
 
+#[cfg(target_os = "linux")]
+async fn handle_linux_connection(
+  mut tcp: TcpStream,
+  control_config: Arc<rustls::ServerConfig>,
+  data_config: Arc<rustls::ServerConfig>,
+  control_tx: mpsc::UnboundedSender<ControlResult>,
+  data_tx: mpsc::UnboundedSender<DataResult>,
+) {
+  let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+  let sniff =
+    match tokio::time::timeout_at(deadline, crate::linux::split::peek_client_hello(&mut tcp)).await
+    {
+      Ok(Ok(s)) => s,
+      Ok(Err(e)) => {
+        let _ = control_tx.send(Err(e));
+        return;
+      }
+      Err(_) => {
+        let _ = control_tx.send(Err(IoError::Tls("handshake timeout".into())));
+        return;
+      }
+    };
+
+  let choose_control = sniff.offers(crate::cert::ALPN_CONTROL);
+  let choose_data = sniff.offers(crate::cert::ALPN_DATA);
+  if choose_data && !choose_control {
+    let handoff = match tokio::time::timeout_at(
+      deadline,
+      crate::linux::handshake::server_handshake_prefixed(tcp, data_config, sniff.prefix),
+    )
+    .await
+    {
+      Ok(Ok(h)) => h,
+      Ok(Err(e)) => {
+        let _ = data_tx.send(Err(e));
+        return;
+      }
+      Err(_) => {
+        let _ = data_tx.send(Err(IoError::Tls("handshake timeout".into())));
+        return;
+      }
+    };
+    let ktls = match KtlsTcpStream::from_server(handoff) {
+      Ok(s) => s,
+      Err(e) => {
+        let _ = data_tx.send(Err(e));
+        return;
+      }
+    };
+    let (open, leftover) = match tokio::time::timeout_at(deadline, ktls.read_data_open()).await {
+      Ok(Ok(v)) => v,
+      Ok(Err(e)) => {
+        let _ = data_tx.send(Err(e));
+        return;
+      }
+      Err(_) => {
+        let _ = data_tx.send(Err(IoError::Tls("DataOpen timeout".into())));
+        return;
+      }
+    };
+    if let Err(e) = ktls.prepend_plaintext(leftover).await {
+      let _ = data_tx.send(Err(e));
+      return;
+    }
+    let ds = TcpDataStream::ktls(ktls);
+    let _ = data_tx.send(Ok((
+      open.stream_id,
+      open.tunnel_key,
+      Box::new(ds) as Box<dyn DataStream>,
+    )));
+    return;
+  }
+
+  // 控制连接（或未知 ALPN）：把 ClientHello 原始字节通过前缀重放交给 tokio-rustls。
+  let prefixed = PrefixedStream::new(sniff.prefix, tcp);
+  let tls =
+    match tokio::time::timeout_at(deadline, TlsAcceptor::from(control_config).accept(prefixed))
+      .await
+    {
+      Ok(Ok(s)) => s,
+      Ok(Err(e)) => {
+        let _ = control_tx.send(Err(IoError::Tls(e.to_string())));
+        return;
+      }
+      Err(_) => {
+        let _ = control_tx.send(Err(IoError::Tls("handshake timeout".into())));
+        return;
+      }
+    };
+  let alpn = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+  match alpn.as_deref() {
+    Some(a) if a == ALPN_CONTROL => {
+      let ch = TcpControlChannel::server(tls);
+      let _ = control_tx.send(Ok(Box::new(ch) as Box<dyn ControlChannel>));
+    }
+    Some(a) if a == ALPN_DATA => {
+      let _ = data_tx.send(Err(IoError::Tls(
+        "data connection fell through to control handshake".into(),
+      )));
+    }
+    _ => {}
+  }
+}
+
 impl TcpAcceptor {
   pub async fn bind(
     addr: SocketAddr,
     server_config: Arc<rustls::ServerConfig>,
   ) -> Result<(TcpControlAcceptor, TcpDataAcceptor, SocketAddr), IoError> {
+    Self::bind_with_linux(addr, server_config, None, LinuxConfig::default()).await
+  }
+
+  pub async fn bind_with_linux(
+    addr: SocketAddr,
+    server_config: Arc<rustls::ServerConfig>,
+    data_config: Option<Arc<rustls::ServerConfig>>,
+    linux: LinuxConfig,
+  ) -> Result<(TcpControlAcceptor, TcpDataAcceptor, SocketAddr), IoError> {
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (data_tx, data_rx) = mpsc::unbounded_channel();
+    let use_ktls =
+      cfg!(target_os = "linux") && linux.ktls == LinuxToggle::Auto && data_config.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_ktls;
+
     tokio::spawn(async move {
       loop {
         let (tcp, _) = match listener.accept().await {
@@ -256,24 +506,34 @@ impl TcpAcceptor {
           Err(_) => continue,
         };
         tune_socket(&tcp);
-        let config = server_config.clone();
+        let control_config = server_config.clone();
+        let data_config = data_config.clone();
         let control_tx = control_tx.clone();
         let data_tx = data_tx.clone();
         tokio::spawn(async move {
-          let tls =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(config).accept(tcp))
-              .await
-            {
-              Ok(Ok(s)) => s,
-              Ok(Err(e)) => {
-                let _ = control_tx.send(Err(IoError::Tls(e.to_string())));
-                return;
-              }
-              Err(_) => {
-                let _ = control_tx.send(Err(IoError::Tls("handshake timeout".into())));
-                return;
-              }
-            };
+          #[cfg(target_os = "linux")]
+          if use_ktls {
+            let data_config = data_config.expect("use_ktls requires data config");
+            handle_linux_connection(tcp, control_config, data_config, control_tx, data_tx).await;
+            return;
+          }
+          let _ = data_config;
+          let tls = match tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            TlsAcceptor::from(control_config).accept(tcp),
+          )
+          .await
+          {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+              let _ = control_tx.send(Err(IoError::Tls(e.to_string())));
+              return;
+            }
+            Err(_) => {
+              let _ = control_tx.send(Err(IoError::Tls("handshake timeout".into())));
+              return;
+            }
+          };
           let alpn = tls.get_ref().1.alpn_protocol();
           match alpn {
             Some(a) if a == ALPN_CONTROL => {
@@ -285,10 +545,7 @@ impl TcpAcceptor {
               match read_data_open(&mut tls).await {
                 Ok((open, leftover)) => {
                   let (r, w) = split_stream(tls);
-                  let ds = TcpDataStream {
-                    read: PrefixReader::with_prefix(leftover, r),
-                    write: w,
-                  };
+                  let ds = TcpDataStream::userspace(PrefixReader::with_prefix(leftover, r), w);
                   let _ = data_tx.send(Ok((
                     open.stream_id,
                     open.tunnel_key,
