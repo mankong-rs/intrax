@@ -38,7 +38,7 @@ cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
 # 或直接使用脚本：scripts/cross-build.sh
 
 # 发布（cargo-dist，见第 6 节）
-cargo dist build --tag=v0.2.0
+cargo dist build --tag=v0.3.0
 ```
 
 产物：`target/{debug,release}/intrax-server` 与 `target/{debug,release}/intrax-client`。
@@ -446,8 +446,8 @@ pm2 logs intrax-server   # 查看日志
 仓库已配置 cargo-dist（`dist-workspace.toml`）。推送版本 tag 即触发 GitHub Release 构建：
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：

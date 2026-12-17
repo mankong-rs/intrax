@@ -2,7 +2,7 @@
 
 - 日期：2026-09-11
 - 定位回顾：**把内网服务安全地暴露给外部访客**的反向隧道（ngrok/frp 类），**不做 P2P**（对端是任意公网访客，无法打洞）。
-- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md)
+- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md)
 
 ---
 
@@ -13,7 +13,7 @@
 | Crate | 职责 |
 |-------|------|
 | `intrax-core` | 协议层（零 I/O）：帧/TLV/消息/隧道键/能力协商/版本/配置类型/错误 |
-| `intrax-io` | 传输层：`transport` trait、TCP+TLS、QUIC（原生 datagram）、帧读写、转发（half-close）、证书、kTLS(Phase A)、io_uring splice、限额器 |
+| `intrax-io` | 传输层：`transport` trait、TCP+TLS、QUIC（原生 datagram）、帧读写、转发（half-close）、证书、Linux kTLS/unbuffered 回退与 splice 快路径、限额预留/限速、实验模块 io_uring |
 | `intrax-control` | 控制面：握手鉴权、隧道注册表、服务端会话/监听/准入、客户端重连与命令通道、HTTP/HTTPS 路由、UDP 桥、客户端状态/日志、配置解析与写回 |
 | `intrax-metrics` | 计量：per-tunnel/client 计数、Prometheus、账本（totals + JSONL，跨日切分/保留/报表） |
 | `intrax-dashboard-web` | 共享：嵌入前端产物、SPA fallback、Bearer 鉴权中间件 |
@@ -49,7 +49,8 @@
 - 服务端面板：在线编辑 `[limits]`（写回 `server.toml` 并热应用）、断开会话。
 - 客户端面板：增删改隧道（热应用 + 写回 `client.toml`）、手动重连。
 - 可观测：Prometheus（含配额 gauge）、`/healthz`/`/readyz`、账本报表 CLI/API、tracing 日志。
-- 工程：三 OS CI、cargo-deny、Linux `--all-features`、cargo-dist 发布（Linux/macOS/Windows）、交叉编译脚本、LICENSE/协议/使用文档。
+- Linux 数据面加速：可选 kTLS TLS1.3 数据连接与 `splice(2)` 零拷贝 relay、启动探针、用户态 unbuffered 回退、splice→copy 降级、控制记录/换钥/安全预算、双作用域原子配额预留（默认 `off`）。
+- 工程：三 OS CI、cargo-deny、Linux `--all-features` 与 ARM64 CI、cargo-dist 发布（Linux/macOS/Windows + 配置示例归档）、交叉编译脚本、LICENSE/协议/使用文档。
 
 ---
 
@@ -73,10 +74,10 @@
 
 ### 2.3 技术债 / 风险（本轮加固后仍存）
 
-- kTLS 仅 Phase A（ULP 激活），**无真正内核卸载**；io_uring 仅在 Linux + feature 下启用。
+- Linux kTLS/splice 快路径已接入但默认关闭；性能基准、ARM64 强制环境验证与默认 auto 决策待完成；io_uring 仍仅实验模块（不参与生产数据面）。
 - 无压缩；无 TLS 会话复用/0-RTT 调优。
 - 前端无 e2e；dashboard HTTP 覆盖有限。
-- Linux 内核特性（kTLS 卸载、io_uring）**未在实机验证**，仅交叉编译通过。
+- kTLS/splice 仅在 x86_64 PVE 测试机验证；ARM64 与真实双机性能/尾延迟尚未验证，io_uring 未在生产路径验证。
 - 无告警、无速率公平性、无 per-client 额度。
 - 协议尚无“线协议稳定版”与变更策略文档化。
 
