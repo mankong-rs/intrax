@@ -1,0 +1,115 @@
+import { render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { System } from "./System";
+import { useAppStore } from "@/store/app";
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  useAppStore.setState({ role: null, meta: null });
+});
+
+describe("System page", () => {
+  it("renders build, host, config, fastpath degradation and peers", async () => {
+    useAppStore.setState({
+      role: "server",
+      meta: { role: "server", version: "0.4.0", protocol_version: "1.2" },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        build: {
+          version: "0.4.0",
+          protocol_version: "1.2",
+          git_sha: "abc1234",
+          target: "aarch64-unknown-linux-gnu",
+          os: "linux",
+          arch: "aarch64",
+          profile: "release",
+          features: ["quic", "ktls", "splice"],
+        },
+        host: {
+          hostname: "debian",
+          os_name: "Debian",
+          os_version: "13",
+          kernel_version: "6.12.122",
+          cpu_count: 4,
+          memory_total_bytes: 4 * 1024 * 1024 * 1024,
+          memory_used_bytes: 1024 * 1024 * 1024,
+        },
+        process: {
+          pid: 123,
+          started_at: 100,
+          uptime_secs: 3600,
+          rss_bytes: 1024 * 1024,
+          cpu_percent: 1.5,
+          open_fds: 12,
+        },
+        config: {
+          config_path: "/tmp/server.toml",
+          transport: "tcp",
+          bind: "127.0.0.1",
+          control_port: 7000,
+          dashboard_bind: "127.0.0.1",
+          dashboard_port: 7500,
+          ledger_enabled: true,
+          audit_enabled: true,
+          limits_enabled: true,
+          linux: { ktls: "auto", zero_copy: "auto" },
+        },
+        fastpath: {
+          probe: {
+            basic_ktls: true,
+            online_rekey: false,
+            splice: true,
+            enabled_ktls: false,
+            enabled_splice: false,
+            disable_reason: "online key update unsupported (EBUSY/EKEYEXPIRED)",
+          },
+          flows: { splice: 0, ktls_copy: 0, userspace: 5 },
+          fallbacks: { rate_limited: 1, zero_copy_off: 0, splice_unsupported: 0 },
+        },
+        runtime: {
+          sessions_online: 1,
+          handshake_failures_total: 0,
+          session_takeovers_total: 0,
+          admission_denied_total: 0,
+          audit_write_errors_total: 0,
+          config_reload_ok_total: 0,
+          config_reload_error_total: 0,
+          dashboard_auth_failures_total: 0,
+        },
+        peers: {
+          total: 1,
+          by_version: [{ version: "0.3.1", platform: "linux/aarch64", protocol: "1.1", count: 1 }],
+          unknown: 0,
+        },
+      }),
+    );
+    const { unmount } = render(<System />);
+    expect(await screen.findByText("版本与构建")).toBeInTheDocument();
+    expect(await screen.findByText("aarch64-unknown-linux-gnu")).toBeInTheDocument();
+    expect(await screen.findByText("online rekey: unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("kTLS basic: available")).toBeInTheDocument();
+    expect(
+      await screen.findByText("online key update unsupported (EBUSY/EKEYEXPIRED)"),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("6.12.122")).toBeInTheDocument();
+    expect(await screen.findByText("/tmp/server.toml")).toBeInTheDocument();
+    expect(await screen.findByText("0.3.1")).toBeInTheDocument();
+    unmount();
+  });
+
+  it("shows unsupported empty state for old backend 404", async () => {
+    useAppStore.setState({ role: "server", meta: null });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 404 }));
+    const { unmount } = render(<System />);
+    expect(await screen.findByText("当前后端不支持系统信息")).toBeInTheDocument();
+    unmount();
+  });
+});

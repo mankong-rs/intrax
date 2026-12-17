@@ -12,7 +12,7 @@ initTheme();
 
 fetchMeta()
   .then((m) => {
-    useAppStore.getState().setRole(m.role);
+    useAppStore.getState().setMeta(m);
     // 实时 WS 只服务服务端角色；客户端页面走 REST 轮询。
     if (m.role === "server") connectLive();
   })

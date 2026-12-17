@@ -14,6 +14,7 @@ const titles: Record<string, string> = {
   "/audit": "Audit",
   "/logs": "Logs",
   "/settings": "Settings",
+  "/system": "System",
 };
 
 export function Layout() {

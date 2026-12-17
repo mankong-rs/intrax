@@ -1,21 +1,53 @@
 import { useMemo, useState } from "react";
 import { type Column, DataTable, compare } from "@/components/DataTable";
 import { QuotaBar } from "@/components/QuotaBar";
+import { VersionSkewBadge } from "@/components/version-badge";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
-import type { TunnelView } from "@/lib/api";
+import { fetchServerTunnels, type ServerTunnelInfo, type TunnelView } from "@/lib/api";
 import { formatBps, formatBytes } from "@/lib/format";
+import { usePolling } from "@/lib/hooks";
+import { useAppStore } from "@/store/app";
 import { useLiveStore } from "@/store/live";
+
+type TunnelRow = TunnelView & Partial<ServerTunnelInfo>;
 
 export function Tunnels() {
   const tunnels = useLiveStore((s) => s.tunnels);
+  const meta = useAppStore((s) => s.meta);
+  const { data: metaRows } = usePolling(fetchServerTunnels, 5000, true);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" }>({
     key: "bytes_egress",
     dir: "desc",
   });
 
-  const columns: Column<TunnelView>[] = [
+  const rowsData: TunnelRow[] = useMemo(() => {
+    const live = new Map(tunnels.map((t) => [t.id, t]));
+    const metaMap = new Map((metaRows ?? []).map((t) => [t.id, t]));
+    const ids = new Set<string>([...live.keys(), ...metaMap.keys()]);
+    return [...ids].map((id) => {
+      const l = live.get(id);
+      const m = metaMap.get(id);
+      return {
+        id,
+        active_flows: l?.active_flows ?? m?.active_flows ?? 0,
+        total_flows: l?.total_flows ?? m?.total_flows ?? 0,
+        bytes_egress: l?.bytes_egress ?? m?.bytes_egress ?? 0,
+        bytes_ingress: l?.bytes_ingress ?? m?.bytes_ingress ?? 0,
+        errors: l?.errors ?? m?.errors ?? 0,
+        egress_bps: l?.egress_bps ?? 0,
+        ingress_bps: l?.ingress_bps ?? 0,
+        daily_quota: l?.daily_quota ?? m?.daily_quota ?? 0,
+        used_today: l?.used_today ?? m?.used_today ?? 0,
+        remaining: l?.remaining ?? m?.remaining ?? 0,
+        limited: l?.limited ?? m?.limited ?? false,
+        ...m,
+      };
+    });
+  }, [tunnels, metaRows]);
+
+  const columns: Column<TunnelRow>[] = [
     {
       key: "id",
       header: "id",
@@ -23,11 +55,40 @@ export function Tunnels() {
       render: (t) => <span className="font-medium">{t.id}</span>,
       sortValue: (t) => t.id,
     },
+    { key: "type", header: "type", render: (t) => t.tunnel_type ?? "—" },
+    {
+      key: "route",
+      header: "route",
+      render: (t) => t.domain ?? t.public_port ?? "—",
+    },
+    {
+      key: "local",
+      header: "local target",
+      render: (t) => (t.local_host ? `${t.local_host}:${t.local_port}` : "—"),
+    },
+    {
+      key: "owner",
+      header: "owner",
+      render: (t) => t.client_id ?? t.owner ?? "—",
+    },
+    {
+      key: "version",
+      header: "client version",
+      render: (t) =>
+        t.client_version ? (
+          <div className="flex flex-col gap-1">
+            <span className="font-mono text-xs">{t.client_version}</span>
+            <VersionSkewBadge localVersion={meta?.version} remoteVersion={t.client_version} />
+          </div>
+        ) : (
+          <span className="text-xs text-muted-foreground">unknown</span>
+        ),
+    },
     {
       key: "active_flows",
-      header: "active",
+      header: "active / total",
       sortable: true,
-      render: (t) => t.active_flows,
+      render: (t) => `${t.active_flows} / ${t.total_flows}`,
       sortValue: (t) => t.active_flows,
     },
     {
@@ -52,10 +113,18 @@ export function Tunnels() {
       sortValue: (t) => t.bytes_egress,
     },
     {
+      key: "bytes_ingress",
+      header: "ingress",
+      sortable: true,
+      render: (t) => formatBytes(t.bytes_ingress),
+      sortValue: (t) => t.bytes_ingress,
+    },
+    {
       key: "quota",
       header: "quota",
       render: (t) => <QuotaBar quota={t.daily_quota} used={t.used_today} />,
     },
+    { key: "errors", header: "errors", render: (t) => t.errors, sortValue: (t) => t.errors },
     {
       key: "limited",
       header: "state",
@@ -71,15 +140,18 @@ export function Tunnels() {
           </Badge>
         ),
     },
-    { key: "errors", header: "errors", render: (t) => t.errors, sortValue: (t) => t.errors },
   ];
 
   const rows = useMemo(() => {
-    const filtered = tunnels.filter((t) => t.id.toLowerCase().includes(filter.toLowerCase()));
+    const filtered = rowsData.filter((t) =>
+      `${t.id} ${t.tunnel_type ?? ""} ${t.domain ?? ""} ${t.public_port ?? ""} ${t.client_id ?? ""} ${t.owner ?? ""}`
+        .toLowerCase()
+        .includes(filter.toLowerCase()),
+    );
     const col = columns.find((c) => c.key === sort.key);
-    const get = col?.sortValue ?? ((t: TunnelView) => t.bytes_egress);
+    const get = col?.sortValue ?? ((t: TunnelRow) => t.bytes_egress);
     return [...filtered].sort((a, b) => (sort.dir === "asc" ? 1 : -1) * compare(get(a), get(b)));
-  }, [tunnels, filter, sort]);
+  }, [rowsData, filter, sort]);
 
   const onSort = (key: string) =>
     setSort((s) => ({ key, dir: s.key === key && s.dir === "desc" ? "asc" : "desc" }));
@@ -89,7 +161,7 @@ export function Tunnels() {
       <Input
         aria-label="按 id 过滤隧道"
         className="w-64"
-        placeholder="按 id 过滤…"
+        placeholder="按 id/type/route/client 过滤…"
         value={filter}
         onChange={(e) => setFilter(e.target.value)}
       />

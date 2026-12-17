@@ -173,11 +173,31 @@ export function ClientTunnels() {
   const columns: Column<ClientTunnel>[] = [
     { key: "id", header: "id", render: (t) => <span className="font-medium">{t.id}</span> },
     { key: "type", header: "type", render: (t) => t.tunnel_type },
-    { key: "local", header: "local", render: (t) => `${t.local_host}:${t.local_port}` },
-    { key: "public", header: "public", render: (t) => t.domain ?? t.public_port ?? "—" },
-    { key: "up", header: "up", render: (t) => formatBytes(t.bytes_egress) },
-    { key: "down", header: "down", render: (t) => formatBytes(t.bytes_ingress) },
-    { key: "flows", header: "flows", render: (t) => t.active_flows },
+    {
+      key: "local",
+      header: "local target",
+      render: (t) => `${t.local_host}:${t.local_port}`,
+    },
+    {
+      key: "public",
+      header: "public route",
+      render: (t) => (
+        <div className="flex flex-col">
+          <span>{t.domain ?? t.public_port ?? "—"}</span>
+          {t.tunnel_type === "https" && t.tls_terminate ? (
+            <span className="text-xs text-muted-foreground">server TLS terminate</span>
+          ) : null}
+        </div>
+      ),
+    },
+    { key: "up", header: "up total", render: (t) => formatBytes(t.bytes_egress) },
+    { key: "down", header: "down total", render: (t) => formatBytes(t.bytes_ingress) },
+    {
+      key: "flows",
+      header: "active / total",
+      render: (t) => `${t.active_flows} / ${t.total_flows}`,
+    },
+    { key: "errors", header: "errors", render: (t) => t.errors },
     {
       key: "actions",
       header: "actions",

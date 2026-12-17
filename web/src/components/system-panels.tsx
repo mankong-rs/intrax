@@ -1,0 +1,355 @@
+import type { ReactNode } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type {
+  BuildInfo,
+  ClientSystemConfig,
+  LinuxProbeDetail,
+  ServerSystemConfig,
+  SystemHost,
+  SystemPeer,
+  SystemPeers,
+  SystemProcess,
+  FastpathFlows,
+  FastpathFallbacks,
+} from "@/lib/api";
+import { formatBytes, formatDuration } from "@/lib/format";
+
+const OK =
+  "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300";
+const WARN =
+  "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300";
+
+function Field({ label, value }: { label: string; value: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      <span className="break-all font-mono text-sm">{value ?? "—"}</span>
+    </div>
+  );
+}
+
+export function BuildInfoCard({ build }: { build?: BuildInfo | null }) {
+  if (!build) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>版本与构建</CardTitle>
+          <CardDescription>当前后端未提供构建元数据（旧版本 API）。</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>版本与构建</CardTitle>
+        <CardDescription>二进制版本、协议版本与编译目标。</CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
+        <Field label="version" value={build.version} />
+        <Field label="protocol" value={build.protocol_version} />
+        <Field label="git sha" value={build.git_sha ?? "unknown"} />
+        <Field label="target" value={build.target} />
+        <Field label="os / arch" value={`${build.os}/${build.arch}`} />
+        <Field label="profile" value={build.profile} />
+        <div className="col-span-2 flex flex-col gap-1 md:col-span-1">
+          <span className="text-xs text-muted-foreground">features</span>
+          <div className="flex flex-wrap gap-1">
+            {build.features?.length ? (
+              build.features.map((f) => (
+                <Badge key={f} variant="secondary" className="font-mono">
+                  {f}
+                </Badge>
+              ))
+            ) : (
+              <span className="text-sm text-muted-foreground">—</span>
+            )}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function HostProcessCard({
+  host,
+  process,
+}: {
+  host?: SystemHost | null;
+  process?: SystemProcess | null;
+}) {
+  const total = host?.memory_total_bytes ?? 0;
+  const used = host?.memory_used_bytes ?? 0;
+  const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>主机与进程</CardTitle>
+        <CardDescription>运行环境与资源占用（后台每 2s 采样缓存）。</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+          <Field label="hostname" value={host?.hostname ?? "—"} />
+          <Field label="os" value={host?.os_name ?? "—"} />
+          <Field label="os version" value={host?.os_version ?? "—"} />
+          <Field label="kernel" value={host?.kernel_version ?? "—"} />
+          <Field label="cpu" value={host?.cpu_count != null ? `${host.cpu_count} cores` : "—"} />
+          <Field
+            label="load avg"
+            value={host?.load_avg ? host.load_avg.map((v) => v.toFixed(2)).join(" / ") : "—"}
+          />
+          <Field label="process" value={process ? `pid ${process.pid}` : "—"} />
+          <Field
+            label="process uptime"
+            value={process ? formatDuration(process.uptime_secs) : "—"}
+          />
+          <Field
+            label="process rss"
+            value={process?.rss_bytes != null ? formatBytes(process.rss_bytes) : "—"}
+          />
+          <Field
+            label="process cpu"
+            value={process?.cpu_percent != null ? `${process.cpu_percent.toFixed(1)}%` : "—"}
+          />
+          <Field
+            label="open fds"
+            value={process?.open_fds != null ? String(process.open_fds) : "—"}
+          />
+          <Field
+            label="started at"
+            value={process ? new Date(process.started_at * 1000).toLocaleString() : "—"}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>memory</span>
+            <span>
+              {total > 0 ? `${formatBytes(used)} / ${formatBytes(total)} (${pct}%)` : "—"}
+            </span>
+          </div>
+          <Progress value={pct} />
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function ConfigSummaryCard({
+  config,
+}: {
+  config?: ServerSystemConfig | ClientSystemConfig | null;
+}) {
+  if (!config) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>配置摘要</CardTitle>
+          <CardDescription>当前后端未提供配置摘要。</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+  const server = "bind" in config ? config : null;
+  const client = "server_addr" in config ? config : null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>配置摘要</CardTitle>
+        <CardDescription>仅展示脱敏字段；不包含 token、证书/私钥路径或内容。</CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
+        <Field label="config path" value={config.config_path ?? "—"} />
+        <Field label="transport" value={config.transport} />
+        {server ? (
+          <>
+            <Field label="bind / control" value={`${server.bind}:${server.control_port}`} />
+            <Field
+              label="http / https"
+              value={`${server.http_port ?? "—"} / ${server.https_port ?? "—"}`}
+            />
+            <Field
+              label="dashboard"
+              value={`${server.dashboard_bind}:${server.dashboard_port ?? "—"}`}
+            />
+            <Field label="ledger" value={server.ledger_enabled ? "enabled" : "disabled"} />
+            <Field label="audit" value={server.audit_enabled ? "enabled" : "disabled"} />
+            <Field label="limits" value={server.limits_enabled ? "enabled" : "disabled"} />
+            {server.max_clients != null ? (
+              <Field label="max clients" value={String(server.max_clients)} />
+            ) : null}
+          </>
+        ) : null}
+        {client ? (
+          <>
+            <Field label="client id" value={client.client_id ?? "unset"} />
+            <Field label="server" value={`${client.server_addr}:${client.server_port}`} />
+            <Field
+              label="dashboard"
+              value={`${client.dashboard_bind}:${client.dashboard_port ?? "—"}`}
+            />
+            <Field label="tunnels" value={String(client.tunnels)} />
+          </>
+        ) : null}
+        <div className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">linux fastpath config</span>
+          <div className="flex gap-1">
+            <Badge variant="outline" className="font-mono">
+              ktls={config.linux?.ktls ?? "off"}
+            </Badge>
+            <Badge variant="outline" className="font-mono">
+              zero_copy={config.linux?.zero_copy ?? "off"}
+            </Badge>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function CapBadge({ label, ok }: { label: string; ok: boolean }) {
+  return (
+    <Badge variant="outline" className={ok ? OK : WARN}>
+      {label}: {ok ? "available" : "unavailable"}
+    </Badge>
+  );
+}
+
+export function FastpathCard({
+  probe,
+  flows,
+  fallbacks,
+}: {
+  probe?: LinuxProbeDetail | null;
+  flows?: FastpathFlows | null;
+  fallbacks?: FastpathFallbacks | null;
+}) {
+  const p = probe ?? {
+    basic_ktls: false,
+    online_rekey: false,
+    splice: false,
+    enabled_ktls: false,
+    enabled_splice: false,
+    disable_reason: "not probed",
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Linux 快路径</CardTitle>
+        <CardDescription>启动探针能力、当前启用状态与活跃流模式/回退计数。</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <CapBadge label="kTLS basic" ok={p.basic_ktls} />
+          <CapBadge label="online rekey" ok={p.online_rekey} />
+          <CapBadge label="splice" ok={p.splice} />
+          <Badge variant="outline" className={p.enabled_ktls ? OK : undefined}>
+            enabled kTLS: {p.enabled_ktls ? "yes" : "no"}
+          </Badge>
+          <Badge variant="outline" className={p.enabled_splice ? OK : undefined}>
+            enabled splice: {p.enabled_splice ? "yes" : "no"}
+          </Badge>
+        </div>
+        {p.disable_reason ? (
+          <div className="rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            {p.disable_reason}
+          </div>
+        ) : null}
+        <div className="grid grid-cols-3 gap-3 md:grid-cols-6">
+          <Field label="splice flows" value={String(flows?.splice ?? 0)} />
+          <Field label="ktls copy flows" value={String(flows?.ktls_copy ?? 0)} />
+          <Field label="userspace flows" value={String(flows?.userspace ?? 0)} />
+          <Field label="fallback rate_limited" value={String(fallbacks?.rate_limited ?? 0)} />
+          <Field label="fallback zero_copy_off" value={String(fallbacks?.zero_copy_off ?? 0)} />
+          <Field
+            label="fallback splice_unsupported"
+            value={String(fallbacks?.splice_unsupported ?? 0)}
+          />
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function PeerCard({
+  peers,
+  peer,
+}: {
+  peers?: SystemPeers | null;
+  peer?: SystemPeer | null;
+}) {
+  if (peers) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>在线客户端版本分布</CardTitle>
+          <CardDescription>
+            共 {peers.total} 个在线会话，其中未知版本 {peers.unknown} 个。
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {peers.by_version.length === 0 ? (
+            <div className="text-sm text-muted-foreground">暂无可识别版本的客户端</div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>version</TableHead>
+                  <TableHead>platform</TableHead>
+                  <TableHead>protocol</TableHead>
+                  <TableHead>count</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {peers.by_version.map((p) => (
+                  <TableRow key={`${p.version}-${p.platform}-${p.protocol}`}>
+                    <TableCell className="font-mono">{p.version}</TableCell>
+                    <TableCell className="font-mono">{p.platform}</TableCell>
+                    <TableCell className="font-mono">{p.protocol}</TableCell>
+                    <TableCell>{p.count}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    );
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>对端信息</CardTitle>
+        <CardDescription>当前控制连接的服务端版本与协议。</CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
+        <Field label="server version" value={peer?.server_version ?? "unknown"} />
+        <Field label="server platform" value={peer?.server_platform ?? "unknown"} />
+        <Field label="protocol" value={peer?.protocol_version ?? "unknown"} />
+        <Field
+          label="session id"
+          value={peer?.session_id != null ? String(peer.session_id) : "—"}
+        />
+        <Field
+          label="connected at"
+          value={
+            peer?.connected_since ? new Date(peer.connected_since * 1000).toLocaleString() : "—"
+          }
+        />
+        <Field
+          label="last pong"
+          value={peer?.last_pong_at ? new Date(peer.last_pong_at * 1000).toLocaleString() : "—"}
+        />
+      </CardContent>
+    </Card>
+  );
+}

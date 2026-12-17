@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { ChartAreaInteractive } from "@/components/chart-area-interactive";
 import { Empty } from "@/components/Empty";
 import { SectionCards } from "@/components/section-cards";
+import { VersionSkewBadge } from "@/components/version-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { fetchClientStatus, type ClientStatus } from "@/lib/api";
+import { fetchClientStatus, fetchSystem, type ClientStatus } from "@/lib/api";
 import { formatBps, formatBytes, formatDuration } from "@/lib/format";
+import { usePolling } from "@/lib/hooks";
+import { useAppStore } from "@/store/app";
 import type { SeriesPoint } from "@/store/live";
 
 const OK_BADGE =
@@ -32,9 +35,11 @@ function stateBadge(state: ClientStatus["connection"]["state"]) {
 }
 
 export function ClientOverview() {
+  const meta = useAppStore((s) => s.meta);
   const [status, setStatus] = useState<ClientStatus | null>(null);
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const prev = useRef<{ t: number; e: number; i: number } | null>(null);
+  const { data: system } = usePolling(fetchSystem, 5000, true);
 
   useEffect(() => {
     let alive = true;
@@ -71,8 +76,14 @@ export function ClientOverview() {
 
   const last = series[series.length - 1];
   const conn = status.connection;
-  const since = conn.state === "connected" && conn.since ? conn.since : null;
+  const since = conn.state === "connected" ? (conn.since ?? status.connected_since ?? null) : null;
+  const sessionId =
+    conn.state === "connected" ? (conn.session_id ?? status.session_id ?? null) : null;
   const totalUp = status.tunnels.reduce((a, t) => a + t.bytes_egress, 0);
+  const totalDown = status.tunnels.reduce((a, t) => a + t.bytes_ingress, 0);
+  const totalFlows = status.tunnels.reduce((a, t) => a + t.active_flows, 0);
+  const uptime = status.uptime_secs ?? system?.process?.uptime_secs ?? 0;
+  const probe = system?.fastpath?.probe;
 
   const cards = [
     {
@@ -81,7 +92,7 @@ export function ClientOverview() {
       badge: "live",
       trend: "up" as const,
       hint: "Upload throughput",
-      detail: `${status.tunnels.length} tunnels configured`,
+      detail: `${formatBytes(totalUp)} total up`,
     },
     {
       title: "Down / s",
@@ -89,22 +100,22 @@ export function ClientOverview() {
       badge: "live",
       trend: "up" as const,
       hint: "Download throughput",
-      detail: `${status.transport} transport`,
+      detail: `${formatBytes(totalDown)} total down`,
     },
     {
       title: "Tunnels",
       value: String(status.tunnels.length),
-      badge: conn.state,
+      badge: `${totalFlows} active flows`,
       trend: "neutral" as const,
       hint: "Configured tunnels",
       detail: `client ${status.client_id ?? "unset"}`,
     },
     {
-      title: "Total up",
-      value: formatBytes(totalUp),
+      title: "Uptime",
+      value: formatDuration(uptime),
       badge: `${status.reconnect_count} reconnects`,
       trend: "neutral" as const,
-      hint: "Total uploaded",
+      hint: "Client process uptime",
       detail: `connected ${since ? formatDuration(Math.floor(Date.now() / 1000) - since) : "—"}`,
     },
   ];
@@ -112,7 +123,7 @@ export function ClientOverview() {
   return (
     <div className="flex flex-col gap-4">
       <Card>
-        <CardContent className="flex flex-wrap items-center gap-4 text-sm">
+        <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3 text-sm">
           <div className="flex items-center gap-2">
             <span className="text-muted-foreground">状态</span>
             {stateBadge(conn.state)}
@@ -124,9 +135,55 @@ export function ClientOverview() {
             </span>{" "}
             · {status.transport}
           </div>
+          <div className="flex items-center gap-2 text-muted-foreground">
+            服务端版本{" "}
+            <span className="font-mono text-foreground">{status.server_version ?? "unknown"}</span>
+            <VersionSkewBadge localVersion={meta?.version} remoteVersion={status.server_version} />
+          </div>
+          <div className="text-muted-foreground">
+            平台{" "}
+            <span className="font-mono text-foreground">{status.server_platform ?? "unknown"}</span>
+          </div>
+          <div className="text-muted-foreground">
+            协议{" "}
+            <span className="font-mono text-foreground">
+              {status.protocol_version ?? "unknown"}
+            </span>
+          </div>
+          <div className="text-muted-foreground">
+            session <span className="font-mono text-foreground">{sessionId ?? "—"}</span>
+          </div>
           <div className="text-muted-foreground">
             重连 <span className="text-foreground">{status.reconnect_count}</span>
           </div>
+          <div className="text-muted-foreground">
+            RTT{" "}
+            <span className="text-foreground">
+              {status.heartbeat_rtt_ms != null ? `${status.heartbeat_rtt_ms} ms` : "—"}
+            </span>
+          </div>
+          {status.last_pong_at ? (
+            <div className="text-muted-foreground">
+              last pong{" "}
+              <span className="text-foreground">
+                {new Date(status.last_pong_at * 1000).toLocaleTimeString()}
+              </span>
+            </div>
+          ) : null}
+          {conn.state === "reconnecting" ? (
+            <div className="text-muted-foreground">
+              attempt <span className="text-foreground">{conn.attempt}</span> · next{" "}
+              <span className="text-foreground">{conn.next_in}s</span>
+            </div>
+          ) : null}
+          {since ? (
+            <div className="text-muted-foreground">
+              已连接{" "}
+              <span className="text-foreground">
+                {formatDuration(Math.floor(Date.now() / 1000) - since)}
+              </span>
+            </div>
+          ) : null}
           <div className="text-muted-foreground">
             客户端身份{" "}
             {status.client_id ? (
@@ -137,24 +194,27 @@ export function ClientOverview() {
               </span>
             )}
           </div>
-          <div className="text-muted-foreground">
-            RTT{" "}
-            <span className="text-foreground">
-              {status.heartbeat_rtt_ms != null ? `${status.heartbeat_rtt_ms} ms` : "—"}
-            </span>
-          </div>
-          {since ? (
-            <div className="text-muted-foreground">
-              已连接{" "}
-              <span className="text-foreground">
-                {formatDuration(Math.floor(Date.now() / 1000) - since)}
-              </span>
-            </div>
-          ) : null}
         </CardContent>
       </Card>
 
       <SectionCards items={cards} />
+
+      {probe ? (
+        <Card>
+          <CardHeader className="flex flex-row flex-wrap items-center gap-2 space-y-0">
+            <CardTitle className="text-sm">Linux fastpath</CardTitle>
+            <Badge variant="outline">basic kTLS: {probe.basic_ktls ? "yes" : "no"}</Badge>
+            <Badge variant="outline">rekey: {probe.online_rekey ? "yes" : "no"}</Badge>
+            <Badge variant="outline">splice: {probe.splice ? "yes" : "no"}</Badge>
+            <Badge variant={probe.enabled_ktls ? "default" : "secondary"}>
+              {probe.enabled_ktls ? "enabled" : "fallback userspace"}
+            </Badge>
+            {probe.disable_reason ? (
+              <span className="text-xs text-muted-foreground">{probe.disable_reason}</span>
+            ) : null}
+          </CardHeader>
+        </Card>
+      ) : null}
 
       <ChartAreaInteractive data={series} />
 
@@ -163,7 +223,7 @@ export function ClientOverview() {
           <CardTitle>最近事件</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="flex flex-col gap-1 text-xs">
+          <div className="flex flex-col gap-1.5 text-xs">
             {status.events.length === 0 ? (
               <Empty title="暂无事件" />
             ) : (
@@ -171,8 +231,24 @@ export function ClientOverview() {
                 .slice(-20)
                 .reverse()
                 .map((e) => (
-                  <div key={`${e.ts}-${e.target}-${e.message}`} className="flex gap-2">
-                    <span className="text-muted-foreground">{e.level}</span>
+                  <div
+                    key={`${e.ts}-${e.target}-${e.message}`}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <span className="text-muted-foreground">
+                      {new Date(e.ts * 1000).toLocaleTimeString()}
+                    </span>
+                    <Badge
+                      variant={
+                        e.level === "ERROR"
+                          ? "destructive"
+                          : e.level === "WARN"
+                            ? "outline"
+                            : "secondary"
+                      }
+                    >
+                      {e.level.toLowerCase()}
+                    </Badge>
                     <span className="text-muted-foreground">{e.target}</span>
                     <span>{e.message}</span>
                   </div>

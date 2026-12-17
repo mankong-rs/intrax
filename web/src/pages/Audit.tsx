@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Select,
@@ -40,6 +41,7 @@ const PAGE_SIZE = 100;
 export function Audit() {
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [action, setAction] = useState(ALL_ACTIONS);
+  const [outcome, setOutcome] = useState("all");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [hasMore, setHasMore] = useState(false);
@@ -70,6 +72,7 @@ export function Audit() {
   }, [load]);
 
   if (error) return <ErrorState message={error} />;
+  const visible = outcome === "all" ? events : events.filter((e) => e.outcome === outcome);
 
   return (
     <Card>
@@ -89,13 +92,25 @@ export function Audit() {
               ))}
             </SelectContent>
           </Select>
+          <Select value={outcome} onValueChange={setOutcome}>
+            <SelectTrigger className="w-[140px]" aria-label="outcome filter">
+              <SelectValue placeholder="全部 outcome" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部 outcome</SelectItem>
+              <SelectItem value="ok">ok</SelectItem>
+              <SelectItem value="denied">denied</SelectItem>
+              <SelectItem value="error">error</SelectItem>
+            </SelectContent>
+          </Select>
+          <Badge variant="outline">{visible.length} events</Badge>
           <Button variant="outline" onClick={() => void load(true)} disabled={loading}>
             刷新
           </Button>
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {events.length === 0 ? (
+        {visible.length === 0 ? (
           <Empty title={loading ? "加载中…" : "暂无审计事件"} />
         ) : (
           <Table>
@@ -110,7 +125,7 @@ export function Audit() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {events.map((e, index) => (
+              {visible.map((e, index) => (
                 <TableRow key={`${e.ts}-${index}`}>
                   <TableCell className="whitespace-nowrap">
                     {new Date(e.ts * 1000).toLocaleString()}

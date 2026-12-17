@@ -1,12 +1,18 @@
 import { IconMoon, IconSun } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { Badge } from "@/components/ui/badge";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { VersionBadge } from "@/components/version-badge";
+import { useAppStore } from "@/store/app";
+import { useConnectionStore } from "@/store/connection";
 import { useThemeStore } from "@/store/theme";
 
 export function SiteHeader({ title }: { title: string }) {
   const theme = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
+  const role = useAppStore((s) => s.role);
+  const connected = useConnectionStore((s) => s.connected);
   const dark = theme === "dark";
 
   return (
@@ -16,6 +22,17 @@ export function SiteHeader({ title }: { title: string }) {
         <Separator orientation="vertical" className="mx-2 data-[orientation=vertical]:h-4" />
         <h1 className="text-base font-medium">{title}</h1>
         <div className="ml-auto flex items-center gap-2">
+          {role === "server" ? (
+            <Badge variant="outline" className="hidden sm:inline-flex">
+              <span
+                className={`mr-1 inline-block size-2 rounded-full ${
+                  connected ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              {connected ? "live" : "reconnecting"}
+            </Badge>
+          ) : null}
+          <VersionBadge className="hidden md:inline-flex" />
           <Button
             type="button"
             variant="ghost"

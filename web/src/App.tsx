@@ -10,6 +10,7 @@ import { ClientTunnels } from "@/pages/client/ClientTunnels";
 import { Limits } from "@/pages/Limits";
 import { Overview } from "@/pages/Overview";
 import { Settings } from "@/pages/Settings";
+import { System } from "@/pages/System";
 import { Traffic } from "@/pages/Traffic";
 import { Tunnels } from "@/pages/Tunnels";
 import { useAppStore } from "@/store/app";
@@ -45,6 +46,7 @@ export function App() {
               <Route path="limits" element={<Limits />} />
               <Route path="audit" element={<Audit />} />
               <Route path="settings" element={<Settings />} />
+              <Route path="system" element={<System />} />
             </>
           ) : (
             <>
@@ -52,6 +54,7 @@ export function App() {
               <Route path="tunnels" element={<ClientTunnels />} />
               <Route path="logs" element={<ClientLogs />} />
               <Route path="settings" element={<Settings />} />
+              <Route path="system" element={<System />} />
             </>
           )}
         </Route>

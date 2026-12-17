@@ -10,6 +10,7 @@ import { useAppStore } from "@/store/app";
 
 export function Settings() {
   const role = useAppStore((s) => s.role);
+  const meta = useAppStore((s) => s.meta);
   const [token, setToken] = useState(localStorage.getItem("intrax_token") ?? "");
   const [saved, setSaved] = useState(false);
   const [reload, setReload] = useState<ReloadReport | null>(null);
@@ -34,6 +35,41 @@ export function Settings() {
 
   return (
     <div className="flex flex-col gap-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>版本与构建</CardTitle>
+          <CardDescription>
+            当前面板后端版本信息；完整主机与配置摘要见 System 页面。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center gap-2 text-sm">
+          <Badge variant="outline" className="font-mono">
+            v{meta?.version ?? "unknown"}
+          </Badge>
+          <Badge variant="outline" className="font-mono">
+            proto {meta?.protocol_version ?? "unknown"}
+          </Badge>
+          {meta?.build ? (
+            <>
+              <Badge variant="secondary" className="font-mono">
+                {meta.build.target}
+              </Badge>
+              <Badge variant="secondary" className="font-mono">
+                {meta.build.profile}
+              </Badge>
+              {meta.build.git_sha ? (
+                <Badge variant="outline" className="font-mono">
+                  {meta.build.git_sha}
+                </Badge>
+              ) : null}
+            </>
+          ) : null}
+          <Button variant="outline" size="sm" asChild className="ml-auto">
+            <a href="/system">System 详情</a>
+          </Button>
+        </CardContent>
+      </Card>
+
       <Card>
         <CardHeader>
           <CardTitle>Dashboard token</CardTitle>

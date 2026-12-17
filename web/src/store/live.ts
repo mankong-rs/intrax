@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { ClientView, LiveView, TunnelView } from "@/lib/api";
+import type { ClientView, FastpathLive, LiveView, TunnelView } from "@/lib/api";
 
 export const SERIES_MAX = 300;
 
@@ -23,6 +23,10 @@ interface LiveState {
   totals: Totals;
   series: SeriesPoint[];
   lastUpdated: number;
+  sessionsOnline: number;
+  uptimeSecs: number;
+  totalErrors: number;
+  fastpath: FastpathLive | null;
   apply: (view: LiveView, ts: number) => void;
   reset: () => void;
 }
@@ -45,6 +49,10 @@ export const useLiveStore = create<LiveState>((set) => ({
   totals: emptyTotals,
   series: [],
   lastUpdated: 0,
+  sessionsOnline: 0,
+  uptimeSecs: 0,
+  totalErrors: 0,
+  fastpath: null,
   apply: (view, ts) =>
     set((s) => {
       const bps = sumBps(view.tunnels);
@@ -62,7 +70,22 @@ export const useLiveStore = create<LiveState>((set) => ({
         },
         series,
         lastUpdated: ts,
+        sessionsOnline: view.sessions_online ?? 0,
+        uptimeSecs: view.uptime_secs ?? 0,
+        totalErrors: view.total_errors ?? 0,
+        fastpath: view.fastpath ?? null,
       };
     }),
-  reset: () => set({ tunnels: [], clients: [], totals: emptyTotals, series: [], lastUpdated: 0 }),
+  reset: () =>
+    set({
+      tunnels: [],
+      clients: [],
+      totals: emptyTotals,
+      series: [],
+      lastUpdated: 0,
+      sessionsOnline: 0,
+      uptimeSecs: 0,
+      totalErrors: 0,
+      fastpath: null,
+    }),
 }));

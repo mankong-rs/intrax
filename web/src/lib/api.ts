@@ -24,10 +24,31 @@ export interface ClientView {
   ingress_bps: number;
 }
 
+export interface FastpathFlows {
+  splice: number;
+  ktls_copy: number;
+  userspace: number;
+}
+
+export interface FastpathFallbacks {
+  rate_limited: number;
+  zero_copy_off: number;
+  splice_unsupported: number;
+}
+
+export interface FastpathLive {
+  flows: FastpathFlows;
+  fallbacks: FastpathFallbacks;
+}
+
 export interface LiveView {
   total_active_flows: number;
   total_bytes_egress: number;
   total_bytes_ingress: number;
+  total_errors?: number;
+  sessions_online?: number;
+  uptime_secs?: number;
+  fastpath?: FastpathLive;
   tunnels: TunnelView[];
   clients: ClientView[];
 }
@@ -35,6 +56,7 @@ export interface LiveView {
 export interface LimitStatus {
   daily_quota: number;
   used_today: number;
+  reserved?: number;
   remaining: number;
   egress_bps: number;
   limited: boolean;
@@ -80,13 +102,173 @@ export async function fetchReport(from: number, to: number): Promise<Report | nu
 
 export type Role = "server" | "client" | "unknown";
 
+export interface BuildInfo {
+  version: string;
+  protocol_version: string;
+  git_sha?: string | null;
+  target: string;
+  os: string;
+  arch: string;
+  profile: string;
+  features: string[];
+}
+
 export interface Meta {
   role: Role;
   version: string;
+  protocol_version?: string;
+  build?: BuildInfo;
+  started_at?: number;
+  uptime_secs?: number;
 }
 
 export function fetchMeta(): Promise<Meta> {
   return getJson("/api/v1/meta");
+}
+
+export interface LinuxProbeDetail {
+  basic_ktls: boolean;
+  online_rekey: boolean;
+  splice: boolean;
+  enabled_ktls: boolean;
+  enabled_splice: boolean;
+  disable_reason?: string | null;
+}
+
+export interface SystemHost {
+  hostname?: string | null;
+  os_name?: string | null;
+  os_version?: string | null;
+  kernel_version?: string | null;
+  cpu_count?: number | null;
+  load_avg?: [number, number, number] | null;
+  memory_total_bytes?: number | null;
+  memory_used_bytes?: number | null;
+}
+
+export interface SystemProcess {
+  pid: number;
+  started_at: number;
+  uptime_secs: number;
+  rss_bytes?: number | null;
+  cpu_percent?: number | null;
+  open_fds?: number | null;
+}
+
+export interface LinuxConfigView {
+  ktls: string;
+  zero_copy: string;
+}
+
+export interface ServerSystemConfig {
+  config_path?: string | null;
+  transport: string;
+  bind: string;
+  control_port: number;
+  http_port?: number | null;
+  https_port?: number | null;
+  dashboard_bind: string;
+  dashboard_port?: number | null;
+  ledger_enabled: boolean;
+  audit_enabled: boolean;
+  limits_enabled: boolean;
+  max_clients?: number;
+  max_connections_per_client?: number;
+  linux: LinuxConfigView;
+}
+
+export interface ClientSystemConfig {
+  config_path?: string | null;
+  client_id?: string | null;
+  server_addr: string;
+  server_port: number;
+  transport: string;
+  dashboard_bind: string;
+  dashboard_port?: number | null;
+  tunnels: number;
+  linux: LinuxConfigView;
+}
+
+export interface PeerGroup {
+  version: string;
+  platform: string;
+  protocol: string;
+  count: number;
+}
+
+export interface SystemPeers {
+  total: number;
+  by_version: PeerGroup[];
+  unknown: number;
+}
+
+export interface SystemPeer {
+  server_version?: string | null;
+  server_platform?: string | null;
+  protocol_version?: string | null;
+  session_id?: number | null;
+  connected_since?: number | null;
+  last_pong_at?: number | null;
+}
+
+export interface SystemRuntime {
+  sessions_online: number;
+  handshake_failures_total: number;
+  session_takeovers_total: number;
+  admission_denied_total: number;
+  audit_write_errors_total: number;
+  config_reload_ok_total: number;
+  config_reload_error_total: number;
+  dashboard_auth_failures_total: number;
+}
+
+export interface SystemInfo {
+  build?: BuildInfo;
+  host?: SystemHost | null;
+  process?: SystemProcess | null;
+  config?: ServerSystemConfig | ClientSystemConfig | null;
+  fastpath?: {
+    probe: LinuxProbeDetail;
+    flows: FastpathFlows;
+    fallbacks: FastpathFallbacks;
+  } | null;
+  runtime?: SystemRuntime | null;
+  peers?: SystemPeers | null;
+  peer?: SystemPeer | null;
+}
+
+export function fetchSystem(): Promise<SystemInfo> {
+  return getJson("/api/v1/system");
+}
+
+export interface ServerTunnelInfo {
+  id: string;
+  tunnel_type: string;
+  public_port?: number | null;
+  domain?: string | null;
+  local_host: string;
+  local_port: number;
+  tls_terminate: boolean;
+  owner: string;
+  client_id?: string | null;
+  client_version?: string | null;
+  client_platform?: string | null;
+  protocol_version?: string | null;
+  client_transport?: string | null;
+  active_flows: number;
+  total_flows: number;
+  bytes_egress: number;
+  bytes_ingress: number;
+  errors: number;
+  daily_quota: number;
+  used_today: number;
+  reserved?: number;
+  remaining: number;
+  limited: boolean;
+}
+
+export function fetchServerTunnels(): Promise<ServerTunnelInfo[]> {
+  return getJson("/api/v1/tunnels");
 }
 
 export interface ClientConnection {
@@ -127,6 +309,13 @@ export interface ClientStatus {
   server_addr: string;
   server_port: number;
   transport: string;
+  server_version?: string | null;
+  server_platform?: string | null;
+  protocol_version?: string | null;
+  session_id?: number | null;
+  connected_since?: number | null;
+  uptime_secs?: number;
+  last_pong_at?: number | null;
   tunnels: ClientTunnel[];
   events: LogEntry[];
 }
@@ -215,6 +404,10 @@ export interface SessionInfo {
   owner: string;
   session_id: number;
   client_id: string | null;
+  protocol_version?: string;
+  client_version?: string | null;
+  client_platform?: string | null;
+  client_transport?: string | null;
   connected_since: number;
   tunnels: string[];
 }

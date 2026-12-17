@@ -6,7 +6,23 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { fetchLimitsConfig, saveLimitsConfig, type LimitSpec, type LimitsConfig } from "@/lib/api";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  fetchLimits,
+  fetchLimitsConfig,
+  saveLimitsConfig,
+  type LimitSpec,
+  type LimitsConfig,
+} from "@/lib/api";
+import { formatBytes } from "@/lib/format";
+import { usePolling } from "@/lib/hooks";
 
 const FIELDS: (keyof LimitSpec)[] = ["daily_egress_bytes", "egress_bps", "burst_bytes"];
 
@@ -58,6 +74,7 @@ export function Limits() {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [newClientId, setNewClientId] = useState("");
+  const { data: statuses } = usePolling(fetchLimits, 5000, Boolean(cfg));
 
   useEffect(() => {
     fetchLimitsConfig()
@@ -111,6 +128,44 @@ export function Limits() {
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>
         </Alert>
+      ) : null}
+
+      {statuses && statuses.length > 0 ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>实时用量</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>scope</TableHead>
+                  <TableHead>quota</TableHead>
+                  <TableHead>used</TableHead>
+                  <TableHead>reserved</TableHead>
+                  <TableHead>remaining</TableHead>
+                  <TableHead>limited</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {statuses.map(([id, st]) => (
+                  <TableRow key={id}>
+                    <TableCell className="font-medium">{id}</TableCell>
+                    <TableCell>
+                      {st.daily_quota ? formatBytes(st.daily_quota) : "unlimited"}
+                    </TableCell>
+                    <TableCell>{formatBytes(st.used_today)}</TableCell>
+                    <TableCell>{formatBytes(st.reserved ?? 0)}</TableCell>
+                    <TableCell>{st.daily_quota ? formatBytes(st.remaining) : "—"}</TableCell>
+                    <TableCell>
+                      {st.limited ? <Badge variant="destructive">limited</Badge> : "ok"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
       ) : null}
 
       <Card>
