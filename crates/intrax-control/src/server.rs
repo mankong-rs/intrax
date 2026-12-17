@@ -1811,6 +1811,38 @@ mod session_tests {
   }
 
   #[tokio::test]
+  async fn legacy_v1_1_session_registers_without_metadata() {
+    let core = test_core();
+    let (tx, mut rx, task) = spawn_session(&core);
+    tx.send(Message::Hello(intrax_core::msg::Hello {
+      version: ProtocolVersion { major: 1, minor: 1 },
+      token: "t".into(),
+      capabilities: crate::handshake::client_capabilities(),
+      client_id: None,
+      client_version: None,
+      client_platform: None,
+      client_transport: None,
+    }))
+    .unwrap();
+    match rx.recv().await.unwrap() {
+      Message::HelloResponse(r) => {
+        assert!(r.error.is_none(), "error={:?}", r.error);
+        assert_eq!(r.negotiated_version, ProtocolVersion { major: 1, minor: 1 });
+        assert!(r.server_version.is_some());
+      }
+      other => panic!("unexpected {other:?}"),
+    }
+    let list = core.sessions().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].protocol_version, "1.1");
+    assert!(list[0].client_version.is_none());
+    assert!(list[0].client_platform.is_none());
+    assert!(list[0].client_transport.is_none());
+    drop(tx);
+    task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
   async fn sessions_list_and_disconnect_notifies() {
     let core = test_core();
     let (tx, _rx) = mpsc::unbounded_channel();

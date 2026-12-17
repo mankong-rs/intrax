@@ -155,6 +155,56 @@ fn meta_payload(started_at: u64, uptime_secs: u64) -> Meta {
   }
 }
 
+#[derive(Serialize)]
+struct ReadyChecks {
+  config: bool,
+  endpoint: bool,
+}
+
+#[derive(Serialize)]
+struct ReadyResponse {
+  ready: bool,
+  checks: ReadyChecks,
+  errors: Vec<String>,
+}
+
+async fn readyz_handler(State(s): State<AppState>) -> Response {
+  let mut errors = Vec::new();
+  let config_ok = match s.client.config_path() {
+    None => true,
+    Some(path) => match std::fs::File::open(&path) {
+      Ok(_) => true,
+      Err(e) => {
+        errors.push(format!("config {path}: {e}"));
+        false
+      }
+    },
+  };
+  let snap = s.client.snapshot();
+  let endpoint_ok = !snap.server_addr.is_empty() && snap.server_port != 0;
+  if !endpoint_ok {
+    errors.push("server endpoint not configured".into());
+  }
+  let ready = config_ok && endpoint_ok;
+  let status = if ready {
+    StatusCode::OK
+  } else {
+    StatusCode::SERVICE_UNAVAILABLE
+  };
+  (
+    status,
+    Json(ReadyResponse {
+      ready,
+      checks: ReadyChecks {
+        config: config_ok,
+        endpoint: endpoint_ok,
+      },
+      errors,
+    }),
+  )
+    .into_response()
+}
+
 async fn meta_handler(State(s): State<AppState>) -> Json<Meta> {
   Json(meta_payload(s.client.started_at(), s.client.uptime_secs()))
 }
@@ -200,6 +250,7 @@ struct FallbacksView {
   rate_limited: u64,
   zero_copy_off: u64,
   splice_unsupported: u64,
+  ktls_unavailable: u64,
 }
 
 #[derive(Serialize)]
@@ -234,6 +285,7 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
   let sample = s.sampler.snapshot();
   let linux = s.client.linux_config();
   let started_at = s.client.started_at();
+  let fp = s.client.fastpath_snapshot();
   Json(SystemView {
     build: BuildDto::current(),
     host: sample.host,
@@ -264,8 +316,17 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
     },
     fastpath: FastpathView {
       probe: s.client.linux_probe(),
-      flows: FlowsView::default(),
-      fallbacks: FallbacksView::default(),
+      flows: FlowsView {
+        splice: fp.flows.splice,
+        ktls_copy: fp.flows.ktls_copy,
+        userspace: fp.flows.userspace,
+      },
+      fallbacks: FallbacksView {
+        rate_limited: fp.fallbacks.rate_limited,
+        zero_copy_off: fp.fallbacks.zero_copy_off,
+        splice_unsupported: fp.fallbacks.splice_unsupported,
+        ktls_unavailable: fp.fallbacks.ktls_unavailable,
+      },
     },
     peer: PeerView {
       server_version: snap.server_version,
@@ -339,6 +400,52 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
   let metrics = s.client.metrics();
   let mut text = intrax_metrics::prometheus::render(&metrics);
   text.push_str(&intrax_metrics::prometheus::render_build_info());
+  let snap = s.client.snapshot();
+  let state_name = match snap.connection {
+    intrax_control::state::ConnectionState::Connected { .. } => "connected",
+    intrax_control::state::ConnectionState::Reconnecting { .. } => "reconnecting",
+    intrax_control::state::ConnectionState::Connecting => "connecting",
+  };
+  text.push_str("# TYPE intrax_client_connected gauge\n");
+  text.push_str(&format!(
+    "intrax_client_connected{{state=\"{state_name}\"}} 1\n"
+  ));
+  text.push_str("# TYPE intrax_client_reconnects_total counter\n");
+  text.push_str(&format!(
+    "intrax_client_reconnects_total {}\n",
+    snap.reconnect_count
+  ));
+  if let Some(rtt) = snap.heartbeat_rtt_ms {
+    text.push_str("# TYPE intrax_client_heartbeat_rtt_ms gauge\n");
+    text.push_str(&format!("intrax_client_heartbeat_rtt_ms {rtt}\n"));
+  }
+  text.push_str("# TYPE intrax_client_uptime_seconds gauge\n");
+  text.push_str(&format!(
+    "intrax_client_uptime_seconds {}\n",
+    snap.uptime_secs
+  ));
+  let fp = s.client.fastpath_snapshot();
+  text.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");
+  for (mode, v) in [
+    ("splice", fp.flows.splice),
+    ("ktls_copy", fp.flows.ktls_copy),
+    ("userspace", fp.flows.userspace),
+  ] {
+    text.push_str(&format!(
+      "intrax_linux_fastpath_flows_total{{mode=\"{mode}\"}} {v}\n"
+    ));
+  }
+  text.push_str("# TYPE intrax_linux_fastpath_fallbacks_total counter\n");
+  for (reason, v) in [
+    ("rate_limited", fp.fallbacks.rate_limited),
+    ("zero_copy_off", fp.fallbacks.zero_copy_off),
+    ("splice_unsupported", fp.fallbacks.splice_unsupported),
+    ("ktls_unavailable", fp.fallbacks.ktls_unavailable),
+  ] {
+    text.push_str(&format!(
+      "intrax_linux_fastpath_fallbacks_total{{reason=\"{reason}\"}} {v}\n"
+    ));
+  }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -391,7 +498,7 @@ pub async fn serve(
         .route("/api/v1/system", get(system_handler))
         .route("/metrics", get(metrics_handler))
         .route("/healthz", get(|| async { StatusCode::OK }))
-        .route("/readyz", get(|| async { StatusCode::OK }))
+        .route("/readyz", get(readyz_handler))
         .route("/api/v1/status", get(status_handler))
         .route(
           "/api/v1/tunnels",
@@ -431,6 +538,26 @@ mod tests {
     assert_eq!(m.protocol_version, "1.2");
     assert_eq!(m.started_at, 100);
     assert_eq!(m.uptime_secs, 5);
+  }
+
+  #[tokio::test]
+  async fn readyz_reports_config_and_endpoint() {
+    let state = Arc::new(ClientState::new());
+    let app = AppState {
+      client: state.clone(),
+      manager: None,
+      sampler: SystemSampler::default(),
+    };
+    let resp = readyz_handler(State(app)).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    state.set_endpoint("127.0.0.1", 7000, "tcp");
+    let app = AppState {
+      client: state,
+      manager: None,
+      sampler: SystemSampler::default(),
+    };
+    let resp = readyz_handler(State(app)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
   }
 
   #[tokio::test]

@@ -34,6 +34,7 @@ export interface FastpathFallbacks {
   rate_limited: number;
   zero_copy_off: number;
   splice_unsupported: number;
+  ktls_unavailable?: number;
 }
 
 export interface FastpathLive {
@@ -171,6 +172,8 @@ export interface ServerSystemConfig {
   dashboard_port?: number | null;
   ledger_enabled: boolean;
   audit_enabled: boolean;
+  audit_max_bytes?: number;
+  audit_max_files?: number;
   limits_enabled: boolean;
   max_clients?: number;
   max_connections_per_client?: number;

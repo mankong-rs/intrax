@@ -59,6 +59,8 @@ describe("System page", () => {
           dashboard_port: 7500,
           ledger_enabled: true,
           audit_enabled: true,
+          audit_max_bytes: 67108864,
+          audit_max_files: 5,
           limits_enabled: true,
           linux: { ktls: "auto", zero_copy: "auto" },
         },
@@ -72,7 +74,12 @@ describe("System page", () => {
             disable_reason: "online key update unsupported (EBUSY/EKEYEXPIRED)",
           },
           flows: { splice: 0, ktls_copy: 0, userspace: 5 },
-          fallbacks: { rate_limited: 1, zero_copy_off: 0, splice_unsupported: 0 },
+          fallbacks: {
+            rate_limited: 1,
+            zero_copy_off: 0,
+            splice_unsupported: 0,
+            ktls_unavailable: 2,
+          },
         },
         runtime: {
           sessions_online: 1,
@@ -102,6 +109,8 @@ describe("System page", () => {
     expect(await screen.findByText("6.12.122")).toBeInTheDocument();
     expect(await screen.findByText("/tmp/server.toml")).toBeInTheDocument();
     expect(await screen.findByText("0.3.1")).toBeInTheDocument();
+    expect(await screen.findByText("64 MiB × 5")).toBeInTheDocument();
+    expect(await screen.findByText("fallback ktls_unavailable")).toBeInTheDocument();
     unmount();
   });
 

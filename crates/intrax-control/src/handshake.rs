@@ -46,6 +46,7 @@ pub fn negotiate_hello(server_token: &str, hello: &Hello) -> Result<HandshakeRes
 #[cfg(test)]
 mod tests {
   use super::*;
+  use intrax_core::{FromTlvs, ToTlvs};
 
   fn hello_with(token: &str, version: ProtocolVersion) -> Hello {
     Hello {
@@ -66,6 +67,20 @@ mod tests {
     assert_eq!(r.version, ProtocolVersion { major: 1, minor: 0 });
     assert!(r.capabilities.supports_transport(Transport::Tcp));
     assert!(r.capabilities.supports_tunnel(TunnelType::Tcp));
+  }
+
+  #[test]
+  fn legacy_v1_1_hello_negotiates_and_has_no_v12_metadata() {
+    let h = hello_with("secret", ProtocolVersion { major: 1, minor: 1 });
+    let tlvs = h.to_tlvs();
+    assert!(!tlvs.iter().any(|t| matches!(t.tag, 5..=7)));
+    let decoded = Hello::from_tlvs(&tlvs).unwrap();
+    assert_eq!(decoded.version, ProtocolVersion { major: 1, minor: 1 });
+    assert_eq!(decoded.client_version, None);
+    assert_eq!(decoded.client_platform, None);
+    assert_eq!(decoded.client_transport, None);
+    let r = negotiate_hello("secret", &decoded).unwrap();
+    assert_eq!(r.version, ProtocolVersion { major: 1, minor: 1 });
   }
 
   #[test]

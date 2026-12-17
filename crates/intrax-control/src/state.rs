@@ -83,6 +83,41 @@ impl LinuxProbeDetail {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientFastpathMode {
+  Splice,
+  KtlsCopy,
+  Userspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientFastpathFallback {
+  ZeroCopyOff,
+  SpliceUnsupported,
+  KtlsUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+pub struct ClientFastpathFlows {
+  pub splice: u64,
+  pub ktls_copy: u64,
+  pub userspace: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+pub struct ClientFastpathFallbacks {
+  pub rate_limited: u64,
+  pub zero_copy_off: u64,
+  pub splice_unsupported: u64,
+  pub ktls_unavailable: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+pub struct ClientFastpathSnapshot {
+  pub flows: ClientFastpathFlows,
+  pub fallbacks: ClientFastpathFallbacks,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
   pub ts: u64,
@@ -152,6 +187,12 @@ pub struct ClientState {
   linux_config: RwLock<LinuxConfig>,
   linux_probe: RwLock<LinuxProbeDetail>,
   last_pong_at: AtomicU64,
+  fastpath_splice: AtomicU64,
+  fastpath_ktls_copy: AtomicU64,
+  fastpath_userspace: AtomicU64,
+  fastpath_zero_copy_off: AtomicU64,
+  fastpath_splice_unsupported: AtomicU64,
+  fastpath_ktls_unavailable: AtomicU64,
   specs: RwLock<BTreeMap<String, TunnelSpec>>,
   events: Mutex<VecDeque<LogEntry>>,
   metrics: Arc<MetricsRegistry>,
@@ -177,6 +218,12 @@ impl ClientState {
       linux_config: RwLock::new(LinuxConfig::default()),
       linux_probe: RwLock::new(LinuxProbeDetail::default()),
       last_pong_at: AtomicU64::new(0),
+      fastpath_splice: AtomicU64::new(0),
+      fastpath_ktls_copy: AtomicU64::new(0),
+      fastpath_userspace: AtomicU64::new(0),
+      fastpath_zero_copy_off: AtomicU64::new(0),
+      fastpath_splice_unsupported: AtomicU64::new(0),
+      fastpath_ktls_unavailable: AtomicU64::new(0),
       specs: RwLock::new(BTreeMap::new()),
       events: Mutex::new(VecDeque::new()),
       metrics: Arc::new(MetricsRegistry::new()),
@@ -232,6 +279,40 @@ impl ClientState {
   pub fn set_pong(&self, ms: u64) {
     self.heartbeat_rtt_ms.store(ms, Ordering::Relaxed);
     self.last_pong_at.store(now_unix(), Ordering::Relaxed);
+  }
+
+  pub fn record_fastpath_mode(&self, mode: ClientFastpathMode) {
+    let c = match mode {
+      ClientFastpathMode::Splice => &self.fastpath_splice,
+      ClientFastpathMode::KtlsCopy => &self.fastpath_ktls_copy,
+      ClientFastpathMode::Userspace => &self.fastpath_userspace,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn record_fastpath_fallback(&self, reason: ClientFastpathFallback) {
+    let c = match reason {
+      ClientFastpathFallback::ZeroCopyOff => &self.fastpath_zero_copy_off,
+      ClientFastpathFallback::SpliceUnsupported => &self.fastpath_splice_unsupported,
+      ClientFastpathFallback::KtlsUnavailable => &self.fastpath_ktls_unavailable,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn fastpath_snapshot(&self) -> ClientFastpathSnapshot {
+    ClientFastpathSnapshot {
+      flows: ClientFastpathFlows {
+        splice: self.fastpath_splice.load(Ordering::Relaxed),
+        ktls_copy: self.fastpath_ktls_copy.load(Ordering::Relaxed),
+        userspace: self.fastpath_userspace.load(Ordering::Relaxed),
+      },
+      fallbacks: ClientFastpathFallbacks {
+        rate_limited: 0,
+        zero_copy_off: self.fastpath_zero_copy_off.load(Ordering::Relaxed),
+        splice_unsupported: self.fastpath_splice_unsupported.load(Ordering::Relaxed),
+        ktls_unavailable: self.fastpath_ktls_unavailable.load(Ordering::Relaxed),
+      },
+    }
   }
 
   pub fn started_at(&self) -> u64 {
@@ -499,6 +580,26 @@ mod tests {
     assert!(ok.enabled_ktls && ok.enabled_splice && ok.disable_reason.is_none());
     let na = LinuxProbeDetail::not_applicable("not linux");
     assert!(!na.enabled_ktls && na.disable_reason.as_deref() == Some("not linux"));
+  }
+
+  #[test]
+  fn client_fastpath_snapshot_counts_modes_and_fallbacks() {
+    let s = ClientState::new();
+    s.record_fastpath_mode(ClientFastpathMode::Splice);
+    s.record_fastpath_mode(ClientFastpathMode::KtlsCopy);
+    s.record_fastpath_mode(ClientFastpathMode::Userspace);
+    s.record_fastpath_mode(ClientFastpathMode::Userspace);
+    s.record_fastpath_fallback(ClientFastpathFallback::ZeroCopyOff);
+    s.record_fastpath_fallback(ClientFastpathFallback::SpliceUnsupported);
+    s.record_fastpath_fallback(ClientFastpathFallback::KtlsUnavailable);
+    let snap = s.fastpath_snapshot();
+    assert_eq!(snap.flows.splice, 1);
+    assert_eq!(snap.flows.ktls_copy, 1);
+    assert_eq!(snap.flows.userspace, 2);
+    assert_eq!(snap.fallbacks.rate_limited, 0);
+    assert_eq!(snap.fallbacks.zero_copy_off, 1);
+    assert_eq!(snap.fallbacks.splice_unsupported, 1);
+    assert_eq!(snap.fallbacks.ktls_unavailable, 1);
   }
 
   #[test]

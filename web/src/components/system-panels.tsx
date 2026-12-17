@@ -183,6 +183,16 @@ export function ConfigSummaryCard({
             />
             <Field label="ledger" value={server.ledger_enabled ? "enabled" : "disabled"} />
             <Field label="audit" value={server.audit_enabled ? "enabled" : "disabled"} />
+            {server.audit_max_bytes != null ? (
+              <Field
+                label="audit rotation"
+                value={
+                  server.audit_max_bytes === 0
+                    ? "disabled"
+                    : `${Math.round((server.audit_max_bytes / 1048576) * 10) / 10} MiB × ${server.audit_max_files ?? "—"}`
+                }
+              />
+            ) : null}
             <Field label="limits" value={server.limits_enabled ? "enabled" : "disabled"} />
             {server.max_clients != null ? (
               <Field label="max clients" value={String(server.max_clients)} />
@@ -273,6 +283,10 @@ export function FastpathCard({
           <Field
             label="fallback splice_unsupported"
             value={String(fallbacks?.splice_unsupported ?? 0)}
+          />
+          <Field
+            label="fallback ktls_unavailable"
+            value={String(fallbacks?.ktls_unavailable ?? 0)}
           />
         </div>
       </CardContent>

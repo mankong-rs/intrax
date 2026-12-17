@@ -306,8 +306,42 @@ impl Client {
                   .await
                 {
                   Ok(stream) => {
+                    #[allow(unused_mut)]
+                    let mut stream = stream;
                     let host = spec.local_host.clone();
                     let port = spec.local_port;
+                    let fastpath_state = self.state.clone();
+                    #[cfg(target_os = "linux")]
+                    let is_ktls = stream.ktls_stream().is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let is_ktls = false;
+                    #[cfg(target_os = "linux")]
+                    let zero_copy_auto =
+                      self.config.linux.zero_copy == intrax_core::config::LinuxToggle::Auto;
+                    #[cfg(target_os = "linux")]
+                    let ktls_auto =
+                      self.config.linux.ktls == intrax_core::config::LinuxToggle::Auto;
+                    if let Some(st) = &fastpath_state {
+                      if is_ktls {
+                        #[cfg(target_os = "linux")]
+                        if zero_copy_auto {
+                          st.record_fastpath_mode(crate::state::ClientFastpathMode::Splice);
+                        } else {
+                          st.record_fastpath_mode(crate::state::ClientFastpathMode::KtlsCopy);
+                          st.record_fastpath_fallback(
+                            crate::state::ClientFastpathFallback::ZeroCopyOff,
+                          );
+                        }
+                      } else {
+                        st.record_fastpath_mode(crate::state::ClientFastpathMode::Userspace);
+                        #[cfg(target_os = "linux")]
+                        if ktls_auto && st.linux_probe().enabled_ktls {
+                          st.record_fastpath_fallback(
+                            crate::state::ClientFastpathFallback::KtlsUnavailable,
+                          );
+                        }
+                      }
+                    }
                     if spec.tunnel_type == TunnelType::Udp {
                       let (dr, dw) = stream.split();
                       let (dr, dw) = match &counters {
@@ -325,6 +359,8 @@ impl Client {
                     } else {
                       #[cfg(target_os = "linux")]
                       let zero_copy = self.config.linux.zero_copy;
+                      #[cfg(target_os = "linux")]
+                      let task_state = fastpath_state;
                       tokio::spawn(async move {
                         match TcpStream::connect((host.as_str(), port)).await {
                           Ok(socket) => {
@@ -345,13 +381,20 @@ impl Client {
                                   .unwrap_or_default(),
                                 egress_handles: Vec::new(),
                               };
-                              let _ = intrax_io::linux::splice_relay::relay_splice(
+                              if let Ok(outcome) = intrax_io::linux::splice_relay::relay_splice(
                                 ktls,
                                 socket,
                                 Vec::new(),
                                 meters,
                               )
-                              .await;
+                              .await
+                                && outcome.fell_back
+                                && let Some(st) = &task_state
+                              {
+                                st.record_fastpath_fallback(
+                                  crate::state::ClientFastpathFallback::SpliceUnsupported,
+                                );
+                              }
                               return;
                             }
                             let (dr, dw) = stream.split();
