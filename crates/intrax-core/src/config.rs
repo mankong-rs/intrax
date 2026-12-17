@@ -240,6 +240,121 @@ impl LimitsConfig {
   }
 }
 
+fn default_smtp_port() -> u16 {
+  587
+}
+
+fn default_webhook_timeout() -> u64 {
+  5
+}
+
+fn default_min_interval() -> u64 {
+  300
+}
+
+fn default_cert_warn_days() -> u32 {
+  30
+}
+
+/// 主动告警配置（默认关闭；webhook 与/或 SMTP 至少配置一个通道才可启用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertsConfig {
+  pub enabled: bool,
+  pub webhook_url: Option<String>,
+  pub webhook_timeout_secs: u64,
+  pub min_interval_secs: u64,
+  pub cert_warn_days: u32,
+  pub smtp_host: Option<String>,
+  pub smtp_port: u16,
+  pub smtp_from: Option<String>,
+  pub smtp_to: Vec<String>,
+  pub smtp_username: Option<String>,
+  pub smtp_password_env: Option<String>,
+  pub smtp_password_file: Option<String>,
+  /// starttls（默认）| tls | none
+  pub smtp_tls: String,
+}
+
+impl Default for AlertsConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      webhook_url: None,
+      webhook_timeout_secs: default_webhook_timeout(),
+      min_interval_secs: default_min_interval(),
+      cert_warn_days: default_cert_warn_days(),
+      smtp_host: None,
+      smtp_port: default_smtp_port(),
+      smtp_from: None,
+      smtp_to: Vec::new(),
+      smtp_username: None,
+      smtp_password_env: None,
+      smtp_password_file: None,
+      smtp_tls: "starttls".into(),
+    }
+  }
+}
+
+impl AlertsConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if let Some(url) = &self.webhook_url {
+      if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(IntraxError::InvalidData(
+          "alerts.webhook_url must start with http:// or https://".into(),
+        ));
+      }
+      if self.webhook_timeout_secs == 0 || self.webhook_timeout_secs > 120 {
+        return Err(IntraxError::InvalidData(
+          "alerts.webhook_timeout_secs must be 1..=120".into(),
+        ));
+      }
+    }
+    if self.min_interval_secs > 86400 {
+      return Err(IntraxError::InvalidData(
+        "alerts.min_interval_secs must be <= 86400".into(),
+      ));
+    }
+    if self.cert_warn_days == 0 || self.cert_warn_days > 3650 {
+      return Err(IntraxError::InvalidData(
+        "alerts.cert_warn_days must be 1..=3650".into(),
+      ));
+    }
+    if !matches!(self.smtp_tls.as_str(), "starttls" | "tls" | "none") {
+      return Err(IntraxError::InvalidData(
+        "alerts.smtp_tls must be starttls|tls|none".into(),
+      ));
+    }
+    let smtp_any = self.smtp_host.is_some()
+      || self.smtp_from.is_some()
+      || !self.smtp_to.is_empty()
+      || self.smtp_username.is_some();
+    if smtp_any {
+      if self.smtp_host.as_deref().unwrap_or("").is_empty() {
+        return Err(IntraxError::InvalidData("alerts.smtp_host required".into()));
+      }
+      if self.smtp_port == 0 {
+        return Err(IntraxError::InvalidPort {
+          port: self.smtp_port,
+        });
+      }
+      if self.smtp_from.as_deref().unwrap_or("").is_empty() {
+        return Err(IntraxError::InvalidData("alerts.smtp_from required".into()));
+      }
+      if self.smtp_to.is_empty() || self.smtp_to.iter().any(|x| x.is_empty()) {
+        return Err(IntraxError::InvalidData(
+          "alerts.smtp_to must contain at least one address".into(),
+        ));
+      }
+    }
+    if self.enabled && self.webhook_url.is_none() && !smtp_any {
+      return Err(IntraxError::InvalidData(
+        "alerts.enabled requires webhook_url or smtp_host".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
@@ -272,6 +387,8 @@ pub struct ServerConfig {
   pub dashboard_tokens: Vec<DashboardTokenConfig>,
   /// 客户端身份绑定（默认 off）。
   pub identity: IdentityConfig,
+  /// 主动告警配置（默认关闭）。
+  pub alerts: AlertsConfig,
   /// 审计日志路径（可选；缺省关闭审计）。
   pub audit_log: Option<String>,
   /// 审计日志轮转阈值（字节；0=不轮转）。
@@ -306,6 +423,7 @@ impl Default for ServerConfig {
       dashboard_token: None,
       dashboard_tokens: Vec::new(),
       identity: IdentityConfig::default(),
+      alerts: AlertsConfig::default(),
       audit_log: None,
       audit_max_bytes: DEFAULT_AUDIT_MAX_BYTES,
       audit_max_files: DEFAULT_AUDIT_MAX_FILES,
@@ -318,6 +436,7 @@ impl ServerConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     self.limits.validate()?;
     self.identity.validate()?;
+    self.alerts.validate()?;
     validate_dashboard_tokens(&self.dashboard_tokens)?;
     if self.audit_max_files == 0 || self.audit_max_files > 100 {
       return Err(IntraxError::InvalidData(
@@ -388,6 +507,8 @@ pub struct ClientConfig {
   pub dashboard_token: Option<String>,
   /// 面板多身份 token（viewer/admin）。
   pub dashboard_tokens: Vec<DashboardTokenConfig>,
+  /// 主动告警配置（默认关闭）。
+  pub alerts: AlertsConfig,
   /// Linux 平台加速开关。
   pub linux: LinuxConfig,
 }
@@ -408,6 +529,7 @@ impl Default for ClientConfig {
       dashboard_bind: None,
       dashboard_token: None,
       dashboard_tokens: Vec::new(),
+      alerts: AlertsConfig::default(),
       linux: LinuxConfig::default(),
     }
   }
@@ -416,6 +538,7 @@ impl Default for ClientConfig {
 impl ClientConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     validate_dashboard_tokens(&self.dashboard_tokens)?;
+    self.alerts.validate()?;
     if let Some(id) = &self.client_id {
       validate_client_id(id)?;
     }

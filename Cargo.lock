@@ -870,6 +870,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "webpki-root-certs",
 ]
 
 [[package]]

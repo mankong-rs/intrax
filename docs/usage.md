@@ -96,6 +96,29 @@ bind = "enforce"  # off | warn | enforce；warn 仅审计/指标，enforce 拒�
 fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
+### 主动告警（v0.6，可选，默认关闭）
+
+```toml
+[alerts]
+enabled = true
+webhook_url = "https://hooks.example.com/intrax"  # 也可同时配置 SMTP
+webhook_timeout_secs = 5
+min_interval_secs = 300  # 同事件+dedupe 冷却去重
+cert_warn_days = 30
+# smtp_host = "smtp.example.com"
+# smtp_port = 587
+# smtp_from = "intrax@example.com"
+# smtp_to = ["ops@example.com"]
+# smtp_username = "intrax"
+# smtp_password_env = "INTRAX_SMTP_PASSWORD"  # 或 smtp_password_file = "/etc/intrax/smtp.pass"
+# smtp_tls = "starttls"  # starttls | tls | none
+```
+
+- 内置事件：`certificate.expiring` / `certificate.expired` / `certificate.error`、`config.reload_failed`、`audit.write_error`。
+- 有界队列（满时丢弃并计数）、每事件 3 次重试、冷却去重；发送不阻塞主流程。Webhook 发送 JSON，SMTP 密码只从 env/文件读取。
+- Prometheus 输出 `intrax_alerts_sent_total{event,result="ok|error|skipped|dropped"}` 与 `intrax_alerts_queue_depth`。
+- 支持热更新 `[alerts]`（面板 reload/SIGHUP）；失败仅记录告警/日志。
+
 `server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA 证书、注册 token、identity 配置与面板 tokens，
 新连接生效、旧连接保持；失败保留旧运行态并写错误审计。客户端 SIGHUP 会重新读取证书/CA/token 与面板
 tokens，成功后触发重连并写日志；transport/`[linux]` 变更仍需重启。QUIC 控制连接的证书热轮换限制见

@@ -96,7 +96,7 @@ intrax-server gencert ./certs
 | `audit_max_files`    | u32?    | 审计保留文件数（含当前，1..=100），默认 5；轮转为 `.1..N` |
 
 > `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6 起 SIGHUP/面板 reload 还会热更新证书（TLS/HTTPS/CA）、注册 token、`[identity]` 与 `[[dashboard_tokens]]`（新连接生效、旧连接保持；失败保留旧态）；客户端 SIGHUP 重新加载凭据并重连。
-> 面板支持多 token 角色（`viewer`/`admin`，legacy `dashboard_token` 视为 admin，viewer 写操作 403）；`[identity] bind="warn|enforce"` 可将 `client_id` 绑定到客户端叶子证书 SHA-256 指纹（错误码 11）。详见 `docs/usage.md` 与 `packaging/*.toml.example`。
+> 面板支持多 token 角色（`viewer`/`admin`，legacy `dashboard_token` 视为 admin，viewer 写操作 403）；`[identity] bind="warn|enforce"` 可将 `client_id` 绑定到客户端叶子证书 SHA-256 指纹（错误码 11）。`[alerts]` 可选配置 Webhook JSON 与 SMTP 告警（默认关闭，支持热更新）。详见 `docs/usage.md` 与 `packaging/*.toml.example`。
 >
 > 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
 

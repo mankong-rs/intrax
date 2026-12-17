@@ -34,6 +34,21 @@ dashboard_bind = "127.0.0.1"
 # [identity.clients."office-nas"]
 # fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+# v0.6：主动告警（默认关闭；webhook 与/或 SMTP 至少配置一个通道；密码仅通过 env/file 提供）
+# [alerts]
+# enabled = false
+# webhook_url = "https://hooks.example.com/intrax"
+# webhook_timeout_secs = 5
+# min_interval_secs = 300
+# cert_warn_days = 30
+# smtp_host = "smtp.example.com"
+# smtp_port = 587
+# smtp_from = "intrax@example.com"
+# smtp_to = ["ops@example.com"]
+# smtp_username = "intrax"
+# smtp_password_env = "INTRAX_SMTP_PASSWORD"
+# smtp_tls = "starttls"   # starttls | tls | none
+
 # 访客侧 HTTP/HTTPS 终结（可选）。
 # http_port = 8080
 # https_port = 8443

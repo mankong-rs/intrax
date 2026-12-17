@@ -14,6 +14,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use intrax_control::alerts::AlertDispatcher;
 use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
 use intrax_control::state::LinuxProbeDetail;
 use intrax_core::ServerConfig;
@@ -62,6 +63,7 @@ struct AppState {
   transport: String,
   sampler: SystemSampler,
   certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
+  alerts: Option<AlertDispatcher>,
 }
 
 fn now_ts() -> u64 {
@@ -86,6 +88,7 @@ pub struct DashboardCtx {
   pub config: ServerConfig,
   pub transport: String,
   pub certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
+  pub alerts: Option<AlertDispatcher>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -116,6 +119,7 @@ pub async fn serve(
     transport: ctx.transport,
     sampler,
     certificates: ctx.certificates,
+    alerts: ctx.alerts,
   };
 
   let hs = state.clone();
@@ -210,6 +214,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   text.push_str(&intrax_metrics::prometheus::render_storage_metrics(
     &storage,
   ));
+  if let Some(alerts) = &state.alerts {
+    text.push_str(&alerts.render_prometheus());
+  }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -1339,6 +1346,7 @@ mod tests {
       transport: "tcp".into(),
       sampler: SystemSampler::default(),
       certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
+      alerts: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1395,6 +1403,7 @@ mod tests {
       transport: "tcp".into(),
       sampler: SystemSampler::default(),
       certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
+      alerts: None,
     }
   }
 

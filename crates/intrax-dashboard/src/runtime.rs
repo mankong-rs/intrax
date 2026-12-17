@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use intrax_control::alerts::{Alert, AlertDispatcher, dispatch_certificate_alerts};
 use intrax_control::audit::{AuditEvent, AuditLog};
 use intrax_control::config_file::parse_server_toml;
 use intrax_control::server::{ControlReload, ReloadableTerminator};
@@ -71,6 +72,7 @@ pub struct RuntimeConfig {
   control: Option<ControlReload>,
   tls_reload: Arc<Mutex<Option<TlsReload>>>,
   certificates: Option<Arc<RwLock<Vec<CertificateInfo>>>>,
+  alerts: Option<AlertDispatcher>,
 }
 
 impl RuntimeConfig {
@@ -92,6 +94,7 @@ impl RuntimeConfig {
       control: None,
       tls_reload: Arc::new(Mutex::new(None)),
       certificates: None,
+      alerts: None,
     }
   }
 
@@ -111,6 +114,16 @@ impl RuntimeConfig {
 
   pub fn with_certificates(mut self, certificates: Arc<RwLock<Vec<CertificateInfo>>>) -> Self {
     self.certificates = Some(certificates);
+    self
+  }
+
+  pub fn with_alerts(mut self, alerts: AlertDispatcher) -> Self {
+    self.alerts = Some(alerts);
+    self
+  }
+
+  pub fn with_alerts_opt(mut self, alerts: Option<AlertDispatcher>) -> Self {
+    self.alerts = alerts;
     self
   }
 
@@ -152,6 +165,13 @@ impl RuntimeConfig {
     }
     if let Err(e) = &result {
       tracing::warn!("config reload failed: {e}");
+      if let Some(alerts) = &self.alerts {
+        alerts.dispatch(Alert::new(
+          "config.reload_failed",
+          "error",
+          format!("config reload failed: {e}"),
+        ));
+      }
     }
     result
   }
@@ -208,6 +228,13 @@ impl RuntimeConfig {
       return Err("certificate expired or unreadable".into());
     }
 
+    if new.alerts != stored.alerts {
+      if let Some(alerts) = &self.alerts {
+        alerts.update_config(new.alerts.clone());
+      }
+      stored.alerts = new.alerts.clone();
+      report.changed.push("alerts".into());
+    }
     if new.limits != stored.limits {
       self.limiter.apply_limits(new.limits.clone());
       stored.limits = new.limits.clone();
@@ -330,6 +357,7 @@ impl RuntimeConfig {
       && tls_handles.is_some()
     {
       log_certificate_warnings(&new_certs);
+      dispatch_certificate_alerts(self.alerts.as_ref(), &new_certs, new.alerts.cert_warn_days);
       *certs.write().unwrap_or_else(|e| e.into_inner()) = new_certs;
     }
     if !report.warnings.is_empty() {

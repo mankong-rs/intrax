@@ -106,6 +106,18 @@ async fn run(
   }
   state.set_linux_config(config.linux);
 
+  let alerts = if config.alerts.enabled {
+    Some(intrax_control::alerts::AlertDispatcher::new(
+      config.alerts.clone(),
+    ))
+  } else {
+    None
+  };
+  intrax_control::alerts::dispatch_certificate_alerts(
+    alerts.as_ref(),
+    &state.certificates(),
+    config.alerts.cert_warn_days,
+  );
   let shared_config = Arc::new(std::sync::RwLock::new(config.clone()));
   let token_handle = Arc::new(std::sync::RwLock::new(config.token.clone()));
   let client_auth = intrax_client_dashboard::auth_state_from_config(&config);
@@ -142,6 +154,7 @@ async fn run(
     let st = state.clone();
     let h = handle.clone();
     let path = config_path.clone();
+    let alert_d = alerts.clone();
     tokio::spawn(async move {
       while hup.recv().await.is_some() {
         let path = path.clone();
@@ -157,7 +170,16 @@ async fn run(
               ("ca", Path::new(&next.ca_cert_path)),
             ]);
             intrax_io::cert::log_certificate_warnings(&certs);
+            let certs_for_alerts = certs.clone();
             st.set_certificates(certs);
+            if let Some(a) = &alert_d {
+              a.update_config(next.alerts.clone());
+              intrax_control::alerts::dispatch_certificate_alerts(
+                Some(a),
+                &certs_for_alerts,
+                next.alerts.cert_warn_days,
+              );
+            }
             *token.write().unwrap_or_else(|e| e.into_inner()) = next.token.clone();
             *shared.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
             auth.set_tokens(intrax_client_dashboard::auth_tokens_from_config(&next));
@@ -276,6 +298,7 @@ fn reload_client_config(
   next.ca_cert_path = new.ca_cert_path;
   next.dashboard_token = new.dashboard_token;
   next.dashboard_tokens = new.dashboard_tokens;
+  next.alerts = new.alerts;
   let certs = intrax_io::cert::inspect_certificates(&[
     ("client", Path::new(&next.client_cert_path)),
     ("ca", Path::new(&next.ca_cert_path)),

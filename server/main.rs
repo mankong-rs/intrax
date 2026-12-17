@@ -194,6 +194,18 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
   }
 
+  let alerts = if config.alerts.enabled {
+    Some(intrax_control::alerts::AlertDispatcher::new(
+      config.alerts.clone(),
+    ))
+  } else {
+    None
+  };
+  intrax_control::alerts::dispatch_certificate_alerts(
+    alerts.as_ref(),
+    &certificates.read().unwrap_or_else(|e| e.into_inner()),
+    config.alerts.cert_warn_days,
+  );
   let runtime = Arc::new(
     intrax_dashboard::RuntimeConfig::new(
       config_path,
@@ -204,7 +216,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       runtime_metrics.clone(),
     )
     .with_control_reload(control_reload.clone())
-    .with_certificates(certificates.clone()),
+    .with_certificates(certificates.clone())
+    .with_alerts_opt(alerts.clone()),
   );
   #[cfg(unix)]
   {
@@ -341,11 +354,41 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       config: dashboard_config,
       transport: transport_name.to_string(),
       certificates,
+      alerts: alerts.clone(),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {
       if let Err(e) = intrax_dashboard::serve(&dashboard_bind, port, ctx, auth, sr).await {
         tracing::error!("dashboard error: {e}");
+      }
+    });
+  }
+  if let Some(dispatcher) = alerts.clone() {
+    let rt_metrics = runtime_metrics.clone();
+    let mut sr = shutdown_rx.clone();
+    tokio::spawn(async move {
+      let mut seen = rt_metrics.snapshot().audit_write_errors_total;
+      let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+      loop {
+        tokio::select! {
+          _ = tick.tick() => {
+            let now = rt_metrics.snapshot().audit_write_errors_total;
+            if now > seen {
+              dispatcher.dispatch(
+                intrax_control::alerts::Alert::new(
+                  "audit.write_error",
+                  "error",
+                  format!("audit write errors increased by {}", now - seen),
+                )
+                .with_details(serde_json::json!({"total": now, "dedupe": "audit_write_error"})),
+              );
+              seen = now;
+            }
+          }
+          _ = sr.changed() => {
+            if *sr.borrow() { break; }
+          }
+        }
       }
     });
   }

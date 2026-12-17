@@ -1,6 +1,6 @@
 use intrax_core::config::{
-  DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DashboardRole, DashboardTokenConfig,
-  IdentityBind, IdentityConfig, LimitsConfig, LinuxConfig, LinuxToggle,
+  AlertsConfig, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DashboardRole,
+  DashboardTokenConfig, IdentityBind, IdentityConfig, LimitsConfig, LinuxConfig, LinuxToggle,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -32,6 +32,56 @@ fn parse_linux(t: LinuxToml) -> Result<LinuxConfig, String> {
     ktls: parse_linux_toggle("ktls", t.ktls)?,
     zero_copy: parse_linux_toggle("zero_copy", t.zero_copy)?,
   })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub webhook_url: Option<String>,
+  #[serde(default)]
+  pub webhook_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub min_interval_secs: Option<u64>,
+  #[serde(default)]
+  pub cert_warn_days: Option<u32>,
+  #[serde(default)]
+  pub smtp_host: Option<String>,
+  #[serde(default)]
+  pub smtp_port: Option<u16>,
+  #[serde(default)]
+  pub smtp_from: Option<String>,
+  #[serde(default)]
+  pub smtp_to: Vec<String>,
+  #[serde(default)]
+  pub smtp_username: Option<String>,
+  #[serde(default)]
+  pub smtp_password_env: Option<String>,
+  #[serde(default)]
+  pub smtp_password_file: Option<String>,
+  #[serde(default)]
+  pub smtp_tls: Option<String>,
+}
+
+fn parse_alerts(t: AlertsToml) -> AlertsConfig {
+  let d = AlertsConfig::default();
+  AlertsConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    webhook_url: t.webhook_url,
+    webhook_timeout_secs: t.webhook_timeout_secs.unwrap_or(d.webhook_timeout_secs),
+    min_interval_secs: t.min_interval_secs.unwrap_or(d.min_interval_secs),
+    cert_warn_days: t.cert_warn_days.unwrap_or(d.cert_warn_days),
+    smtp_host: t.smtp_host,
+    smtp_port: t.smtp_port.unwrap_or(d.smtp_port),
+    smtp_from: t.smtp_from,
+    smtp_to: t.smtp_to,
+    smtp_username: t.smtp_username,
+    smtp_password_env: t.smtp_password_env,
+    smtp_password_file: t.smtp_password_file,
+    smtp_tls: t.smtp_tls.unwrap_or(d.smtp_tls),
+  }
 }
 
 #[derive(Deserialize, Default)]
@@ -132,6 +182,8 @@ pub struct ServerToml {
   #[serde(default)]
   pub identity: IdentityToml,
   #[serde(default)]
+  pub alerts: AlertsToml,
+  #[serde(default)]
   pub audit_log: Option<String>,
   #[serde(default)]
   pub audit_max_bytes: Option<u64>,
@@ -197,6 +249,8 @@ pub struct ClientToml {
   pub dashboard_token: Option<String>,
   #[serde(default)]
   pub dashboard_tokens: Vec<DashboardTokenToml>,
+  #[serde(default)]
+  pub alerts: AlertsToml,
   #[serde(default)]
   pub linux: LinuxToml,
 }
@@ -273,6 +327,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_token,
     dashboard_tokens,
     identity,
+    alerts: parse_alerts(t.alerts),
     audit_log: t.audit_log,
     audit_max_bytes: t.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES),
     audit_max_files: t.audit_max_files.unwrap_or(DEFAULT_AUDIT_MAX_FILES),
@@ -322,6 +377,7 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     dashboard_bind: t.dashboard_bind,
     dashboard_token: t.dashboard_token,
     dashboard_tokens: parse_dashboard_tokens(t.dashboard_tokens)?,
+    alerts: parse_alerts(t.alerts),
     linux: parse_linux(t.linux)?,
   };
   config.validate().map_err(|e| e.to_string())?;
@@ -539,6 +595,27 @@ dashboard_bind = "0.0.0.0"
     assert!(write_server_limits(&path, &limits).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn parse_server_alerts_config_and_validation() {
+    let toml = format!(
+      "{SERVER_TOML}\n[alerts]\nenabled = true\nwebhook_url = \"https://hooks.example.com/intrax\"\nwebhook_timeout_secs = 3\nmin_interval_secs = 60\ncert_warn_days = 10\nsmtp_host = \"smtp.example.com\"\nsmtp_port = 587\nsmtp_from = \"intrax@example.com\"\nsmtp_to = [\"ops@example.com\"]\nsmtp_username = \"u\"\nsmtp_password_env = \"INTRAX_SMTP_PASSWORD\"\nsmtp_tls = \"starttls\"\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert!(cfg.alerts.enabled);
+    assert_eq!(cfg.alerts.cert_warn_days, 10);
+    assert_eq!(cfg.alerts.smtp_to, vec!["ops@example.com"]);
+    assert!(parse_server_toml(&format!("{SERVER_TOML}\n[alerts]\nenabled = true\n")).is_err());
+    assert!(
+      parse_server_toml(&format!(
+        "{SERVER_TOML}\n[alerts]\nwebhook_url = \"ftp://x\"\n"
+      ))
+      .is_err()
+    );
+    assert!(
+      parse_server_toml(&format!("{SERVER_TOML}\n[alerts]\nsmtp_tls = \"weird\"\n")).is_err()
+    );
   }
 
   #[test]
