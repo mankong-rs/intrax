@@ -20,6 +20,19 @@ pub enum AdmissionDenied {
   FlowCap,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxFastpathMode {
+  Splice,
+  KtlsCopy,
+  Userspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxFallbackReason {
+  RateLimited,
+  ZeroCopyOff,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
   sessions_online: AtomicI64,
@@ -35,6 +48,11 @@ struct Inner {
   config_reload_ok: AtomicU64,
   config_reload_error: AtomicU64,
   dashboard_auth_failures: AtomicU64,
+  linux_splice_flows: AtomicU64,
+  linux_ktls_copy_flows: AtomicU64,
+  linux_userspace_flows: AtomicU64,
+  linux_fallback_rate_limited: AtomicU64,
+  linux_fallback_zero_copy_off: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
@@ -121,6 +139,23 @@ impl RuntimeMetrics {
       .fetch_add(1, Ordering::Relaxed);
   }
 
+  pub fn linux_fastpath_flow(&self, mode: LinuxFastpathMode) {
+    let c = match mode {
+      LinuxFastpathMode::Splice => &self.inner.linux_splice_flows,
+      LinuxFastpathMode::KtlsCopy => &self.inner.linux_ktls_copy_flows,
+      LinuxFastpathMode::Userspace => &self.inner.linux_userspace_flows,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn linux_fastpath_fallback(&self, reason: LinuxFallbackReason) {
+    let c = match reason {
+      LinuxFallbackReason::RateLimited => &self.inner.linux_fallback_rate_limited,
+      LinuxFallbackReason::ZeroCopyOff => &self.inner.linux_fallback_zero_copy_off,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+  }
+
   pub fn snapshot(&self) -> RuntimeSnapshot {
     let handshake = [
       &self.inner.handshake_auth,
@@ -205,6 +240,27 @@ impl RuntimeMetrics {
       "intrax_dashboard_auth_failures_total {}\n",
       self.inner.dashboard_auth_failures.load(Ordering::Relaxed)
     ));
+    out.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");
+    for (mode, c) in [
+      ("splice", &self.inner.linux_splice_flows),
+      ("ktls_copy", &self.inner.linux_ktls_copy_flows),
+      ("userspace", &self.inner.linux_userspace_flows),
+    ] {
+      out.push_str(&format!(
+        "intrax_linux_fastpath_flows_total{{mode=\"{mode}\"}} {}\n",
+        c.load(Ordering::Relaxed)
+      ));
+    }
+    out.push_str("# TYPE intrax_linux_fastpath_fallbacks_total counter\n");
+    for (reason, c) in [
+      ("rate_limited", &self.inner.linux_fallback_rate_limited),
+      ("zero_copy_off", &self.inner.linux_fallback_zero_copy_off),
+    ] {
+      out.push_str(&format!(
+        "intrax_linux_fastpath_fallbacks_total{{reason=\"{reason}\"}} {}\n",
+        c.load(Ordering::Relaxed)
+      ));
+    }
     out
   }
 }
@@ -234,6 +290,11 @@ mod tests {
     m.config_reload(true);
     m.config_reload(false);
     m.dashboard_auth_failure();
+    m.linux_fastpath_flow(LinuxFastpathMode::Splice);
+    m.linux_fastpath_flow(LinuxFastpathMode::KtlsCopy);
+    m.linux_fastpath_flow(LinuxFastpathMode::Userspace);
+    m.linux_fastpath_fallback(LinuxFallbackReason::RateLimited);
+    m.linux_fastpath_fallback(LinuxFallbackReason::ZeroCopyOff);
 
     let snap = m.snapshot();
     assert_eq!(snap.sessions_online, 1);
@@ -260,6 +321,11 @@ mod tests {
       "intrax_config_reload_total{result=\"ok\"} 1",
       "intrax_config_reload_total{result=\"error\"} 1",
       "intrax_dashboard_auth_failures_total 1",
+      "intrax_linux_fastpath_flows_total{mode=\"splice\"} 1",
+      "intrax_linux_fastpath_flows_total{mode=\"ktls_copy\"} 1",
+      "intrax_linux_fastpath_flows_total{mode=\"userspace\"} 1",
+      "intrax_linux_fastpath_fallbacks_total{reason=\"rate_limited\"} 1",
+      "intrax_linux_fastpath_fallbacks_total{reason=\"zero_copy_off\"} 1",
     ] {
       assert!(text.contains(needle), "missing {needle}\n{text}");
     }

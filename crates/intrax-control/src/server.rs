@@ -19,7 +19,8 @@ use intrax_io::transport::{
 };
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{
-  AdmissionDenied, CountingRead, CountingWrite, HandshakeFailure, MetricsRegistry, RuntimeMetrics,
+  AdmissionDenied, CountingRead, CountingWrite, HandshakeFailure, LinuxFallbackReason,
+  LinuxFastpathMode, MetricsRegistry, RuntimeMetrics,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -403,13 +404,19 @@ impl ServerCore {
       None => Vec::new(),
     };
     let zero_copy_auto = self.linux.zero_copy == LinuxToggle::Auto;
+    let rate_limited = limit_handles.iter().any(|h| h.has_rate_limit());
+    #[cfg(target_os = "linux")]
+    let is_ktls = stream.ktls_stream().is_some();
+    #[cfg(not(target_os = "linux"))]
+    let is_ktls = false;
     let fallback_socket: Box<dyn FlowIo> = match socket {
       FlowSocket::Tcp(tcp_socket) => {
         #[cfg(target_os = "linux")]
         if zero_copy_auto
-          && limit_handles.iter().all(|h| !h.has_rate_limit())
+          && !rate_limited
           && let Some(ktls) = stream.ktls_stream()
         {
+          self.runtime.linux_fastpath_flow(LinuxFastpathMode::Splice);
           let meters = intrax_io::linux::splice_relay::SpliceMeters {
             tunnel_to_socket: egress_targets,
             socket_to_tunnel: ingress_targets,
@@ -436,6 +443,24 @@ impl ServerCore {
         boxed
       }
     };
+    if is_ktls {
+      self
+        .runtime
+        .linux_fastpath_flow(LinuxFastpathMode::KtlsCopy);
+      if rate_limited {
+        self
+          .runtime
+          .linux_fastpath_fallback(LinuxFallbackReason::RateLimited);
+      } else if !zero_copy_auto {
+        self
+          .runtime
+          .linux_fastpath_fallback(LinuxFallbackReason::ZeroCopyOff);
+      }
+    } else {
+      self
+        .runtime
+        .linux_fastpath_flow(LinuxFastpathMode::Userspace);
+    }
     let (dr, dw) = stream.split();
     let dr: Box<dyn DataRead> = if limit_handles.is_empty() {
       Box::new(CountingRead::new(dr, egress_targets))
