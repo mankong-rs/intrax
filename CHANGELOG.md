@@ -2,6 +2,21 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.6.1（2026-12-18）
+
+v0.6 系列首个正式发布补丁（包含 v0.6.0 全部功能，并修复 v0.6.0 release 执行问题）：
+
+- **发布修复**：私有组织仓库不支持 GitHub artifact attestations，移除 `github-attestations` 配置并重新生成 release workflow；
+  CI 跨版本 compat job 改用带 `GITHUB_TOKEN` 的 `gh release download` 下载上一版本私有 Release 资产；
+  修复 Windows 构建 `#[cfg(unix)]` 函数 dead_code 警告。
+- **客户端身份绑定**：`[identity] bind = "off|warn|enforce"` + `client_id` ↔ 叶子证书 SHA-256 指纹；错误码 11；默认 off 兼容。
+- **面板多角色**：`[[dashboard_tokens]]`（viewer/admin），legacy token 为 admin；`/api/v1/auth`；viewer 写操作 403；审计真实 actor；前端角色徽标与禁用。
+- **证书/Token 热轮换**：服务端 reload/SIGHUP 热替换 TLS/HTTPS/CA/注册 token/identity/面板 tokens/alerts；客户端 SIGHUP 凭据重载并重连；QUIC 需重启。
+- **主动告警**：Webhook JSON（HTTP/HTTPS）+ SMTP（STARTTLS/TLS/none），证书/重载/审计写入事件、冷却去重、重试、有界队列与 Prometheus 指标。
+- **备份恢复与数据面**：`backup/restore` 目录包 + manifest/sha256/路径安全；配额下调与取消释放预留测试；benchmark matrix/shortconn 脚本。
+- **发布工程与 E2E**：CHANGELOG Release Notes workflow、Playwright 浏览器 E2E、旧后端兼容回归、CI 跨版本矩阵。
+- 已知限制：Linux §7.2 完整性能门禁未完成，`[linux] ktls/zero_copy` 默认保持 `off`。
+
 ## v0.6.0（2026-12-18）
 
 安全边界、热轮换、主动告警与发布工程：

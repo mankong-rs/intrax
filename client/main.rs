@@ -276,6 +276,7 @@ fn build_client_dialer(
   Ok(dialer)
 }
 
+#[cfg(unix)]
 fn reload_client_config(
   path: &str,
   current: &ClientConfig,

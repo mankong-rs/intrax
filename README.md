@@ -467,7 +467,7 @@ CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
 - Linux `io-uring` feature 测试：`cargo test -p intrax-io --features io-uring --locked`
 - 前端：`npm ci && npm run check && npm run test && npm run build`
 
-Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和；启用 GitHub artifact attestations（`gh attestation verify` 校验构建 provenance），发布后由 `release-notes.yml` 用 `CHANGELOG.md` 对应章节更新 Release Notes。
+Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和；发布后由 `release-notes.yml` 用 `CHANGELOG.md` 对应章节更新 Release Notes（`github-attestations` 仅在支持该功能的公开仓库/付费计划可用；当前私有组织不支持，已关闭）。
 
 - **配置示例附件**：`cargo-dist` 额外构建平台无关的 `intrax-config-examples.tar.gz` 及 `.sha256` 校验文件（由 `scripts/package-config-examples.sh` 生成，仅挂在服务端发布产物上避免重复），包含与版本一致的 `server.toml.example`、`client.toml.example`、`intrax-server.service`、`intrax-client.service`、`README.md` 与 `VERSION`。本地生成需要 GNU tar（macOS 可 `brew install gnu-tar` 后 `TAR=gtar sh scripts/package-config-examples.sh`）。
 - 发布前本地校验：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo deny check`、`cargo dist plan --tag=vX.Y.Z`、`cargo dist generate --check` 与前端 `npm run check && npm run test && npm run build`。
