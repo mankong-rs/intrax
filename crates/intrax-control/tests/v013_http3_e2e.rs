@@ -1460,6 +1460,12 @@ async fn h3_bind_failure_and_graceful_shutdown_signal() {
     .expect("server shutdown timed out")
     .unwrap();
   assert!(res.is_ok(), "server run err: {res:?}");
+  for _ in 0..200 {
+    if !state.is_listening() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
   assert!(!state.is_listening());
   // 关闭后新连接失败
   let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
