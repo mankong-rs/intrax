@@ -1,0 +1,104 @@
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      modes:
+        description: "fastpath modes (comma separated)"
+        default: "userspace"
+      mux:
+        description: "data_mux mode: off/auto"
+        default: "auto"
+      seconds:
+        description: "seconds per benchmark run"
+        default: "10"
+      connections:
+        description: "concurrent connections"
+        default: "1,32"
+      repeats:
+        description: "repeats per matrix entry"
+        default: "1"
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: bench (reduced matrix + mux)
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Load kTLS module (best effort)
+        run: sudo modprobe tls || true
+      - name: Build release binaries
+        run: cargo build --release --locked -p intrax-server -p intrax-client
+      - name: Run reduced benchmark matrix
+        env:
+          BENCH_MODES: ${{ github.event.inputs.modes || 'userspace' }}
+          BENCH_MUX: ${{ github.event.inputs.mux || 'auto' }}
+          BENCH_SECONDS: ${{ github.event.inputs.seconds || '10' }}
+          BENCH_CONNECTIONS: ${{ github.event.inputs.connections || '1,32' }}
+          BENCH_REPEATS: ${{ github.event.inputs.repeats || '1' }}
+        run: |
+          python3 scripts/bench-linux-fastpath-matrix.py \
+            --bin-dir target/release \
+            --modes "$BENCH_MODES" \
+            --workloads download,upload,latency,shortconn \
+            --connections "$BENCH_CONNECTIONS" \
+            --repeats "$BENCH_REPEATS" \
+            --seconds "$BENCH_SECONDS" \
+            --warmup 2 \
+            --mux "$BENCH_MUX" \
+            --out bench-matrix.json
+      - name: Fetch previous baseline artifact (best effort)
+        run: |
+          set +e
+          LAST_RUN=$(gh run list --workflow=bench.yml --branch=main --status=success --limit=5 --json databaseId --jq '.[].databaseId' | head -n1)
+          if [ -n "$LAST_RUN" ]; then
+            mkdir -p baseline-artifact
+            gh run download "$LAST_RUN" --name bench-matrix --dir baseline-artifact
+            if [ -f baseline-artifact/bench-matrix.json ]; then
+              cp baseline-artifact/bench-matrix.json baseline.json
+            fi
+          fi
+          set -e
+      - name: Compare with baseline (regression alert; menu does not change defaults)
+        run: |
+          if [ -f baseline.json ]; then
+            python3 scripts/bench-compare.py \
+              --current bench-matrix.json \
+              --baseline baseline.json \
+              --out bench-compare.json
+          else
+            echo "::warning::no previous bench baseline artifact found; this run records the new baseline"
+            printf '{"checked":0,"skipped_inconclusive":0,"warnings":["no baseline artifact"],"violations":[]}\n' > bench-compare.json
+          fi
+      - name: Upload benchmark artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: bench-matrix
+          path: |
+            bench-matrix.json
+            bench-compare.json

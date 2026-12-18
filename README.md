@@ -507,7 +507,15 @@ CI（`.github/workflows/ci.yml`）在每次 PR / 推送到 `main` 时运行：
 - Linux `io-uring` feature 测试：`cargo test -p intrax-io --features io-uring --locked`
 - 前端：`npm ci && npm run check && npm run test && npm run build`
 
-Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和；发布后由 `release-notes.yml` 用 `CHANGELOG.md` 对应章节更新 Release Notes（`github-attestations` 仅在支持该功能的公开仓库/付费计划可用；当前私有组织不支持，已关闭）。v0.6.2 为 v0.6.1 的 CI 测试/兼容脚本修复补丁。
+Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarch64`/`x86_64` 的 Linux、macOS，以及 `x86_64-pc-windows-msvc` 的 Windows 二进制，附 shell 安装脚本与校验和；发布后由 `release-notes.yml` 用 `CHANGELOG.md` 对应章节更新 Release Notes（`github-attestations` 仅在支持该功能的公开仓库/付费计划可用；当前私有组织不支持，已关闭）。`release-sign.yml` 在配置 `GPG_PRIVATE_KEY`（ASCII-armored 私钥；可选 `GPG_PASSPHRASE`/`GPG_PUBLIC_KEY`）时为 `sha256.sum` 生成并上传分离签名 `sha256.sum.asc`（可选上传 `intrax-signing-key.asc` 公钥）；未配置密钥时工作流显式告警跳过，不声称已签名。校验示例：
+```bash
+# 若发布了公钥附件：
+gpg --import intrax-signing-key.asc
+# 查看公钥指纹（发布页/工作流 Summary 也会记录签名密钥指纹）
+gpg --show-keys --with-fingerprint intrax-signing-key.asc
+gpg --verify sha256.sum.asc sha256.sum
+sha256sum -c sha256.sum
+```
 
 - **配置示例附件**：`cargo-dist` 额外构建平台无关的 `intrax-config-examples.tar.gz` 及 `.sha256` 校验文件（由 `scripts/package-config-examples.sh` 生成，仅挂在服务端发布产物上避免重复），包含与版本一致的 `server.toml.example`、`client.toml.example`、`intrax-server.service`、`intrax-client.service`、`README.md` 与 `VERSION`。本地生成需要 GNU tar（macOS 可 `brew install gnu-tar` 后 `TAR=gtar sh scripts/package-config-examples.sh`）。
 - 发布前本地校验：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo deny check`、`cargo dist plan --tag=vX.Y.Z`、`cargo dist generate --check` 与前端 `npm run check && npm run test && npm run build`。
@@ -542,7 +550,7 @@ Release 工作流（`.github/workflows/release.yml`）在打 tag 时构建 `aarc
 - **限速热更新**：限制策略变更会递增策略版本并即时唤醒等待中的限速读取/splice pacer，无需等旧等待到期。
 - **健康检查**：`/healthz` 始终返回 200；`/readyz` 深度检查配置路径、ledger 目录、audit 路径可写性与证书有效期（服务端）或配置路径、server endpoint 与证书有效期（客户端），就绪返回 200，否则 503 JSON `{ready, checks, errors}`。
 - **鉴权**：`dashboard_bind` 默认 `127.0.0.1`；绑定非 loopback 时必须配置 `dashboard_token`，否则拒绝启动。配置 token 后 `/metrics`、`/api/*`、`/ws` 需要 `Authorization: Bearer`；`/healthz`、`/readyz` 公开。面板 **Settings** 页可保存 token（浏览器 `localStorage`，刷新生效）。v0.5 起按来源 IP 对鉴权失败限速：60 秒内连续 10 次失败封禁 60 秒并返回 429 + `Retry-After`（封禁期间正确 token 也返回 429）；认证成功或轮换 token 会清除限速状态。控制端口握手 token 失败也按对端 IP 限速（60s/10 次 -> 封禁 60s，返回 HelloResponse 错误码 10，指标 `reason="rate_limit"`）。
-- **Linux 基准脚本（P0 辅助）**：`python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --out bench.json`；矩阵/重复聚合使用 `scripts/bench-linux-fastpath-matrix.py`（支持 modes/workloads/connections/repeats、`--soak` 追加 128 并发 1800s soak）。完整 §7.2 门禁完成前 `[linux]` 默认仍为 `off`。
+- **基准与回归门禁（v0.7 扩展）**：单次测量 `python3 scripts/bench-linux-fastpath.py --bin-dir target/release --fastpath splice --workload download --seconds 60 --warmup 10 --mux off --out bench.json`；矩阵/重复聚合使用 `scripts/bench-linux-fastpath-matrix.py`（支持 modes/workloads/connections/repeats、`--mux off|auto`、`--soak` 追加 128 并发 1800s soak）。脚本记录请求的 fastpath/mux 配置与实际 `/api/v1/system` probe/flows/mux 计数，验证模式是否真正生效；静默回退（如 ARM 6.12 内核 online_rekey 不支持）会标记 `inconclusive` 并给出原因。`scripts/bench-compare.py` 对比历史矩阵，对 shortconn p50/p99/fd/CPU 与吞吐/CPU/GiB 回归超阈值返回非 0；`.github/workflows/bench.yml` 手动/nightly 运行缩减矩阵（含 mux）并上传 JSON artifact、下载上次成功 run 基线比较（只告警回归，不修改默认值）。完整 §7.2 门禁编排见 `scripts/bench-full-gate.sh`（60s×5、1/32/128 并发、download/upload/latency/shortconn、30 分钟 soak）。完整门禁通过前 `[linux]` 默认仍为 `off`。
 - **优雅关闭**：进程支持 `SIGINT` / `SIGTERM`（含账本最终 flush）。
 
 > 页面说明、典型操作与故障排查见 **[docs/usage.md](docs/usage.md)**。

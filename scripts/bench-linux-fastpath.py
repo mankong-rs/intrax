@@ -44,6 +44,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--connections", type=int, default=1, help="并发连接数")
     p.add_argument("--chunk", type=int, default=65536, help="传输块大小（字节）")
     p.add_argument("--port-base", type=int, default=8100, help="端口基址（占用 base..base+4）")
+    p.add_argument("--mux", choices=["off", "auto"], default="off", help="TCP 数据面多路复用配置（双方同一值）")
+    p.add_argument("--strict-fastpath", action="store_true", help="请求的 fastpath/mux 未实际生效时返回非 0（JSON 仍输出）")
     p.add_argument("--out", default="", help="可选：JSON 结果输出路径")
     return p.parse_args()
 
@@ -322,6 +324,46 @@ def wait_for(cond, timeout: float, desc: str, fail_fast=None):
     raise RuntimeError("timeout waiting for " + desc)
 
 
+def verify_fastpath(requested: str, fastpath: dict, mux_requested: str) -> tuple[bool, str | None]:
+    """核对配置模式是否真正生效（避免静默回退被当作同模式比较）。"""
+    if mux_requested == "auto" and requested != "userspace":
+        return False, "mux data connections use userspace TLS; kTLS/splice fastpath not applicable"
+    try:
+        server_flows = fastpath["server"]["flows"] or {}
+        client_flows = fastpath["client"]["flows"] or {}
+    except Exception:
+        return False, "fastpath flows missing from /api/v1/system"
+    if requested == "userspace":
+        ok = (server_flows.get("userspace", 0) or 0) > 0 and (client_flows.get("userspace", 0) or 0) > 0
+        if ok:
+            return True, None
+        return False, f"userspace flows not observed: server={server_flows} client={client_flows}"
+    key = "ktls_copy" if requested == "ktls_copy" else "splice"
+    ok = (server_flows.get(key, 0) or 0) > 0 and (client_flows.get(key, 0) or 0) > 0
+    if ok:
+        return True, None
+    probe = (fastpath.get("server") or {}).get("probe") or {}
+    reason = probe.get("disable_reason") or "requested mode fell back to userspace"
+    return False, f"{reason} (server flows={server_flows}, client flows={client_flows})"
+
+
+def verify_mux(requested: str, server_sys: dict, client_sys: dict) -> tuple[bool, str | None]:
+    runtime = server_sys.get("runtime") or {}
+    client_mux = client_sys.get("mux") or {}
+    server_conns = runtime.get("mux_connections_total", 0) or 0
+    server_streams = runtime.get("mux_streams_total", 0) or 0
+    if requested == "off":
+        if server_conns > 0 or client_mux.get("enabled"):
+            return False, f"mux unexpectedly active (server_conns={server_conns}, client_enabled={client_mux.get('enabled')})"
+        return True, None
+    if server_conns >= 1 and server_streams >= 1 and client_mux.get("enabled") and (client_mux.get("streams_opened", 0) or 0) >= 1:
+        return True, None
+    return False, (
+        f"mux auto not negotiated/used (server_conns={server_conns}, server_streams={server_streams}, "
+        f"client_mux={client_mux})"
+    )
+
+
 def main() -> int:
     args = parse_args()
     if not sys.platform.startswith("linux") or not Path("/proc/self/stat").exists():
@@ -362,7 +404,8 @@ tls_key_path = "certs/server.key"
 token = "{token}"
 dashboard_port = {server_dash}
 dashboard_bind = "127.0.0.1"
-{linux_sec}'''
+{linux_sec}
+data_mux = "{args.mux}"'''
         )
         client_cfg.write_text(
             f'''server_addr = "127.0.0.1"
@@ -376,6 +419,7 @@ client_id = "bench-client"
 dashboard_port = {client_dash}
 dashboard_bind = "127.0.0.1"
 {linux_sec}
+data_mux = "{args.mux}"
 [[tunnels]]
 type = "tcp"
 local_host = "127.0.0.1"
@@ -443,9 +487,11 @@ public_port = {public_port}
             gib = bytes_total / (1024**3) if bytes_total else 0.0
             cpu_s["total_sec_per_gib"] = round(cpu_s["total_sec"] / gib, 4) if gib > 0 else None
             fastpath = {}
+            sysinfos = {}
             for name, port in (("server", server_dash), ("client", client_dash)):
                 try:
                     sysinfo = http_json(f"http://127.0.0.1:{port}/api/v1/system")
+                    sysinfos[name] = sysinfo
                     fp = sysinfo.get("fastpath", {})
                     fastpath[name] = {
                         "probe": fp.get("probe"),
@@ -454,12 +500,30 @@ public_port = {public_port}
                     }
                 except Exception as e:
                     fastpath[name] = {"error": str(e)}
+                    sysinfos[name] = {}
+            fp_ok, fp_reason = verify_fastpath(args.fastpath, fastpath, args.mux)
+            mux_ok, mux_reason = verify_mux(args.mux, sysinfos.get("server", {}), sysinfos.get("client", {}))
+            server_runtime = sysinfos.get("server", {}).get("runtime") or {}
+            mux_info = {
+                "requested": args.mux,
+                "server": {
+                    "config": (sysinfos.get("server", {}).get("config") or {}).get("data_mux"),
+                    "connections_active": server_runtime.get("mux_connections_active", 0),
+                    "connections_total": server_runtime.get("mux_connections_total", 0),
+                    "streams_total": server_runtime.get("mux_streams_total", 0),
+                    "auth_failures_total": server_runtime.get("mux_auth_failures_total", 0),
+                },
+                "client": sysinfos.get("client", {}).get("mux"),
+                "effective": mux_ok,
+                "reason": mux_reason,
+            }
             result = {
                 "timestamp": int(time.time()),
                 "kernel": platform.release(),
                 "host": platform.node(),
                 "config": {
                     "fastpath": args.fastpath,
+                    "mux": args.mux,
                     "workload": args.workload,
                     "seconds": args.seconds,
                     "warmup": args.warmup,
@@ -486,6 +550,11 @@ public_port = {public_port}
                     "client": proc_resources(client.pid),
                 },
                 "fastpath": fastpath,
+                "mux": mux_info,
+                "effective": {
+                    "fastpath": {"requested": args.fastpath, "ok": fp_ok, "reason": fp_reason},
+                    "mux": {"requested": args.mux, "ok": mux_ok, "reason": mux_reason},
+                },
             }
             text = json.dumps(result, ensure_ascii=False, indent=2)
             print(text)
@@ -493,6 +562,12 @@ public_port = {public_port}
                 Path(args.out).write_text(text + "\n")
             if errors:
                 print(f"warning: {errors} worker connection error(s)", file=sys.stderr)
+            if not fp_ok:
+                print(f"warning: fastpath requested={args.fastpath} not effective: {fp_reason}", file=sys.stderr)
+            if not mux_ok:
+                print(f"warning: mux requested={args.mux} not effective: {mux_reason}", file=sys.stderr)
+            if args.strict_fastpath and (not fp_ok or not mux_ok):
+                return 3
             return 0
         except Exception as e:
             print(f"benchmark failed: {e}", file=sys.stderr)

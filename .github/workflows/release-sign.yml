@@ -1,0 +1,91 @@
+name: Release Sign
+
+# 为已发布 Release 的 sha256.sum 生成 GPG 分离签名 sha256.sum.asc。
+# 仓库需配置 Secrets: GPG_PRIVATE_KEY（ASCII-armored 私钥）；可选 GPG_PASSPHRASE、GPG_PUBLIC_KEY。
+# 未配置 GPG_PRIVATE_KEY 时显式告警跳过，不输出“已签名”声明。
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  sign-checksums:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Check GPG signing secret availability
+        id: gpg
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::warning::GPG_PRIVATE_KEY secret is not configured; sha256.sum is NOT GPG-signed for this release"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download checksum file from release
+        if: steps.gpg.outputs.signed == 'true'
+        run: |
+          mkdir -p sign
+          gh release download "$TAG" --pattern sha256.sum --dir sign
+          test -f sign/sha256.sum
+      - name: Import key and create detached signature
+        id: sign
+        if: steps.gpg.outputs.signed == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -eu
+          umask 077
+          printf '%s\n' "$GPG_PRIVATE_KEY" > gpg-private-key.asc
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import gpg-private-key.asc
+          else
+            gpg --batch --import gpg-private-key.asc
+          fi
+          rm -f gpg-private-key.asc
+          FPR=$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
+          if [ -z "$FPR" ]; then
+            echo "failed to find imported GPG signing key" >&2
+            exit 1
+          fi
+          echo "fingerprint=$FPR" >> "$GITHUB_OUTPUT"
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+              --local-user "$FPR" --armor --detach-sign --output sign/sha256.sum.asc sign/sha256.sum
+          else
+            gpg --batch --yes --local-user "$FPR" --armor --detach-sign \
+              --output sign/sha256.sum.asc sign/sha256.sum
+          fi
+          gpg --verify sign/sha256.sum.asc sign/sha256.sum
+          echo "GPG signature fingerprint: $FPR"
+      - name: Upload signature asset
+        if: steps.gpg.outputs.signed == 'true'
+        run: gh release upload "$TAG" sign/sha256.sum.asc --clobber
+      - name: Upload optional public key asset
+        if: steps.gpg.outputs.signed == 'true'
+        env:
+          GPG_PUBLIC_KEY: ${{ secrets.GPG_PUBLIC_KEY }}
+        run: |
+          if [ -n "${GPG_PUBLIC_KEY:-}" ]; then
+            printf '%s\n' "$GPG_PUBLIC_KEY" > sign/intrax-signing-key.asc
+            gh release upload "$TAG" sign/intrax-signing-key.asc --clobber
+          else
+            echo "GPG_PUBLIC_KEY secret not configured; skipping public key asset upload"
+          fi
+      - name: Summary
+        run: |
+          if [ "${{ steps.gpg.outputs.signed }}" = "true" ]; then
+            echo "### GPG signing complete" >> "$GITHUB_STEP_SUMMARY"
+            echo "Signing key fingerprint: ${{ steps.sign.outputs.fingerprint }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "Asset: sha256.sum.asc (optional intrax-signing-key.asc)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### GPG signing skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "GPG_PRIVATE_KEY secret not configured; this release is NOT GPG-signed." >> "$GITHUB_STEP_SUMMARY"
+          fi

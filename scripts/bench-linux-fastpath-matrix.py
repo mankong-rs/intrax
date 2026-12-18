@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import statistics
 import subprocess
 import sys
@@ -38,6 +39,7 @@ def main() -> int:
     p.add_argument("--seconds", type=float, default=60.0)
     p.add_argument("--warmup", type=float, default=10.0)
     p.add_argument("--chunk", type=int, default=65536)
+    p.add_argument("--mux", choices=["off", "auto"], default="off")
     p.add_argument("--port-base", type=int, default=8100)
     p.add_argument("--soak", action="store_true", help="追加 1800s/128 并发 download soak 条目")
     p.add_argument("--soak-seconds", type=float, default=1800.0)
@@ -70,6 +72,7 @@ def main() -> int:
                 "--seconds", str(seconds),
                 "--warmup", str(args.warmup),
                 "--chunk", str(args.chunk),
+                "--mux", args.mux,
                 "--port-base", str(port),
             ]
             port = args.port_base + ((port - args.port_base + 10) % 1000)
@@ -85,13 +88,40 @@ def main() -> int:
             runs.append(data)
         throughputs = [x["throughput_mib_s"] for x in runs]
         cpu_gib = [x["cpu"]["total_sec_per_gib"] for x in runs if x["cpu"].get("total_sec_per_gib") is not None]
+        cpu_request_ms = [
+            (x["cpu"]["total_sec"] / x["requests"] * 1000.0)
+            for x in runs
+            if x.get("requests")
+        ]
+        requests = [x.get("requests", 0) for x in runs]
+        rate = [x.get("requests", 0) / max(1e-9, x["elapsed_sec"]) for x in runs]
         lat = [x.get("latency_ms") for x in runs if x.get("latency_ms")]
+        fds = [
+            v
+            for x in runs
+            for v in (
+                (x.get("resources", {}).get("server", {}) or {}).get("fds"),
+                (x.get("resources", {}).get("client", {}) or {}).get("fds"),
+            )
+            if v is not None
+        ]
+        reasons = []
+        for x in runs:
+            eff = x.get("effective") or {}
+            for kind in ("fastpath", "mux"):
+                info = eff.get(kind) or {}
+                if info.get("ok") is False:
+                    reasons.append(f"{kind}: {info.get('reason')}")
+        inconclusive = bool(reasons)
         summary = {
             "mode": mode,
             "workload": workload,
             "connections": conn,
+            "mux": args.mux,
             "seconds": seconds,
             "repeats": len(runs),
+            "inconclusive": inconclusive,
+            "inconclusive_reason": "; ".join(dict.fromkeys(reasons)) if reasons else None,
             "throughput_mib_s": {
                 "median": round(statistics.median(throughputs), 3),
                 "min": round(min(throughputs), 3),
@@ -106,17 +136,34 @@ def main() -> int:
                 if cpu_gib
                 else None
             ),
+            "cpu_ms_per_request": (
+                round(statistics.median(cpu_request_ms), 4) if cpu_request_ms else None
+            ),
+            "requests": {"median": round(statistics.median(requests), 1), "total_last": requests[-1]},
+            "request_rate_per_s": round(statistics.median(rate), 2) if workload in ("shortconn", "latency") else None,
             "latency_p50_ms": (round(statistics.median([x["p50"] for x in lat]), 4) if lat else None),
             "latency_p99_ms": (round(statistics.median([x["p99"] for x in lat]), 4) if lat else None),
+            "max_fds": max(fds) if fds else None,
             "fastpath_last": runs[-1].get("fastpath"),
-            "runs": [{k: x[k] for k in ("elapsed_sec", "bytes", "throughput_mib_s", "cpu", "resources")} for x in runs],
+            "mux_last": runs[-1].get("mux"),
+            "effective_last": runs[-1].get("effective"),
+            "runs": [{k: x[k] for k in ("elapsed_sec", "bytes", "requests", "throughput_mib_s", "cpu", "resources", "effective")} for x in runs],
         }
         results.append(summary)
-        print(f"{mode} {workload} conns={conn} secs={seconds}: "
+        print(f"{mode} {workload} conns={conn} mux={args.mux} secs={seconds}: "
               f"median={summary['throughput_mib_s']['median']} MiB/s, "
-              f"cpu_s/GiB={summary['cpu_sec_per_gib']['median'] if summary['cpu_sec_per_gib'] else None}",
+              f"cpu_s/GiB={summary['cpu_sec_per_gib']['median'] if summary['cpu_sec_per_gib'] else None}"
+              + (" [INCONCLUSIVE: " + summary["inconclusive_reason"] + "]" if inconclusive else ""),
               file=sys.stderr)
-    out = {"environment": {"kernel": None}, "results": results}
+    out = {
+        "environment": {
+            "kernel": platform.release(),
+            "host": platform.node(),
+            "machine": platform.machine(),
+            "mux": args.mux,
+        },
+        "results": results,
+    }
     text = json.dumps(out, ensure_ascii=False, indent=2)
     print(text)
     if args.out:

@@ -524,5 +524,6 @@ curl -s -H "Authorization: Bearer <token>" \
 - 面板绑定非 loopback 时务必设置强 `dashboard_token`，并用防火墙限制来源。
 - `*.key` 与 `token.txt` 权限 `600`。
 - 定期轮换证书与 token；`gencert` 生成的为自签名测试证书，生产请用正规 PKI。
+- 发布校验：若 Release 提供 `sha256.sum.asc` 与公钥 `intrax-signing-key.asc`，用 `gpg --import intrax-signing-key.asc`、`gpg --show-keys --with-fingerprint intrax-signing-key.asc` 确认指纹与发布说明一致，再执行 `gpg --verify sha256.sum.asc sha256.sum` 与 `sha256sum -c sha256.sum`；未配置 GPG 密钥的 Release 不含签名附件，工作流会显式标注未签名。
 - 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换；证书内容替换后 SIGHUP/reload 即可热更新（TCP/HTTPS/QUIC 均支持，旧连接保持），证书路径变更需重启。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。
