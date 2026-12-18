@@ -56,6 +56,8 @@ pub(crate) struct ConnResult {
   pub(crate) connect_errors: u64,
   pub(crate) io_errors: u64,
   pub(crate) verify_errors: u64,
+  /// 非 200 响应计数（如代理 502），与数据完整性错误分开。
+  pub(crate) status_errors: u64,
   pub(crate) latency: Histogram,
   pub(crate) connect_latency: Histogram,
 }
@@ -218,6 +220,7 @@ pub async fn run(args: &[String]) -> ExitCode {
     total.connect_errors += r.connect_errors;
     total.io_errors += r.io_errors;
     total.verify_errors += r.verify_errors;
+    total.status_errors += r.status_errors;
     total.latency.merge(&r.latency);
     total.connect_latency.merge(&r.connect_latency);
   }
@@ -243,6 +246,7 @@ pub async fn run(args: &[String]) -> ExitCode {
     "connect_errors": total.connect_errors,
     "io_errors": total.io_errors,
     "verify_errors": total.verify_errors,
+    "status_errors": total.status_errors,
     "latency": if has_latency { total.latency.summary() } else { serde_json::Value::Null },
     "connect_latency": total.connect_latency.summary(),
     "streams_per_conn": if is_http { Some(streams_per_conn) } else { None },
@@ -256,7 +260,11 @@ pub async fn run(args: &[String]) -> ExitCode {
   });
   // stdout 可能接管道后被提前关闭，写失败不应 panic。
   let _ = writeln!(std::io::stdout(), "{out}");
-  if total.connect_errors > 0 || total.io_errors > 0 || total.verify_errors > 0 {
+  if total.connect_errors > 0
+    || total.io_errors > 0
+    || total.verify_errors > 0
+    || total.status_errors > 0
+  {
     return ExitCode::from(1);
   }
   ExitCode::SUCCESS

@@ -146,6 +146,7 @@ def main() -> int:
             if (x.get("cpu") or {}).get("loadgen_sec_per_req_ms") is not None
         ]
         verify_errors = sum(x.get("verify_errors") or 0 for x in runs)
+        status_errors = sum(x.get("status_errors") or 0 for x in runs)
         requests = [x.get("requests", 0) for x in runs]
         rate = [x.get("requests", 0) / max(1e-9, x["elapsed_sec"]) for x in runs]
         lat = [x.get("latency_ms") for x in runs if x.get("latency_ms")]
@@ -203,6 +204,7 @@ def main() -> int:
             "latency_p999_ms": (round(statistics.median([x.get("p999") or 0 for x in lat]), 4) if lat else None),
             "loadgen_cpu_ms_per_request": (round(statistics.median(loadgen_request_ms), 4) if loadgen_request_ms else None),
             "verify_errors": verify_errors,
+            "status_errors": status_errors,
             "max_fds": max(fds) if fds else None,
             "peak_rss_kb": max(rss) if rss else None,
             "fastpath_last": runs[-1].get("fastpath"),

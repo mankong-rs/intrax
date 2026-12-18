@@ -500,7 +500,12 @@ data_mux_streams = {args.mux_streams}
             else:
                 bytes_total = 2 * REQ_BYTES * load_res["requests"]
             elapsed = max(1e-9, load_res["elapsed_sec"])
-            errors = load_res["connect_errors"] + load_res["io_errors"] + load_res["verify_errors"]
+            errors = (
+                load_res["connect_errors"]
+                + load_res["io_errors"]
+                + load_res["verify_errors"]
+                + (load_res.get("status_errors") or 0)
+            )
             cpu_s = {"server_sec": None, "client_sec": None}
             for name in ("server", "client"):
                 if cpu0[name] is not None and cpu1[name] is not None:
@@ -583,6 +588,7 @@ data_mux_streams = {args.mux_streams}
                 "requests_per_sec": round(reqs / elapsed, 3),
                 "errors": errors,
                 "verify_errors": (load_res.get("verify_errors") or 0) + (target_info["verify_errors"] or 0),
+                "status_errors": load_res.get("status_errors") or 0,
                 "latency_ms": load_res.get("latency") if args.workload in LATENCY_WORKLOADS else None,
                 "connect_latency_ms": load_res.get("connect_latency"),
                 "cpu": cpu_s,

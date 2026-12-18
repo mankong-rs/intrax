@@ -200,11 +200,24 @@ struct StreamStats {
   bytes_tx: u64,
   bytes_rx: u64,
   verify_errors: u64,
+  /// 非 200 响应（如成员摘除时代理返回的 502），与数据完整性错误分开计数。
+  status_errors: u64,
   latency: Histogram,
 }
 
-/// 记录一次响应校验失败；每条连接/流只打印前 3 条，避免错误刷屏。
-fn verify_fail(count: &mut u64, msg: String) {
+/// 响应检查失败类别：`Status` 是代理/上游返回的非 200 响应（soak 摘除成员期间属预期扰动）；
+/// `Data` 是数据完整性不符（正文字节数、grpc-status、状态行无法识别等）。
+enum CheckFail {
+  Status(String),
+  Data(String),
+}
+
+/// 记录一次响应检查失败；每条连接/流只打印前 3 条，避免错误刷屏。
+fn note_fail(status_errors: &mut u64, verify_errors: &mut u64, fail: CheckFail) {
+  let (count, msg) = match &fail {
+    CheckFail::Status(m) => (status_errors, m),
+    CheckFail::Data(m) => (verify_errors, m),
+  };
   *count += 1;
   if *count <= 3 {
     eprintln!("response check failed: {msg}");
@@ -219,12 +232,16 @@ fn check_response(
   rx: u64,
   expected: u64,
   trailers: Option<&HeaderMap>,
-) -> Result<(), String> {
+) -> Result<(), CheckFail> {
   if status != StatusCode::OK {
-    return Err(format!("status {status}, body {rx} bytes"));
+    return Err(CheckFail::Status(format!(
+      "status {status}, body {rx} bytes"
+    )));
   }
   if rx != expected {
-    return Err(format!("body {rx} bytes, expected {expected}"));
+    return Err(CheckFail::Data(format!(
+      "body {rx} bytes, expected {expected}"
+    )));
   }
   if grpc {
     return match trailers
@@ -232,7 +249,7 @@ fn check_response(
       .and_then(|v| v.to_str().ok())
     {
       Some("0") => Ok(()),
-      other => Err(format!("grpc-status {other:?}")),
+      other => Err(CheckFail::Data(format!("grpc-status {other:?}"))),
     };
   }
   Ok(())
@@ -297,9 +314,10 @@ async fn stream_loop(
           stats.requests += 1;
           stats.latency.record(ms(t.elapsed()));
         } else {
-          verify_fail(
+          note_fail(
+            &mut stats.status_errors,
             &mut stats.verify_errors,
-            format!("gRPC echoed {echoed} bytes, expected {frame_len}"),
+            CheckFail::Data(format!("gRPC echoed {echoed} bytes, expected {frame_len}")),
           );
         }
       }
@@ -307,17 +325,21 @@ async fn stream_loop(
     let _ = send.send_data(Bytes::new(), true);
     match body.trailers().await {
       Ok(t) => {
-        if let Err(e) = check_response(
+        if let Err(fail) = check_response(
           true,
           StatusCode::OK,
           frame_len as u64,
           frame_len as u64,
           t.as_ref(),
         ) {
-          verify_fail(&mut stats.verify_errors, e);
+          note_fail(&mut stats.status_errors, &mut stats.verify_errors, fail);
         }
       }
-      Err(e) => verify_fail(&mut stats.verify_errors, format!("gRPC trailers: {e}")),
+      Err(e) => note_fail(
+        &mut stats.status_errors,
+        &mut stats.verify_errors,
+        CheckFail::Data(format!("gRPC trailers: {e}")),
+      ),
     }
     return Ok(stats);
   }
@@ -368,7 +390,7 @@ async fn stream_loop(
           stats.requests += 1;
           stats.latency.record(ms(t.elapsed()));
         }
-        Err(e) => verify_fail(&mut stats.verify_errors, e),
+        Err(fail) => note_fail(&mut stats.status_errors, &mut stats.verify_errors, fail),
       }
     }
   }
@@ -443,14 +465,19 @@ async fn h1_loop(
       res.bytes_tx += req.len() as u64;
       res.bytes_rx += content_length as u64;
       if !ok_status {
-        verify_fail(
+        note_fail(
+          &mut res.status_errors,
           &mut res.verify_errors,
-          format!("status line {status_line:?}"),
+          CheckFail::Status(format!("status line {status_line:?}")),
         );
       } else if content_length != cfg.body_size {
-        verify_fail(
+        note_fail(
+          &mut res.status_errors,
           &mut res.verify_errors,
-          format!("body {content_length} bytes, expected {}", cfg.body_size),
+          CheckFail::Data(format!(
+            "body {content_length} bytes, expected {}",
+            cfg.body_size
+          )),
         );
       } else {
         res.requests += 1;
@@ -524,6 +551,7 @@ pub async fn conn_task(
         res.bytes_tx += stats.bytes_tx;
         res.bytes_rx += stats.bytes_rx;
         res.verify_errors += stats.verify_errors;
+        res.status_errors += stats.status_errors;
         res.latency.merge(&stats.latency);
       }
       Ok(Err(e)) => {
