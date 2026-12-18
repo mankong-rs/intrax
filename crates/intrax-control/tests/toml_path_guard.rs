@@ -257,6 +257,56 @@ fn find_violations_in_source(path: &str, source: &str) -> Vec<String> {
   out
 }
 
+/// `dns_hook` 是唯一用 `Path::is_absolute()` 校验的字段，硬编码的 Unix 绝对路径在 Windows 上
+/// 校验必败。拦截 `dns_hook: Some("/...")`、`dns_hook = Some("/...")`、`dns_hook = "/..."`
+/// （含写在 TOML 文本里的字面量）；按平台构造的值（函数调用、格式化参数）不会被命中。
+fn find_hardcoded_unix_dns_hook(path: &str, source: &str) -> Vec<String> {
+  // 去掉 // 注释：注释里的示例不算违规；字符串字面量保留（TOML 文本里的字面量正是要拦截的）。
+  let code = source
+    .lines()
+    .map(|line| match line.find("//") {
+      Some(i) => &line[..i],
+      None => line,
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+  let source = code.as_str();
+  let mut out = Vec::new();
+  let bytes = source.as_bytes();
+  let mut from = 0;
+  while let Some(pos) = source[from..].find("dns_hook") {
+    let at = from + pos;
+    from = at + "dns_hook".len();
+    let word_start = at == 0 || {
+      let b = bytes[at - 1];
+      !(b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if !word_start {
+      continue;
+    }
+    let rest = &source[from..source.len().min(from + 80)];
+    let after = rest.trim_start();
+    let (after, is_assign) = match after.strip_prefix('=') {
+      Some(r) => (r, true),
+      None => (after.strip_prefix(':').unwrap_or(after), false),
+    };
+    let after = after.trim_start();
+    let value = match after.strip_prefix("Some(") {
+      Some(r) => r.trim_start(),
+      None if is_assign => after,
+      None => continue,
+    };
+    if let Some(v) = value.strip_prefix('"')
+      && v.starts_with('/')
+    {
+      out.push(format!(
+        "{path}: dns_hook 硬编码 Unix 绝对路径（Windows 上 Path::is_absolute() 为 false，校验必败）；请按平台构造，例如 cfg!(windows) 时给出盘符路径"
+      ));
+    }
+  }
+  out
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
   let Ok(entries) = fs::read_dir(dir) else {
     return;
@@ -300,6 +350,39 @@ fn guard_catches_unsafe_interpolation_and_allows_helpers() {
 }
 
 #[test]
+fn guard_catches_hardcoded_unix_dns_hook() {
+  let bad_literals = [
+    r#"let dns = AcmeConfig { dns_hook: Some("/usr/local/bin/hook".into()), ..Default::default() };"#,
+    r#"cfg.dns_hook = Some("/opt/intrax/hook".into());"#,
+    r#"cfg.dns_hook = "/usr/local/bin/hook".to_string();"#,
+    // 外层用两个 #，才能在示例里嵌套一段 TOML 原始字符串。
+    r##"let toml = r#"[acme]
+challenge = "dns-01"
+dns_hook = "/usr/local/libexec/hook"
+"#;"##,
+  ];
+  for bad in bad_literals {
+    assert_eq!(
+      find_hardcoded_unix_dns_hook("sample.rs", bad).len(),
+      1,
+      "sample={bad}"
+    );
+  }
+
+  let allowed = r#"
+    let dns = AcmeConfig { dns_hook: Some(abs_dns_hook()), ..Default::default() };
+    cfg.dns_hook = Some(hook_path.to_string_lossy().into_owned());
+    let toml = format!("dns_hook = \"{}\"\n", toml_path_value(&hook_path));
+    // dns_hook: Some("/not-code") 仅出现在注释里也不应影响判断。
+    let unrelated = "x_dns_hook = \"/kept\"".to_string();
+  "#;
+  assert!(
+    find_hardcoded_unix_dns_hook("sample.rs", allowed).is_empty(),
+    "按平台构造、注释与无关键名后缀的写法不应命中"
+  );
+}
+
+#[test]
 fn workspace_has_no_unescaped_toml_path_interpolation() {
   let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
   let mut files = Vec::new();
@@ -320,10 +403,14 @@ fn workspace_has_no_unescaped_toml_path_interpolation() {
       .to_string_lossy()
       .replace('\\', "/");
     violations.extend(find_violations_in_source(&rel, &source));
+    // 本文件里的反例写在原始字符串中，新守卫按文本扫描，需跳过自身。
+    if !rel.ends_with("tests/toml_path_guard.rs") {
+      violations.extend(find_hardcoded_unix_dns_hook(&rel, &source));
+    }
   }
   assert!(
     violations.is_empty(),
-    "发现未转义路径写入 TOML 基本字符串（请使用 toml_path_value/toml_basic_string_escape 或 TOML 单引号字面量）：\n{}",
+    "发现未转义路径写入 TOML 基本字符串或硬编码 Unix 绝对路径的 dns_hook（请使用 toml_path_value/toml_basic_string_escape、TOML 单引号字面量或按平台构造的绝对路径）：\n{}",
     violations.join("\n")
   );
 }

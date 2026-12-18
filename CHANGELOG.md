@@ -6,7 +6,7 @@
 
 - **修复（客户端，行为变更）**：客户端收到 `OpenFlow` 后改为**先完成本地目标拨号、再打开数据流**（拨号在独立任务中执行，不阻塞控制循环；本地拨号超时 10 秒）。此前数据流先于本地拨号打开，服务端“数据流已打开”并不代表本地服务可达：TCP 主动健康探测在数据流打开后 150ms 内无数据即判健康，后端拒绝连接或不可达时仍可能被判为健康（Windows 上连接被拒约需 2 秒才返回，必现；Linux/macOS 上“不可达/拨号挂起”同样误判）。修复后探测在三个平台均能正确摘除宕机成员。
 - **兼容**：线协议保持 v1.4，无需同时升级服务端。拨号失败或超时时客户端仍会打开数据连接并立即关闭（以 EOF 通知服务端），旧版服务端行为与此前一致；新版服务端配旧版客户端时探测语义不变（需升级客户端才生效）。本地拨号超过 10 秒（含 DNS 解析卡住）的 flow 现在会失败，而不是无限等待。
-- **测试**：新增 `local_dial_failure_closes_visitor_flow`（拨号被拒 → 访客 flow 以 EOF 结束）与 `tcp_probe_marks_unreachable_backend_unhealthy`（后端不可达 → 主动探测判定不健康；修复前失败）。v0.11.2 的 CI 与 Release 均因该 Windows 失败未通过，`v0.11.2` Release 未发布。不移动 `v0.11.0`/`v0.11.1`/`v0.11.2` tag。
+- **测试**：修复 Windows 上其余的跨平台用例：`intrax-core` 的 `config::tests::v011_defaults_and_feature_validation` 硬编码 `/usr/local/bin/hook` 作为 `dns_hook`（`Path::is_absolute()` 在 Windows 上为 false）；守卫测试新增一条规则，`dns_hook` 直接写 `"/...` 字面量即失败。CI 的 `cargo test` 改为 `--no-fail-fast`，一次暴露全部失败用例（本次 Windows 全套 45 个测试二进制 414 项仅剩该 1 条）。新增 `local_dial_failure_closes_visitor_flow`（拨号被拒 → 访客 flow 以 EOF 结束）与 `tcp_probe_marks_unreachable_backend_unhealthy`（后端不可达 → 主动探测判定不健康；修复前失败）。v0.11.2 的 CI 与 Release 均因该 Windows 失败未通过，`v0.11.2` Release 未发布。不移动 `v0.11.0`/`v0.11.1`/`v0.11.2` tag。
 
 ## v0.11.2（2026-12-19）
 

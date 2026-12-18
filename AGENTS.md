@@ -78,7 +78,8 @@ scripts/release-preflight.sh vX.Y.Z
   才打开数据流）。CI 的 `cargo test` 使用 `--no-fail-fast`，本地排查 Windows 失败时同样加上，
   避免一个失败掩盖后续失败。
 - `crates/intrax-control/tests/toml_path_guard.rs` 会随 `cargo test --workspace` 扫描仓库并
-  拦截上述危险插值；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
+  拦截上述危险插值，并拦截 `dns_hook` 硬编码 `"/...` 的 Unix 绝对路径字面量（它是唯一用
+  `Path::is_absolute()` 校验的字段）；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
   Ubuntu/macOS/Windows CI 全绿后才能合并。
 
 ### 发布顺序（强制）
