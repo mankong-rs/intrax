@@ -65,14 +65,17 @@ if bad:
     sys.exit(1)
 PY
 
+# 前端门禁先跑：`vp build` 会清空 web/dist（连同 .intrax-inputs 指纹）。随后 Rust 门禁编译
+# intrax-dashboard-web 时 build.rs 发现指纹缺失，会重新构建前端并写回指纹，最后的检查才有意义。
+echo "== frontend gates =="
+(cd web && npm run check && npm run test && npm run build)
+[[ -f web/dist/index.html ]] || { echo "release preflight failed: web/dist/index.html missing after frontend build" >&2; exit 1; }
+
 echo "== local Rust gates =="
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo deny check
-
-echo "== frontend gates =="
-(cd web && npm run check && npm run test && npm run build)
 
 echo "== dist plan / workflow check =="
 cargo dist plan --tag="$TAG"
