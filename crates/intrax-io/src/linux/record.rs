@@ -113,8 +113,15 @@ pub fn send_control_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Re
   }
 }
 
-/// 单次 `recvmsg` 接收一条记录；返回 `WouldBlock` 时由调用方等待可读。
-pub fn try_recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> {
+/// 单次 `recvmsg` 的结果（数据保留在调用方缓冲中，避免热路径 Vec 分配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawRecord {
+  Application(usize),
+  Control { record_type: u8, len: usize },
+}
+
+/// 单次 `recvmsg` 接收一条记录到调用方缓冲；返回 `WouldBlock` 时由调用方等待可读。
+pub fn try_recv_record_into(fd: RawFd, buf: &mut [u8]) -> io::Result<RawRecord> {
   let mut cmsg_buf = AlignedCmsg([0u8; 64]);
   let mut iov = libc::iovec {
     iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -139,7 +146,9 @@ pub fn try_recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> 
       if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(io::Error::other("kTLS control message truncated"));
       }
-      let payload = buf[..n].to_vec();
+      if msg.msg_flags & libc::MSG_TRUNC != 0 {
+        return Err(io::Error::other("kTLS record truncated by caller buffer"));
+      }
       if msg.msg_controllen as usize >= size_of::<libc::cmsghdr>() {
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         if !cmsg.is_null()
@@ -148,20 +157,31 @@ pub fn try_recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> 
         {
           let rtype = unsafe { *libc::CMSG_DATA(cmsg) };
           if rtype != RECORD_TYPE_APPLICATION_DATA {
-            return Ok(ReceivedRecord::Control {
+            return Ok(RawRecord::Control {
               record_type: rtype,
-              payload,
+              len: n,
             });
           }
         }
       }
-      return Ok(ReceivedRecord::Application(payload));
+      return Ok(RawRecord::Application(n));
     }
     let e = io::Error::last_os_error();
     if e.kind() == io::ErrorKind::Interrupted {
       continue;
     }
     return Err(e);
+  }
+}
+
+/// 组合旧接口：接收一条记录并复制为 owned payload（非热路径/测试使用）。
+pub fn try_recv_record(fd: RawFd, buf: &mut [u8]) -> io::Result<ReceivedRecord> {
+  match try_recv_record_into(fd, buf)? {
+    RawRecord::Application(n) => Ok(ReceivedRecord::Application(buf[..n].to_vec())),
+    RawRecord::Control { record_type, len } => Ok(ReceivedRecord::Control {
+      record_type,
+      payload: buf[..len].to_vec(),
+    }),
   }
 }
 

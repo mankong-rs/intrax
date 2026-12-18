@@ -4,7 +4,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustls::client::ClientConnectionData;
@@ -22,8 +22,8 @@ use crate::linux::ktls::{
   get_rec_seq, install_keys_after_ulp, install_ktls, install_rx, install_tx,
 };
 use crate::linux::record::{
-  RECORD_TYPE_ALERT, RECORD_TYPE_HANDSHAKE, ReceivedRecord, key_update_message, parse_alert,
-  try_recv_record, try_send_control_record,
+  RECORD_TYPE_ALERT, RECORD_TYPE_HANDSHAKE, RawRecord, ReceivedRecord, key_update_message,
+  parse_alert, try_recv_record, try_recv_record_into, try_send_control_record,
 };
 
 const MAX_HANDSHAKE_BUF: usize = 16 * 1024;
@@ -32,6 +32,9 @@ const MAX_CONTROL_RECORDS_PER_READ: usize = 64;
 const READ_BUF_SIZE: usize = 18 * 1024;
 const TX_REKEY_NUMERATOR: u64 = 1;
 const TX_REKEY_DENOMINATOR: u64 = 2;
+/// 每累计约 256 KiB 明文才查询一次内核 rec_seq，避免每个 TLS record/chunk 都 getsockopt；
+/// 相对 TLS1.3 机密性限额（~~2^24.5 records）该检查间隔 << 1/1000，保留足够安全余量。
+const LIMIT_CHECK_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpliceRead {
@@ -134,6 +137,8 @@ struct Shared {
   tx_lock: AsyncMutex<()>,
   tx_closed: AtomicBool,
   need_tx_key_update: AtomicBool,
+  tx_bytes_since_check: AtomicU64,
+  rx_bytes_since_check: AtomicU64,
   suite: CipherSuite,
   confidentiality_limit: u64,
 }
@@ -210,8 +215,39 @@ impl Shared {
     install_tx(self.fd(), &secret, seq)
   }
 
+  fn has_limit(&self) -> bool {
+    self.confidentiality_limit != 0 && self.confidentiality_limit != u64::MAX
+  }
+
+  fn rx_check_due(&self, n: usize) -> bool {
+    if !self.has_limit() {
+      return false;
+    }
+    let cur = self
+      .rx_bytes_since_check
+      .fetch_add(n as u64, Ordering::Relaxed)
+      + n as u64;
+    cur >= LIMIT_CHECK_BYTES
+  }
+
+  fn rx_check_limit(&self) -> Result<(), IoError> {
+    if !self.has_limit() {
+      return Ok(());
+    }
+    self.rx_bytes_since_check.store(0, Ordering::Release);
+    let seq = get_rec_seq(self.fd(), false)?;
+    if seq >= self.confidentiality_limit {
+      return Err(IoError::Tls("RX confidentiality limit reached".into()));
+    }
+    Ok(())
+  }
+
   async fn maybe_rekey_tx(&self) -> Result<(), IoError> {
-    if self.confidentiality_limit == 0 || self.confidentiality_limit == u64::MAX {
+    if !self.has_limit() {
+      return Ok(());
+    }
+    let pending = self.tx_bytes_since_check.load(Ordering::Acquire);
+    if pending < LIMIT_CHECK_BYTES {
       return Ok(());
     }
     let threshold = self
@@ -219,6 +255,7 @@ impl Shared {
       .saturating_mul(TX_REKEY_NUMERATOR)
       / TX_REKEY_DENOMINATOR;
     let seq = get_rec_seq(self.fd(), true)?;
+    self.tx_bytes_since_check.store(0, Ordering::Release);
     if seq >= threshold {
       self.send_key_update(false).await?;
     }
@@ -362,6 +399,53 @@ impl Shared {
         return Ok(0);
       }
       let fd = self.fd();
+      // 大缓冲热路径（relay 64 KiB）：recvmsg 直接写入调用方缓冲，避免每 record 分配/二次拷贝。
+      if buf.len() >= READ_BUF_SIZE {
+        let raw = match try_recv_record_into(fd, &mut buf[..READ_BUF_SIZE]) {
+          Ok(r) => r,
+          Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
+            self.recover_ekeyexpired(&mut rx).await?;
+            continue;
+          }
+          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            let res = self
+              .io
+              .async_io(Interest::READABLE, |inner| {
+                try_recv_record_into(inner.as_raw_fd(), &mut buf[..READ_BUF_SIZE])
+              })
+              .await;
+            match res {
+              Ok(r) => r,
+              Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
+                self.recover_ekeyexpired(&mut rx).await?;
+                continue;
+              }
+              Err(e) => return Err(IoError::Io(e)),
+            }
+          }
+          Err(e) => return Err(IoError::Io(e)),
+        };
+        match raw {
+          RawRecord::Application(n) => {
+            if self.rx_check_due(n) {
+              self.rx_check_limit()?;
+            }
+            return Ok(n);
+          }
+          RawRecord::Control { record_type, len } => {
+            control_records += 1;
+            if control_records > MAX_CONTROL_RECORDS_PER_READ {
+              return Err(IoError::Tls(
+                "too many TLS control records without application data".into(),
+              ));
+            }
+            let payload = buf[..len].to_vec();
+            self.handle_control(&mut rx, record_type, payload).await?;
+            continue;
+          }
+        }
+      }
+      // 小缓冲/握手阶段路径：使用共享 recv_buf 分阶段读取（兼容任意小 buf）。
       let rec = match try_recv_record(fd, &mut rx.recv_buf) {
         Ok(rec) => rec,
         Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
@@ -387,14 +471,11 @@ impl Shared {
         }
         Err(e) => return Err(IoError::Io(e)),
       };
-      if self.confidentiality_limit != 0 && self.confidentiality_limit != u64::MAX {
-        let seq = get_rec_seq(fd, false)?;
-        if seq >= self.confidentiality_limit {
-          return Err(IoError::Tls("RX confidentiality limit reached".into()));
-        }
-      }
       match rec {
         ReceivedRecord::Application(payload) => {
+          if self.rx_check_due(payload.len()) {
+            self.rx_check_limit()?;
+          }
           rx.pending = payload;
           rx.pending_pos = 0;
         }
@@ -423,13 +504,18 @@ impl Shared {
       self.send_key_update(false).await?;
     }
     self.maybe_rekey_tx().await?;
+    let mut written = 0u64;
     while !data.is_empty() {
       let n = self.send_app(data).await?;
       if n == 0 {
         return Err(IoError::Closed);
       }
       data = &data[n..];
+      written += n as u64;
     }
+    self
+      .tx_bytes_since_check
+      .fetch_add(written, Ordering::Relaxed);
     self.maybe_rekey_tx().await?;
     Ok(())
   }
@@ -501,6 +587,8 @@ impl KtlsTcpStream {
         tx_lock: AsyncMutex::new(()),
         tx_closed: AtomicBool::new(false),
         need_tx_key_update: AtomicBool::new(false),
+        tx_bytes_since_check: AtomicU64::new(0),
+        rx_bytes_since_check: AtomicU64::new(0),
         suite,
         confidentiality_limit,
       }),
@@ -625,12 +713,8 @@ impl KtlsTcpStream {
           return Err(IoError::Tls("peer closed without TLS close_notify".into()));
         }
         Ok(n) => {
-          if self.shared.confidentiality_limit != 0 && self.shared.confidentiality_limit != u64::MAX
-          {
-            let seq = get_rec_seq(self.shared.fd(), false)?;
-            if seq >= self.shared.confidentiality_limit {
-              return Err(IoError::Tls("RX confidentiality limit reached".into()));
-            }
+          if self.shared.rx_check_due(n) {
+            self.shared.rx_check_limit()?;
           }
           return Ok(SpliceRead::Data(n));
         }
@@ -698,6 +782,10 @@ impl KtlsTcpStream {
         Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => IoError::Unsupported,
         _ => IoError::Io(e),
       })?;
+    self
+      .shared
+      .tx_bytes_since_check
+      .fetch_add(n as u64, Ordering::Relaxed);
     self.shared.maybe_rekey_tx().await?;
     Ok(n)
   }

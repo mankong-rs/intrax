@@ -16,7 +16,9 @@ use crate::error::IoError;
 use crate::limiter::{EgressReservation, TunnelHandle, now_unix, pace_egress};
 use crate::linux::stream::{KtlsTcpStream, SpliceRead};
 
-const CHUNK: usize = 32 * 1024;
+const CHUNK: usize = 128 * 1024;
+/// 每方向 pipe 容量目标（内核允许时；失败保持默认 64 KiB）。128 并发约 64 MiB 上限。
+const PIPE_SIZE: usize = 256 * 1024;
 
 #[cfg(debug_assertions)]
 mod fault {
@@ -80,7 +82,17 @@ fn make_pipe() -> Result<(OwnedFd, OwnedFd), IoError> {
     return Err(IoError::Io(std::io::Error::last_os_error()));
   }
   // SAFETY: pipe2 成功返回两个新 fd，转交 OwnedFd 管理生命周期。
-  unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+  let pair = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+  // 尝试扩大 pipe 容量以减少 splice/唤醒次数；无权限或内核限制时忽略并保持默认容量。
+  // SAFETY: fds[0] 是有效 pipe fd；F_SETPIPE_SZ 失败只影响容量提示。
+  let _ = unsafe {
+    libc::fcntl(
+      pair.0.as_raw_fd(),
+      libc::F_SETPIPE_SZ,
+      PIPE_SIZE as libc::c_int,
+    )
+  };
+  Ok(pair)
 }
 
 fn splice_once(fd_in: RawFd, fd_out: RawFd, max: usize) -> io::Result<usize> {
