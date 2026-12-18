@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AcmeCard } from "@/components/system-panels";
+import { AcmeCard, Http3Card } from "@/components/system-panels";
 import { Inspector } from "./Inspector";
 import { Tunnels } from "./Tunnels";
 import { ClientTunnels } from "./client/ClientTunnels";
@@ -316,5 +316,55 @@ describe("v0.11 ClientTunnels group field", () => {
       });
     });
     unmount();
+  });
+});
+describe("v0.13 HTTP/3 card", () => {
+  it("shows enabled listening status and counters", () => {
+    render(
+      <Http3Card
+        http3={{
+          enabled: true,
+          listening: true,
+          port: 8443,
+          max_concurrent_streams: 128,
+          max_connections: 1024,
+          idle_timeout_secs: 30,
+          advertise_alt_svc: true,
+          active_connections: 2,
+          active_streams: 3,
+          total_connections: 9,
+          rejected_connections: 1,
+          handshake_failures: 2,
+        }}
+      />,
+    );
+    expect(screen.getByText("HTTP/3")).toBeInTheDocument();
+    expect(screen.getAllByText("listening").length).toBeGreaterThan(0);
+    expect(screen.getByText("8443")).toBeInTheDocument();
+    expect(screen.getByText("rejected connections")).toBeInTheDocument();
+  });
+
+  it("shows disabled and old-backend states", () => {
+    const { rerender } = render(
+      <Http3Card
+        http3={{
+          enabled: false,
+          listening: false,
+          port: 443,
+          max_concurrent_streams: 128,
+          max_connections: 1024,
+          idle_timeout_secs: 30,
+          advertise_alt_svc: true,
+          active_connections: 0,
+          active_streams: 0,
+          total_connections: 0,
+          rejected_connections: 0,
+          handshake_failures: 0,
+        }}
+      />,
+    );
+    expect(screen.getByText("disabled")).toBeInTheDocument();
+    rerender(<Http3Card http3={null} />);
+    expect(screen.getByText(/当前后端未提供 HTTP\/3 状态/)).toBeInTheDocument();
   });
 });

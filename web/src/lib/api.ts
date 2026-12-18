@@ -354,6 +354,21 @@ export interface OidcStatus {
   cookie_secure: string;
 }
 
+export interface Http3Status {
+  enabled: boolean;
+  listening: boolean;
+  port: number;
+  max_concurrent_streams: number;
+  max_connections: number;
+  idle_timeout_secs: number;
+  advertise_alt_svc: boolean;
+  active_connections: number;
+  active_streams: number;
+  total_connections: number;
+  rejected_connections: number;
+  handshake_failures: number;
+}
+
 export interface SystemInfo {
   build?: BuildInfo;
   host?: SystemHost | null;
@@ -376,6 +391,7 @@ export interface SystemInfo {
   telemetry?: TelemetryStatus | null;
   inspector?: InspectorStatus | null;
   oidc?: OidcStatus | null;
+  http3?: Http3Status | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {

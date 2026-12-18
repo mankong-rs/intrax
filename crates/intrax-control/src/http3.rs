@@ -752,7 +752,7 @@ mod tests {
       .insert("expect", HeaderValue::from_static("something"));
     assert_eq!(parse_h3_request(r).unwrap_err().0, 417);
 
-    let r = req("GET", "https://app.example.com/bad#frag");
+    let r = req("GET", "https://app.example.com/bad\\path");
     assert_eq!(parse_h3_request(r).unwrap_err().0, 400);
 
     let mut r = req("GET", "https://app.example.com/");

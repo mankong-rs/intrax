@@ -16,6 +16,7 @@ import type {
   BuildInfo,
   InspectorStatus,
   OidcStatus,
+  Http3Status,
   CertificateInfo,
   ClientSystemConfig,
   LinuxProbeDetail,
@@ -883,6 +884,54 @@ export function ServersCard({
             {new Date(failover.last.at * 1000).toLocaleString()}）
           </div>
         ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function Http3Card({ http3 }: { http3?: Http3Status | null }) {
+  if (!http3) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>HTTP/3</CardTitle>
+          <CardDescription>QUIC 访客终结（v0.13+）。</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <span className="text-sm text-muted-foreground">
+            当前后端未提供 HTTP/3 状态（旧版本 API）。
+          </span>
+        </CardContent>
+      </Card>
+    );
+  }
+  const listening = http3.enabled && http3.listening;
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>HTTP/3</CardTitle>
+          <Badge variant="outline" className={listening ? OK : WARN}>
+            {listening ? "listening" : http3.enabled ? "not listening" : "disabled"}
+          </Badge>
+        </div>
+        <CardDescription>
+          QUIC TLS 1.3 + ALPN h3；默认关闭，Alt-Svc 由 HTTPS 响应广告。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
+        <Field label="port (UDP)" value={http3.port} />
+        <Field label="enabled" value={http3.enabled ? "true" : "false"} />
+        <Field label="listening" value={http3.listening ? "true" : "false"} />
+        <Field label="max concurrent streams" value={http3.max_concurrent_streams} />
+        <Field label="max connections" value={http3.max_connections} />
+        <Field label="idle timeout" value={`${http3.idle_timeout_secs}s`} />
+        <Field label="advertise Alt-Svc" value={http3.advertise_alt_svc ? "true" : "false"} />
+        <Field label="active connections" value={http3.active_connections} />
+        <Field label="active streams" value={http3.active_streams} />
+        <Field label="total connections" value={http3.total_connections} />
+        <Field label="rejected connections" value={http3.rejected_connections} />
+        <Field label="handshake failures" value={http3.handshake_failures} />
       </CardContent>
     </Card>
   );

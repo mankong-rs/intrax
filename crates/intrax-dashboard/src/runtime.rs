@@ -845,6 +845,106 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn reload_rotates_http3_server_certificate() {
+    let dir = TempDir::new("http3-reload");
+    let c1 = dir.0.join("c1");
+    let c2 = dir.0.join("c2");
+    intrax_io::cert::gencert_files(&c1).unwrap();
+    intrax_io::cert::gencert_files(&c2).unwrap();
+    let d1 = c1.display().to_string().replace('\\', "/");
+    let d2 = c2.display().to_string().replace('\\', "/");
+    let text = |cdir: &str| {
+      format!(
+        "bind = \"0.0.0.0\"\ncontrol_port = 7000\nhttps_port = 8443\ntls_cert_path = \"{cdir}/server.crt\"\ntls_key_path = \"{cdir}/server.key\"\nhttps_cert_path = \"{cdir}/server.crt\"\nhttps_key_path = \"{cdir}/server.key\"\nca_cert_path = \"{cdir}/ca.crt\"\ntoken = \"secret\"\n[http3]\nenabled = true\nport = 8443\n"
+      )
+    };
+    let path = dir.0.join("server.toml");
+    std::fs::write(&path, text(&d1)).unwrap();
+    let (initial, _) = parse_server_toml(&text(&d1)).unwrap();
+    assert_eq!(initial.http3.port, 8443);
+    let cfg =
+      intrax_io::cert::http3_server_config_from_pem(&c1.join("server.crt"), &c1.join("server.key"))
+        .unwrap();
+    let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let accept_ep = endpoint.clone();
+    let _accept_task = tokio::spawn(async move {
+      while let Some(incoming) = accept_ep.accept().await {
+        tokio::spawn(async move {
+          let _ = incoming.await;
+        });
+      }
+    });
+    let reload = intrax_io::quic::ReloadableHttp3Config::new(endpoint.clone());
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = auth_state_from_config(&initial);
+    let metrics = Arc::new(RuntimeMetrics::new());
+    let runtime =
+      RuntimeConfig::new(&path, initial, limiter, auth, None, metrics).with_tls_reload(TlsReload {
+        tcp: None,
+        https: None,
+        quic: None,
+        http3: Some(reload.clone()),
+        data_enabled: false,
+      });
+    std::fs::write(&path, text(&d2)).unwrap();
+    let report = runtime.reload("acme").unwrap();
+    assert!(
+      report.changed.contains(&"http3_cert".to_string()),
+      "{:?}",
+      report.changed
+    );
+    // 旧 CA 新连接失败；新 CA 新连接成功（连接仅需 QUIC/TLS 握手，不发 HTTP 请求）。
+    let client_cfg = |ca_dir: &std::path::Path| {
+      use quinn::crypto::rustls::QuicClientConfig;
+      let certs = intrax_io::cert::load_cert_chain(&ca_dir.join("ca.crt")).unwrap();
+      let mut roots = rustls::RootCertStore::empty();
+      for c in certs {
+        roots.add(c).unwrap();
+      }
+      let mut inner =
+        rustls::ClientConfig::builder_with_provider(intrax_io::cert::crypto_provider())
+          .with_protocol_versions(&[&rustls::version::TLS13])
+          .unwrap()
+          .with_root_certificates(roots)
+          .with_no_client_auth();
+      inner.alpn_protocols = vec![b"h3".to_vec()];
+      let mut q = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(inner).unwrap()));
+      q.transport_config(Arc::new(quinn::TransportConfig::default()));
+      q
+    };
+    let connect = |cfg: quinn::ClientConfig| async move {
+      let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+      ep.set_default_client_config(cfg);
+      tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        ep.connect(addr, "localhost").unwrap(),
+      )
+      .await
+    };
+    let old = connect(client_cfg(&c1)).await;
+    assert!(
+      matches!(old, Ok(Err(_)) | Err(_)),
+      "old CA must fail after http3 reload"
+    );
+    let new = connect(client_cfg(&c2)).await;
+    assert!(
+      new.as_ref().is_ok_and(|r| r.is_ok()),
+      "new CA handshake failed: {new:?}"
+    );
+    // reload 失败保护：损坏证书使 reload 返回错误，旧（新）配置继续可用。
+    std::fs::write(c2.join("server.key"), b"broken").unwrap();
+    std::fs::write(&path, text(&d2)).unwrap();
+    assert!(runtime.reload("acme").is_err());
+    let still_ok = connect(client_cfg(&c2)).await;
+    assert!(
+      still_ok.as_ref().is_ok_and(|r| r.is_ok()),
+      "reload failure must keep old http3 config"
+    );
+    endpoint.close(0u32.into(), b"done");
+  }
+
+  #[tokio::test]
   async fn reload_rotates_quic_server_certificate() {
     use intrax_io::transport::Dialer;
     let dir = TempDir::new("quic-reload");

@@ -225,6 +225,9 @@ fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<Stri
       errors.push(format!("upstream CA {id} {ca_path}: {e}"));
     }
   }
+  if let Err(e) = intrax_control::alerts::read_webhook_secret(&cfg.alerts) {
+    warnings.push(e);
+  }
   if !errors.is_empty() {
     return Err(errors.join("; "));
   }
@@ -728,6 +731,10 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
   }
 
+  // v0.13：webhook 签名密钥（若配置 webhook_secret_env，缺失/空值使启动失败，不记录值）。
+  if let Err(e) = intrax_control::alerts::read_webhook_secret(&config.alerts) {
+    return Err(e.into());
+  }
   let alerts = if config.alerts.enabled {
     Some(intrax_control::alerts::AlertDispatcher::new(
       config.alerts.clone(),
@@ -1158,6 +1165,43 @@ mod cli_tests {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+  }
+
+  #[test]
+  fn check_files_warns_missing_webhook_secret_env_without_secret_value() {
+    let dir = temp_dir("webhook-secret");
+    let certs = dir.join("certs");
+    intrax_io::cert::gencert_files(&certs).unwrap();
+    let var = format!("INTRAX_TEST_ALERT_SECRET_MISSING_{}", std::process::id());
+    unsafe {
+      std::env::remove_var(&var);
+    }
+    let text = format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\nwebhook_secret_env = \"{var}\"\n",
+      intrax_control::config_file::toml_path_value(&certs.join("server.crt")),
+      intrax_control::config_file::toml_path_value(&certs.join("server.key")),
+      intrax_control::config_file::toml_path_value(&certs.join("ca.crt")),
+    );
+    let (cfg, _) = intrax_control::config_file::parse_server_toml(&text).unwrap();
+    let warnings = check_server_config_files(&cfg).unwrap();
+    assert!(
+      warnings.iter().any(|w| w.contains(&var)),
+      "warnings={warnings:?}"
+    );
+    assert!(!warnings.iter().any(|w| w.contains("super-secret")));
+    unsafe {
+      std::env::set_var(&var, "super-secret-value");
+    }
+    let warnings = check_server_config_files(&cfg).unwrap();
+    assert!(
+      !warnings.iter().any(|w| w.contains(&var)),
+      "warnings={warnings:?}"
+    );
+    assert!(!warnings.iter().any(|w| w.contains("super-secret-value")));
+    unsafe {
+      std::env::remove_var(&var);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

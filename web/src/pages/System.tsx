@@ -10,6 +10,7 @@ import {
   ConfigSummaryCard,
   FastpathCard,
   HostProcessCard,
+  Http3Card,
   InspectorCard,
   MuxCard,
   OidcCard,
@@ -136,6 +137,7 @@ export function System() {
         }
       />
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Http3Card http3={data.http3} />
         <AcmeCard
           acme={data.acme}
           onRenew={role === "server" ? requestAcmeRenew : undefined}

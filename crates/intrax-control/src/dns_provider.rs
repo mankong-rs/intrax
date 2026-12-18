@@ -52,18 +52,33 @@ pub fn required_env_vars(kind: DnsProviderKind) -> &'static [&'static str] {
     DnsProviderKind::Cloudflare => &[ENV_CLOUDFLARE_TOKEN],
     DnsProviderKind::Alidns => &[ENV_ALICLOUD_KEY_ID, ENV_ALICLOUD_KEY_SECRET],
     DnsProviderKind::Dnspod => &[ENV_TENCENT_SECRET_ID, ENV_TENCENT_SECRET_KEY],
+    // rfc2136 密钥环境变量名由配置指定（tsig_secret_env），由 missing_env_vars 动态检查。
+    DnsProviderKind::Rfc2136 => &[],
   }
 }
 
-pub fn missing_env_vars(cfg: &AcmeConfig) -> Vec<&'static str> {
+pub fn missing_env_vars(cfg: &AcmeConfig) -> Vec<String> {
+  if cfg.dns_provider == DnsProviderKind::Rfc2136 {
+    return match cfg.rfc2136.as_ref() {
+      Some(rfc) => {
+        let var = &rfc.tsig_secret_env;
+        if std::env::var_os(var).is_none_or(|s| s.is_empty()) {
+          vec![var.clone()]
+        } else {
+          Vec::new()
+        }
+      }
+      None => Vec::new(),
+    };
+  }
   required_env_vars(cfg.dns_provider)
     .iter()
-    .copied()
-    .filter(|v| std::env::var_os(v).is_none_or(|s| s.is_empty()))
+    .filter(|v| std::env::var_os(**v).is_none_or(|s| s.is_empty()))
+    .map(|v| (*v).to_string())
     .collect()
 }
 
-fn env_required(var: &'static str, provider: &str) -> Result<String, String> {
+fn env_required(var: &str, provider: &str) -> Result<String, String> {
   std::env::var(var)
     .ok()
     .filter(|v| !v.is_empty())
@@ -103,6 +118,28 @@ pub fn create_provider(cfg: &AcmeConfig) -> Result<Box<dyn DnsProvider>, String>
       zone: cfg.dns_zone.clone(),
       timeout_secs: cfg.dns_timeout_secs.max(1),
     })),
+    DnsProviderKind::Rfc2136 => {
+      let rfc = cfg
+        .rfc2136
+        .as_ref()
+        .ok_or_else(|| "acme.dns.rfc2136 not configured".to_string())?;
+      let zone = cfg
+        .dns_zone
+        .clone()
+        .ok_or_else(|| "acme.dns.zone is required for dns_provider=rfc2136".to_string())?;
+      let var = rfc.tsig_secret_env.as_str();
+      let secret_b64 = env_required(var, "rfc2136")?;
+      let secret = crate::rfc2136::decode_tsig_secret(var, &secret_b64)?;
+      Ok(Box::new(crate::rfc2136::Rfc2136Provider {
+        server: rfc.server.clone(),
+        zone: zone.trim_end_matches('.').to_ascii_lowercase(),
+        key_name: rfc.tsig_key_name.clone(),
+        algorithm: rfc.tsig_algorithm,
+        secret,
+        ttl: rfc.ttl,
+        timeout_secs: cfg.dns_timeout_secs.max(1),
+      }))
+    }
   }
 }
 

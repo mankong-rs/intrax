@@ -83,20 +83,39 @@ impl Stats {
   }
 }
 
+/// v0.13：读取 webhook 签名密钥（环境变量缺失/为空返回错误，错误只包含变量名不含值）。
+pub fn read_webhook_secret(cfg: &AlertsConfig) -> Result<Option<Vec<u8>>, String> {
+  let Some(var) = cfg.webhook_secret_env.as_deref() else {
+    return Ok(None);
+  };
+  let value = std::env::var(var)
+    .map_err(|_| format!("alerts.webhook_secret_env: environment variable {var} is not set"))?;
+  if value.is_empty() {
+    return Err(format!(
+      "alerts.webhook_secret_env: environment variable {var} is empty"
+    ));
+  }
+  Ok(Some(value.into_bytes()))
+}
+
 #[derive(Clone)]
 pub struct AlertDispatcher {
   tx: mpsc::Sender<Alert>,
   config: Arc<RwLock<AlertsConfig>>,
   stats: Arc<Stats>,
+  webhook_secret: Arc<RwLock<Option<Vec<u8>>>>,
 }
 
 impl AlertDispatcher {
   pub fn new(config: AlertsConfig) -> Self {
     let (tx, mut rx) = mpsc::channel::<Alert>(QUEUE_CAPACITY);
+    let initial_secret = read_webhook_secret(&config).ok().flatten();
     let cfg = Arc::new(RwLock::new(config));
     let stats = Arc::new(Stats::default());
+    let webhook_secret = Arc::new(RwLock::new(initial_secret));
     let worker_cfg = cfg.clone();
     let worker_stats = stats.clone();
+    let worker_secret = webhook_secret.clone();
     tokio::spawn(async move {
       let mut last_sent: HashMap<String, Instant> = HashMap::new();
       while let Some(alert) = rx.recv().await {
@@ -132,7 +151,11 @@ impl AlertDispatcher {
         let mut ok = false;
         let mut last_err = String::new();
         for attempt in 0..3 {
-          match deliver(&c, &alert).await {
+          let secret = worker_secret
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+          match deliver(&c, &alert, secret.as_deref()).await {
             Ok(()) => {
               ok = true;
               break;
@@ -157,10 +180,22 @@ impl AlertDispatcher {
       tx,
       config: cfg,
       stats,
+      webhook_secret,
     }
   }
 
   pub fn update_config(&self, config: AlertsConfig) {
+    match read_webhook_secret(&config) {
+      Ok(secret) => {
+        *self
+          .webhook_secret
+          .write()
+          .unwrap_or_else(|e| e.into_inner()) = secret;
+      }
+      Err(e) => {
+        tracing::warn!("alerts webhook secret reload failed (keeping old): {e}");
+      }
+    }
     *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
   }
 
@@ -188,14 +223,18 @@ impl AlertDispatcher {
   }
 }
 
-async fn deliver(cfg: &AlertsConfig, alert: &Alert) -> Result<(), String> {
+async fn deliver(
+  cfg: &AlertsConfig,
+  alert: &Alert,
+  webhook_secret: Option<&[u8]>,
+) -> Result<(), String> {
   let mut attempted = false;
   let mut last_err = String::new();
   if let Some(url) = cfg.webhook_url.as_deref() {
     attempted = true;
     match tokio::time::timeout(
       Duration::from_secs(cfg.webhook_timeout_secs),
-      send_webhook(url, alert),
+      send_webhook(url, alert, webhook_secret),
     )
     .await
     {
@@ -300,7 +339,32 @@ async fn tls_connect(
     .map_err(|e| e.to_string())
 }
 
-async fn send_webhook(url: &str, alert: &Alert) -> Result<(), String> {
+fn hex_lower(bytes: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for b in bytes {
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0x0f) as usize] as char);
+  }
+  out
+}
+
+/// v0.13：对 `"{timestamp}.{body}"` 做 HMAC-SHA256 签名（返回小写 hex）。
+pub fn webhook_signature(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
+  let mut signed = Vec::with_capacity(20 + body.len());
+  signed.extend_from_slice(timestamp.to_string().as_bytes());
+  signed.push(b'.');
+  signed.extend_from_slice(body);
+  let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+  let tag = ring::hmac::sign(&key, &signed);
+  hex_lower(tag.as_ref())
+}
+
+async fn send_webhook(
+  url: &str,
+  alert: &Alert,
+  webhook_secret: Option<&[u8]>,
+) -> Result<(), String> {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   let u = parse_url(url)?;
   let tcp = TcpStream::connect((u.host, u.port))
@@ -313,10 +377,18 @@ async fn send_webhook(url: &str, alert: &Alert) -> Result<(), String> {
   } else {
     format!("{}:{}", u.host, u.port)
   };
+  let signature_headers = if let Some(secret) = webhook_secret {
+    let ts = now_unix();
+    let sig = webhook_signature(secret, ts, &body);
+    format!("X-Intrax-Timestamp: {ts}\r\nX-Intrax-Signature: sha256={sig}\r\n")
+  } else {
+    String::new()
+  };
   let head = format!(
-    "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: intrax/{}\r\n\r\n",
+    "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\nUser-Agent: intrax/{}\r\n\r\n",
     u.path,
     host_header,
+    signature_headers,
     body.len(),
     env!("CARGO_PKG_VERSION")
   );
@@ -657,5 +729,110 @@ mod tests {
     assert!(u.tls && u.host == "example.com" && u.port == 8443 && u.path == "/hook");
     let u = parse_url("http://127.0.0.1/hook").unwrap();
     assert!(!u.tls && u.port == 80);
+  }
+  #[test]
+  fn webhook_signature_matches_independent_hmac_vector() {
+    let body =
+      br#"{"event":"cert.expiring","severity":"warn","message":"x","timestamp":1700000000}"#;
+    assert_eq!(
+      webhook_signature(b"test-secret-key", 1_700_000_000, body),
+      "462f8d56bb82e38228999522c0d88785669e1dab91f3e79b12aebac87bb18329"
+    );
+  }
+
+  #[tokio::test]
+  async fn webhook_signing_headers_present_only_when_secret_configured() {
+    for secret in [Some(&b"test-secret-key"[..]), None] {
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = listener.local_addr().unwrap();
+      let (tx, rx) = tokio::sync::oneshot::channel();
+      tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+          let n = sock.read(&mut tmp).await.unwrap();
+          if n == 0 {
+            break;
+          }
+          buf.extend_from_slice(&tmp[..n]);
+          if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+            let len = head
+              .lines()
+              .find_map(|l| l.strip_prefix("content-length:"))
+              .and_then(|v| v.trim().parse::<usize>().ok())
+              .unwrap_or(0);
+            if buf.len() >= pos + 4 + len {
+              break;
+            }
+          }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        sock
+          .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+          .await
+          .unwrap();
+      });
+      let alert = Alert::new("cert.expiring", "warn", "x");
+      let before = now_unix();
+      send_webhook(&format!("http://{addr}/hook"), &alert, secret)
+        .await
+        .unwrap();
+      let req = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .unwrap()
+        .unwrap();
+      if let Some(secret) = secret {
+        let pos = req.find("\r\n\r\n").unwrap();
+        let head = &req[..pos];
+        let body = &req[pos + 4..];
+        let header = |name: &str| -> String {
+          head
+            .lines()
+            .find_map(|l| {
+              let (k, v) = l.split_once(':')?;
+              k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+            .unwrap_or_default()
+        };
+        let ts: u64 = header("x-intrax-timestamp").parse().unwrap();
+        assert!(ts >= before && ts <= now_unix() + 1);
+        let expected = {
+          let mut signed = format!("{ts}.").into_bytes();
+          signed.extend_from_slice(body.as_bytes());
+          let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+          hex_lower(ring::hmac::sign(&key, &signed).as_ref())
+        };
+        assert_eq!(header("x-intrax-signature"), format!("sha256={expected}"));
+      } else {
+        assert!(!req.to_ascii_lowercase().contains("x-intrax-signature"));
+        assert!(!req.to_ascii_lowercase().contains("x-intrax-timestamp"));
+      }
+    }
+  }
+
+  #[test]
+  fn webhook_secret_env_read_errors_name_var_without_value() {
+    let var = format!("INTRAX_TEST_MISSING_SECRET_{}", std::process::id());
+    unsafe {
+      std::env::remove_var(&var);
+    }
+    let cfg = AlertsConfig {
+      webhook_secret_env: Some(var.clone()),
+      ..Default::default()
+    };
+    let err = read_webhook_secret(&cfg).unwrap_err();
+    assert!(err.contains(&var));
+    unsafe {
+      std::env::set_var(&var, "c2VjcmV0");
+    }
+    assert_eq!(
+      read_webhook_secret(&cfg).unwrap(),
+      Some(b"c2VjcmV0".to_vec())
+    );
+    unsafe {
+      std::env::remove_var(&var);
+    }
   }
 }

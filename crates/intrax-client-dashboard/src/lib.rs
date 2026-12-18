@@ -347,6 +347,7 @@ struct SystemView {
   peer: PeerView,
   certificates: Vec<intrax_io::cert::CertificateInfo>,
   telemetry: Option<TelemetryStatusSnapshot>,
+  http3: Option<intrax_control::http3::Http3Status>,
 }
 
 async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
@@ -420,6 +421,7 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
     },
     certificates: s.client.certificates(),
     telemetry: s.telemetry.as_ref().map(|t| t.snapshot()),
+    http3: None,
   })
 }
 

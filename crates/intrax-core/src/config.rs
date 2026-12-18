@@ -304,6 +304,8 @@ pub struct AlertsConfig {
   pub enabled: bool,
   pub webhook_url: Option<String>,
   pub webhook_timeout_secs: u64,
+  /// v0.13：webhook HMAC-SHA256 签名密钥所在环境变量名（可选；值不落配置/日志）。
+  pub webhook_secret_env: Option<String>,
   pub min_interval_secs: u64,
   pub cert_warn_days: u32,
   pub smtp_host: Option<String>,
@@ -327,6 +329,7 @@ impl Default for AlertsConfig {
       enabled: false,
       webhook_url: None,
       webhook_timeout_secs: default_webhook_timeout(),
+      webhook_secret_env: None,
       min_interval_secs: default_min_interval(),
       cert_warn_days: default_cert_warn_days(),
       smtp_host: None,
@@ -345,6 +348,13 @@ impl Default for AlertsConfig {
 
 impl AlertsConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
+    if let Some(var) = &self.webhook_secret_env
+      && !is_valid_env_var_name(var)
+    {
+      return Err(IntraxError::InvalidData(
+        "alerts.webhook_secret_env must be a valid environment variable name".into(),
+      ));
+    }
     if let Some(url) = &self.webhook_url {
       if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(IntraxError::InvalidData(
@@ -560,6 +570,7 @@ pub enum DnsProviderKind {
   Cloudflare,
   Alidns,
   Dnspod,
+  Rfc2136,
 }
 
 impl DnsProviderKind {
@@ -569,6 +580,7 @@ impl DnsProviderKind {
       "cloudflare" => Some(Self::Cloudflare),
       "alidns" => Some(Self::Alidns),
       "dnspod" => Some(Self::Dnspod),
+      "rfc2136" => Some(Self::Rfc2136),
       _ => None,
     }
   }
@@ -579,6 +591,132 @@ impl DnsProviderKind {
       Self::Cloudflare => "cloudflare",
       Self::Alidns => "alidns",
       Self::Dnspod => "dnspod",
+      Self::Rfc2136 => "rfc2136",
+    }
+  }
+}
+
+/// v0.13：RFC 2136 TSIG 签名算法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rfc2136TsigAlgorithm {
+  HmacSha1,
+  #[default]
+  HmacSha256,
+  HmacSha512,
+}
+
+impl Rfc2136TsigAlgorithm {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "hmac-sha1" => Some(Self::HmacSha1),
+      "hmac-sha256" => Some(Self::HmacSha256),
+      "hmac-sha512" => Some(Self::HmacSha512),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::HmacSha1 => "hmac-sha1",
+      Self::HmacSha256 => "hmac-sha256",
+      Self::HmacSha512 => "hmac-sha512",
+    }
+  }
+
+  pub fn wire_name(self) -> &'static str {
+    match self {
+      Self::HmacSha1 => "hmac-sha1.",
+      Self::HmacSha256 => "hmac-sha256.",
+      Self::HmacSha512 => "hmac-sha512.",
+    }
+  }
+}
+
+/// v0.13：ACME DNS-01 RFC 2136（仅 UDP + TSIG）配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rfc2136Config {
+  /// `host[:port]`，缺省端口 53；仅 UDP。
+  pub server: String,
+  pub tsig_key_name: String,
+  pub tsig_algorithm: Rfc2136TsigAlgorithm,
+  /// 保存 base64 TSIG 密钥的环境变量名（值不写入配置/日志）。
+  pub tsig_secret_env: String,
+  pub ttl: u32,
+}
+
+impl Rfc2136Config {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !valid_rfc2136_server(&self.server) {
+      return Err(IntraxError::InvalidData(
+        "acme.dns.rfc2136.server must be host[:port] (port 1..=65535)".into(),
+      ));
+    }
+    if self.tsig_key_name.is_empty()
+      || self.tsig_key_name.len() > 255
+      || !self
+        .tsig_key_name
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b))
+    {
+      return Err(IntraxError::InvalidData(
+        "acme.dns.rfc2136.tsig_key_name must be 1..=255 printable ASCII characters".into(),
+      ));
+    }
+    if !is_valid_env_var_name(&self.tsig_secret_env) {
+      return Err(IntraxError::InvalidData(
+        "acme.dns.rfc2136.tsig_secret_env must be a valid environment variable name".into(),
+      ));
+    }
+    if !(1..=86_400).contains(&self.ttl) {
+      return Err(IntraxError::InvalidData(
+        "acme.dns.rfc2136.ttl must be 1..=86400".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+fn valid_rfc2136_server(server: &str) -> bool {
+  if server.is_empty() || server.len() > 255 || server.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    return false;
+  }
+  let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+    let Some(end) = rest.find(']') else {
+      return false;
+    };
+    let host = &rest[..end];
+    let tail = &rest[end + 1..];
+    let port = if tail.is_empty() {
+      None
+    } else if let Some(p) = tail.strip_prefix(':') {
+      Some(p)
+    } else {
+      return false;
+    };
+    (host, port)
+  } else if let Some((h, p)) = server.rsplit_once(':') {
+    if h.contains(':') || h.is_empty() || p.is_empty() {
+      return false;
+    }
+    (h, Some(p))
+  } else {
+    (server, None)
+  };
+  if host.is_empty() || host.len() > 255 {
+    return false;
+  }
+  if !host
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+  {
+    return false;
+  }
+  match port {
+    None => true,
+    Some(p) => {
+      !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && p.parse::<u16>().is_ok_and(|n| n != 0)
     }
   }
 }
@@ -680,6 +818,8 @@ pub struct AcmeConfig {
   pub dns_timeout_secs: u64,
   /// v0.12：`[acme.dns] zone` 托管域（可选，缺省由 provider 逐级向上推断）。
   pub dns_zone: Option<String>,
+  /// v0.13：`[acme.dns.rfc2136]` 配置（仅 dns_provider=rfc2136 允许）。
+  pub rfc2136: Option<Rfc2136Config>,
 }
 
 impl Default for AcmeConfig {
@@ -702,6 +842,7 @@ impl Default for AcmeConfig {
       dns_provider: DnsProviderKind::Hook,
       dns_timeout_secs: DEFAULT_ACME_DNS_TIMEOUT_SECS,
       dns_zone: None,
+      rfc2136: None,
     }
   }
 }
@@ -825,6 +966,30 @@ impl AcmeConfig {
           "acme.dns.zone must be a valid DNS zone name".into(),
         ));
       }
+    }
+    if self.dns_provider == DnsProviderKind::Rfc2136 {
+      if self.dns_zone.is_none() {
+        return Err(IntraxError::InvalidData(
+          "acme.dns.zone is required for dns_provider=rfc2136".into(),
+        ));
+      }
+      let Some(rfc) = &self.rfc2136 else {
+        return Err(IntraxError::InvalidData(
+          "acme.dns.rfc2136 section is required for dns_provider=rfc2136".into(),
+        ));
+      };
+      rfc.validate()?;
+    } else if let Some(rfc) = &self.rfc2136 {
+      if self.dns_provider == DnsProviderKind::Hook {
+        return Err(IntraxError::InvalidData(
+          "acme.dns.rfc2136 is only valid when dns_provider=rfc2136".into(),
+        ));
+      }
+      // 其他内置 provider 也拒绝该表，避免误配置。
+      let _ = rfc;
+      return Err(IntraxError::InvalidData(
+        "acme.dns.rfc2136 is only valid when dns_provider=rfc2136".into(),
+      ));
     }
     match self.challenge {
       AcmeChallengeType::Http01 => {
@@ -3289,6 +3454,52 @@ mod tests {
     cfg.http3.enabled = false;
     cfg.http3.port = 443;
     assert!(cfg.validate().is_ok());
+  }
+
+  #[test]
+  fn v013_rfc2136_config_validation() {
+    let base = || AcmeConfig {
+      enabled: true,
+      domains: vec!["example.com".into()],
+      challenge: AcmeChallengeType::Dns01,
+      dns_provider: DnsProviderKind::Rfc2136,
+      dns_zone: Some("example.com".into()),
+      rfc2136: Some(Rfc2136Config {
+        server: "127.0.0.1:53".into(),
+        tsig_key_name: "acme-key".into(),
+        tsig_algorithm: Rfc2136TsigAlgorithm::HmacSha256,
+        tsig_secret_env: "INTRAX_ACME_RFC2136_SECRET".into(),
+        ttl: 60,
+      }),
+      ..Default::default()
+    };
+    assert!(base().validate().is_ok());
+    let mut c = base();
+    c.rfc2136 = None;
+    assert!(c.validate().is_err());
+    let mut c = base();
+    c.dns_zone = None;
+    assert!(c.validate().is_err());
+    let mut c = base();
+    c.rfc2136.as_mut().unwrap().server = "bad host".into();
+    assert!(c.validate().is_err());
+    let mut c = base();
+    c.rfc2136.as_mut().unwrap().server = "[::1]:5353".into();
+    assert!(c.validate().is_ok());
+    let mut c = base();
+    c.rfc2136.as_mut().unwrap().ttl = 0;
+    assert!(c.validate().is_err());
+    let mut c = base();
+    c.rfc2136.as_mut().unwrap().tsig_secret_env = "BAD-NAME".into();
+    assert!(c.validate().is_err());
+    let mut c = base();
+    c.dns_provider = DnsProviderKind::Cloudflare;
+    assert!(c.validate().is_err(), "rfc2136 section with other provider");
+    let mut c = ServerConfig { ..server() };
+    c.alerts.webhook_secret_env = Some("BAD-NAME".into());
+    assert!(c.validate().is_err());
+    c.alerts.webhook_secret_env = Some("INTRAX_ALERT_WEBHOOK_SECRET".into());
+    assert!(c.validate().is_ok());
   }
 
   #[test]

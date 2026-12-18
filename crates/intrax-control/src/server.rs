@@ -1775,6 +1775,10 @@ impl ServerCore {
     self.http3_state.clone()
   }
 
+  pub fn http3_status(&self) -> crate::http3::Http3Status {
+    self.http3_state.status()
+  }
+
   /// v0.13：Alt-Svc 注入值（仅 HTTPS、已监听且 advertise_alt_svc；respect remove_response_headers）。
   pub(crate) fn alt_svc_header(
     &self,

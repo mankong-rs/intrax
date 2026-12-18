@@ -917,6 +917,7 @@ struct SystemView {
   telemetry: Option<TelemetryStatusSnapshot>,
   inspector: Option<InspectorStatusSnapshot>,
   oidc: Option<OidcStatusSnapshot>,
+  http3: Option<intrax_control::http3::Http3Status>,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -1025,6 +1026,7 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     telemetry: state.telemetry.as_ref().map(|t| t.snapshot()),
     inspector: state.inspector.as_ref().map(|i| i.status_snapshot()),
     oidc: state.oidc.as_ref().map(|o| o.status_snapshot()),
+    http3: state.core.as_ref().map(|c| c.http3_status()),
   })
 }
 
@@ -2154,6 +2156,55 @@ mod tests {
     assert!(text.contains("intrax-client"));
     assert!(!text.contains("super-secret-token"));
     assert!(!text.contains("/secret/server.key"));
+  }
+
+  #[tokio::test]
+  async fn system_includes_http3_status_enabled_and_disabled() {
+    let mut s = state(None, None);
+    let server = intrax_control::server::Server::new(ServerConfig {
+      token: "t".into(),
+      tls_cert_path: "c.pem".into(),
+      tls_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      ..ServerConfig::default()
+    });
+    s.core = Some(server.core_handle());
+    let resp = system_handler(State(s.clone())).await.into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["http3"]["enabled"], false);
+    assert_eq!(v["http3"]["listening"], false);
+    assert_eq!(v["http3"]["port"], 443);
+    assert_eq!(v["http3"]["max_concurrent_streams"], 128);
+    assert_eq!(v["http3"]["max_connections"], 1024);
+    assert_eq!(v["http3"]["idle_timeout_secs"], 30);
+
+    let enabled = intrax_control::server::Server::new(ServerConfig {
+      token: "t".into(),
+      tls_cert_path: "c.pem".into(),
+      tls_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      https_port: Some(8443),
+      http3: intrax_core::config::Http3Config {
+        enabled: true,
+        port: 8443,
+        advertise_alt_svc: false,
+        ..Default::default()
+      },
+      ..ServerConfig::default()
+    });
+    s.core = Some(enabled.core_handle());
+    let resp = system_handler(State(s)).await.into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["http3"]["enabled"], true);
+    assert_eq!(v["http3"]["listening"], false);
+    assert_eq!(v["http3"]["port"], 8443);
+    assert_eq!(v["http3"]["advertise_alt_svc"], false);
   }
 
   #[tokio::test]

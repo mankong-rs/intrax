@@ -5,9 +5,9 @@ use intrax_core::config::{
   DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode,
   DnsProviderKind, FailbackMode, HealthHttpVersion, HealthMethod, HealthScheme, Http2Config,
   Http3Config, IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy,
-  LbTunnelHealthConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint,
-  ShareConfig, TelemetryConfig, TraceContextMode, TunnelAccessRule, UpstreamPoolConfig,
-  UpstreamPoolToggle, UpstreamScheme,
+  LbTunnelHealthConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, Rfc2136Config,
+  Rfc2136TsigAlgorithm, ServerEndpoint, ShareConfig, TelemetryConfig, TraceContextMode,
+  TunnelAccessRule, UpstreamPoolConfig, UpstreamPoolToggle, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -51,6 +51,8 @@ pub struct AlertsToml {
   #[serde(default)]
   pub webhook_timeout_secs: Option<u64>,
   #[serde(default)]
+  pub webhook_secret_env: Option<String>,
+  #[serde(default)]
   pub min_interval_secs: Option<u64>,
   #[serde(default)]
   pub cert_warn_days: Option<u32>,
@@ -82,6 +84,7 @@ fn parse_alerts(t: AlertsToml) -> AlertsConfig {
     enabled: t.enabled.unwrap_or(d.enabled),
     webhook_url: t.webhook_url,
     webhook_timeout_secs: t.webhook_timeout_secs.unwrap_or(d.webhook_timeout_secs),
+    webhook_secret_env: t.webhook_secret_env,
     min_interval_secs: t.min_interval_secs.unwrap_or(d.min_interval_secs),
     cert_warn_days: t.cert_warn_days.unwrap_or(d.cert_warn_days),
     smtp_host: t.smtp_host,
@@ -218,6 +221,23 @@ pub struct AcmeToml {
 pub struct AcmeDnsToml {
   #[serde(default)]
   pub zone: Option<String>,
+  #[serde(default)]
+  pub rfc2136: Option<AcmeRfc2136Toml>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeRfc2136Toml {
+  #[serde(default)]
+  pub server: Option<String>,
+  #[serde(default)]
+  pub tsig_key_name: Option<String>,
+  #[serde(default)]
+  pub tsig_algorithm: Option<String>,
+  #[serde(default)]
+  pub tsig_secret_env: Option<String>,
+  #[serde(default)]
+  pub ttl: Option<u32>,
 }
 
 fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
@@ -230,8 +250,32 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
   let dns_provider = match t.dns_provider.as_deref() {
     None => d.dns_provider,
     Some(v) => DnsProviderKind::parse(v).ok_or_else(|| {
-      format!("unknown acme.dns_provider {v} (expected hook|cloudflare|alidns|dnspod)")
+      format!("unknown acme.dns_provider {v} (expected hook|cloudflare|alidns|dnspod|rfc2136)")
     })?,
+  };
+  let (dns_zone, rfc2136) = match t.dns {
+    Some(dn) => {
+      let rfc = match dn.rfc2136 {
+        Some(r) => {
+          let algorithm = match r.tsig_algorithm.as_deref() {
+            None => Rfc2136TsigAlgorithm::default(),
+            Some(v) => Rfc2136TsigAlgorithm::parse(v).ok_or_else(|| {
+              format!("unknown acme.dns.rfc2136.tsig_algorithm {v} (expected hmac-sha1|hmac-sha256|hmac-sha512)")
+            })?,
+          };
+          Some(Rfc2136Config {
+            server: r.server.unwrap_or_default(),
+            tsig_key_name: r.tsig_key_name.unwrap_or_default(),
+            tsig_algorithm: algorithm,
+            tsig_secret_env: r.tsig_secret_env.unwrap_or_default(),
+            ttl: r.ttl.unwrap_or(60),
+          })
+        }
+        None => None,
+      };
+      (dn.zone.filter(|z| !z.is_empty()), rfc)
+    }
+    None => (None, None),
   };
   let cfg = AcmeConfig {
     enabled: t.enabled.unwrap_or(d.enabled),
@@ -250,7 +294,8 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
     dns_hook_timeout_secs: t.dns_hook_timeout_secs.unwrap_or(d.dns_hook_timeout_secs),
     dns_provider,
     dns_timeout_secs: t.dns_timeout_secs.unwrap_or(d.dns_timeout_secs),
-    dns_zone: t.dns.and_then(|dn| dn.zone).filter(|z| !z.is_empty()),
+    dns_zone,
+    rfc2136,
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -2488,6 +2533,37 @@ public_port = 2222
       "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"alidns\"\n[acme.dns]\nzone = \"bad zone\"\n"
     );
     assert!(parse_server_toml(&bad_zone).is_err());
+  }
+
+  #[test]
+  fn v013_parse_rfc2136_and_webhook_secret_env() {
+    let text = format!(
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"rfc2136\"\n[acme.dns]\nzone = \"example.com\"\n[acme.dns.rfc2136]\nserver = \"192.0.2.1:5353\"\ntsig_key_name = \"acme-key\"\ntsig_algorithm = \"hmac-sha512\"\ntsig_secret_env = \"INTRAX_RFC2136_SECRET\"\nttl = 120\n[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\nwebhook_secret_env = \"INTRAX_ALERT_WEBHOOK_SECRET\"\n"
+    );
+    let (cfg, _) = parse_server_toml(&text).unwrap();
+    assert_eq!(cfg.acme.dns_provider, DnsProviderKind::Rfc2136);
+    assert_eq!(cfg.acme.dns_zone.as_deref(), Some("example.com"));
+    let r = cfg.acme.rfc2136.as_ref().unwrap();
+    assert_eq!(r.server, "192.0.2.1:5353");
+    assert_eq!(r.tsig_key_name, "acme-key");
+    assert_eq!(r.tsig_algorithm, Rfc2136TsigAlgorithm::HmacSha512);
+    assert_eq!(r.tsig_secret_env, "INTRAX_RFC2136_SECRET");
+    assert_eq!(r.ttl, 120);
+    assert_eq!(
+      cfg.alerts.webhook_secret_env.as_deref(),
+      Some("INTRAX_ALERT_WEBHOOK_SECRET")
+    );
+
+    for extra in [
+      "[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"rfc2136\"\n[acme.dns.rfc2136]\nserver = \"1.2.3.4\"\ntsig_key_name = \"k\"\ntsig_secret_env = \"E\"\n",
+      "[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"rfc2136\"\n[acme.dns]\nzone = \"example.com\"\n[acme.dns.rfc2136]\nserver = \"1.2.3.4\"\ntsig_key_name = \"k\"\ntsig_algorithm = \"md5\"\ntsig_secret_env = \"E\"\n",
+      "[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"rfc2136\"\n[acme.dns]\nzone = \"example.com\"\n[acme.dns.rfc2136]\nserver = \"1.2.3.4:0\"\ntsig_key_name = \"k\"\ntsig_secret_env = \"E\"\n",
+      "[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"cloudflare\"\n[acme.dns]\nzone = \"example.com\"\n[acme.dns.rfc2136]\nserver = \"1.2.3.4\"\ntsig_key_name = \"k\"\ntsig_secret_env = \"E\"\n",
+      "[alerts]\nwebhook_url = \"https://example.com/h\"\nwebhook_secret_env = \"BAD-NAME\"\n",
+    ] {
+      let t = format!("{SERVER_TOML}\n{extra}");
+      assert!(parse_server_toml(&t).is_err(), "expected error for {extra}");
+    }
   }
 
   fn dns_abs_hook() -> std::path::PathBuf {
