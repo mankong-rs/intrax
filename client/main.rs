@@ -558,6 +558,12 @@ fn build_linux_probe_detail(
 mod cli_tests {
   use super::*;
 
+  fn toml_path(p: &std::path::Path) -> String {
+    p.to_string_lossy()
+      .replace('\\', "\\\\")
+      .replace('"', "\\\"")
+  }
+
   #[test]
   fn config_validate_cli_ok_invalid_and_check_files() {
     let dir = std::env::temp_dir().join(format!("intrax-client-cli-{}", std::process::id()));
@@ -568,9 +574,9 @@ mod cli_tests {
     let cfg_path = dir.join("client.toml");
     let valid = format!(
       "server_addr = \"127.0.0.1\"\nserver_port = 7000\ntoken = \"secret\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\nca_cert_path = \"{}\"\n[[tunnels]]\ntype = \"tcp\"\nlocal_host = \"127.0.0.1\"\nlocal_port = 8080\npublic_port = 18080\ngroup = \"web\"\n",
-      certs.join("client.crt").display(),
-      certs.join("client.key").display(),
-      certs.join("ca.crt").display()
+      toml_path(&certs.join("client.crt")),
+      toml_path(&certs.join("client.key")),
+      toml_path(&certs.join("ca.crt"))
     );
     std::fs::write(&cfg_path, valid).unwrap();
     assert!(
@@ -595,9 +601,9 @@ mod cli_tests {
       &missing,
       format!(
         "server_addr = \"127.0.0.1\"\nserver_port = 7000\ntoken = \"secret\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\nca_cert_path = \"{}\"\n",
-        dir.join("nope.crt").display(),
-        certs.join("client.key").display(),
-        certs.join("ca.crt").display()
+        toml_path(&dir.join("nope.crt")),
+        toml_path(&certs.join("client.key")),
+        toml_path(&certs.join("ca.crt"))
       ),
     )
     .unwrap();

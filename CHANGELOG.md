@@ -2,6 +2,11 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.11.1（2026-12-19）
+
+- **修复**：Windows CI 上 `intrax-client/intrax-server config validate` 单元测试夹具在 TOML 基本字符串中直接写入反斜杠路径导致解析失败；改用转义后的 TOML 路径（仅测试修复，产品行为不变）。
+- CI 其余平台与 v0.11.0 Release 构建继续验证；不移动 `v0.11.0` tag。
+
 ## v0.11.0（2026-12-18）
 
 HTTP/2/gRPC 终结、隧道分组高可用、ACME DNS-01 与实时观测自动化（协议升级 v1.4，兼容 v1.3）：

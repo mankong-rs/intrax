@@ -1124,6 +1124,12 @@ fn build_linux_probe_detail(
 mod cli_tests {
   use super::*;
 
+  fn toml_path(p: &std::path::Path) -> String {
+    p.to_string_lossy()
+      .replace('\\', "\\\\")
+      .replace('"', "\\\"")
+  }
+
   fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("intrax-server-cli-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1139,9 +1145,9 @@ mod cli_tests {
     let cfg_path = dir.join("server.toml");
     let valid = format!(
       "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n",
-      certs.join("server.crt").display(),
-      certs.join("server.key").display(),
-      certs.join("ca.crt").display()
+      toml_path(&certs.join("server.crt")),
+      toml_path(&certs.join("server.key")),
+      toml_path(&certs.join("ca.crt"))
     );
     std::fs::write(&cfg_path, &valid).unwrap();
     assert!(
@@ -1176,9 +1182,9 @@ mod cli_tests {
     // check-files：缺失证书报错；DNS-01 hook 可执行性校验
     let missing = format!(
       "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n",
-      dir.join("missing.crt").display(),
-      certs.join("server.key").display(),
-      certs.join("ca.crt").display()
+      toml_path(&dir.join("missing.crt")),
+      toml_path(&certs.join("server.key")),
+      toml_path(&certs.join("ca.crt"))
     );
     let missing_path = dir.join("missing.toml");
     std::fs::write(&missing_path, missing).unwrap();
@@ -1200,11 +1206,11 @@ mod cli_tests {
       // 顶层键必须位于表之前；使用正确 DNS-01 配置验证 hook 存在时通过
       let dns_cfg = format!(
         "bind = \"127.0.0.1\"\ncontrol_port = 7000\nhttp_port = 8080\nhttps_port = 8443\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nstorage_dir = \"{}\"\nchallenge = \"dns-01\"\ndns_hook = \"{}\"\ndns_propagation_secs = 0\ndns_hook_timeout_secs = 5\n",
-        certs.join("server.crt").display(),
-        certs.join("server.key").display(),
-        certs.join("ca.crt").display(),
-        dir.join("acme-storage").display(),
-        hook.display()
+        toml_path(&certs.join("server.crt")),
+        toml_path(&certs.join("server.key")),
+        toml_path(&certs.join("ca.crt")),
+        toml_path(&dir.join("acme-storage")),
+        toml_path(&hook)
       );
       std::fs::create_dir_all(dir.join("acme-storage")).unwrap();
       let dns_path = dir.join("dns.toml");
