@@ -38,7 +38,7 @@ def main() -> int:
     p.add_argument("--seconds", type=float, default=60.0)
     p.add_argument("--warmup", type=float, default=10.0)
     p.add_argument("--chunk", type=int, default=65536)
-    p.add_argument("--port-base", type=int, default=39000)
+    p.add_argument("--port-base", type=int, default=18000)
     p.add_argument("--soak", action="store_true", help="追加 1800s/128 并发 download soak 条目")
     p.add_argument("--soak-seconds", type=float, default=1800.0)
     p.add_argument("--out", default="", help="聚合 JSON 输出路径")
