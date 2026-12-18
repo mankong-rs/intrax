@@ -108,48 +108,52 @@ impl MuxClientPool {
   }
 
   async fn open_stream_inner(&self, stream_id: u32, key: &TunnelKey) -> Result<MuxStream, IoError> {
-    let mut inner = self.inner.lock().await;
-    inner.conns.retain(|c| !c.is_closed());
+    // 池锁只保护连接集合的选取/建连；开流要在锁外等待服务端 ACK（一次 RTT），否则并发
+    // 打开会被池锁串行化（v0.12 并发建流）。
+    let conns: Vec<Arc<MuxConnection>> = {
+      let mut inner = self.inner.lock().await;
+      inner.conns.retain(|c| !c.is_closed());
 
-    if inner.conns.len() < self.max_connections {
-      match self.connect_one().await {
-        Ok(conn) => {
-          inner.conns.push(Arc::new(conn));
-          self.connections.store(inner.conns.len(), Ordering::Relaxed);
-        }
-        Err(e) => {
-          if inner.conns.is_empty() {
-            self.connections.store(0, Ordering::Relaxed);
-            return Err(e);
+      if inner.conns.len() < self.max_connections {
+        match self.connect_one().await {
+          Ok(conn) => {
+            inner.conns.push(Arc::new(conn));
+            self.connections.store(inner.conns.len(), Ordering::Relaxed);
           }
-          tracing::debug!("mux connect failed, reusing existing connection: {e}");
+          Err(e) => {
+            if inner.conns.is_empty() {
+              self.connections.store(0, Ordering::Relaxed);
+              return Err(e);
+            }
+            tracing::debug!("mux connect failed, reusing existing connection: {e}");
+          }
         }
       }
-    }
-    if inner.conns.is_empty() {
-      return Err(IoError::Closed);
-    }
-    let attempts = inner.conns.len();
+      if inner.conns.is_empty() {
+        return Err(IoError::Closed);
+      }
+      inner.conns.clone()
+    };
+    let attempts = conns.len();
     let start = self.rr.fetch_add(1, Ordering::Relaxed) % attempts;
     let mut last_err = IoError::Closed;
     for offset in 0..attempts {
-      let idx = (start + offset) % inner.conns.len();
-      let conn = inner.conns[idx].clone();
+      let conn = conns[(start + offset) % attempts].clone();
       match conn.open_stream(stream_id, key.clone()).await {
         Ok(stream) => {
-          self.connections.store(inner.conns.len(), Ordering::Relaxed);
           self.streams_opened.fetch_add(1, Ordering::Relaxed);
           return Ok(stream);
         }
         Err(e) => {
           last_err = e;
           if conn.is_closed() {
+            let mut inner = self.inner.lock().await;
             inner.conns.retain(|c| !Arc::ptr_eq(c, &conn));
+            self.connections.store(inner.conns.len(), Ordering::Relaxed);
           }
         }
       }
     }
-    self.connections.store(inner.conns.len(), Ordering::Relaxed);
     Err(last_err)
   }
 

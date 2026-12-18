@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,8 +25,8 @@ use crate::linux::stream::{KtlsRead, KtlsTcpStream, KtlsWrite};
 use crate::mux::{MuxServerHandshake, read_mux_bind};
 use crate::tcp::handshake::read_data_open;
 use crate::transport::{
-  ControlAcceptor, ControlChannel, DataAcceptor, DataIncoming, DataRead, DataStream, DataWrite,
-  Dialer, MuxClientSnapshot,
+  ControlAcceptor, ControlChannel, DataAcceptor, DataIncoming, DataOpener, DataRead, DataStream,
+  DataWrite, Dialer, MuxClientSnapshot,
 };
 
 pub mod handshake;
@@ -311,21 +311,125 @@ async fn read_data_open_from_stream(
 pub struct TcpControlChannel {
   reader: FramedReader<ReadHalf>,
   writer: FramedWriter<WriteHalf>,
-  server_addr: Option<SocketAddr>,
   peer_addr: Option<SocketAddr>,
   peer_fingerprint: Option<String>,
-  data_config: Option<Arc<rustls::ClientConfig>>,
-  mux: Option<MuxClientPool>,
+  /// 客户端侧为 Some；服务端侧的控制连接不打开数据流。
+  data: Option<Arc<TcpDataShared>>,
+}
+
+/// 打开数据连接所需的共享状态（v0.12）：`Arc` 交给并发打开任务，不借用控制通道本身。
+struct TcpDataShared {
+  server_addr: SocketAddr,
+  data_config: Arc<rustls::ClientConfig>,
+  /// 控制握手后启用数据面多路复用时写入。
+  mux: Mutex<Option<Arc<MuxClientPool>>>,
   #[cfg(target_os = "linux")]
-  ktls_failures: u32,
-  #[cfg(target_os = "linux")]
-  ktls_retry_at: Option<std::time::Instant>,
+  ktls_backoff: Mutex<KtlsBackoff>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct KtlsBackoff {
+  failures: u32,
+  retry_at: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "linux")]
 fn ktls_backoff_delay(failures: u32) -> Duration {
   let shift = failures.saturating_sub(1).min(6);
   Duration::from_secs((1u64 << shift).min(60))
+}
+
+/// 并发打开数据流的句柄（见 `ControlChannel::data_opener`）。
+struct TcpDataOpener(Arc<TcpDataShared>);
+
+#[async_trait]
+impl DataOpener for TcpDataOpener {
+  async fn open(
+    &self,
+    stream_id: u32,
+    key: &TunnelKey,
+    tunnel_type: TunnelType,
+  ) -> Result<Box<dyn DataStream>, IoError> {
+    self.0.open(stream_id, key, tunnel_type).await
+  }
+}
+
+impl TcpDataShared {
+  async fn open(
+    &self,
+    stream_id: u32,
+    key: &TunnelKey,
+    _tunnel_type: TunnelType,
+  ) -> Result<Box<dyn DataStream>, IoError> {
+    let addr = self.server_addr;
+    let config = self.data_config.clone();
+
+    let pool = self.mux.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(pool) = pool {
+      match pool.open_stream(stream_id, key).await {
+        Ok(stream) => return Ok(Box::new(stream)),
+        Err(e) => {
+          tracing::warn!(
+            "mux stream {stream_id} open failed ({e}); falling back to per-flow data connection"
+          );
+        }
+      }
+    }
+
+    #[cfg(target_os = "linux")]
+    if config.enable_secret_extraction {
+      let now = std::time::Instant::now();
+      let in_backoff = {
+        let backoff = self.ktls_backoff.lock().unwrap_or_else(|e| e.into_inner());
+        backoff.retry_at.is_some_and(|at| now < at)
+      };
+      if in_backoff {
+        tracing::debug!("kTLS data connection skipped during failure backoff");
+      } else {
+        match Self::open_data_ktls(addr, config.clone(), stream_id, key, _tunnel_type).await {
+          Ok(stream) => {
+            let mut backoff = self.ktls_backoff.lock().unwrap_or_else(|e| e.into_inner());
+            backoff.failures = 0;
+            backoff.retry_at = None;
+            return Ok(stream);
+          }
+          Err(e) => {
+            let mut backoff = self.ktls_backoff.lock().unwrap_or_else(|e| e.into_inner());
+            backoff.failures = backoff.failures.saturating_add(1);
+            let delay = ktls_backoff_delay(backoff.failures);
+            backoff.retry_at = Some(now + delay);
+            tracing::warn!(
+              "kTLS data connection failed (consecutive={}, backoff={}s); falling back to userspace TLS: {e}",
+              backoff.failures,
+              delay.as_secs()
+            );
+          }
+        }
+      }
+    }
+
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+      .await
+      .map_err(|_| timeout_err("connect"))??;
+    tune_socket(&tcp);
+    let connector = TlsConnector::from(config);
+    let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
+    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
+      .await
+      .map_err(|_| IoError::Tls("handshake timeout".into()))?
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+    let open = Message::DataOpen(DataOpen {
+      stream_id,
+      tunnel_key: key.clone(),
+      tunnel_type: _tunnel_type,
+    });
+    let bytes = Codec::encode(&open)?;
+    tls.write_all(&bytes).await?;
+    tls.flush().await?;
+    let (r, w) = split_stream(tls);
+    Ok(Box::new(TcpDataStream::userspace(PrefixReader::new(r), w)))
+  }
 }
 
 impl TcpControlChannel {
@@ -338,15 +442,15 @@ impl TcpControlChannel {
     Self {
       reader: FramedReader::new(r),
       writer: FramedWriter::new(w),
-      server_addr: Some(server_addr),
       peer_addr: None,
       peer_fingerprint: None,
-      data_config: Some(data_config),
-      mux: None,
-      #[cfg(target_os = "linux")]
-      ktls_failures: 0,
-      #[cfg(target_os = "linux")]
-      ktls_retry_at: None,
+      data: Some(Arc::new(TcpDataShared {
+        server_addr,
+        data_config,
+        mux: Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        ktls_backoff: Mutex::new(KtlsBackoff::default()),
+      })),
     }
   }
 
@@ -359,15 +463,9 @@ impl TcpControlChannel {
     Self {
       reader: FramedReader::new(r),
       writer: FramedWriter::new(w),
-      server_addr: None,
       peer_addr,
       peer_fingerprint,
-      data_config: None,
-      mux: None,
-      #[cfg(target_os = "linux")]
-      ktls_failures: 0,
-      #[cfg(target_os = "linux")]
-      ktls_retry_at: None,
+      data: None,
     }
   }
 }
@@ -398,23 +496,32 @@ impl ControlChannel for TcpControlChannel {
     connections: u32,
     max_streams: u32,
   ) -> Result<(), IoError> {
-    let addr = self.server_addr.ok_or(IoError::Unsupported)?;
-    let base = self.data_config.clone().ok_or(IoError::Unsupported)?;
-    let mut cfg = (*base).clone();
+    let data = self.data.as_ref().ok_or(IoError::Unsupported)?;
+    let mut cfg = (*data.data_config).clone();
     cfg.alpn_protocols = vec![ALPN_MUX.to_vec()];
-    self.mux = Some(MuxClientPool::new(
-      addr,
+    let pool = Arc::new(MuxClientPool::new(
+      data.server_addr,
       Arc::new(cfg),
       session_id,
       token,
       connections,
       max_streams,
     ));
+    *data.mux.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
     Ok(())
   }
 
   fn mux_snapshot(&self) -> Option<MuxClientSnapshot> {
-    self.mux.as_ref().map(|p| p.snapshot())
+    let data = self.data.as_ref()?;
+    let mux = data.mux.lock().unwrap_or_else(|e| e.into_inner());
+    mux.as_ref().map(|p| p.snapshot())
+  }
+
+  fn data_opener(&self) -> Option<Arc<dyn DataOpener>> {
+    self
+      .data
+      .clone()
+      .map(|data| Arc::new(TcpDataOpener(data)) as Arc<dyn DataOpener>)
   }
 
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
@@ -431,67 +538,12 @@ impl ControlChannel for TcpControlChannel {
     key: &TunnelKey,
     _tunnel_type: TunnelType,
   ) -> Result<Box<dyn DataStream>, IoError> {
-    let addr = self.server_addr.ok_or(IoError::Unsupported)?;
-    let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
-
-    if let Some(pool) = &self.mux {
-      match pool.open_stream(stream_id, key).await {
-        Ok(stream) => return Ok(Box::new(stream)),
-        Err(e) => {
-          tracing::warn!(
-            "mux stream {stream_id} open failed ({e}); falling back to per-flow data connection"
-          );
-        }
-      }
-    }
-
-    #[cfg(target_os = "linux")]
-    if config.enable_secret_extraction {
-      let now = std::time::Instant::now();
-      let in_backoff = self.ktls_retry_at.is_some_and(|at| now < at);
-      if in_backoff {
-        tracing::debug!("kTLS data connection skipped during failure backoff");
-      } else {
-        match Self::open_data_ktls(addr, config.clone(), stream_id, key, _tunnel_type).await {
-          Ok(stream) => {
-            self.ktls_failures = 0;
-            self.ktls_retry_at = None;
-            return Ok(stream);
-          }
-          Err(e) => {
-            self.ktls_failures = self.ktls_failures.saturating_add(1);
-            let delay = ktls_backoff_delay(self.ktls_failures);
-            self.ktls_retry_at = Some(now + delay);
-            tracing::warn!(
-              "kTLS data connection failed (consecutive={}, backoff={}s); falling back to userspace TLS: {e}",
-              self.ktls_failures,
-              delay.as_secs()
-            );
-          }
-        }
-      }
-    }
-
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    self
+      .data
+      .as_ref()
+      .ok_or(IoError::Unsupported)?
+      .open(stream_id, key, _tunnel_type)
       .await
-      .map_err(|_| timeout_err("connect"))??;
-    tune_socket(&tcp);
-    let connector = TlsConnector::from(config);
-    let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
-    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
-      .await
-      .map_err(|_| IoError::Tls("handshake timeout".into()))?
-      .map_err(|e| IoError::Tls(e.to_string()))?;
-    let open = Message::DataOpen(DataOpen {
-      stream_id,
-      tunnel_key: key.clone(),
-      tunnel_type: _tunnel_type,
-    });
-    let bytes = Codec::encode(&open)?;
-    tls.write_all(&bytes).await?;
-    tls.flush().await?;
-    let (r, w) = split_stream(tls);
-    Ok(Box::new(TcpDataStream::userspace(PrefixReader::new(r), w)))
   }
 
   async fn close(&mut self) -> Result<(), IoError> {
@@ -500,7 +552,7 @@ impl ControlChannel for TcpControlChannel {
 }
 
 #[cfg(target_os = "linux")]
-impl TcpControlChannel {
+impl TcpDataShared {
   async fn open_data_ktls(
     addr: SocketAddr,
     config: Arc<rustls::ClientConfig>,

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use intrax_core::config::ServerEndpoint;
@@ -47,10 +48,29 @@ pub trait ControlChannel: Send {
     Ok(())
   }
 
+  /// 并发打开数据流的句柄（v0.12）；None 表示该通道只能经 `open_data(&mut self)` 串行打开。
+  ///
+  /// `open_data` 借用整个控制通道：会话循环逐个 `await` 它时，每条新 flow 都要排在前一条的
+  /// TLS 握手之后，建流速率被串行化。支持并发打开的通道返回可克隆的句柄，由独立任务并发调用。
+  fn data_opener(&self) -> Option<Arc<dyn DataOpener>> {
+    None
+  }
+
   /// 多路复用客户端运行态快照（测试/面板用）。
   fn mux_snapshot(&self) -> Option<MuxClientSnapshot> {
     None
   }
+}
+
+/// 数据流打开句柄：与控制通道的收发循环解耦，可从多个任务并发调用。
+#[async_trait]
+pub trait DataOpener: Send + Sync {
+  async fn open(
+    &self,
+    stream_id: u32,
+    key: &TunnelKey,
+    tunnel_type: TunnelType,
+  ) -> Result<Box<dyn DataStream>, IoError>;
 }
 
 /// 客户端 mux 池统计快照。

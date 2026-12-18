@@ -29,6 +29,8 @@ const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(200);
 const PORT_CONFLICT_CODE: u16 = 4;
 /// v0.11.3：本地目标拨号超时；超时按拨号失败处理，避免挂起的拨号长期占用任务。
 const LOCAL_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 同时进行的数据流握手上限（v0.12 并发打开数据流）；超出的打开请求排队等待。
+const MAX_CONCURRENT_OPENS: usize = 64;
 
 /// v0.11.3：本地拨号任务的结果。拨号在独立任务中完成，由控制循环在拨号结束后再打开数据流，
 /// 因此服务端“数据流已打开”即表示本地目标已接受连接（TCP 主动健康探测依赖这一点）。
@@ -66,7 +68,11 @@ fn spawn_local_dial(
     )
     .await;
     let (socket, reason) = match outcome {
-      Ok(Ok(socket)) => (Some(socket), None),
+      Ok(Ok(socket)) => {
+        // 交互式/请求-应答流量（gRPC 双向流、小请求）在本地链路上不要被 Nagle 延迟。
+        let _ = socket.set_nodelay(true);
+        (Some(socket), None)
+      }
       Ok(Err(e)) => (
         None,
         Some(format!("connect local {host}:{port} failed: {e}")),
@@ -739,6 +745,12 @@ impl Client {
     let mut next_failback_at = tokio::time::Instant::now() + self.failback_after;
     // v0.11.3：本地拨号结果通道；发送端随会话存活，任务句柄克隆给每个拨号任务。
     let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<LocalDial>();
+    // v0.12：并发打开数据流的句柄。TCP/QUIC 通道返回 Some，打开动作（含 TLS 握手）在独立任务里
+    // 进行，会话循环不再被单条 flow 的握手阻塞；没有句柄的通道退回串行打开。
+    let data_opener = control.data_opener();
+    let open_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_OPENS));
+    // 打开任务完成后通知循环刷新 mux 统计（连接数/已开流数/回退数）；任务本身不能再借用控制通道。
+    let (mux_refresh_tx, mut mux_refresh_rx) = mpsc::unbounded_channel::<()>();
 
     loop {
       let cmd_fut = async {
@@ -800,37 +812,53 @@ impl Client {
                 }
                 let flow_guard = ClientFlowGuard::start(counters.clone(), flow_span);
                 if spec.tunnel_type == TunnelType::Udp {
-                  // UDP 本地无 TCP 拨号：保持先开流、再桥接。
-                  match control
-                    .open_data(stream_id, &tunnel_key, spec.tunnel_type)
-                    .await
-                  {
-                    Ok(stream) => {
-                      if let Some(st) = &self.state
-                        && let Some(m) = control.mux_snapshot()
-                      {
-                        st.set_mux_status(
-                          m.enabled,
-                          m.connections as u64,
-                          m.streams_opened,
-                          m.fallback_total,
-                        );
-                      }
-                      let (dr, dw) = stream.split();
-                      let (dr, dw) = counted_halves(dr, dw, &counters);
-                      let host = spec.local_host.clone();
-                      let port = spec.local_port;
-                      tokio::spawn(async move {
-                        let mut flow_guard = flow_guard;
-                        if udp_client_bridge(dr, dw, (host.as_str(), port))
-                          .await
-                          .is_ok()
-                        {
-                          flow_guard.succeed();
+                  // UDP 本地无 TCP 拨号：先开数据流、再桥接（通道提供打开句柄时同样并发打开）。
+                  let host = spec.local_host.clone();
+                  let port = spec.local_port;
+                  if let Some(opener) = &data_opener {
+                    let opener = opener.clone();
+                    let open_limit = open_limit.clone();
+                    let mux_refresh = mux_refresh_tx.clone();
+                    let tunnel_type = spec.tunnel_type;
+                    tokio::spawn(async move {
+                      let _permit = open_limit.acquire().await.ok();
+                      let opened = opener.open(stream_id, &tunnel_key, tunnel_type).await;
+                      let _ = mux_refresh.send(());
+                      match opened {
+                        Ok(stream) => {
+                          let (dr, dw) = stream.split();
+                          let (dr, dw) = counted_halves(dr, dw, &counters);
+                          let mut flow_guard = flow_guard;
+                          if udp_client_bridge(dr, dw, (host.as_str(), port))
+                            .await
+                            .is_ok()
+                          {
+                            flow_guard.succeed();
+                          }
                         }
-                      });
+                        Err(e) => tracing::warn!("open data stream failed: {e}"),
+                      }
+                    });
+                  } else {
+                    match control
+                      .open_data(stream_id, &tunnel_key, spec.tunnel_type)
+                      .await
+                    {
+                      Ok(stream) => {
+                        let (dr, dw) = stream.split();
+                        let (dr, dw) = counted_halves(dr, dw, &counters);
+                        tokio::spawn(async move {
+                          let mut flow_guard = flow_guard;
+                          if udp_client_bridge(dr, dw, (host.as_str(), port))
+                            .await
+                            .is_ok()
+                          {
+                            flow_guard.succeed();
+                          }
+                        });
+                      }
+                      Err(e) => tracing::warn!("open data stream failed: {e}"),
                     }
-                    Err(e) => tracing::warn!("open data stream failed: {e}"),
                   }
                 } else {
                   // v0.11.3：先完成本地拨号，拨号结束后由控制循环打开数据流（见 LocalDial）。
@@ -886,39 +914,84 @@ impl Client {
           // 用旧版服务端也能识别的 EOF 传递“本地目标不可达”，线协议保持 v1.4 不变。
           let LocalDial {
             stream_id,
-            ref tunnel_key,
+            tunnel_key,
             tunnel_type,
             result,
           } = dial;
-          match control.open_data(stream_id, tunnel_key, tunnel_type).await {
-            Ok(stream) => {
-              if let Some(st) = &self.state
-                && let Some(m) = control.mux_snapshot()
-              {
-                st.set_mux_status(
-                  m.enabled,
-                  m.connections as u64,
-                  m.streams_opened,
-                  m.fallback_total,
-                );
-              }
-              match result {
-                Ok((socket, counters, guard)) => {
-                  spawn_connected_relay(
-                    stream,
-                    socket,
-                    counters,
-                    guard,
-                    self.state.clone(),
-                    linux_cfg.zero_copy == intrax_core::config::LinuxToggle::Auto,
-                    linux_cfg.ktls == intrax_core::config::LinuxToggle::Auto,
-                  );
+          // mux 状态只能在循环里刷新：打开任务不能再借用控制通道。
+          if let Some(st) = &self.state
+            && let Some(m) = control.mux_snapshot()
+          {
+            st.set_mux_status(
+              m.enabled,
+              m.connections as u64,
+              m.streams_opened,
+              m.fallback_total,
+            );
+          }
+          if let Some(opener) = &data_opener {
+            let opener = opener.clone();
+            let state = self.state.clone();
+            let zero_copy_auto = linux_cfg.zero_copy == intrax_core::config::LinuxToggle::Auto;
+            let ktls_auto = linux_cfg.ktls == intrax_core::config::LinuxToggle::Auto;
+            let open_limit = open_limit.clone();
+            let mux_refresh = mux_refresh_tx.clone();
+            tokio::spawn(async move {
+              // 并发握手数封顶：突发短连接/HTTP 请求不会同时发起无限多个 TLS 握手。
+              let _permit = open_limit.acquire().await.ok();
+              let opened = opener.open(stream_id, &tunnel_key, tunnel_type).await;
+              // 打开后让会话循环读取最新 mux 统计（连接数/已开流数/回退数）。
+              let _ = mux_refresh.send(());
+              let stream = match opened {
+                Ok(stream) => stream,
+                Err(e) => {
+                  tracing::warn!("open data stream failed: {e}");
+                  return;
                 }
+              };
+              match result {
+                Ok((socket, counters, guard)) => spawn_connected_relay(
+                  stream,
+                  socket,
+                  counters,
+                  guard,
+                  state,
+                  zero_copy_auto,
+                  ktls_auto,
+                ),
                 // 数据流随作用域结束被关闭（对端读到 EOF），流守卫按失败结算。
                 Err((reason, _guard)) => tracing::warn!("{reason}"),
               }
+            });
+          } else {
+            match control.open_data(stream_id, &tunnel_key, tunnel_type).await {
+              Ok(stream) => match result {
+                Ok((socket, counters, guard)) => spawn_connected_relay(
+                  stream,
+                  socket,
+                  counters,
+                  guard,
+                  self.state.clone(),
+                  linux_cfg.zero_copy == intrax_core::config::LinuxToggle::Auto,
+                  linux_cfg.ktls == intrax_core::config::LinuxToggle::Auto,
+                ),
+                // 数据流随作用域结束被关闭（对端读到 EOF），流守卫按失败结算。
+                Err((reason, _guard)) => tracing::warn!("{reason}"),
+              },
+              Err(e) => tracing::warn!("open data stream failed: {e}"),
             }
-            Err(e) => tracing::warn!("open data stream failed: {e}"),
+          }
+        }
+        Some(()) = mux_refresh_rx.recv() => {
+          if let Some(st) = &self.state
+            && let Some(m) = control.mux_snapshot()
+          {
+            st.set_mux_status(
+              m.enabled,
+              m.connections as u64,
+              m.streams_opened,
+              m.fallback_total,
+            );
           }
         }
         maybe = cmd_fut => {
@@ -1065,5 +1138,250 @@ mod cmd_tests {
       rx.try_recv(),
       Ok(ClientCommand::SwitchServer(name)) if name == "primary"
     ));
+  }
+}
+
+/// v0.12：数据流并发打开的回归测试。
+///
+/// 旧实现在会话循环里逐个 `await open_data()`：每条新 flow 的 TLS 握手都排在前一条之后，
+/// 握手期间循环既不能处理下一个 OpenFlow，也不能回应服务端 Ping。这里的打开句柄被闸门挂起，
+/// 只有全部 flow 同时处于“打开中”且循环已回 Pong 才放行；串行实现永远达不到该条件。
+#[cfg(test)]
+mod flow_open_tests {
+  use super::*;
+  use intrax_core::ProtocolVersion;
+  use intrax_core::msg::{HelloResponse, OpenFlow, TunnelOpened};
+  use intrax_core::tunnel::TunnelSelector;
+  use intrax_io::transport::{ControlChannel, DataOpener, DataRead, DataStream, DataWrite};
+  use std::collections::VecDeque;
+  use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+  /// 打开动作被闸门挂起的句柄，统计同时在进行的打开数。
+  struct GatedOpener {
+    in_flight: AtomicUsize,
+    gate: tokio::sync::watch::Receiver<bool>,
+  }
+
+  #[async_trait::async_trait]
+  impl DataOpener for GatedOpener {
+    async fn open(
+      &self,
+      _: u32,
+      _: &TunnelKey,
+      _: TunnelType,
+    ) -> Result<Box<dyn DataStream>, IoError> {
+      self.in_flight.fetch_add(1, Ordering::SeqCst);
+      let mut gate = self.gate.clone();
+      while !*gate.borrow() {
+        if gate.changed().await.is_err() {
+          return Err(IoError::Closed);
+        }
+      }
+      Ok(Box::new(EmptyStream))
+    }
+  }
+
+  /// 立即 EOF 的数据流：中继任务随即正常结束。
+  struct EmptyStream;
+
+  #[async_trait::async_trait]
+  impl DataStream for EmptyStream {
+    async fn read(&mut self, _: &mut [u8]) -> Result<usize, IoError> {
+      Ok(0)
+    }
+    async fn write(&mut self, _: &[u8]) -> Result<(), IoError> {
+      Ok(())
+    }
+    async fn shutdown(&mut self) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+      (Box::new(EmptyStream), Box::new(EmptyStream))
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl DataRead for EmptyStream {
+    async fn read(&mut self, _: &mut [u8]) -> Result<usize, IoError> {
+      Ok(0)
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl DataWrite for EmptyStream {
+    async fn write(&mut self, _: &[u8]) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    async fn shutdown(&mut self) -> Result<(), IoError> {
+      Ok(())
+    }
+  }
+
+  /// 脚本化服务端：握手 → 注册隧道 → N 个 OpenFlow → Ping，然后保持连接。
+  struct ScriptedControl {
+    incoming: VecDeque<Message>,
+    outgoing: mpsc::UnboundedSender<Message>,
+    opener: Arc<GatedOpener>,
+    serial_opens: Arc<AtomicUsize>,
+  }
+
+  #[async_trait::async_trait]
+  impl ControlChannel for ScriptedControl {
+    async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
+      self.outgoing.send(msg.clone()).map_err(|_| IoError::Closed)
+    }
+
+    async fn recv(&mut self) -> Result<Message, IoError> {
+      match self.incoming.pop_front() {
+        Some(m) => Ok(m),
+        None => std::future::pending().await,
+      }
+    }
+
+    async fn open_data(
+      &mut self,
+      _: u32,
+      _: &TunnelKey,
+      _: TunnelType,
+    ) -> Result<Box<dyn DataStream>, IoError> {
+      // 通道提供了打开句柄时，会话循环不应再走串行路径。
+      self.serial_opens.fetch_add(1, Ordering::SeqCst);
+      Err(IoError::Unsupported)
+    }
+
+    async fn close(&mut self) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    fn data_opener(&self) -> Option<Arc<dyn DataOpener>> {
+      Some(self.opener.clone())
+    }
+  }
+
+  struct ScriptedDialer {
+    opener: Arc<GatedOpener>,
+    serial_opens: Arc<AtomicUsize>,
+    outgoing: mpsc::UnboundedSender<Message>,
+    key: TunnelKey,
+    flows: u32,
+  }
+
+  #[async_trait::async_trait]
+  impl Dialer for ScriptedDialer {
+    async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError> {
+      Err(IoError::Unsupported)
+    }
+
+    async fn connect_server(&self, _: &ServerEndpoint) -> Result<Box<dyn ControlChannel>, IoError> {
+      let mut incoming = VecDeque::new();
+      incoming.push_back(Message::HelloResponse(HelloResponse {
+        negotiated_version: ProtocolVersion::CURRENT,
+        session_id: 1,
+        error: None,
+        server_version: None,
+        server_platform: None,
+        mux_token: None,
+      }));
+      incoming.push_back(Message::TunnelOpened(TunnelOpened {
+        tunnel_key: Some(self.key.clone()),
+        error: None,
+      }));
+      for stream_id in 1..=self.flows {
+        incoming.push_back(Message::OpenFlow(OpenFlow {
+          stream_id,
+          tunnel_key: self.key.clone(),
+        }));
+      }
+      incoming.push_back(Message::Ping(Ping { seq: 7 }));
+      Ok(Box::new(ScriptedControl {
+        incoming,
+        outgoing: self.outgoing.clone(),
+        opener: self.opener.clone(),
+        serial_opens: self.serial_opens.clone(),
+      }))
+    }
+  }
+
+  #[tokio::test]
+  async fn data_streams_open_concurrently_without_blocking_the_session_loop() {
+    const FLOWS: usize = 8;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_port = listener.local_addr().unwrap().port();
+    // 本地目标：接受连接后立即关闭（拨号成功即可，中继随即 EOF 结束）。
+    let accept_task = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+    let client = Client::new(ClientConfig {
+      tunnels: vec![TunnelSpec {
+        tunnel_type: TunnelType::Tcp,
+        local_host: "127.0.0.1".into(),
+        local_port,
+        public_port: Some(40000),
+        domain: None,
+        tls_terminate: false,
+        group: None,
+        extra: vec![],
+      }],
+      ..ClientConfig::default()
+    });
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let opener = Arc::new(GatedOpener {
+      in_flight: AtomicUsize::new(0),
+      gate: gate_rx,
+    });
+    let serial_opens = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let dialer = ScriptedDialer {
+      opener: opener.clone(),
+      serial_opens: serial_opens.clone(),
+      outgoing: tx,
+      key: TunnelKey {
+        tunnel_type: TunnelType::Tcp,
+        selector: TunnelSelector::Port(40000),
+      },
+      flows: FLOWS as u32,
+    };
+    let server = ServerEndpoint {
+      name: "primary".into(),
+      addr: "127.0.0.1".into(),
+      port: 1,
+      priority: 0,
+      transport: None,
+      token: None,
+    };
+    let connected = AtomicBool::new(false);
+    let session = tokio::spawn(async move {
+      let mut cmd_rx = None;
+      client
+        .session(&dialer, &server, "token", &mut cmd_rx, &connected, &[])
+        .await
+    });
+
+    // 全部 flow 同时在打开中，且循环在打开被挂起期间已经回应了服务端 Ping。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut ponged = false;
+    loop {
+      if ponged && opener.in_flight.load(Ordering::SeqCst) >= FLOWS {
+        break;
+      }
+      assert!(
+        tokio::time::Instant::now() < deadline,
+        "flows did not open concurrently (in_flight={}, ponged={ponged})",
+        opener.in_flight.load(Ordering::SeqCst)
+      );
+      tokio::select! {
+        m = rx.recv() => {
+          if matches!(m, Some(Message::Pong(p)) if p.seq == 7) {
+            ponged = true;
+          }
+        }
+        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+      }
+    }
+    assert_eq!(serial_opens.load(Ordering::SeqCst), 0);
+    let _ = gate_tx.send(true);
+    session.abort();
+    accept_task.abort();
   }
 }

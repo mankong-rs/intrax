@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use intrax_core::msg::DataOpen;
@@ -9,7 +10,8 @@ use tokio::sync::mpsc;
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
 use crate::transport::{
-  ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer,
+  ControlAcceptor, ControlChannel, DataAcceptor, DataOpener, DataRead, DataStream, DataWrite,
+  Dialer,
 };
 
 pub struct QuicDataStream {
@@ -220,26 +222,16 @@ pub struct QuicControlChannel {
   _endpoint: Option<quinn::Endpoint>,
 }
 
+/// 并发打开数据流的句柄（见 `ControlChannel::data_opener`）：QUIC 在同一条连接上开流，
+/// `open_bi` 只需 `&self`。
+struct QuicDataOpener {
+  conn: quinn::Connection,
+}
+
 #[async_trait]
-impl ControlChannel for QuicControlChannel {
-  fn peer_addr(&self) -> Option<SocketAddr> {
-    self.peer_addr
-  }
-
-  fn peer_cert_fingerprint(&self) -> Option<String> {
-    self.peer_fingerprint.clone()
-  }
-
-  async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
-    self.writer.send(msg).await
-  }
-
-  async fn recv(&mut self) -> Result<Message, IoError> {
-    self.reader.recv().await
-  }
-
-  async fn open_data(
-    &mut self,
+impl DataOpener for QuicDataOpener {
+  async fn open(
+    &self,
     stream_id: u32,
     key: &TunnelKey,
     tunnel_type: TunnelType,
@@ -275,6 +267,44 @@ impl ControlChannel for QuicControlChannel {
         send,
       }))
     }
+  }
+}
+
+#[async_trait]
+impl ControlChannel for QuicControlChannel {
+  fn peer_addr(&self) -> Option<SocketAddr> {
+    self.peer_addr
+  }
+
+  fn peer_cert_fingerprint(&self) -> Option<String> {
+    self.peer_fingerprint.clone()
+  }
+
+  fn data_opener(&self) -> Option<Arc<dyn DataOpener>> {
+    Some(Arc::new(QuicDataOpener {
+      conn: self.conn.clone(),
+    }))
+  }
+
+  async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
+    self.writer.send(msg).await
+  }
+
+  async fn recv(&mut self) -> Result<Message, IoError> {
+    self.reader.recv().await
+  }
+
+  async fn open_data(
+    &mut self,
+    stream_id: u32,
+    key: &TunnelKey,
+    tunnel_type: TunnelType,
+  ) -> Result<Box<dyn DataStream>, IoError> {
+    QuicDataOpener {
+      conn: self.conn.clone(),
+    }
+    .open(stream_id, key, tunnel_type)
+    .await
   }
 
   async fn close(&mut self) -> Result<(), IoError> {
