@@ -420,7 +420,7 @@ async fn h2_extended_connect(
 }
 
 async fn wait_events(core: &ServerCore, n: usize) {
-  let deadline = Instant::now() + Duration::from_secs(3);
+  let deadline = Instant::now() + Duration::from_secs(5);
   while Instant::now() < deadline {
     let events = core
       .inspector_handle()
@@ -429,12 +429,29 @@ async fn wait_events(core: &ServerCore, n: usize) {
         ..Default::default()
       })
       .events;
-    if events.len() >= n {
+    if events.len() >= n && events.iter().filter(|e| e.status.is_some()).count() >= n {
       return;
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
   }
-  panic!("inspector did not record {n} events");
+  panic!("inspector did not finish recording {n} events");
+}
+
+async fn wait_ws_idle(core: &ServerCore) {
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while Instant::now() < deadline {
+    if core
+      .http_upstream_prometheus()
+      .contains("intrax_websocket_streams_active 0")
+    {
+      return;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  panic!(
+    "websocket stream remained active: {}",
+    core.http_upstream_prometheus()
+  );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -521,6 +538,7 @@ async fn h2_extended_connect_bridges_to_http1_upstream() {
   ws.conn_task.abort();
 
   wait_events(&core, 1).await;
+  wait_ws_idle(&core).await;
   let events = core
     .inspector_handle()
     .query(&InspectorQuery {

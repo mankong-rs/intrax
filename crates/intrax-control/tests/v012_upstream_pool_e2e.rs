@@ -421,6 +421,26 @@ async fn h2_upstream_pool_multiplexes_streams_over_single_connection() {
   );
   assert_eq!(backend.streams.load(Ordering::SeqCst), 4);
 
+  // 等待服务器完成 4 条 h2 请求的流归还与指标更新（客户端收到 END_STREAM 可能早于服务端 release）。
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while Instant::now() < deadline {
+    let prom = core.http_upstream_prometheus();
+    if prom.contains("state=\"idle\"} 1")
+      && prom.contains("reused=\"true\"} 3")
+      && core
+        .inspector_handle()
+        .query(&InspectorQuery {
+          limit: 100,
+          ..Default::default()
+        })
+        .events
+        .len()
+        >= 4
+    {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
   wait_for_events(&core, 4, Duration::from_secs(3)).await;
   let mut by_id: Vec<_> = core
     .inspector_handle()

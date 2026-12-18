@@ -376,7 +376,7 @@ async fn h2_and_h1_connect_tunnel_echo_half_close_and_concurrent_streams() {
   assert!(head.starts_with("HTTP/1.1 200"), "{head}");
   stream.write_all(b"ping-h1").await.unwrap();
   stream.shutdown().await.unwrap();
-  let got = read_some(&mut stream, 16).await;
+  let got = read_some(&mut stream, 17).await;
   assert_eq!(
     got,
     b"ping-h1eof-marker",
