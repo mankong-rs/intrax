@@ -1,0 +1,46 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes are provided for the latest released minor line and, when
+practical, the previous minor line:
+
+| Version | Supported |
+|---------|-----------|
+| 0.8.x   | Yes       |
+| 0.7.x   | Best effort |
+| < 0.7   | No        |
+
+## Reporting a Vulnerability
+
+Please do **not** open a public issue for a suspected vulnerability.
+
+Use GitHub's private vulnerability reporting for this repository:
+
+- Open the repository **Security** tab and choose **Report a vulnerability**.
+- Include affected version/tag, a concise reproduction, impact, and any
+  suggested mitigation. Do not include real credentials, private keys, or
+  production hostnames.
+
+If private reporting is unavailable, contact the maintainers through a private
+channel listed on the repository profile before disclosing details publicly.
+
+## Scope and Security Model
+
+intrax is an mTLS-based reverse tunnel. Useful areas to review include:
+
+- TLS certificate validation, client certificate fingerprint / identity binding,
+  and authentication token comparisons.
+- `clients.json` registry permissions (expected `0600`), token hashing, TOFU
+  binding, revocation/expiry handling, and tunnel ACL enforcement.
+- Dashboard token roles (`viewer`/`admin`), loopback binding, and audit logging.
+- ACME account/certificate storage permissions (`0600`), HTTP-01 challenge
+  path handling, renewal atomicity, and HTTPS termination certificate isolation
+  from the internal mTLS CA.
+- Traffic limits, quotas, tunnel admission controls, and data-plane relay
+  isolation (TCP/UDP/HTTP/HTTPS and optional TCP mux).
+- Release artifacts, checksums (`sha256.sum`), GPG signatures when configured,
+  and GitHub artifact attestations for public releases.
+
+Please avoid testing against third-party systems you do not own or have
+explicit permission to test.
