@@ -725,6 +725,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -743,8 +749,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
+ "futures-io",
  "futures-sink",
  "futures-task",
+ "memchr",
  "pin-project-lite",
  "slab",
 ]
@@ -815,6 +823,33 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "h3"
+version = "0.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41dac2c8d40fbb0c18ba9b0293aad69b61d0de96fbdd0b6b286bd83d9392d0cf"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h3",
+ "quinn",
+ "tokio-util",
 ]
 
 [[package]]
@@ -996,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-bench"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "bytes",
  "h2",
@@ -1011,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-client"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "intrax-client-dashboard",
@@ -1025,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-client-dashboard"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "axum",
  "intrax-control",
@@ -1041,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-control"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1050,6 +1085,8 @@ dependencies = [
  "bytes",
  "criterion",
  "h2",
+ "h3",
+ "h3-quinn",
  "http",
  "http-body-util",
  "instant-acme",
@@ -1057,6 +1094,7 @@ dependencies = [
  "intrax-io",
  "intrax-metrics",
  "ipnet",
+ "quinn",
  "rcgen",
  "ring",
  "rustls",
@@ -1075,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -1083,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-dashboard"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1102,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-dashboard-web"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -1115,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-io"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1137,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-metrics"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "intrax-core",
@@ -1150,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-server"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "intrax-control",
  "intrax-core",
@@ -1655,6 +1693,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",

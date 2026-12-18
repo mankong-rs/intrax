@@ -5,8 +5,6 @@
 
 use std::future::poll_fn;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -15,24 +13,20 @@ use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
 use intrax_core::TunnelKey;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::access;
 use crate::http::{
   ForwardPlan, HttpEvalOutcome, evaluate_terminated_request, record_route_not_found,
 };
-use crate::http_proxy::{
-  FlowBuf, MAX_LINE_SIZE, ResponseFraming, ResponseHead, finish_http_event, parse_host_header,
-  parse_response_head, transform_response_headers, upstream_response_keep_alive,
-};
+use crate::http_proxy::{finish_http_event, parse_host_header};
 use crate::inspector::parse_headers_from_head;
 use crate::server::ServerCore;
-use crate::upstream::UpstreamIo;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
-const TRAILERS_MAX: usize = 100;
+pub(crate) const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TRAILERS_MAX: usize = 100;
 
 /// 明文 HTTP 入口：识别 h2c prior knowledge 后分流 h2 或 h1。
 pub(crate) async fn serve_plain_http_connection(
@@ -208,16 +202,16 @@ fn token_char(b: u8) -> bool {
     )
 }
 
-fn valid_header_name(s: &str) -> bool {
+pub(crate) fn valid_header_name(s: &str) -> bool {
   !s.is_empty() && s.len() <= 128 && s.bytes().all(token_char)
 }
 
-fn valid_header_value(v: &str) -> bool {
+pub(crate) fn valid_header_value(v: &str) -> bool {
   !v.bytes()
     .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x7f)
 }
 
-fn status_reason(status: u16) -> &'static str {
+pub(crate) fn status_reason(status: u16) -> &'static str {
   match status {
     200 => "OK",
     204 => "No Content",
@@ -248,7 +242,10 @@ fn status_reason(status: u16) -> &'static str {
   }
 }
 
-fn build_h2_response(status: u16, headers: &[(String, String)]) -> Result<Response<()>, String> {
+pub(crate) fn build_h2_response(
+  status: u16,
+  headers: &[(String, String)],
+) -> Result<Response<()>, String> {
   let code = StatusCode::from_u16(status).map_err(|_| "invalid status".to_string())?;
   let mut map = HeaderMap::new();
   for (name, value) in headers {
@@ -282,7 +279,7 @@ fn build_h2_response(status: u16, headers: &[(String, String)]) -> Result<Respon
 
 type ParsedHttp1Response = (u16, Vec<(String, String)>, Bytes);
 
-fn parse_http1_response(bytes: &[u8]) -> Result<ParsedHttp1Response, String> {
+pub(crate) fn parse_http1_response(bytes: &[u8]) -> Result<ParsedHttp1Response, String> {
   let pos = bytes
     .windows(4)
     .position(|w| w == b"\r\n\r\n")
@@ -337,7 +334,7 @@ pub(crate) async fn send_h2_error(
   let _ = send_h2_http1_bytes(respond, &bytes).await;
 }
 
-async fn send_h2_data(
+pub(crate) async fn send_h2_data(
   stream: &mut SendStream<Bytes>,
   data: Bytes,
   end_stream: bool,
@@ -375,14 +372,14 @@ async fn send_h2_data(
   Ok(())
 }
 
-fn headers_estimate(headers: &[(String, String)]) -> u64 {
+pub(crate) fn headers_estimate(headers: &[(String, String)]) -> u64 {
   headers
     .iter()
     .map(|(k, v)| k.len() as u64 + v.len() as u64 + 4)
     .sum()
 }
 
-fn set_inspector_response_from_headers(
+pub(crate) fn set_inspector_response_from_headers(
   plan: &ForwardPlan,
   status: u16,
   headers: &[(String, String)],
@@ -649,7 +646,7 @@ async fn handle_h2_request(
   }
 }
 
-fn is_grpc(headers: &[(String, String)]) -> bool {
+pub(crate) fn is_grpc(headers: &[(String, String)]) -> bool {
   headers.iter().any(|(k, v)| {
     k.eq_ignore_ascii_case("content-type")
       && v
@@ -659,7 +656,7 @@ fn is_grpc(headers: &[(String, String)]) -> bool {
   })
 }
 
-fn finish_h2_event(
+pub(crate) fn finish_h2_event(
   plan: &ForwardPlan,
   status: Option<u16>,
   req_bytes: u64,
@@ -681,7 +678,7 @@ fn finish_h2_event(
   );
 }
 
-fn part_request_bytes(plan: &ForwardPlan, body: u64) -> u64 {
+pub(crate) fn part_request_bytes(plan: &ForwardPlan, body: u64) -> u64 {
   plan.upstream_head.len() as u64 + body
 }
 
@@ -690,29 +687,15 @@ async fn forward_h2_request(
   key: &TunnelKey,
   plan: ForwardPlan,
   parsed: crate::http_proxy::ParsedRequest,
-  mut receiver: RecvStream,
-  mut respond: SendResponse<Bytes>,
+  receiver: RecvStream,
+  respond: SendResponse<Bytes>,
   protocol: &'static str,
 ) {
-  if !plan.rule.upstream_http2 && is_grpc(&parsed.headers) {
-    let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-    finish_h2_event(
-      &plan,
-      Some(502),
-      part_request_bytes(&plan, 0),
-      0,
-      Some("grpc requires upstream_http2=true".into()),
-    );
-    return;
-  }
-  if plan.rule.upstream_http2 {
-    forward_h2_to_h2(core, key, plan, parsed, receiver, respond, protocol).await;
-  } else {
-    forward_h2_to_h1(core, key, plan, parsed, &mut receiver, respond, protocol).await;
-  }
+  let visitor = crate::http_visitor::VisitorConn::from_h2(receiver, respond);
+  crate::http_visitor::forward_visitor_request(core, key, plan, parsed, visitor, protocol).await;
 }
 
-fn h2_acquire_error(
+pub(crate) fn h2_acquire_error(
   e: &crate::upstream_pool::AcquireError,
 ) -> (u16, Vec<(&'static str, &'static str)>, String) {
   match e.flow_error() {
@@ -739,525 +722,13 @@ fn h2_acquire_error(
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn forward_h2_to_h1(
-  core: &ServerCore,
-  key: &TunnelKey,
-  plan: ForwardPlan,
-  parsed: crate::http_proxy::ParsedRequest,
-  receiver: &mut RecvStream,
-  mut respond: SendResponse<Bytes>,
-  _protocol: &'static str,
-) {
-  let content_length: Option<u64> = parsed
-    .headers
-    .iter()
-    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-    .and_then(|(_, v)| v.trim().parse::<u64>().ok());
-  let request_ended = receiver.is_end_stream();
-  let chunked_translate = content_length.is_none() && !request_ended;
-
-  let mut upstream_head = plan.upstream_head.clone();
-  if chunked_translate {
-    // 在最终空行前插入 Transfer-Encoding: chunked。
-    if let Some(pos) = upstream_head.windows(4).rposition(|w| w == b"\r\n\r\n") {
-      let mut next = Vec::with_capacity(upstream_head.len() + 30);
-      next.extend_from_slice(&upstream_head[..pos + 2]);
-      next.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-      next.extend_from_slice(b"\r\n");
-      upstream_head = next;
-    }
-  }
-  let idempotent =
-    matches!(parsed.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") && request_ended;
-  let request_host = parsed.host.as_deref();
-  let mut lease = match crate::upstream_pool::acquire_h1_upstream(
-    core,
-    key,
-    &plan.rule,
-    request_host,
-    plan.request_id.as_deref(),
-    plan.trace.trace_id.as_deref(),
-    true,
-  )
-  .await
-  {
-    Ok(l) => l,
-    Err(e) => {
-      if e.is_alpn_mismatch() {
-        core.record_upstream_alpn_mismatch(&plan.tunnel);
-      }
-      let (status, extra, msg) = h2_acquire_error(&e);
-      let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(status),
-        part_request_bytes(&plan, 0),
-        0,
-        Some(msg),
-      );
-      return;
-    }
-  };
-  let mut req_bytes = 0u64;
-  let mut retried = false;
-  loop {
-    match lease.write_all(&upstream_head).await {
-      Ok(()) => {
-        req_bytes += upstream_head.len() as u64;
-        break;
-      }
-      Err(e) => {
-        let reused = lease.reused();
-        lease.mark_failed();
-        if reused && !retried && idempotent {
-          retried = true;
-          lease.release(false);
-          lease = match crate::upstream_pool::acquire_h1_upstream(
-            core,
-            key,
-            &plan.rule,
-            request_host,
-            plan.request_id.as_deref(),
-            plan.trace.trace_id.as_deref(),
-            false,
-          )
-          .await
-          {
-            Ok(l) => l,
-            Err(e2) => {
-              if e2.is_alpn_mismatch() {
-                core.record_upstream_alpn_mismatch(&plan.tunnel);
-              }
-              let (status, extra, msg) = h2_acquire_error(&e2);
-              let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
-              finish_h2_event(
-                &plan,
-                Some(status),
-                part_request_bytes(&plan, 0),
-                0,
-                Some(msg),
-              );
-              return;
-            }
-          };
-          continue;
-        }
-        lease.release(false);
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(
-          &plan,
-          Some(502),
-          req_bytes,
-          0,
-          Some(format!("upstream write failed: {e}")),
-        );
-        return;
-      }
-    }
-  }
-  if lease.reused()
-    && let Some(id) = plan.event_id
-  {
-    plan.inspector.set_upstream_reused(id, true);
-  }
-  let flow = &mut lease;
-
-  // 转发请求体到 HTTP/1.1 上游（chunked 或固定 CL）。
-  let mut body_total = 0u64;
-  let mut body_error: Option<String> = None;
-  loop {
-    match receiver.data().await {
-      Some(Ok(chunk)) => {
-        let len = chunk.len();
-        let _ = receiver.flow_control().release_capacity(len);
-        if len == 0 {
-          continue;
-        }
-        if let Some(cl) = content_length
-          && body_total + len as u64 > cl
-        {
-          body_error = Some("request body exceeds content-length".into());
-          break;
-        }
-        if chunked_translate {
-          let head = format!("{:x}\r\n", len);
-          if let Err(e) = flow.write_all(head.as_bytes()).await {
-            flow.mark_failed();
-            body_error = Some(format!("upstream write failed: {e}"));
-            break;
-          }
-          if let Err(e) = flow.write_all(&chunk).await {
-            flow.mark_failed();
-            body_error = Some(format!("upstream write failed: {e}"));
-            break;
-          }
-          if let Err(e) = flow.write_all(b"\r\n").await {
-            flow.mark_failed();
-            body_error = Some(format!("upstream write failed: {e}"));
-            break;
-          }
-          req_bytes += head.len() as u64 + len as u64 + 2;
-        } else if let Err(e) = flow.write_all(&chunk).await {
-          flow.mark_failed();
-          body_error = Some(format!("upstream write failed: {e}"));
-          break;
-        } else {
-          req_bytes += len as u64;
-        }
-        body_total += len as u64;
-      }
-      Some(Err(e)) => {
-        body_error = Some(format!("request body error: {e}"));
-        break;
-      }
-      None => break,
-    }
-  }
-  if body_error.is_none() {
-    let trailers = match receiver.trailers().await {
-      Ok(t) => t,
-      Err(e) => {
-        body_error = Some(format!("request trailers error: {e}"));
-        None
-      }
-    };
-    if body_error.is_none() && chunked_translate {
-      if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
-        let mut chunk_tail = String::from("0\r\n");
-        for (name, value) in trailers.iter() {
-          let Ok(v) = value.to_str() else {
-            body_error = Some("non-UTF8 request trailer".into());
-            break;
-          };
-          chunk_tail.push_str(&format!("{}: {}\r\n", name.as_str(), v));
-        }
-        chunk_tail.push_str("\r\n");
-        if body_error.is_none() {
-          if let Err(e) = flow.write_all(chunk_tail.as_bytes()).await {
-            flow.mark_failed();
-            body_error = Some(format!("upstream write failed: {e}"));
-          } else {
-            req_bytes += chunk_tail.len() as u64;
-          }
-        }
-      } else if let Err(e) = flow.write_all(b"0\r\n\r\n").await {
-        flow.mark_failed();
-        body_error = Some(format!("upstream write failed: {e}"));
-      } else {
-        req_bytes += 5;
-      }
-    }
-  }
-  if body_error.is_none()
-    && let Some(cl) = content_length
-    && body_total != cl
-  {
-    body_error = Some("request body shorter than content-length".into());
-  }
-  if let Some(err) = body_error {
-    let _ = send_h2_error(&mut respond, 400, &[], plan.request_id.as_deref()).await;
-    finish_h2_event(&plan, Some(400), req_bytes, 0, Some(err));
-    return;
-  }
-
-  // 读取上游 HTTP/1.1 响应头。
-  let mut rbuf = FlowBuf::new();
-  let (head, framing, upstream_http10) = loop {
-    let raw = match rbuf.read_head(flow).await {
-      Ok(Some(raw)) => raw,
-      Ok(None) => {
-        flow.mark_failed();
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(
-          &plan,
-          Some(502),
-          req_bytes,
-          0,
-          Some("upstream closed without response".into()),
-        );
-        return;
-      }
-      Err(e) => {
-        flow.mark_failed();
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(
-          &plan,
-          Some(502),
-          req_bytes,
-          0,
-          Some(format!("response head failed: {e}")),
-        );
-        return;
-      }
-    };
-    let upstream_http10 = raw.starts_with(b"HTTP/1.0");
-    let (head, framing) = match parse_response_head(&raw, parsed.is_head()) {
-      Ok(v) => v,
-      Err(e) => {
-        flow.mark_failed();
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(
-          &plan,
-          Some(502),
-          req_bytes,
-          0,
-          Some(format!("invalid response: {e}")),
-        );
-        return;
-      }
-    };
-    if (100..200).contains(&head.status) && head.status != 101 {
-      continue;
-    }
-    break (head, framing, upstream_http10);
-  };
-  if head.status == 101 {
-    flow.mark_failed();
-    let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-    finish_h2_event(
-      &plan,
-      Some(502),
-      req_bytes,
-      0,
-      Some("upstream 101 upgrade not supported over HTTP/2".into()),
-    );
-    return;
-  }
-  let status = head.status;
-  let out_headers = transform_response_headers(&head, plan.request_id.as_deref(), &plan.rule);
-  set_inspector_response_from_headers(&plan, status, &out_headers);
-  let header_bytes = headers_estimate(&out_headers);
-  let resp = match build_h2_response(status, &out_headers) {
-    Ok(r) => r,
-    Err(e) => {
-      flow.mark_failed();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(status),
-        req_bytes,
-        header_bytes,
-        Some(format!("invalid response headers: {e}")),
-      );
-      return;
-    }
-  };
-
-  let response_reusable = !matches!(framing, ResponseFraming::UntilEof);
-  let no_body = matches!(framing, ResponseFraming::NoBody | ResponseFraming::Fixed(0));
-  if no_body {
-    if let Err(e) = respond.send_response(resp, true) {
-      finish_h2_event(
-        &plan,
-        Some(status),
-        req_bytes,
-        header_bytes,
-        Some(format!("visitor response failed: {e}")),
-      );
-      lease.release(false);
-      return;
-    }
-    finish_h2_event(&plan, Some(status), req_bytes, header_bytes, None);
-    let leftover = rbuf.take_remaining();
-    let reusable = lease.is_pooled()
-      && !lease.failed_flag()
-      && upstream_response_keep_alive(upstream_http10, &head.headers)
-      && leftover.is_empty();
-    lease.release(reusable);
-    return;
-  }
-  let mut stream = match respond.send_response(resp, false) {
-    Ok(s) => s,
-    Err(e) => {
-      finish_h2_event(
-        &plan,
-        Some(status),
-        req_bytes,
-        header_bytes,
-        Some(format!("visitor response failed: {e}")),
-      );
-      lease.release(false);
-      return;
-    }
-  };
-  let mut resp_bytes = header_bytes;
-  let mut error: Option<String> = None;
-  match framing {
-    ResponseFraming::Fixed(mut remaining) => {
-      while remaining > 0 {
-        let want = remaining.min(64 * 1024) as usize;
-        match rbuf.read_up_to(flow, want).await {
-          Ok(Some(chunk)) => {
-            let len = chunk.len() as u64;
-            if let Err(e) = send_h2_data(&mut stream, Bytes::from(chunk), false).await {
-              error = Some(format!("visitor write failed: {e}"));
-              break;
-            }
-            resp_bytes += len;
-            remaining -= len;
-          }
-          Ok(None) => {
-            flow.mark_failed();
-            error = Some("unexpected eof in response body".into());
-            break;
-          }
-          Err(e) => {
-            error = Some(format!("response body failed: {e}"));
-            break;
-          }
-        }
-      }
-      if error.is_none()
-        && let Err(e) = send_h2_data(&mut stream, Bytes::new(), true).await
-      {
-        error = Some(format!("visitor end stream failed: {e}"));
-      }
-    }
-    ResponseFraming::Chunked => {
-      let mut trailers_count = 0usize;
-      loop {
-        let line = match rbuf.read_line(flow, MAX_LINE_SIZE).await {
-          Ok(l) => l,
-          Err(e) => {
-            error = Some(format!("chunk line failed: {e}"));
-            break;
-          }
-        };
-        let text = String::from_utf8_lossy(&line);
-        let size_part = text
-          .trim_end_matches("\r\n")
-          .split(';')
-          .next()
-          .unwrap_or("")
-          .trim();
-        let size = match usize::from_str_radix(size_part, 16) {
-          Ok(n) => n,
-          Err(_) => {
-            error = Some("invalid response chunk size".into());
-            break;
-          }
-        };
-        if size == 0 {
-          let mut trailers_map = HeaderMap::new();
-          loop {
-            trailers_count += 1;
-            if trailers_count > TRAILERS_MAX {
-              error = Some("too many response trailers".into());
-              break;
-            }
-            let tline = match rbuf.read_line(flow, MAX_LINE_SIZE).await {
-              Ok(l) => l,
-              Err(e) => {
-                error = Some(format!("response trailer failed: {e}"));
-                break;
-              }
-            };
-            if tline == b"\r\n" {
-              break;
-            }
-            let ttext = String::from_utf8_lossy(&tline);
-            let trimmed = ttext.trim_end_matches("\r\n");
-            let Some((name, value)) = trimmed.split_once(':') else {
-              error = Some("invalid response trailer".into());
-              break;
-            };
-            let lower = name.trim().to_ascii_lowercase();
-            if !valid_header_name(&lower) || !valid_header_value(value.trim()) {
-              error = Some("invalid response trailer header".into());
-              break;
-            }
-            if let (Ok(hn), Ok(hv)) = (
-              HeaderName::from_bytes(lower.as_bytes()),
-              HeaderValue::from_str(value.trim()),
-            ) {
-              trailers_map.append(hn, hv);
-            }
-          }
-          if error.is_none() {
-            if trailers_map.is_empty() {
-              if let Err(e) = send_h2_data(&mut stream, Bytes::new(), true).await {
-                error = Some(format!("visitor end stream failed: {e}"));
-              }
-            } else {
-              if let Err(e) = stream.send_trailers(trailers_map) {
-                error = Some(format!("visitor trailers failed: {e}"));
-              }
-            }
-          }
-          break;
-        }
-        let chunk = match rbuf.read_exact_bytes(flow, size).await {
-          Ok(c) => c,
-          Err(e) => {
-            error = Some(format!("response body failed: {e}"));
-            break;
-          }
-        };
-        let len = chunk.len() as u64;
-        if let Err(e) = send_h2_data(&mut stream, Bytes::from(chunk), false).await {
-          error = Some(format!("visitor write failed: {e}"));
-          break;
-        }
-        resp_bytes += len;
-        let crlf = match rbuf.read_line(flow, 2).await {
-          Ok(l) => l,
-          Err(e) => {
-            error = Some(format!("response chunk terminator failed: {e}"));
-            break;
-          }
-        };
-        if crlf != b"\r\n" {
-          error = Some("invalid response chunk terminator".into());
-          break;
-        }
-      }
-    }
-    ResponseFraming::UntilEof => loop {
-      match rbuf.read_up_to(flow, 64 * 1024).await {
-        Ok(Some(chunk)) => {
-          let len = chunk.len() as u64;
-          if let Err(e) = send_h2_data(&mut stream, Bytes::from(chunk), false).await {
-            error = Some(format!("visitor write failed: {e}"));
-            break;
-          }
-          resp_bytes += len;
-        }
-        Ok(None) => {
-          if let Err(e) = send_h2_data(&mut stream, Bytes::new(), true).await {
-            error = Some(format!("visitor end stream failed: {e}"));
-          }
-          break;
-        }
-        Err(e) => {
-          error = Some(format!("response body failed: {e}"));
-          break;
-        }
-      }
-    },
-    ResponseFraming::NoBody => {}
-  }
-  if error.is_some() {
-    flow.mark_failed();
-  }
-  finish_h2_event(&plan, Some(status), req_bytes, resp_bytes, error);
-  let leftover = rbuf.take_remaining();
-  let reusable = lease.is_pooled()
-    && !lease.failed_flag()
-    && response_reusable
-    && upstream_response_keep_alive(upstream_http10, &head.headers)
-    && leftover.is_empty();
-  lease.release(reusable);
-  let _ = _protocol;
-}
-
-fn strip_trailers_map(mut map: HeaderMap) -> HeaderMap {
+pub(crate) fn strip_trailers_map(mut map: HeaderMap) -> HeaderMap {
   // 仅拒绝连接相关/伪头（h2 库已规范化）；保留其它 trailer 头。
   map.remove("connection");
   map
 }
 
-fn build_h2_upstream_request(
+pub(crate) fn build_h2_upstream_request(
   plan: &ForwardPlan,
   parsed: &crate::http_proxy::ParsedRequest,
 ) -> Result<Request<()>, String> {
@@ -1330,7 +801,7 @@ fn build_h2_upstream_request(
   Ok(req)
 }
 
-async fn send_h2_client_data(
+pub(crate) async fn send_h2_client_data(
   stream: &mut SendStream<Bytes>,
   data: Bytes,
   end_stream: bool,
@@ -1368,7 +839,7 @@ async fn send_h2_client_data(
   Ok(())
 }
 
-fn h2_header_pairs(map: &HeaderMap) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn h2_header_pairs(map: &HeaderMap) -> Result<Vec<(String, String)>, String> {
   let mut out = Vec::new();
   for (name, value) in map.iter() {
     let lower = name.as_str().to_ascii_lowercase();
@@ -1381,366 +852,4 @@ fn h2_header_pairs(map: &HeaderMap) -> Result<Vec<(String, String)>, String> {
     out.push((lower, v.to_string()));
   }
   Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn forward_h2_to_h2(
-  core: &ServerCore,
-  key: &TunnelKey,
-  plan: ForwardPlan,
-  parsed: crate::http_proxy::ParsedRequest,
-  mut receiver: RecvStream,
-  mut respond: SendResponse<Bytes>,
-  _protocol: &'static str,
-) {
-  if let Err(e) = build_h2_upstream_request(&plan, &parsed) {
-    let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-    finish_h2_event(&plan, Some(502), 0, 0, Some(e));
-    return;
-  }
-  let request_end = receiver.is_end_stream();
-  let request_host = parsed.host.as_deref();
-  let idempotent = matches!(parsed.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
-  let mut lease = match crate::upstream_pool::acquire_h2_upstream(
-    core,
-    key,
-    &plan.rule,
-    request_host,
-    plan.request_id.as_deref(),
-    plan.trace.trace_id.as_deref(),
-    true,
-  )
-  .await
-  {
-    Ok(l) => l,
-    Err(e) => {
-      if e.is_alpn_mismatch() {
-        core.record_upstream_alpn_mismatch(&plan.tunnel);
-      }
-      let (status, extra, msg) = h2_acquire_error(&e);
-      let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
-      finish_h2_event(&plan, Some(status), 0, 0, Some(msg));
-      return;
-    }
-  };
-  let mut retried = false;
-  let (response_fut, mut up_send) = loop {
-    let send_req = match lease.send_handle() {
-      Some(s) => s,
-      None => {
-        lease.mark_failed();
-        if lease.reused() && !retried && idempotent && request_end {
-          retried = true;
-          lease.discard();
-          lease = match crate::upstream_pool::acquire_h2_upstream(
-            core,
-            key,
-            &plan.rule,
-            request_host,
-            plan.request_id.as_deref(),
-            plan.trace.trace_id.as_deref(),
-            false,
-          )
-          .await
-          {
-            Ok(l) => l,
-            Err(e) => {
-              if e.is_alpn_mismatch() {
-                core.record_upstream_alpn_mismatch(&plan.tunnel);
-              }
-              let (status, extra, msg) = h2_acquire_error(&e);
-              let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
-              finish_h2_event(&plan, Some(status), 0, 0, Some(msg));
-              return;
-            }
-          };
-          continue;
-        }
-        lease.discard();
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(
-          &plan,
-          Some(502),
-          0,
-          0,
-          Some("upstream h2 connection unavailable".into()),
-        );
-        return;
-      }
-    };
-    let req = match build_h2_upstream_request(&plan, &parsed) {
-      Ok(r) => r,
-      Err(e) => {
-        lease.discard();
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(&plan, Some(502), 0, 0, Some(e));
-        return;
-      }
-    };
-    let send_res = match send_req.ready().await {
-      Ok(mut ready) => match ready.send_request(req, request_end) {
-        Ok(v) => Ok(v),
-        Err(e) => Err(format!("upstream h2 request failed: {e}")),
-      },
-      Err(e) => Err(format!("upstream h2 not ready: {e}")),
-    };
-    match send_res {
-      Ok((response_fut, up_send)) => {
-        if lease.reused()
-          && let Some(id) = plan.event_id
-        {
-          plan.inspector.set_upstream_reused(id, true);
-        }
-        break (response_fut, up_send);
-      }
-      Err(msg) => {
-        let reused = lease.reused();
-        lease.mark_failed();
-        if reused && !retried && idempotent && request_end {
-          retried = true;
-          lease.discard();
-          lease = match crate::upstream_pool::acquire_h2_upstream(
-            core,
-            key,
-            &plan.rule,
-            request_host,
-            plan.request_id.as_deref(),
-            plan.trace.trace_id.as_deref(),
-            false,
-          )
-          .await
-          {
-            Ok(l) => l,
-            Err(e) => {
-              if e.is_alpn_mismatch() {
-                core.record_upstream_alpn_mismatch(&plan.tunnel);
-              }
-              let (status, extra, emsg) = h2_acquire_error(&e);
-              let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
-              finish_h2_event(&plan, Some(status), 0, 0, Some(emsg));
-              return;
-            }
-          };
-          continue;
-        }
-        lease.discard();
-        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-        finish_h2_event(&plan, Some(502), 0, 0, Some(msg));
-        return;
-      }
-    }
-  };
-
-  let req_body_bytes = Arc::new(AtomicU64::new(0));
-  let req_body_bytes_task = req_body_bytes.clone();
-  let cleanup_body = lease.cleanup_arc();
-  let body_task = if request_end {
-    None
-  } else {
-    Some(tokio::spawn(async move {
-      let mut total = 0u64;
-      loop {
-        match receiver.data().await {
-          Some(Ok(chunk)) => {
-            let len = chunk.len();
-            let _ = receiver.flow_control().release_capacity(len);
-            if len == 0 {
-              continue;
-            }
-            if let Err(e) = send_h2_client_data(&mut up_send, chunk, false).await {
-              cleanup_body.mark_failed();
-              return Err(e);
-            }
-            total += len as u64;
-            req_body_bytes_task.store(total, Ordering::Relaxed);
-          }
-          Some(Err(e)) => return Err(format!("request body error: {e}")),
-          None => break,
-        }
-      }
-      match receiver.trailers().await {
-        Ok(Some(trailers)) if !trailers.is_empty() => up_send
-          .send_trailers(strip_trailers_map(trailers))
-          .map_err(|e| e.to_string()),
-        Ok(_) => send_h2_client_data(&mut up_send, Bytes::new(), true).await,
-        Err(e) => Err(format!("request trailers error: {e}")),
-      }
-    }))
-  };
-
-  let response = match tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, response_fut).await {
-    Ok(Ok(r)) => r,
-    Ok(Err(e)) => {
-      lease.mark_failed();
-      if let Some(t) = &body_task {
-        t.abort();
-      }
-      lease.discard();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        part_request_bytes(&plan, req_body_bytes.load(Ordering::Relaxed)),
-        0,
-        Some(format!("upstream h2 response error: {e}")),
-      );
-      return;
-    }
-    Err(_) => {
-      lease.mark_failed();
-      if let Some(t) = &body_task {
-        t.abort();
-      }
-      lease.discard();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(504),
-        part_request_bytes(&plan, req_body_bytes.load(Ordering::Relaxed)),
-        0,
-        Some("upstream h2 response timed out".into()),
-      );
-      return;
-    }
-  };
-  let status = response.status().as_u16();
-  let upstream_headers = match h2_header_pairs(response.headers()) {
-    Ok(h) => h,
-    Err(e) => {
-      lease.mark_failed();
-      if let Some(t) = &body_task {
-        t.abort();
-      }
-      lease.discard();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        part_request_bytes(&plan, req_body_bytes.load(Ordering::Relaxed)),
-        0,
-        Some(e),
-      );
-      return;
-    }
-  };
-  let upstream_head = ResponseHead {
-    status,
-    reason: String::new(),
-    headers: upstream_headers,
-  };
-  let out_headers =
-    transform_response_headers(&upstream_head, plan.request_id.as_deref(), &plan.rule);
-  set_inspector_response_from_headers(&plan, status, &out_headers);
-  let header_bytes = headers_estimate(&out_headers);
-  let out_resp = match build_h2_response(status, &out_headers) {
-    Ok(r) => r,
-    Err(e) => {
-      lease.mark_failed();
-      if let Some(t) = &body_task {
-        t.abort();
-      }
-      lease.discard();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        part_request_bytes(&plan, req_body_bytes.load(Ordering::Relaxed)),
-        0,
-        Some(e),
-      );
-      return;
-    }
-  };
-  let mut visitor_stream = match respond.send_response(out_resp, false) {
-    Ok(s) => s,
-    Err(e) => {
-      if let Some(t) = &body_task {
-        t.abort();
-      }
-      lease.discard();
-      finish_h2_event(
-        &plan,
-        Some(status),
-        part_request_bytes(&plan, req_body_bytes.load(Ordering::Relaxed)),
-        header_bytes,
-        Some(format!("visitor response failed: {e}")),
-      );
-      return;
-    }
-  };
-  let mut resp_bytes = header_bytes;
-  let mut body_recv = response.into_body();
-  let mut error: Option<String> = None;
-  loop {
-    match body_recv.data().await {
-      Some(Ok(chunk)) => {
-        let len = chunk.len();
-        let _ = body_recv.flow_control().release_capacity(len);
-        if len == 0 {
-          continue;
-        }
-        if let Err(e) = send_h2_data(&mut visitor_stream, chunk, false).await {
-          error = Some(format!("visitor write failed: {e}"));
-          break;
-        }
-        resp_bytes += len as u64;
-      }
-      Some(Err(e)) => {
-        lease.mark_failed();
-        error = Some(format!("upstream h2 response body error: {e}"));
-        break;
-      }
-      None => break,
-    }
-  }
-  if error.is_none() {
-    match body_recv.trailers().await {
-      Ok(Some(trailers)) if !trailers.is_empty() => {
-        if let Err(e) = visitor_stream.send_trailers(strip_trailers_map(trailers)) {
-          error = Some(format!("visitor trailers failed: {e}"));
-        }
-      }
-      Ok(_) => {
-        if let Err(e) = send_h2_data(&mut visitor_stream, Bytes::new(), true).await {
-          error = Some(format!("visitor end stream failed: {e}"));
-        }
-      }
-      Err(e) => {
-        lease.mark_failed();
-        error = Some(format!("upstream h2 trailers error: {e}"));
-      }
-    }
-  }
-  if let Some(t) = body_task {
-    if t.is_finished() {
-      match t.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-          if error.is_none() {
-            error = Some(format!("request body error: {e}"));
-          }
-        }
-        Err(_) => {}
-      }
-    } else {
-      t.abort();
-    }
-  }
-  let failed = error.is_some();
-  if failed {
-    // 已经发送响应头后出错，尽力重置 visitor stream。
-    lease.mark_failed();
-  }
-  finish_h2_event(
-    &plan,
-    Some(status),
-    part_request_bytes(&plan, req_body_bytes.load(Ordering::Relaxed)),
-    resp_bytes,
-    error,
-  );
-  if failed {
-    lease.discard();
-  } else {
-    lease.release();
-  }
 }

@@ -13,6 +13,7 @@ pub mod handshake;
 pub mod http;
 pub mod http2;
 mod http_proxy;
+mod http_visitor;
 pub mod https;
 pub mod inspector;
 pub mod jwt;
