@@ -1,0 +1,1127 @@
+//! v0.9 临时分享链接与访客会话：shares.json（0600 原子写/mtime 热加载）、
+//! 一次性 token（仅存 SHA-256）、TTL/次数/撤销、内存会话与兑换防爆破。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use intrax_core::config::ShareConfig;
+use intrax_core::constant_time_eq;
+use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+
+use crate::alerts::{Alert, AlertDispatcher};
+use crate::audit::{AuditEvent, AuditLog};
+
+pub const SHARES_FILE_VERSION: u32 = 1;
+pub const SHARE_TOKEN_LEN: usize = 32;
+pub const SHARE_SESSION_LEN: usize = 32;
+pub const SHARE_COOKIE_NAME: &str = "intrax_share";
+pub const SHARE_PATH_PREFIX: &str = "/.well-known/intrax/share/";
+
+const SHARE_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const SHARE_FAILURE_LIMIT: u32 = 10;
+const SHARE_FAILURE_BLOCK: Duration = Duration::from_secs(60);
+
+fn hex_encode(bytes: &[u8]) -> String {
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for b in bytes {
+    out.push_str(&format!("{b:02x}"));
+  }
+  out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+  if !s.len().is_multiple_of(2) {
+    return None;
+  }
+  let bytes = s.as_bytes();
+  let mut out = Vec::with_capacity(s.len() / 2);
+  for pair in bytes.chunks(2) {
+    let hi = (pair[0] as char).to_digit(16)?;
+    let lo = (pair[1] as char).to_digit(16)?;
+    out.push(((hi << 4) | lo) as u8);
+  }
+  Some(out)
+}
+
+fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
+  let mut out = vec![0u8; n];
+  SystemRandom::new()
+    .fill(&mut out)
+    .map_err(|_| "system random unavailable".to_string())?;
+  Ok(out)
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+  let digest = digest::digest(&digest::SHA256, input);
+  hex_encode(digest.as_ref())
+}
+
+fn now_system_unix() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+/// 校验隧道 metrics id 属于 HTTP/HTTPS（分享仅支持可解析 HTTP 的终结隧道）。
+pub fn validate_share_tunnel(tunnel: &str) -> Result<(), String> {
+  let Some((scheme, host)) = tunnel.split_once(':') else {
+    return Err("share tunnel must be http:<domain> or https:<domain>".into());
+  };
+  if scheme != "http" && scheme != "https" {
+    return Err("share tunnel must be http:<domain> or https:<domain>".into());
+  }
+  if host.is_empty()
+    || host.len() > 253
+    || host
+      .chars()
+      .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+  {
+    return Err("share tunnel has invalid domain".into());
+  }
+  Ok(())
+}
+
+/// 分享链接触发路径（保留命名空间 `/.well-known/intrax/share/<token>`）。
+pub fn share_token_from_path(path: &str) -> Option<&str> {
+  let token = path.strip_prefix(SHARE_PATH_PREFIX)?;
+  if token.is_empty() || token.contains('/') || token.len() > 256 {
+    return None;
+  }
+  Some(token)
+}
+
+/// 请求路径是否属于分享保留命名空间（用于 Inspector 脱敏 token）。
+pub fn is_share_reserved_path(path: &str) -> bool {
+  path.starts_with(SHARE_PATH_PREFIX)
+}
+
+/// 将保留路径替换为不含 token 的占位符。
+pub fn redact_share_path(path: &str) -> String {
+  if is_share_reserved_path(path) {
+    format!("{SHARE_PATH_PREFIX}<redacted>")
+  } else {
+    path.to_string()
+  }
+}
+
+fn percent_decode(input: &str) -> String {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = (
+        (bytes[i + 1] as char).to_digit(16),
+        (bytes[i + 2] as char).to_digit(16),
+      )
+    {
+      out.push(((hi << 4) | lo) as u8);
+      i += 3;
+      continue;
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 解析并校验 `?next=`：仅允许站内相对路径，默认 `/`。
+pub fn parse_next_path(query: Option<&str>) -> Result<String, String> {
+  let Some(query) = query else {
+    return Ok("/".into());
+  };
+  let mut raw = None;
+  for pair in query.split('&') {
+    let Some((k, v)) = pair.split_once('=') else {
+      continue;
+    };
+    if percent_decode(k) == "next" {
+      raw = Some(v.to_string());
+      break;
+    }
+  }
+  let Some(raw) = raw else {
+    return Ok("/".into());
+  };
+  let decoded = percent_decode(&raw);
+  validate_next_path(&decoded)
+}
+
+fn validate_next_path(next: &str) -> Result<String, String> {
+  if !next.starts_with('/') || next.starts_with("//") || next.starts_with("/\\") {
+    return Err("next must be a relative path".into());
+  }
+  if next.len() > 2048
+    || next
+      .chars()
+      .any(|c| c.is_control() || c == '\\' || c == '#')
+  {
+    return Err("next contains invalid characters".into());
+  }
+  let path_part = next.split('?').next().unwrap_or(next);
+  if path_part
+    .split('/')
+    .any(|segment| segment == ".." || segment == ".")
+  {
+    return Err("next must not contain traversal segments".into());
+  }
+  Ok(next.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareRecord {
+  pub id: String,
+  pub tunnel: String,
+  #[serde(default)]
+  pub label: String,
+  pub token_sha256: String,
+  pub created_at: u64,
+  pub created_by: String,
+  pub expires_at: u64,
+  #[serde(default)]
+  pub max_uses: Option<u32>,
+  #[serde(default)]
+  pub used_total: u32,
+  #[serde(default)]
+  pub last_used_at: Option<u64>,
+  #[serde(default)]
+  pub revoked_at: Option<u64>,
+}
+
+impl ShareRecord {
+  pub fn status_at(&self, now: u64) -> &'static str {
+    if self.revoked_at.is_some() {
+      "revoked"
+    } else if self.expires_at <= now {
+      "expired"
+    } else if self.max_uses.is_some_and(|m| self.used_total >= m) {
+      "exhausted"
+    } else {
+      "active"
+    }
+  }
+
+  pub fn is_active_at(&self, now: u64) -> bool {
+    self.status_at(now) == "active"
+  }
+
+  pub fn view(&self, now: u64) -> ShareView {
+    ShareView {
+      id: self.id.clone(),
+      tunnel: self.tunnel.clone(),
+      label: self.label.clone(),
+      created_at: self.created_at,
+      created_by: self.created_by.clone(),
+      expires_at: self.expires_at,
+      max_uses: self.max_uses,
+      used_total: self.used_total,
+      last_used_at: self.last_used_at,
+      revoked_at: self.revoked_at,
+      status: self.status_at(now).to_string(),
+    }
+  }
+}
+
+/// 对外 API/面板视图：不包含 token 或 token_sha256。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareView {
+  pub id: String,
+  pub tunnel: String,
+  pub label: String,
+  pub created_at: u64,
+  pub created_by: String,
+  pub expires_at: u64,
+  pub max_uses: Option<u32>,
+  pub used_total: u32,
+  pub last_used_at: Option<u64>,
+  pub revoked_at: Option<u64>,
+  pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharesFile {
+  pub version: u32,
+  #[serde(default)]
+  pub shares: Vec<ShareRecord>,
+}
+
+impl Default for SharesFile {
+  fn default() -> Self {
+    Self {
+      version: SHARES_FILE_VERSION,
+      shares: Vec::new(),
+    }
+  }
+}
+
+fn validate_shares_file(file: &SharesFile) -> Result<(), String> {
+  if file.version != SHARES_FILE_VERSION {
+    return Err(format!("unsupported shares.json version {}", file.version));
+  }
+  let mut ids = std::collections::BTreeSet::new();
+  let mut hashes = std::collections::BTreeSet::new();
+  for s in &file.shares {
+    if s.id.is_empty()
+      || s.id.len() > 64
+      || s.id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+      return Err("invalid share id".into());
+    }
+    if !ids.insert(s.id.as_str()) {
+      return Err(format!("duplicate share id {}", s.id));
+    }
+    validate_share_tunnel(&s.tunnel)?;
+    if s.token_sha256.len() != 64 || hex_decode(&s.token_sha256).is_none() {
+      return Err(format!("invalid token_sha256 for share {}", s.id));
+    }
+    if !hashes.insert(s.token_sha256.to_ascii_lowercase()) {
+      return Err(format!("duplicate token_sha256 for share {}", s.id));
+    }
+    if s.max_uses == Some(0) || s.max_uses.is_some_and(|v| v > 100_000) {
+      return Err(format!("invalid max_uses for share {}", s.id));
+    }
+    if s.label.chars().any(char::is_control) || s.label.len() > 128 {
+      return Err(format!("invalid label for share {}", s.id));
+    }
+  }
+  Ok(())
+}
+
+fn read_shares_file(path: &Path) -> Result<SharesFile, String> {
+  match std::fs::read_to_string(path) {
+    Ok(text) => {
+      let file: SharesFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+      validate_shares_file(&file)?;
+      Ok(file)
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SharesFile::default()),
+    Err(e) => Err(e.to_string()),
+  }
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
+  use std::io::Write;
+  let dir = path.parent().unwrap_or_else(|| Path::new("."));
+  if !dir.as_os_str().is_empty() {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+  }
+  let tmp = dir.join(format!(
+    ".shares.json.{}.{}.tmp",
+    std::process::id(),
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map(|d| d.as_nanos())
+      .unwrap_or(0)
+  ));
+  {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(contents.as_bytes())
+      .map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+  }
+  std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+  #[cfg(unix)]
+  if let Ok(d) = std::fs::File::open(dir) {
+    let _ = d.sync_all();
+  }
+  Ok(())
+}
+
+fn write_shares_file(path: &Path, file: &SharesFile) -> Result<(), String> {
+  validate_shares_file(file)?;
+  let json = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+  write_atomic(path, &json)
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateShareInput {
+  pub tunnel: String,
+  pub label: Option<String>,
+  pub ttl_secs: u64,
+  pub max_uses: Option<u32>,
+  pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ShareStatusSnapshot {
+  pub enabled: bool,
+  pub redemptions_success_total: u64,
+  pub redemptions_failure_total: u64,
+  pub sessions_active: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedShare {
+  pub share: ShareView,
+  pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedeemError {
+  Disabled,
+  NotFound,
+  Gone,
+  Capacity,
+  Persist(String),
+}
+
+impl RedeemError {
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      Self::Disabled => "disabled",
+      Self::NotFound => "not_found",
+      Self::Gone => "gone",
+      Self::Capacity => "capacity",
+      Self::Persist(_) => "persist",
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct RedeemOutcome {
+  pub share: ShareView,
+  pub session_id: String,
+  pub max_age_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ShareSession {
+  share_id: String,
+  tunnel: String,
+  expires_at: u64,
+}
+
+struct ShareState {
+  file: SharesFile,
+  mtime: Option<SystemTime>,
+  sessions: HashMap<String, ShareSession>,
+}
+
+#[derive(Default)]
+struct FailureState {
+  window_start: Option<Instant>,
+  failures: u32,
+  blocked_until: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct ShareService {
+  cfg: ShareConfig,
+  path: PathBuf,
+  state: std::sync::Arc<Mutex<ShareState>>,
+  failures: std::sync::Arc<Mutex<HashMap<std::net::IpAddr, FailureState>>>,
+  redemptions_ok: std::sync::Arc<AtomicU64>,
+  redemptions_failure: std::sync::Arc<AtomicU64>,
+  audit: Option<AuditLog>,
+  alerts: Option<AlertDispatcher>,
+}
+
+impl ShareService {
+  /// 打开分享服务（加载 `shares.json`；文件损坏则返回错误）。
+  pub fn open(cfg: ShareConfig) -> Result<Self, String> {
+    let path = PathBuf::from(&cfg.registry_file);
+    let file = read_shares_file(&path)?;
+    let mtime = std::fs::metadata(&path)
+      .ok()
+      .and_then(|m| m.modified().ok());
+    Ok(Self {
+      cfg,
+      path,
+      state: std::sync::Arc::new(Mutex::new(ShareState {
+        file,
+        mtime,
+        sessions: HashMap::new(),
+      })),
+      failures: std::sync::Arc::new(Mutex::new(HashMap::new())),
+      redemptions_ok: std::sync::Arc::new(AtomicU64::new(0)),
+      redemptions_failure: std::sync::Arc::new(AtomicU64::new(0)),
+      audit: None,
+      alerts: None,
+    })
+  }
+
+  /// 构造禁用状态服务（不做文件读取/写入）。
+  pub fn disabled(cfg: ShareConfig) -> Self {
+    let path = PathBuf::from(&cfg.registry_file);
+    Self {
+      cfg,
+      path,
+      state: std::sync::Arc::new(Mutex::new(ShareState {
+        file: SharesFile::default(),
+        mtime: None,
+        sessions: HashMap::new(),
+      })),
+      failures: std::sync::Arc::new(Mutex::new(HashMap::new())),
+      redemptions_ok: std::sync::Arc::new(AtomicU64::new(0)),
+      redemptions_failure: std::sync::Arc::new(AtomicU64::new(0)),
+      audit: None,
+      alerts: None,
+    }
+  }
+
+  pub fn with_observability(
+    mut self,
+    audit: Option<AuditLog>,
+    alerts: Option<AlertDispatcher>,
+  ) -> Self {
+    self.audit = audit;
+    self.alerts = alerts;
+    self
+  }
+
+  pub fn config(&self) -> &ShareConfig {
+    &self.cfg
+  }
+
+  pub fn path(&self) -> &Path {
+    &self.path
+  }
+
+  pub fn enabled(&self) -> bool {
+    self.cfg.enabled
+  }
+
+  fn reload_locked(&self, st: &mut ShareState) {
+    let mtime = std::fs::metadata(&self.path)
+      .ok()
+      .and_then(|m| m.modified().ok());
+    if st.mtime == mtime && (mtime.is_some() || !self.path.exists()) {
+      return;
+    }
+    match read_shares_file(&self.path) {
+      Ok(file) => {
+        st.file = file;
+        st.mtime = mtime;
+        // 清理已不再有效/被移除的会话（撤销/过期在请求校验时也会再次检查）。
+        st.sessions
+          .retain(|_, session| st.file.shares.iter().any(|s| s.id == session.share_id));
+      }
+      Err(e) => {
+        st.mtime = mtime;
+        tracing::warn!("share registry reload failed (keeping old): {e}");
+        if let Some(audit) = &self.audit {
+          let _ = audit.record(
+            AuditEvent::new("share.registry_reload_failed", "system", "share", "error")
+              .with_detail(serde_json::json!({"error": e})),
+          );
+        }
+        if let Some(alerts) = &self.alerts {
+          alerts.dispatch(Alert::new(
+            "share.registry_reload_failed",
+            "error",
+            format!("share registry reload failed (keeping old): {e}"),
+          ));
+        }
+      }
+    }
+  }
+
+  fn purge_expired_sessions(st: &mut ShareState, now: u64) {
+    st.sessions.retain(|_, s| s.expires_at > now);
+  }
+
+  pub fn create(&self, input: CreateShareInput, now: u64) -> Result<CreatedShare, String> {
+    if !self.cfg.enabled {
+      return Err("share not enabled".into());
+    }
+    validate_share_tunnel(&input.tunnel)?;
+    if input.ttl_secs == 0 || input.ttl_secs > self.cfg.max_ttl_secs {
+      return Err(format!(
+        "ttl_secs must be 1..={} (share.max_ttl_secs)",
+        self.cfg.max_ttl_secs
+      ));
+    }
+    if let Some(max) = input.max_uses
+      && (max == 0 || max > 100_000)
+    {
+      return Err("max_uses must be 1..=100000".into());
+    }
+    let label = input.label.unwrap_or_default();
+    if label.len() > 128 || label.chars().any(char::is_control) {
+      return Err("label must be <=128 chars without control characters".into());
+    }
+    if input.created_by.is_empty() || input.created_by.len() > 128 {
+      return Err("created_by must be 1..=128 chars".into());
+    }
+    let token = {
+      let bytes = random_bytes(SHARE_TOKEN_LEN)?;
+      base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    };
+    let token_hash = sha256_hex(token.as_bytes());
+    let id = loop {
+      let bytes = random_bytes(4)?;
+      let candidate = format!("sh_{}", hex_encode(&bytes));
+      let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      if !st.file.shares.iter().any(|s| s.id == candidate) {
+        break candidate;
+      }
+    };
+    let host = input
+      .tunnel
+      .split_once(':')
+      .map(|(_, h)| h)
+      .unwrap_or_default();
+    let scheme = if input.tunnel.starts_with("https:") {
+      "https"
+    } else {
+      "http"
+    };
+    let base = format!("{scheme}://{host}{SHARE_PATH_PREFIX}{token}");
+    let url = base;
+    let record = ShareRecord {
+      id: id.clone(),
+      tunnel: input.tunnel.clone(),
+      label: label.clone(),
+      token_sha256: token_hash,
+      created_at: now,
+      created_by: input.created_by.clone(),
+      expires_at: now.saturating_add(input.ttl_secs),
+      max_uses: input.max_uses,
+      used_total: 0,
+      last_used_at: None,
+      revoked_at: None,
+    };
+    {
+      let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      self.reload_locked(&mut st);
+      let mut next = st.file.clone();
+      if next.shares.iter().any(|s| s.id == id) {
+        return Err("share id collision".into());
+      }
+      next.shares.push(record.clone());
+      write_shares_file(&self.path, &next)?;
+      st.file = next;
+      st.mtime = std::fs::metadata(&self.path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    }
+    if let Some(audit) = &self.audit {
+      let _ = audit.record(
+        AuditEvent::new(
+          "share.create",
+          &input.created_by,
+          format!("share:{id}"),
+          "ok",
+        )
+        .with_detail(serde_json::json!({
+            "tunnel": record.tunnel,
+            "label": record.label,
+            "expires_at": record.expires_at,
+            "max_uses": record.max_uses,
+        })),
+      );
+    }
+    Ok(CreatedShare {
+      share: record.view(now),
+      url,
+    })
+  }
+
+  pub fn list(&self, now: u64) -> Result<Vec<ShareView>, String> {
+    if !self.cfg.enabled {
+      return Err("share not enabled".into());
+    }
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    self.reload_locked(&mut st);
+    let mut out: Vec<ShareView> = st.file.shares.iter().map(|s| s.view(now)).collect();
+    out.sort_by(|a, b| {
+      b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
+  }
+
+  pub fn snapshot_records(&self, now: u64) -> Vec<ShareView> {
+    if !self.cfg.enabled {
+      return Vec::new();
+    }
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    self.reload_locked(&mut st);
+    let mut out: Vec<ShareView> = st.file.shares.iter().map(|s| s.view(now)).collect();
+    out.sort_by(|a, b| {
+      b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+  }
+
+  pub fn revoke(&self, id: &str, actor: &str, now: u64) -> Result<ShareView, String> {
+    if !self.cfg.enabled {
+      return Err("share not enabled".into());
+    }
+    let view = {
+      let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      self.reload_locked(&mut st);
+      let Some(idx) = st.file.shares.iter().position(|s| s.id == id) else {
+        return Err("share not found".into());
+      };
+      let mut next = st.file.clone();
+      let rec = &mut next.shares[idx];
+      if rec.revoked_at.is_none() {
+        rec.revoked_at = Some(now);
+      }
+      let view = rec.view(now);
+      write_shares_file(&self.path, &next)?;
+      st.file = next;
+      st.mtime = std::fs::metadata(&self.path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+      st.sessions.retain(|_, s| s.share_id != id);
+      view
+    };
+    if let Some(audit) = &self.audit {
+      let _ = audit.record(
+        AuditEvent::new("share.revoke", actor, format!("share:{id}"), "ok")
+          .with_detail(serde_json::json!({"tunnel": view.tunnel})),
+      );
+    }
+    Ok(view)
+  }
+
+  /// 兑换分享链接：原子递增 used_total 并持久化，成功后创建内存访客会话。
+  pub fn redeem(&self, token: &str, tunnel: &str, now: u64) -> Result<RedeemOutcome, RedeemError> {
+    if !self.cfg.enabled {
+      return Err(RedeemError::Disabled);
+    }
+    if token.is_empty() || token.len() > 256 || token.contains('/') {
+      self.record_failure();
+      return Err(RedeemError::NotFound);
+    }
+    let token_hash = sha256_hex(token.as_bytes());
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    self.reload_locked(&mut st);
+    let Some(idx) = st
+      .file
+      .shares
+      .iter()
+      .position(|s| constant_time_eq(s.token_sha256.as_bytes(), token_hash.as_bytes()))
+    else {
+      drop(st);
+      self.record_failure();
+      return Err(RedeemError::NotFound);
+    };
+    let rec = st.file.shares[idx].clone();
+    if rec.tunnel != tunnel {
+      drop(st);
+      self.record_failure();
+      return Err(RedeemError::NotFound);
+    }
+    if rec.revoked_at.is_some() || rec.expires_at <= now {
+      drop(st);
+      self.record_failure();
+      return Err(RedeemError::Gone);
+    }
+    if rec.max_uses.is_some_and(|m| rec.used_total >= m) {
+      drop(st);
+      self.record_failure();
+      return Err(RedeemError::Gone);
+    }
+    Self::purge_expired_sessions(&mut st, now);
+    if st.sessions.len() >= self.cfg.max_sessions {
+      self.record_failure();
+      return Err(RedeemError::Capacity);
+    }
+    let mut next = st.file.clone();
+    next.shares[idx].used_total = next.shares[idx].used_total.saturating_add(1);
+    next.shares[idx].last_used_at = Some(now);
+    if let Err(e) = write_shares_file(&self.path, &next) {
+      self.record_failure();
+      return Err(RedeemError::Persist(e));
+    }
+    st.file = next;
+    st.mtime = std::fs::metadata(&self.path)
+      .ok()
+      .and_then(|m| m.modified().ok());
+    let max_age_secs = self
+      .cfg
+      .session_ttl_secs
+      .min(rec.expires_at.saturating_sub(now))
+      .max(1);
+    let session_id = {
+      let bytes = match random_bytes(SHARE_SESSION_LEN) {
+        Ok(b) => b,
+        Err(e) => {
+          self.record_failure();
+          return Err(RedeemError::Persist(e));
+        }
+      };
+      base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    };
+    st.sessions.insert(
+      session_id.clone(),
+      ShareSession {
+        share_id: rec.id.clone(),
+        tunnel: rec.tunnel.clone(),
+        expires_at: now.saturating_add(max_age_secs),
+      },
+    );
+    let view = st.file.shares[idx].view(now);
+    self.redemptions_ok.fetch_add(1, Ordering::Relaxed);
+    Ok(RedeemOutcome {
+      share: view,
+      session_id,
+      max_age_secs,
+    })
+  }
+
+  pub fn validate_session(&self, session_id: &str, tunnel: &str, now: u64) -> bool {
+    if !self.cfg.enabled || session_id.is_empty() {
+      return false;
+    }
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    self.reload_locked(&mut st);
+    Self::purge_expired_sessions(&mut st, now);
+    let Some(session) = st.sessions.get(session_id).cloned() else {
+      return false;
+    };
+    if session.tunnel != tunnel || session.expires_at <= now {
+      st.sessions.remove(session_id);
+      return false;
+    }
+    let active = st
+      .file
+      .shares
+      .iter()
+      .find(|s| s.id == session.share_id)
+      .is_some_and(|s| s.tunnel == tunnel && s.revoked_at.is_none() && s.expires_at > now);
+    if !active {
+      st.sessions.remove(session_id);
+      return false;
+    }
+    true
+  }
+
+  pub fn session_count(&self, now: u64) -> usize {
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    Self::purge_expired_sessions(&mut st, now);
+    st.sessions.len()
+  }
+
+  fn record_failure(&self) {
+    self.redemptions_failure.fetch_add(1, Ordering::Relaxed);
+  }
+
+  /// 兑换失败防爆破：60s 内 10 次失败封禁 60s（按访客 IP）。
+  pub fn blocked_for(&self, ip: std::net::IpAddr) -> Option<Duration> {
+    let now = Instant::now();
+    let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+    let st = map.get_mut(&ip)?;
+    if let Some(until) = st.blocked_until {
+      if until > now {
+        return Some(until - now);
+      }
+      st.blocked_until = None;
+      st.failures = 0;
+      st.window_start = None;
+    }
+    if let Some(start) = st.window_start
+      && now.duration_since(start) > SHARE_FAILURE_WINDOW
+    {
+      *st = FailureState::default();
+    }
+    None
+  }
+
+  pub fn record_failure_for_ip(&self, ip: std::net::IpAddr) {
+    let now = Instant::now();
+    let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 4096 {
+      map.retain(|_, st| {
+        st.blocked_until.is_some_and(|until| until > now)
+          || st
+            .window_start
+            .is_some_and(|start| now.duration_since(start) <= SHARE_FAILURE_WINDOW)
+      });
+    }
+    let st = map.entry(ip).or_default();
+    let within = st
+      .window_start
+      .is_some_and(|start| now.duration_since(start) <= SHARE_FAILURE_WINDOW);
+    if !within {
+      st.window_start = Some(now);
+      st.failures = 0;
+    }
+    st.failures = st.failures.saturating_add(1);
+    if st.failures >= SHARE_FAILURE_LIMIT {
+      st.blocked_until = Some(now + SHARE_FAILURE_BLOCK);
+      st.failures = 0;
+      st.window_start = None;
+    }
+  }
+
+  pub fn record_success_for_ip(&self, ip: std::net::IpAddr) {
+    self
+      .failures
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&ip);
+  }
+
+  pub fn status_snapshot(&self, now: u64) -> ShareStatusSnapshot {
+    ShareStatusSnapshot {
+      enabled: self.cfg.enabled,
+      redemptions_success_total: self.redemptions_ok.load(Ordering::Relaxed),
+      redemptions_failure_total: self.redemptions_failure.load(Ordering::Relaxed),
+      sessions_active: self.session_count(now) as u64,
+    }
+  }
+
+  pub fn render_prometheus(&self) -> String {
+    let now = now_system_unix();
+    let sessions = self.session_count(now);
+    let mut out = String::new();
+    out.push_str("# TYPE intrax_share_enabled gauge\n");
+    out.push_str(&format!(
+      "intrax_share_enabled {}\n",
+      if self.cfg.enabled { 1 } else { 0 }
+    ));
+    out.push_str("# TYPE intrax_share_redemptions_total counter\n");
+    out.push_str(&format!(
+      "intrax_share_redemptions_total{{result=\"success\"}} {}\n",
+      self.redemptions_ok.load(Ordering::Relaxed)
+    ));
+    out.push_str(&format!(
+      "intrax_share_redemptions_total{{result=\"failure\"}} {}\n",
+      self.redemptions_failure.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_share_sessions_active gauge\n");
+    out.push_str(&format!("intrax_share_sessions_active {sessions}\n"));
+    out
+  }
+}
+
+/// 从 HTTP 请求头块提取指定 cookie 值（同时支持多条 Cookie 头与 `;` 分隔）。
+pub fn cookie_value(head: &[u8], name: &str) -> Option<String> {
+  let text = std::str::from_utf8(head).ok()?;
+  let mut lines = text.split("\r\n");
+  lines.next()?;
+  for line in lines {
+    if line.is_empty() {
+      break;
+    }
+    let Some((k, v)) = line.split_once(':') else {
+      continue;
+    };
+    if !k.trim().eq_ignore_ascii_case("cookie") {
+      continue;
+    }
+    for part in v.split(';') {
+      let Some((ck, cv)) = part.trim().split_once('=') else {
+        continue;
+      };
+      if ck.trim() == name {
+        let value = cv.trim();
+        if !value.is_empty() {
+          return Some(value.to_string());
+        }
+      }
+    }
+  }
+  None
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn cfg(path: &Path) -> ShareConfig {
+    ShareConfig {
+      enabled: true,
+      registry_file: path.to_string_lossy().into_owned(),
+      max_ttl_secs: 3600,
+      session_ttl_secs: 300,
+      max_sessions: 100,
+      cookie_secure: intrax_core::config::CookieSecureMode::Auto,
+    }
+  }
+
+  fn tmp_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+      "intrax-share-{}-{}-{}",
+      name,
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ))
+  }
+
+  fn input(tunnel: &str) -> CreateShareInput {
+    CreateShareInput {
+      tunnel: tunnel.into(),
+      label: Some("preview".into()),
+      ttl_secs: 600,
+      max_uses: Some(2),
+      created_by: "admin".into(),
+    }
+  }
+
+  #[test]
+  fn create_redeem_validate_and_revoke_lifecycle() {
+    let path = tmp_path("life").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let created = svc.create(input("https:app.example.com"), 1_000).unwrap();
+    assert!(
+      created
+        .url
+        .starts_with("https://app.example.com/.well-known/intrax/share/")
+    );
+    assert_eq!(created.share.used_total, 0);
+    let token = created.url.rsplit('/').next().unwrap().to_string();
+    assert_eq!(token.len(), 43);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+      );
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+      !text.contains(&token),
+      "plaintext token must not be persisted"
+    );
+    assert!(text.contains(&created.share.id));
+    // 错误隧道不兑换
+    assert_eq!(
+      svc
+        .redeem(&token, "https:other.example.com", 1_001)
+        .unwrap_err(),
+      RedeemError::NotFound
+    );
+    let first = svc.redeem(&token, "https:app.example.com", 1_010).unwrap();
+    assert!(svc.validate_session(&first.session_id, "https:app.example.com", 1_020));
+    assert!(!svc.validate_session(&first.session_id, "https:other.example.com", 1_020));
+    assert!(!svc.validate_session(&first.session_id, "https:app.example.com", 1_010 + 301));
+    // 再次兑换到达 max_uses=2，之后 Gone
+    let second = svc.redeem(&token, "https:app.example.com", 1_030).unwrap();
+    assert!(svc.validate_session(&second.session_id, "https:app.example.com", 1_031));
+    assert_eq!(
+      svc
+        .redeem(&token, "https:app.example.com", 1_040)
+        .unwrap_err(),
+      RedeemError::Gone
+    );
+    // 撤销使已有会话立即失效
+    svc.revoke(&created.share.id, "admin", 1_050).unwrap();
+    assert!(!svc.validate_session(&first.session_id, "https:app.example.com", 1_051));
+    assert_eq!(
+      svc
+        .redeem(&token, "https:app.example.com", 1_060)
+        .unwrap_err(),
+      RedeemError::Gone
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn expiry_and_tunnel_validation() {
+    let path = tmp_path("expiry").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let created = svc
+      .create(
+        CreateShareInput {
+          ttl_secs: 5,
+          ..input("http:app.example.com")
+        },
+        100,
+      )
+      .unwrap();
+    let token = created.url.rsplit('/').next().unwrap().to_string();
+    assert_eq!(
+      svc.redeem(&token, "http:app.example.com", 106).unwrap_err(),
+      RedeemError::Gone
+    );
+    assert!(svc.create(input("tcp:2222"), 100).is_err());
+    assert!(svc.create(input("https:"), 100).is_err());
+    let mut too_long = input("https:app.example.com");
+    too_long.ttl_secs = 3601;
+    assert!(svc.create(too_long, 100).is_err());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn reload_keeps_old_on_invalid_file_and_hot_loads_valid() {
+    let path = tmp_path("reload").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let created = svc.create(input("https:app.example.com"), 100).unwrap();
+    let token = created.url.rsplit('/').next().unwrap().to_string();
+    std::fs::write(&path, "{invalid").unwrap();
+    assert!(svc.redeem(&token, "https:app.example.com", 101).is_ok());
+    // 写回有效文件后会重新加载（旧令牌仍可，新状态读取）
+    std::fs::remove_file(&path).unwrap();
+    let listed = svc.list(102).unwrap();
+    assert!(listed.is_empty());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn next_path_validation_rejects_open_redirects() {
+    assert_eq!(parse_next_path(None).unwrap(), "/");
+    assert_eq!(
+      parse_next_path(Some("next=%2Fdashboard%3Fx%3D1")).unwrap(),
+      "/dashboard?x=1"
+    );
+    for bad in [
+      "next=//evil.com",
+      "next=https%3A%2F%2Fevil.com",
+      "next=%2F%5Cevil",
+      "next=%2F%2Fevil",
+      "next=%2F..%2Fsecret",
+      "next=%2Fbad%0D%0AHeader",
+      "next=%2Ffoo%23bar",
+    ] {
+      assert!(parse_next_path(Some(bad)).is_err(), "should reject {bad}");
+    }
+  }
+
+  #[test]
+  fn cookie_value_parses_multiple_headers_and_pairs() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1; intrax_share=sess123\r\n\r\n";
+    assert_eq!(
+      cookie_value(head, SHARE_COOKIE_NAME).as_deref(),
+      Some("sess123")
+    );
+    assert_eq!(cookie_value(head, "a").as_deref(), Some("1"));
+    assert!(cookie_value(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", SHARE_COOKIE_NAME).is_none());
+  }
+
+  #[test]
+  fn failure_limiter_blocks_after_threshold() {
+    let path = tmp_path("fail").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+    assert!(svc.blocked_for(ip).is_none());
+    for _ in 0..10 {
+      svc.record_failure_for_ip(ip);
+    }
+    assert!(svc.blocked_for(ip).is_some());
+    svc.record_success_for_ip(ip);
+    assert!(svc.blocked_for(ip).is_none());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+}

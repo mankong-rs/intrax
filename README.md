@@ -8,12 +8,13 @@
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
 - 多路复用、零信任与高可用（v0.7，默认安全回退）：TCP 数据面 mux（`intrax-mux` ALPN、流控/回退）、客户端凭据注册表/TOFU/隧道 ACL、访客 IP CIDR/Basic Auth、`[[servers]]` 多服务端故障转移/自动回切、客户端/服务端完整热轮换（含 QUIC 证书）与基准回归/GPG 签名工程
 - 生产收口、ACME 与可观测增强（v0.8，默认关闭）：ACME HTTP-01 自动签发/续期并热替换 HTTPS 终结证书（`[acme]`）、可选 OTLP/HTTP JSON 指标与 span 导出（`[telemetry]`，保留 Prometheus）、客户端/服务端 mux 流级观测与 fuzz/压力测试、公开仓库 artifact attestations 与 Dependabot/安全文档
+- 访客安全分享与请求观测（v0.9，默认关闭）：HTTP 访问策略 v2（方法白名单、按访客 IP 请求限速、与 IP/Basic/分享统一检查顺序）、临时分享链接与访客会话（`[share]`、`shares.json`、TTL/次数/撤销、面板/CLI/API）、HTTP/HTTPS 终结请求观测 Inspector（`[inspector]` 有界内存缓冲、脱敏 Header/query 剥离、过滤 API、面板/指标）
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
 - 安全边界、热轮换与运维闭环（v0.6）：客户端 `client_id` 证书指纹绑定、面板 viewer/admin 多角色、服务端/客户端证书与 token 热轮换、Webhook/SMTP 主动告警、账本审计备份恢复、Playwright E2E 与发布签名证明/跨版本 CI
 - 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）与 CSV/JSONL 导出、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板与控制端口握手鉴权失败限速、账本/审计存储占用观测、前端路由拆包与 Linux 基准脚本
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 
-文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6 安全边界与性能门禁设计](docs/superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7 高速多路复用与零信任多租户设计](docs/superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8 生产收口与 ACME 设计](docs/superpowers/specs/2026-12-18-v0.8-production-acme-design.md) · [变更日志](CHANGELOG.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
+文档：[使用指南](docs/usage.md) · [协议参考](docs/protocol.md) · [开发与发布流程](docs/development-workflow.md) · [路线图](docs/roadmap.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [v0.2 设计](docs/superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3 Linux 优化设计](docs/superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4 可观测性与 Web 设计](docs/superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5 可靠性与运维加固设计](docs/superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6 安全边界与性能门禁设计](docs/superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7 高速多路复用与零信任多租户设计](docs/superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8 生产收口与 ACME 设计](docs/superpowers/specs/2026-12-18-v0.8-production-acme-design.md) · [v0.9 访客分享、访问策略与请求观测设计](docs/superpowers/specs/2026-12-18-v0.9-access-inspector-design.md) · [变更日志](CHANGELOG.md) · 配置示例：[server](packaging/server.toml.example) / [client](packaging/client.toml.example)
 
 ---
 
@@ -43,7 +44,7 @@ cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
 # 或直接使用脚本：scripts/cross-build.sh
 
 # 发布（cargo-dist，见第 6 节）
-cargo dist build --tag=v0.8.0
+cargo dist build --tag=v0.9.0
 ```
 
 产物：`target/{debug,release}/intrax-server` 与 `target/{debug,release}/intrax-client`。
@@ -98,18 +99,24 @@ intrax-server gencert ./certs
 | `audit_max_bytes`    | u64?    | 审计单文件上限（字节），默认 64 MiB；`0` 关闭轮转 |
 | `audit_max_files`    | u32?    | 审计保留文件数（含当前，1..=100），默认 5；轮转为 `.1..N` |
 | `[auth]`             | table?  | v0.7 客户端认证：`mode = "legacy|registry"`，registry 需 `registry_file`（clients.json） |
-| `[access.tunnels."<id>"]` | table? | v0.7 访客访问策略：`allow_cidrs`/`deny_cidrs`（v4/v6 CIDR，deny 优先）、HTTP/HTTPS 终结 Basic Auth（argon2id/bcrypt 哈希） |
+| `[access.tunnels."<id>"]` | table? | v0.7/v0.9 访客访问策略：`allow_cidrs`/`deny_cidrs`（v4/v6 CIDR，deny 优先）、HTTP/HTTPS 终结 Basic Auth（argon2id/bcrypt 哈希），以及 v0.9 `allow_methods`/`rate_limit_rps`/`rate_limit_burst`/`require_share`（仅 HTTP/HTTPS 终结生效，顺序 IP→方法→限速→Basic→Share→准入） |
 | `[acme]`             | table?  | v0.8 ACME HTTP-01 自动证书（默认关闭）：`enabled`/`domains`/`email`/`directory_url`/`storage_dir`/`renew_before_days`/`check_interval_secs`/`timeout_secs`/`eab_kid`/`eab_hmac_env`；启用需 `http_port` 与 `https_port` |
 | `[telemetry]`        | table?  | v0.8 可选 OTLP/HTTP JSON 导出（默认关闭）：`enabled`/`otlp_endpoint`/`service_name`/`headers_env`/`interval_secs`/`timeout_secs` |
+| `[share]`            | table?  | v0.9 临时分享链接与访客会话（默认关闭）：`enabled`/`registry_file`/`max_ttl_secs`/`session_ttl_secs`/`max_sessions`/`cookie_secure`；需重启 |
+| `[inspector]`        | table?  | v0.9 HTTP 请求观测 Inspector（默认关闭）：`enabled`/`max_events`/`capture_headers`/`strip_query`；需重启 |
 | `data_mux`           | string? | TCP 数据面多路复用 `off`（默认）/`auto`；双方 auto 且协议 v1.3 协商成功启用 |
 | `data_mux_connections` | u32?  | mux 持久连接数上限 1..=16，默认 4（服务端为每会话连接上限） |
 | `data_mux_streams`   | u32?    | 单条 mux 连接最大流数 1..=4096，默认 512（协商取双方较小值） |
 
-> `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6/v0.7 起 SIGHUP/面板 reload 热更新证书（TLS/HTTPS/CA/QUIC）、注册 token、`[identity]`、`[[dashboard_tokens]]`、`[limits]`、`[alerts]`、`[access]`（新连接/新请求生效，旧连接保持）、`ledger_flush_secs` 与 `clients.json` 注册表；QUIC 经 `Endpoint::set_server_config` 轮换证书且不中断旧连接；审计轮转/日志路径、bind/端口、`auth` 模式/registry_file、`data_mux*`、`transport`、`[linux]`、`[acme]`、`[telemetry]` 等需重启（reload warnings 明确提示）。客户端 SIGHUP 重新加载凭据、多服务端列表、failover/failback 与 data_mux/面板 tokens 后重连生效；`[telemetry]` 变更需重启。
+> `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6/v0.7 起 SIGHUP/面板 reload 热更新证书（TLS/HTTPS/CA/QUIC）、注册 token、`[identity]`、`[[dashboard_tokens]]`、`[limits]`、`[alerts]`、`[access]`（新连接/新请求生效，旧连接保持）、`ledger_flush_secs` 与 `clients.json` 注册表；QUIC 经 `Endpoint::set_server_config` 轮换证书且不中断旧连接；审计轮转/日志路径、bind/端口、`auth` 模式/registry_file、`data_mux*`、`transport`、`[linux]`、`[acme]`、`[telemetry]`、`[share]`、`[inspector]` 等需重启（reload warnings 明确提示）。客户端 SIGHUP 重新加载凭据、多服务端列表、failover/failback 与 data_mux/面板 tokens 后重连生效；`[telemetry]` 变更需重启。
 >
 > **ACME 自动证书（v0.8）**：`[acme] enabled=true` 时为 HTTPS 访客终结（`https_port`）通过 HTTP-01 自动签发/续期证书；`http_port` 用于响应 `/.well-known/acme-challenge/<token>`（不进入隧道路由/ACL/计数），证书与账号密钥以 0600 原子写入 `storage_dir`（`account.json`/`cert.pem`/`key.pem`），单次 ACME 操作受 `timeout_secs` 限制；需要外部账户绑定的服务商可配置 `eab_kid` 与 `eab_hmac_env`（成对，HMAC 密钥经环境变量 base64url/base64 提供，不写入配置）；续期成功后自动热替换 HTTPS 终止证书；控制面 mTLS/QUIC 仍使用内部 CA 的 `tls_cert_path`/`ca_cert_path`，不会被 ACME 覆盖。状态与指标见 `/api/v1/system.acme`、`intrax_acme_*`、System 页「ACME 自动证书」卡片，admin 可点击「立即检查/续期」或调用 `POST /api/v1/acme/renew` 触发一次强制续期（审计 `acme.renew_requested`）。首次无有效证书启动时需可绑定 `http_port`，失败则启动失败并输出原因。
 >
 > **OpenTelemetry 导出（v0.8）**：`[telemetry] enabled=true` 且配置 `otlp_endpoint` 时，server/client 周期向 `<endpoint>/v1/metrics` 与 `/v1/traces` 发送 OTLP/HTTP JSON（默认 15s 一次，默认关闭）；导出主机/进程、运行态、mux/fastpath、隧道/客户端与 ACME 指标，以及 session/flow/mux/config.reload/acme/failover spans（有界队列、丢弃计数、不阻塞热路径）。可选 `headers_env` 指向环境变量（`key=value,key2=value2`，`%XX` 编码值）附加 collector 认证头，避免写入配置文件；退出时尽力发送已排队 span（受单次 timeout 限制）。状态见 `/api/v1/system.telemetry`（含 `headers_env`/`headers_configured`）、`intrax_telemetry_*` 与 System 页「OpenTelemetry 导出」卡片；`[telemetry]`/`[acme]` 变更需重启，续期证书热轮换不受影响。
+>
+> **访客访问策略 v2 与临时分享（v0.9）**：`[access.tunnels]` 新增 `allow_methods`（405 + `Allow`）、`rate_limit_rps`/`rate_limit_burst`（每访客 IP 请求令牌桶，429 + `Retry-After`）与 `require_share`。`[share] enabled=true` 后可经 CLI `intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 [--max-uses N] [--label TEXT]`、`list`/`revoke` 或面板 Shares 页 / `GET|POST /api/v1/shares`、`POST /api/v1/shares/{id}/revoke`（admin，viewer 403）生成一次性链接；服务端仅在 `shares.json`（0600、mtime 热加载）保存 token SHA-256，访问 `/.well-known/intrax/share/<token>` 兑换 HttpOnly 会话 Cookie（TTL 受链接有效期与会话上限约束；过期/撤销/达上限即失效），并写 `share.redeem` 审计与 `intrax_share_*` 指标。启用新 HTTP 策略或 Inspector 时，HTTP/HTTPS 终结流使用 `Connection: close` 单请求语义并走用户态 relay，确保逐请求鉴权、限速与采集准确；HTTPS 透传（`tls_terminate=false`）不支持 HTTP-only 策略/分享。
+>
+> **HTTP 请求观测 Inspector（v0.9）**：`[inspector] enabled=true` 后在内存环形缓冲（默认 500 条，不落盘）记录 HTTP/HTTPS 终结请求的方法、host、path（`strip_query=true` 默认剥离 query）、状态码、延迟、字节数、决策原因与客户端 IP；默认不捕获 Header、永不捕获正文，开启 `capture_headers=true` 时对 Authorization/Cookie/Set-Cookie/API key 等强制脱敏并截断；启用时为请求生成/覆盖 `X-Request-Id` 并回注响应头与 `flow.relay` span。`GET /api/v1/inspector/events`（过滤/分页）与 `DELETE /api/v1/inspector/events`（admin 清空，审计 `inspector.clear`）、`/api/v1/system.inspector`、面板 Inspector 页与 System 卡片展示；Prometheus `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total`、`intrax_inspector_*`，OTLP 同步导出；HTTPS 透传不采集。
 > 面板支持多 token 角色（`viewer`/`admin`，legacy `dashboard_token` 视为 admin，viewer 写操作 403）；`[identity] bind="warn|enforce"` 可将 `client_id` 绑定到客户端叶子证书 SHA-256 指纹（错误码 11）。`[alerts]` 可选配置 Webhook JSON 与 SMTP 告警（默认关闭，支持热更新）。详见 `docs/usage.md` 与 `packaging/*.toml.example`。
 >
 > 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
@@ -554,7 +561,8 @@ sha256sum -c sha256.sum
 - **全局版本信息（v0.4）**：Sidebar/Header 显示角色、版本与协议徽标；`/system` 页面展示构建信息（版本/协议/git sha/target/profile/features）、主机与进程资源、脱敏配置摘要、Linux 探针能力细分（basic kTLS / online rekey / splice / 启用状态 / 降级原因）、流模式/回退计数、在线客户端版本分布或对端服务端版本。
 - **证书与存储观测（v0.5）**：`/system` 展示各叶子证书 subject/有效期/剩余天数/状态（正常、即将到期 <=30 天、已过期、解析失败），以及服务端账本/审计文件数、备份数与磁盘占用；启动日志对过期/临期/无法解析证书输出 warning；过期或无法解析证书使 `/readyz` 返回 503（临期仅告警）。
 - **ACME 与 OpenTelemetry 状态（v0.8）**：`/system` 增加「ACME 自动证书」卡片（domains/directory、成功/失败计数、最近成功/尝试/下次检查与错误）和「OpenTelemetry 导出」卡片（enabled/endpoint/service、metrics/traces 成功失败计数、spans dropped 与最近错误）；对应 `/api/v1/system.acme`/`.telemetry` 与 Prometheus `intrax_acme_*`/`intrax_telemetry_*`。
-- **服务端面板**：Overview / Tunnels / Clients / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
+- **分享与请求观测（v0.9）**：服务端侧新增 **Shares** 页（创建一次性链接并复制、查看 TTL/次数/状态、admin 撤销；viewer 只读）与 **Inspector** 页（事件表、tunnel/method/status class/decision/search 过滤、2s 轮询可暂停、详情 Sheet 查看脱敏 Header/字节/request_id、admin 清空）；`/system` 增加「请求观测 Inspector」状态卡片（enabled、buffer stored/max、evicted）。
+- **服务端面板**：Overview / Tunnels / Clients / Shares / Inspector / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings；Overview 显示服务端版本/平台/协议/session/重连状态/uptime/Linux 加速摘要与结构化事件；Tunnels 支持增删改（热应用并写回 `client.toml`）；Logs 支持级别/关键词过滤、行数选择与暂停刷新；支持手动重连。
 - **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；默认单文件 64 MiB、保留 5 个文件（`.1..N` 轮转，`audit_max_bytes=0` 关闭轮转），启动时从备份环回填最近事件；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤；`GET /api/v1/audit/export?format=csv|jsonl&action=&outcome=&before_ts=&limit=` 导出（Audit 页“导出 CSV”按钮）。
 - **限速热更新**：限制策略变更会递增策略版本并即时唤醒等待中的限速读取/splice pacer，无需等旧等待到期。

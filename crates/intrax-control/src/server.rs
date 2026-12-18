@@ -37,12 +37,14 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 
-use crate::access;
+use crate::access::{self, HttpRequestRateLimiter};
 use crate::acme::AcmeChallengeStore;
 use crate::audit::{AuditEvent, AuditLog};
 use crate::client_auth::{AuthRegistry, ClientRecord};
 use crate::handshake::{negotiate_hello, negotiate_hello_no_token};
+use crate::inspector::{FlowObservation, Inspector};
 use crate::registry::TunnelRegistry;
+use crate::share::ShareService;
 use crate::telemetry::TelemetryHandle;
 use crate::udp::udp_tunnel_server;
 
@@ -384,6 +386,9 @@ pub struct ServerCore {
   mux_next_conn_id: Arc<AtomicU64>,
   acme_challenges: AcmeChallengeStore,
   telemetry: Option<TelemetryHandle>,
+  shares: Option<Arc<ShareService>>,
+  inspector: Arc<Inspector>,
+  http_rate: Arc<HttpRequestRateLimiter>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -403,7 +408,7 @@ impl Drop for FlowGuard {
 }
 
 impl ServerCore {
-  fn audit(
+  pub(crate) fn audit(
     &self,
     action: &str,
     actor: impl Into<String>,
@@ -543,7 +548,26 @@ impl ServerCore {
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
   {
     self
-      .handle_flow_socket(key, FlowSocket::Other(Box::new(socket)), prefix)
+      .handle_flow_socket(key, FlowSocket::Other(Box::new(socket)), prefix, None)
+      .await;
+  }
+
+  pub async fn handle_flow_observed<S>(
+    &self,
+    key: TunnelKey,
+    socket: S,
+    prefix: Vec<u8>,
+    observation: Option<FlowObservation>,
+  ) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+  {
+    self
+      .handle_flow_socket(
+        key,
+        FlowSocket::Other(Box::new(socket)),
+        prefix,
+        observation,
+      )
       .await;
   }
 
@@ -555,13 +579,34 @@ impl ServerCore {
     prefix: Vec<u8>,
   ) {
     self
-      .handle_flow_socket(key, FlowSocket::Tcp(socket), prefix)
+      .handle_flow_socket(key, FlowSocket::Tcp(socket), prefix, None)
       .await;
   }
 
-  async fn handle_flow_socket(&self, key: TunnelKey, socket: FlowSocket, prefix: Vec<u8>) {
+  pub async fn handle_flow_tcp_observed(
+    &self,
+    key: TunnelKey,
+    socket: tokio::net::TcpStream,
+    prefix: Vec<u8>,
+    observation: Option<FlowObservation>,
+  ) {
+    self
+      .handle_flow_socket(key, FlowSocket::Tcp(socket), prefix, observation)
+      .await;
+  }
+
+  async fn handle_flow_socket(
+    &self,
+    key: TunnelKey,
+    socket: FlowSocket,
+    prefix: Vec<u8>,
+    mut observation: Option<FlowObservation>,
+  ) {
     let id = metrics_id(&key);
     if self.admission_denied(&key).await {
+      if let Some(obs) = observation.take() {
+        obs.fail("admission denied (quota)".into());
+      }
       tracing::warn!("admission denied (quota) for {id}");
       return;
     }
@@ -573,6 +618,9 @@ impl ServerCore {
       .map(|s| (s.owner.clone(), s.client_key.clone(), s.client_id.clone()))
       .unwrap_or_else(|| (String::new(), String::new(), None));
     if owner.is_empty() {
+      if let Some(obs) = observation.take() {
+        obs.fail("tunnel not registered".into());
+      }
       tracing::warn!("flow for unregistered tunnel {id}");
       return;
     }
@@ -580,6 +628,9 @@ impl ServerCore {
       let mut a = self.active_flows.lock().unwrap();
       let n = a.entry(owner.clone()).or_insert(0);
       if *n as usize >= self.max_flows_per_client {
+        if let Some(obs) = observation.take() {
+          obs.fail("flow cap reached".into());
+        }
         tracing::warn!("flow cap reached for {owner}");
         self.runtime.admission_denied(AdmissionDenied::FlowCap);
         return;
@@ -597,12 +648,18 @@ impl ServerCore {
       if let Some(cid) = &client_id {
         span.add_attr("client_id", cid.clone());
       }
+      if let Some(obs) = &observation {
+        span.add_attr("request_id", obs.request_id.clone());
+      }
     }
     let (sid, outbound, rx) = match self.begin_flow(&key).await {
       Ok(v) => v,
       Err(e) => {
         if let Some(span) = flow_span.as_mut() {
           span.set_failed(true);
+        }
+        if let Some(obs) = observation.take() {
+          obs.fail(format!("begin flow failed: {e}"));
         }
         tracing::warn!("begin flow for {key:?} failed: {e}");
         return;
@@ -632,6 +689,9 @@ impl ServerCore {
           span.set_failed(true);
         }
         self.pending.lock().await.remove(&sid);
+        if let Some(obs) = observation.take() {
+          obs.fail("data stream timeout".into());
+        }
         tracing::warn!("flow {sid} timed out waiting data stream");
         return;
       }
@@ -660,6 +720,7 @@ impl ServerCore {
         #[cfg(target_os = "linux")]
         if zero_copy_auto
           && !rate_limited
+          && observation.is_none()
           && let Some(ktls) = stream.ktls_stream()
         {
           self.runtime.linux_fastpath_flow(LinuxFastpathMode::Splice);
@@ -728,7 +789,17 @@ impl ServerCore {
       Box::new(LimitedRead::new(dr, limit_handles, egress_targets))
     };
     let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
+    let (dr, dw, completion) = match observation.take() {
+      Some(obs) => {
+        let (r, w, c) = obs.wrap(dr, dw);
+        (r, w, Some(c))
+      }
+      None => (dr, dw, None),
+    };
     let res = relay_halves(dr, dw, fallback_socket, prefix).await;
+    if let Some(completion) = completion {
+      completion.finish(res.as_ref().err().map(|e| e.to_string()));
+    }
     if let Some(span) = flow_span.as_mut() {
       span.set_failed(res.is_err());
     }
@@ -789,6 +860,30 @@ impl ServerCore {
       .read()
       .unwrap_or_else(|e| e.into_inner())
       .clone()
+  }
+
+  /// 按隧道键读取当前访问规则（无规则返回默认放行）。
+  pub fn access_rule(&self, key: &TunnelKey) -> intrax_core::config::TunnelAccessRule {
+    self
+      .access
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .tunnels
+      .get(&metrics_id(key))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  pub fn share_service_handle(&self) -> Option<Arc<ShareService>> {
+    self.shares.clone()
+  }
+
+  pub fn inspector_handle(&self) -> Arc<Inspector> {
+    self.inspector.clone()
+  }
+
+  pub fn check_http_rate_limit(&self, tunnel: &str, ip: IpAddr, rps: u32, burst: u32) -> bool {
+    self.http_rate.check(tunnel, ip, rps, burst, Instant::now())
   }
 
   pub fn set_access_config(&self, cfg: AccessConfig) {
@@ -1399,6 +1494,36 @@ impl ServerCore {
                     .await?;
                   continue;
                 }
+                if spec.tunnel_type == TunnelType::Https && !spec.tls_terminate {
+                  let preview = TunnelKey {
+                    tunnel_type: spec.tunnel_type,
+                    selector: TunnelSelector::Domain(
+                      spec.domain.clone().unwrap_or_default().to_ascii_lowercase(),
+                    ),
+                  };
+                  if self.access_rule(&preview).has_http_policy() {
+                    let err = IntraxError::InvalidData(
+                      "https passthrough tunnel cannot use HTTP-only access policy (allow_methods/rate_limit_*/require_share); enable tls_terminate=true".into(),
+                    );
+                    self.audit(
+                      "tunnel.reject",
+                      actor.clone(),
+                      format!("tunnel:{ty}"),
+                      "denied",
+                      Some(serde_json::json!({"reason": "access_policy", "message": err.to_string()})),
+                    );
+                    control
+                      .send(&Message::TunnelOpened(TunnelOpened {
+                        tunnel_key: None,
+                        error: Some(OpError {
+                          code: err.code(),
+                          message: err.to_string(),
+                        }),
+                      }))
+                      .await?;
+                    continue;
+                  }
+                }
                 match self.registry.write().await.register_with_client(
                   &spec,
                   &owner,
@@ -1826,6 +1951,9 @@ impl Server {
         mux_next_conn_id: Arc::new(AtomicU64::new(1)),
         acme_challenges: AcmeChallengeStore::new(),
         telemetry: None,
+        shares: None,
+        inspector: Arc::new(Inspector::new(config.inspector.clone())),
+        http_rate: Arc::new(HttpRequestRateLimiter::new()),
       },
     })
   }
@@ -1834,6 +1962,26 @@ impl Server {
   pub fn with_telemetry(mut self, telemetry: TelemetryHandle) -> Self {
     self.core.telemetry = Some(telemetry);
     self
+  }
+
+  /// 挂载分享服务（与面板共享同一实例）。
+  pub fn with_share_service(mut self, shares: Arc<ShareService>) -> Self {
+    self.core.shares = Some(shares);
+    self
+  }
+
+  /// 挂载共享 Inspector 实例（与面板共享同一观测缓冲）。
+  pub fn with_inspector(mut self, inspector: Arc<Inspector>) -> Self {
+    self.core.inspector = inspector;
+    self
+  }
+
+  pub fn share_service_handle(&self) -> Option<Arc<ShareService>> {
+    self.core.shares.clone()
+  }
+
+  pub fn inspector_handle(&self) -> Arc<Inspector> {
+    self.core.inspector.clone()
   }
 
   /// 共享 ACME HTTP-01 挑战表（后台续期任务写入、HTTP 路由读取）。
@@ -2088,6 +2236,9 @@ mod session_tests {
       mux_next_conn_id: Arc::new(AtomicU64::new(1)),
       acme_challenges: AcmeChallengeStore::new(),
       telemetry: None,
+      shares: None,
+      inspector: Arc::new(Inspector::new(Default::default())),
+      http_rate: Arc::new(HttpRequestRateLimiter::new()),
     }
   }
 

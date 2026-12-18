@@ -132,7 +132,7 @@
 
 竞品（frp/ngrok/Cloudflare Tunnel/Access/Pangolin/sish 等）调研结论：intrax 的核心优势是自托管单二进制、强制 mTLS、零信任注册表与完整运维治理；下一阶段优先补齐“访客安全分享 + 请求级可观测”，暂不追逐云控制面/overlay/P2P/插件生态。
 
-- **v0.9.0（设计已定稿）**：访客安全分享、访问策略升级与 HTTP 请求观测，详见 [v0.9.0 设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md)
+- **v0.9.0（实现与本地/PVE/ARM 验证完成）**：访客安全分享、访问策略升级与 HTTP 请求观测，详见 [v0.9.0 设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md)
   1. HTTP 访问策略 v2：方法白名单、按访客 IP 请求限速、与 Basic/IP/分享策略统一检查顺序；必要时 HTTP 终结走单请求语义（`Connection: close`）；
   2. 临时分享链接与会话：`shares.json`（0600/mtime 热加载）、一次性 token、TTL/次数/撤销、HttpOnly 会话 cookie、CLI/API/面板管理；
   3. HTTP 请求观测 Inspector：有界内存环形缓冲、元数据 + 可选脱敏 Header（默认无 Header/无 query/无正文）、过滤 API、面板页与指标，HTTPS 透传不采集；

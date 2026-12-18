@@ -356,6 +356,7 @@ export interface SystemInfo {
   storage?: StorageSnapshot | null;
   acme?: AcmeStatus | null;
   telemetry?: TelemetryStatus | null;
+  inspector?: InspectorStatus | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {
@@ -679,4 +680,138 @@ export async function renewAcme(): Promise<void> {
   if (res.status === 403) throw new Error("forbidden: admin role required");
   if (res.status === 404 || res.status === 501) throw new Error("ACME not enabled");
   if (!res.ok) throw new Error(`POST /api/v1/acme/renew -> ${res.status}`);
+}
+
+export interface ShareView {
+  id: string;
+  tunnel: string;
+  label: string;
+  created_at: number;
+  created_by: string;
+  expires_at: number;
+  max_uses?: number | null;
+  used_total: number;
+  last_used_at?: number | null;
+  revoked_at?: number | null;
+  status: string;
+}
+
+export interface SharesResponse {
+  enabled: boolean;
+  shares: ShareView[];
+}
+
+export interface CreateShareInput {
+  tunnel: string;
+  label?: string;
+  ttl_secs: number;
+  max_uses?: number | null;
+}
+
+export interface CreatedShare {
+  share: ShareView;
+  url: string;
+}
+
+async function shareRequest<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (res.status === 403) throw new Error("forbidden: admin role required");
+  if (res.status === 404 && method !== "POST") throw new Error("share API not found");
+  if (res.status === 501) throw new Error("share not enabled");
+  if (!res.ok) {
+    const text = (await res.text()).trim();
+    throw new Error(text || `${method} ${path} -> ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export function fetchShares(): Promise<SharesResponse> {
+  return shareRequest("/api/v1/shares");
+}
+
+export function createShare(input: CreateShareInput): Promise<CreatedShare> {
+  return shareRequest("/api/v1/shares", "POST", input);
+}
+
+export function revokeShare(id: string): Promise<ShareView> {
+  return shareRequest(`/api/v1/shares/${encodeURIComponent(id)}/revoke`, "POST");
+}
+
+export interface InspectorStatus {
+  enabled: boolean;
+  max_events: number;
+  stored_events: number;
+  evicted_total: number;
+}
+
+export interface InspectorEvent {
+  id: number;
+  ts: number;
+  request_id: string;
+  tunnel: string;
+  scheme: string;
+  method: string;
+  host: string;
+  path: string;
+  query_stripped: boolean;
+  status?: number | null;
+  status_class?: string | null;
+  decision: string;
+  client_ip: string;
+  latency_ms?: number | null;
+  request_bytes: number;
+  response_bytes: number;
+  user_agent?: string | null;
+  request_headers?: Record<string, string> | null;
+  response_headers?: Record<string, string> | null;
+  error?: string | null;
+}
+
+export interface InspectorEventsResult {
+  enabled: boolean;
+  max_events: number;
+  stored_events: number;
+  evicted_total: number;
+  events: InspectorEvent[];
+}
+
+export interface InspectorQuery {
+  limit?: number;
+  before_id?: number;
+  tunnel?: string;
+  method?: string;
+  status?: number;
+  status_class?: string;
+  decision?: string;
+  search?: string;
+}
+
+export async function fetchInspectorEvents(q: InspectorQuery = {}): Promise<InspectorEventsResult> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(q)) {
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  }
+  const qs = params.toString();
+  const path = `/api/v1/inspector/events${qs ? `?${qs}` : ""}`;
+  const res = await fetch(path, { headers: authHeaders() });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`GET ${path} -> ${res.status}`);
+  return (await res.json()) as InspectorEventsResult;
+}
+
+export async function clearInspectorEvents(): Promise<{ cleared: number }> {
+  const res = await fetch("/api/v1/inspector/events", {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (res.status === 403) throw new Error("forbidden: admin role required");
+  if (res.status === 501) throw new Error("inspector not enabled");
+  if (!res.ok) throw new Error(`DELETE /api/v1/inspector/events -> ${res.status}`);
+  return (await res.json()) as { cleared: number };
 }

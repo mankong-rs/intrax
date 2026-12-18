@@ -1,11 +1,36 @@
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use intrax_core::TunnelKey;
+use intrax_core::config::CookieSecureMode;
 use intrax_io::error::IoError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::access::{RESPONSE_401, RESPONSE_403};
-use crate::server::ServerCore;
+use crate::access::{
+  self, RequestTarget, basic_auth_enabled, basic_auth_ok, method_allowed, parse_request_line,
+};
+use crate::inspector::{
+  FlowObservation, Inspector, RequestMeta, generate_request_id, parse_headers_from_head,
+};
+use crate::server::{ServerCore, metrics_id};
+use crate::share::{
+  RedeemError, SHARE_COOKIE_NAME, ShareService, cookie_value, is_share_reserved_path,
+  parse_next_path, redact_share_path, share_token_from_path,
+};
 
 pub const MAX_HEAD_SIZE: usize = 16 * 1024;
+
+pub(crate) struct HttpForwardPlan {
+  pub prefix: Vec<u8>,
+  pub observation: Option<FlowObservation>,
+}
+
+pub(crate) enum HttpEvalOutcome {
+  Forward(HttpForwardPlan),
+  Respond(Vec<u8>),
+}
 
 pub async fn http_router(port: u16, bind: String, core: ServerCore) {
   let listener = match TcpListener::bind((bind.as_str(), port)).await {
@@ -42,7 +67,9 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
         Some(h) => h.to_ascii_lowercase(),
         None => {
           let _ = socket
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .write_all(
+              b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
           return;
         }
@@ -50,33 +77,392 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
       let (key, _terminate) = match core.route_for(&host).await {
         Some(v) => v,
         None => {
-          let _ = socket
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-            .await;
+          let resp = record_route_not_found(&core, "http", &host, peer.ip(), &head);
+          let _ = socket.write_all(&resp).await;
           return;
         }
       };
-      if !core.visitor_ip_allowed(&key, peer.ip()) {
-        core.record_access_denied(&key, peer.ip(), "ip");
-        let _ = socket.write_all(RESPONSE_403).await;
-        return;
+      match evaluate_terminated_request(&core, &key, "http", &host, peer.ip(), &head, &rest).await {
+        HttpEvalOutcome::Respond(resp) => {
+          let _ = socket.write_all(&resp).await;
+        }
+        HttpEvalOutcome::Forward(plan) => {
+          core
+            .handle_flow_tcp_observed(key, socket, plan.prefix, plan.observation)
+            .await;
+        }
       }
-      if !core.visitor_basic_auth_ok(&key, &head) {
-        core.record_access_denied(&key, peer.ip(), "basic_auth");
-        let _ = socket.write_all(RESPONSE_401).await;
-        return;
-      }
-      if core.admission_denied(&key).await {
-        let _ = socket
-          .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
-          .await;
-        return;
-      }
-      let mut prefix = inject_forwarded(&head, &peer.ip().to_string(), "http");
-      prefix.extend_from_slice(&rest);
-      core.handle_flow_tcp(key, socket, prefix).await;
     });
   }
+}
+
+struct EvalContext<'a> {
+  core: &'a ServerCore,
+  key: &'a TunnelKey,
+  tunnel: String,
+  peer: IpAddr,
+  head: &'a [u8],
+  request_id: Option<String>,
+  meta: RequestMeta,
+  req_headers: Option<BTreeMap<String, String>>,
+  inspector: Arc<Inspector>,
+}
+
+impl EvalContext<'_> {
+  fn deny(
+    &self,
+    decision: &str,
+    status: u16,
+    reason: &str,
+    extra: &[(&str, &str)],
+    audit_reason: Option<&str>,
+  ) -> HttpEvalOutcome {
+    if let Some(audit_reason) = audit_reason {
+      self
+        .core
+        .record_access_denied(self.key, self.peer, audit_reason);
+    }
+    self
+      .inspector
+      .http
+      .record_request(&self.tunnel, Some(status));
+    if self.inspector.enabled() {
+      self.inspector.record_completed(
+        self.meta.clone(),
+        self.request_id.clone().unwrap_or_default(),
+        decision,
+        Some(status),
+        self.req_headers.clone(),
+        None,
+        Some(0),
+        self.head.len() as u64,
+        0,
+        None,
+      );
+    }
+    HttpEvalOutcome::Respond(access::error_response(
+      status,
+      reason,
+      extra,
+      self.request_id.as_deref(),
+    ))
+  }
+}
+
+fn recorded_path_and_query<'a>(rt: RequestTarget<'a>, strip_query: bool) -> (String, bool) {
+  if is_share_reserved_path(rt.path) {
+    (redact_share_path(rt.path), true)
+  } else if strip_query {
+    (rt.path.to_string(), true)
+  } else {
+    (rt.target.to_string(), false)
+  }
+}
+
+fn request_meta(
+  tunnel: &str,
+  scheme: &str,
+  host: &str,
+  peer: IpAddr,
+  method: &str,
+  path: String,
+  query_stripped: bool,
+) -> RequestMeta {
+  RequestMeta {
+    tunnel: tunnel.to_string(),
+    scheme: scheme.to_string(),
+    method: method.to_string(),
+    host: host.to_string(),
+    path,
+    query_stripped,
+    client_ip: peer.to_string(),
+  }
+}
+
+/// 路由不存在时的 404 与 Inspector 事件（不进入隧道）。
+pub(crate) fn record_route_not_found(
+  core: &ServerCore,
+  scheme: &'static str,
+  host: &str,
+  peer: IpAddr,
+  head: &[u8],
+) -> Vec<u8> {
+  let inspector = core.inspector_handle();
+  let enabled = inspector.enabled();
+  let request_id = enabled.then(generate_request_id);
+  let req_headers = if enabled && inspector.config().capture_headers {
+    parse_headers_from_head(head, true)
+  } else {
+    None
+  };
+  let rt = parse_request_line(head);
+  let (method, path, stripped) = match rt {
+    Some(rt) => {
+      let (p, s) = recorded_path_and_query(rt, inspector.config().strip_query);
+      (rt.method.to_string(), p, s)
+    }
+    None => ("-".to_string(), "-".to_string(), true),
+  };
+  let meta = request_meta("unknown", scheme, host, peer, &method, path, stripped);
+  inspector.http.record_request("unknown", Some(404));
+  if enabled {
+    inspector.record_completed(
+      meta,
+      request_id.clone().unwrap_or_default(),
+      "route_not_found",
+      Some(404),
+      req_headers,
+      None,
+      Some(0),
+      head.len() as u64,
+      0,
+      None,
+    );
+  }
+  access::error_response(404, "Not Found", &[], request_id.as_deref())
+}
+
+pub(crate) async fn evaluate_terminated_request(
+  core: &ServerCore,
+  key: &TunnelKey,
+  scheme: &'static str,
+  host: &str,
+  peer: IpAddr,
+  head: &[u8],
+  rest: &[u8],
+) -> HttpEvalOutcome {
+  let tunnel = metrics_id(key);
+  let inspector = core.inspector_handle();
+  let inspector_enabled = inspector.enabled();
+  let request_id = inspector_enabled.then(generate_request_id);
+  let req_headers = if inspector_enabled && inspector.config().capture_headers {
+    parse_headers_from_head(head, true)
+  } else {
+    None
+  };
+  let rule = core.access_rule(key);
+
+  let Some(rt) = parse_request_line(head) else {
+    let meta = request_meta(
+      &tunnel,
+      scheme,
+      &host.to_ascii_lowercase(),
+      peer,
+      "-",
+      "-".into(),
+      true,
+    );
+    let ctx = EvalContext {
+      core,
+      key,
+      tunnel,
+      peer,
+      head,
+      request_id,
+      meta,
+      req_headers,
+      inspector,
+    };
+    return ctx.deny("bad_request", 400, "Bad Request", &[], None);
+  };
+  let (recorded_path, query_stripped) = recorded_path_and_query(rt, inspector.config().strip_query);
+  let meta = request_meta(
+    &tunnel,
+    scheme,
+    &host.to_ascii_lowercase(),
+    peer,
+    rt.method,
+    recorded_path,
+    query_stripped,
+  );
+  let ctx = EvalContext {
+    core,
+    key,
+    tunnel: tunnel.clone(),
+    peer,
+    head,
+    request_id: request_id.clone(),
+    meta,
+    req_headers,
+    inspector: inspector.clone(),
+  };
+
+  if !access::ip_allowed(&rule, peer) {
+    return ctx.deny("deny_ip", 403, "Forbidden", &[], Some("ip"));
+  }
+  if !method_allowed(&rule, rt.method) {
+    let allow = rule.allow_methods.join(", ");
+    return ctx.deny(
+      "deny_method",
+      405,
+      "Method Not Allowed",
+      &[("Allow", allow.as_str())],
+      Some("method"),
+    );
+  }
+  if rule.rate_limit_rps > 0
+    && !core.check_http_rate_limit(
+      &tunnel,
+      peer,
+      rule.rate_limit_rps,
+      rule.effective_rate_burst(),
+    )
+  {
+    inspector.http.record_rate_limited(&tunnel);
+    return ctx.deny(
+      "deny_rate_limit",
+      429,
+      "Too Many Requests",
+      &[("Retry-After", "1")],
+      Some("rate_limit"),
+    );
+  }
+  if basic_auth_enabled(&rule) && !basic_auth_ok(&rule, head) {
+    return ctx.deny(
+      "deny_basic_auth",
+      401,
+      "Unauthorized",
+      &[("WWW-Authenticate", "Basic realm=\"intrax\"")],
+      Some("basic_auth"),
+    );
+  }
+
+  if rule.require_share {
+    let Some(shares): Option<Arc<ShareService>> =
+      core.share_service_handle().filter(|s| s.enabled())
+    else {
+      return ctx.deny("deny_share", 503, "Service Unavailable", &[], Some("share"));
+    };
+    let now = crate::state::now_unix();
+    if is_share_reserved_path(rt.path) {
+      if rt.method != "GET" {
+        return ctx.deny(
+          "deny_method",
+          405,
+          "Method Not Allowed",
+          &[("Allow", "GET")],
+          None,
+        );
+      }
+      let Some(token) = share_token_from_path(rt.path) else {
+        return ctx.deny("deny_share", 404, "Not Found", &[], None);
+      };
+      let next = match parse_next_path(rt.query) {
+        Ok(next) => next,
+        Err(_) => return ctx.deny("bad_request", 400, "Bad Request", &[], None),
+      };
+      if let Some(remaining) = shares.blocked_for(peer) {
+        let retry = remaining.as_secs().max(1).to_string();
+        return ctx.deny(
+          "deny_share",
+          429,
+          "Too Many Requests",
+          &[("Retry-After", retry.as_str())],
+          None,
+        );
+      }
+      match shares.redeem(token, &tunnel, now) {
+        Ok(outcome) => {
+          shares.record_success_for_ip(peer);
+          core.audit(
+            "share.redeem",
+            format!("share:{}", outcome.share.id),
+            format!("tunnel:{tunnel}"),
+            "ok",
+            Some(serde_json::json!({
+              "share_id": outcome.share.id,
+              "label": outcome.share.label,
+              "client_ip": peer.to_string(),
+            })),
+          );
+          inspector.http.record_request(&tunnel, Some(302));
+          let secure = match shares.config().cookie_secure {
+            CookieSecureMode::Always => true,
+            CookieSecureMode::Never => false,
+            CookieSecureMode::Auto => scheme == "https",
+          };
+          let cookie = format!(
+            "{SHARE_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+            outcome.session_id,
+            outcome.max_age_secs,
+            if secure { "; Secure" } else { "" }
+          );
+          return HttpEvalOutcome::Respond(share_redirect_response(
+            &next,
+            &cookie,
+            request_id.as_deref(),
+          ));
+        }
+        Err(e) => {
+          shares.record_failure_for_ip(peer);
+          let (status, reason) = match e {
+            RedeemError::NotFound => (404, "Not Found"),
+            RedeemError::Gone => (410, "Gone"),
+            RedeemError::Disabled | RedeemError::Capacity | RedeemError::Persist(_) => {
+              (503, "Service Unavailable")
+            }
+          };
+          return ctx.deny("deny_share", status, reason, &[], None);
+        }
+      }
+    } else {
+      let cookie = cookie_value(head, SHARE_COOKIE_NAME);
+      let ok = cookie
+        .as_deref()
+        .is_some_and(|session| shares.validate_session(session, &tunnel, now));
+      if !ok {
+        return ctx.deny("deny_share", 401, "Unauthorized", &[], Some("share"));
+      }
+    }
+  }
+
+  if core.admission_denied(key).await {
+    return ctx.deny("deny_admission", 429, "Too Many Requests", &[], None);
+  }
+
+  let force_close = inspector_enabled || rule.has_http_policy();
+  let mut prefix = inject_forwarded_with_options(
+    head,
+    &peer.to_string(),
+    scheme,
+    request_id.as_deref(),
+    force_close,
+  );
+  prefix.extend_from_slice(rest);
+  let observation = if inspector_enabled {
+    let event_id = inspector.start_event(
+      ctx.meta.clone(),
+      request_id.clone().unwrap_or_default(),
+      ctx.req_headers.clone(),
+    );
+    Some(FlowObservation {
+      inspector: inspector.clone(),
+      event_id,
+      request_id: request_id.unwrap_or_default(),
+      tunnel,
+    })
+  } else {
+    inspector.http.record_request(&tunnel, None);
+    None
+  };
+  HttpEvalOutcome::Forward(HttpForwardPlan {
+    prefix,
+    observation,
+  })
+}
+
+fn share_redirect_response(location: &str, cookie: &str, request_id: Option<&str>) -> Vec<u8> {
+  let mut out = String::new();
+  out.push_str("HTTP/1.1 302 Found\r\n");
+  out.push_str(&format!("Location: {location}\r\n"));
+  out.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+  out.push_str("Cache-Control: no-store\r\n");
+  out.push_str("Referrer-Policy: no-referrer\r\n");
+  if let Some(id) = request_id {
+    out.push_str(&format!("X-Request-Id: {id}\r\n"));
+  }
+  out.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+  out.into_bytes()
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
@@ -129,16 +515,32 @@ fn parse_host(head: &[u8]) -> Option<&str> {
   None
 }
 
+#[cfg(test)]
 pub(crate) fn inject_forwarded(head: &[u8], client_ip: &str, proto: &str) -> Vec<u8> {
+  inject_forwarded_with_options(head, client_ip, proto, None, false)
+}
+
+pub(crate) fn inject_forwarded_with_options(
+  head: &[u8],
+  client_ip: &str,
+  proto: &str,
+  request_id: Option<&str>,
+  force_close: bool,
+) -> Vec<u8> {
   let text = std::str::from_utf8(head).unwrap_or("");
   if let Some(pos) = text.find("\r\n\r\n") {
     let mut out = String::new();
-    // 剥离访客自带的转发头，避免伪造。
+    // 剥离访客自带的转发头，避免伪造；按需覆盖单请求语义与请求 ID。
     for line in text[..pos].split("\r\n") {
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-forwarded-for:")
         || lower.starts_with("x-real-ip:")
         || lower.starts_with("x-forwarded-proto:")
+        || (request_id.is_some() && lower.starts_with("x-request-id:"))
+        || (force_close
+          && (lower.starts_with("connection:")
+            || lower.starts_with("keep-alive:")
+            || lower.starts_with("proxy-connection:")))
       {
         continue;
       }
@@ -148,6 +550,12 @@ pub(crate) fn inject_forwarded(head: &[u8], client_ip: &str, proto: &str) -> Vec
     out.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
     out.push_str(&format!("X-Real-IP: {client_ip}\r\n"));
     out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
+    if let Some(id) = request_id {
+      out.push_str(&format!("X-Request-Id: {id}\r\n"));
+    }
+    if force_close {
+      out.push_str("Connection: close\r\n");
+    }
     out.push_str("\r\n");
     out.into_bytes()
   } else {
@@ -180,6 +588,24 @@ mod tests {
   }
 
   #[test]
+  fn inject_forwarded_options_override_request_id_and_connection() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\nX-Request-Id: spoof\r\nKeep-Alive: timeout=5\r\n\r\n";
+    let out = String::from_utf8(inject_forwarded_with_options(
+      head,
+      "1.2.3.4",
+      "https",
+      Some("rid123"),
+      true,
+    ))
+    .unwrap();
+    assert!(out.contains("X-Request-Id: rid123\r\n"));
+    assert!(!out.contains("spoof"));
+    assert!(!out.contains("Keep-Alive"));
+    assert!(!out.contains("keep-alive"));
+    assert!(out.contains("Connection: close\r\n"));
+  }
+
+  #[test]
   fn parse_host_extracts() {
     let head = b"GET / HTTP/1.1\r\nHost: A.example.com\r\nUser-Agent: t\r\n\r\n";
     assert_eq!(parse_host(head), Some("A.example.com"));
@@ -194,5 +620,14 @@ mod tests {
     assert!(text.contains("X-Forwarded-For: 1.2.3.4"));
     assert!(text.contains("X-Real-IP: 1.2.3.4"));
     assert!(text.ends_with("\r\n\r\n"));
+  }
+
+  #[test]
+  fn recorded_path_redacts_share_tokens() {
+    let head = b"GET /.well-known/intrax/share/secret-token?next=/x HTTP/1.1\r\nHost: a\r\n\r\n";
+    let rt = parse_request_line(head).unwrap();
+    let (path, stripped) = recorded_path_and_query(rt, false);
+    assert_eq!(path, "/.well-known/intrax/share/<redacted>");
+    assert!(stripped);
   }
 }

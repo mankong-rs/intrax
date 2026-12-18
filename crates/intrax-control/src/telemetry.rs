@@ -19,6 +19,8 @@ use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
 use crate::acme::AcmeStatusSnapshot;
+use crate::inspector::{HttpMetrics, InspectorStatusSnapshot};
+use crate::share::ShareStatusSnapshot;
 use crate::state::ClientStatus;
 
 const EVENT_QUEUE_CAPACITY: usize = 1024;
@@ -891,6 +893,50 @@ async fn post_json(url: &str, headers: &[(String, String)], body: &[u8]) -> Resu
   } else {
     Err(format!("http status {status}"))
   }
+}
+
+/// v0.9 Inspector HTTP 请求计数与环形缓冲状态指标。
+pub fn inspector_metrics(
+  snap: &InspectorStatusSnapshot,
+  http: &HttpMetrics,
+) -> Vec<TelemetryMetric> {
+  let mut out = vec![
+    TelemetryMetric::gauge_u64("intrax.inspector.enabled", if snap.enabled { 1 } else { 0 }),
+    TelemetryMetric::gauge_u64("intrax.inspector.events_stored", snap.stored_events as u64),
+    TelemetryMetric::counter_u64("intrax.inspector.events_evicted_total", snap.evicted_total),
+  ];
+  for (tunnel, class, count) in http.request_points() {
+    out.push(
+      TelemetryMetric::counter_u64("intrax.http.requests_total", count)
+        .with_attr("tunnel", tunnel)
+        .with_attr("status_class", class),
+    );
+  }
+  for (tunnel, count) in http.rate_limited_points() {
+    out.push(
+      TelemetryMetric::counter_u64("intrax.http.rate_limited_total", count)
+        .with_attr("tunnel", tunnel),
+    );
+  }
+  out
+}
+
+/// v0.9 分享链接兑换/会话状态指标。
+pub fn share_metrics(snap: &ShareStatusSnapshot) -> Vec<TelemetryMetric> {
+  vec![
+    TelemetryMetric::gauge_u64("intrax.share.enabled", if snap.enabled { 1 } else { 0 }),
+    TelemetryMetric::counter_u64(
+      "intrax.share.redemptions_total",
+      snap.redemptions_success_total,
+    )
+    .with_attr("result", "success"),
+    TelemetryMetric::counter_u64(
+      "intrax.share.redemptions_total",
+      snap.redemptions_failure_total,
+    )
+    .with_attr("result", "failure"),
+    TelemetryMetric::gauge_u64("intrax.share.sessions_active", snap.sessions_active),
+  ]
 }
 
 pub type MetricsSource = Arc<dyn Fn(&SystemSnapshot) -> Vec<TelemetryMetric> + Send + Sync>;

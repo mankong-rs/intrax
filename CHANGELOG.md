@@ -2,6 +2,29 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.9.0（2026-12-18）
+
+访客安全分享、访问策略升级与 HTTP 请求观测（竞品调研后的访问/可观测增强）：
+
+- **HTTP 访问策略 v2（可选，默认行为兼容）**：
+  - `[access.tunnels]` 新增 `allow_methods`（大写 HTTP method 白名单，405 + `Allow`）、`rate_limit_rps`/`rate_limit_burst`（按 tunnel+访客 IP 的请求令牌桶，429 + `Retry-After`，有界桶表）、`require_share`（要求有效分享会话）；仅 HTTP/HTTPS 终结生效，非 HTTP 键/HTTPS 透传配置在注册/校验时拒绝。
+  - 统一检查顺序：ACME challenge → 路由 → IP CIDR → 方法白名单 → 请求限速 → Basic Auth → Share 会话/兑换 → 准入/配额；拒绝写 `access.denied` 审计与 `intrax_http_requests_total{tunnel,status_class}`/`intrax_http_rate_limited_total{tunnel}` 指标。
+  - 启用 Inspector 或新 HTTP 策略/分享要求时，对上游请求改写 `Connection: close` 确保逐请求鉴权/限速/采集语义准确，并跳过 Linux splice 快路径（走用户态 relay）；未启用时保持旧行为。
+- **临时分享链接与访客会话（`[share]`，默认关闭）**：
+  - 新增 `ShareService`：`shares.json` 0600 原子写/mtime 热加载（损坏保留旧表并审计/告警）、32 字节 CSPRNG token 仅存 SHA-256、TTL/`max_uses`/撤销、内存有界访客会话、兑换失败按 IP 限速。
+  - 访客访问 `/.well-known/intrax/share/<token>`（支持安全相对 `?next=`）兑换 `HttpOnly; SameSite=Lax` 会话 Cookie（`cookie_secure = auto|always|never`）并 302 跳转；过期/撤销/达上限统一 410，跨隧道隔离，撤销/过期即时失效；`max_uses` 只限制兑换次数（已发放会话有效到过期/撤销）。
+  - CLI：`intrax-server share --config server.toml create --tunnel ... --ttl ... [--max-uses N] [--label TEXT] | list | revoke <id>`；管理 API：`GET|POST /api/v1/shares`、`POST /api/v1/shares/{id}/revoke`（admin 写，viewer 403，未启用 501）；审计 `share.create`/`share.revoke`/`share.redeem`（不含 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。
+- **HTTP 请求观测 Inspector（`[inspector]`，默认关闭）**：
+  - 有界内存环形缓冲（`max_events` 10..=5000，满淘汰最旧计数）记录 HTTP/HTTPS 终结请求元数据（方法/host/path/状态码/延迟/字节/decision/客户端 IP/request_id/可选脱敏 Header），不落盘、不捕获正文；默认 `strip_query=true`、`capture_headers=false`；Header 捕获受 4 KiB/事件与截断限制，授权/Cookie/API key/token/secret/password 等强制 `[REDACTED]`；分享兑换路径 token 脱敏。
+  - 启用时生成 16 hex `X-Request-Id` 覆盖/注入上游并回注响应（拒绝响应也带），`flow.relay` span 附带 `request_id` 属性；observer 包装响应读取解析状态/Header 且强制 HTTP/HTTPS 终结流走用户态观察路径（不改变未启用时的快路径）；HTTPS 透传不采集。
+  - API：`GET /api/v1/inspector/events`（过滤/分页，limit 1..=500）与 `DELETE /api/v1/inspector/events`（admin 清空并写 `inspector.clear` 审计）；`/api/v1/system.inspector` 快照与 System 页「请求观测 Inspector」卡片；Prometheus `intrax_inspector_enabled/stored_events/events_evicted_total`、`intrax_http_requests_total/rate_limited_total`；OTLP 同步导出 `intrax.inspector.*`/`intrax.http.*`/`intrax.share.*` 指标。
+- **前端面板（v0.9）**：
+  - 服务端角色新增 **Shares** 页（官方 shadcn Sheet 创建表单一次性展示链接并复制、列表、TTL/次数/状态、admin 撤销、viewer 只读、未启用/旧后端降级）与 **Inspector** 页（事件表、tunnel/method/status_class/decision/search 过滤、2s 自动刷新可暂停、详情 Sheet 展示脱敏 Header、admin 清空、viewer 只读、禁用/旧后端降级）；System 页新增 Inspector 状态卡片；导航/路由按角色隐藏客户端不需要的页面。
+- **配置与兼容性**：
+  - 新增 `[share]`/`[inspector]` server 配置表与 `packaging/server.toml.example` 注释；旧配置无需修改；`[share]`/`[inspector]` 变更需重启（reload warnings 明确提示）。
+  - 协议仍为 v1.3，无 wire 变更；客户端无需升级即可与 v0.9 服务端互通。
+- **验证与已知限制**：本地门禁（fmt/clippy/clippy `-D warnings`/workspace tests/deny/前端 check/test/build）、PVE x86_64 与 ARM64 复验、配置归档确定性与验证记录见 `docs/experiments/2026-12-18-v0.9-access-inspector-validation.md`。Inspector 仅支持 HTTP/1.x 与 HTTP/HTTPS 终结（HTTPS 透传不采集），不捕获正文/不提供重放；启用 HTTP 策略/分享/Inspector 时 HTTP 终结使用 `Connection: close` 单请求语义并绕过 Linux splice 快路径（性能折衷）；分享会话仅存内存（重启后需重新兑换）；`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`，完整 §7.2 门禁、ACME 外部真实签发等既有未完成项不变。
+
 ## v0.8.0（2026-12-18）
 
 生产可用性收口、ACME 自动证书与可观测增强：

@@ -717,6 +717,10 @@ pub struct ServerConfig {
   pub acme: AcmeConfig,
   /// v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭）。
   pub telemetry: TelemetryConfig,
+  /// v0.9：临时分享链接与访客会话（默认关闭）。
+  pub share: ShareConfig,
+  /// v0.9：HTTP 请求观测 Inspector（默认关闭）。
+  pub inspector: InspectorConfig,
 }
 
 impl Default for ServerConfig {
@@ -755,6 +759,8 @@ impl Default for ServerConfig {
       linux: LinuxConfig::default(),
       acme: AcmeConfig::default(),
       telemetry: TelemetryConfig::default(),
+      share: ShareConfig::default(),
+      inspector: InspectorConfig::default(),
     }
   }
 }
@@ -786,6 +792,13 @@ impl ServerConfig {
     self.access.validate()?;
     self.acme.validate()?;
     self.telemetry.validate()?;
+    self.share.validate()?;
+    self.inspector.validate()?;
+    if !self.share.enabled && self.access.tunnels.values().any(|rule| rule.require_share) {
+      return Err(IntraxError::InvalidData(
+        "server: access.require_share requires share.enabled=true".into(),
+      ));
+    }
     if self.acme.enabled {
       if self.http_port.is_none() {
         return Err(IntraxError::InvalidData(
@@ -909,6 +922,22 @@ pub struct TunnelAccessRule {
   pub deny_cidrs: Vec<String>,
   pub basic_auth_user: Option<String>,
   pub basic_auth_password_hash: Option<String>,
+  /// v0.9：HTTP method 白名单；空 = 不限。仅 HTTP/HTTPS 终结生效。
+  pub allow_methods: Vec<String>,
+  /// v0.9：每访客 IP 每隧道请求令牌速率（0 = 关闭）。
+  pub rate_limit_rps: u32,
+  /// v0.9：令牌桶突发；0 且 rps>0 时等于 rps。
+  pub rate_limit_burst: u32,
+  /// v0.9：是否要求有效分享链接访客会话（仅 HTTP/HTTPS 终结生效）。
+  pub require_share: bool,
+}
+
+fn valid_http_method(method: &str) -> bool {
+  !method.is_empty()
+    && method.len() <= 16
+    && method
+      .bytes()
+      .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn valid_cidr(s: &str) -> bool {
@@ -970,7 +999,57 @@ impl TunnelAccessRule {
         )));
       }
     }
+    if self.has_http_policy() && !(id.starts_with("http:") || id.starts_with("https:")) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share are only valid for http/https tunnels"
+      )));
+    }
+    let mut seen = BTreeMap::<&str, ()>::new();
+    for method in &self.allow_methods {
+      if !valid_http_method(method) {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: invalid allow_methods entry {method:?} (expected uppercase HTTP method token)"
+        )));
+      }
+      if seen.insert(method.as_str(), ()).is_some() {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: duplicate allow_methods entry {method}"
+        )));
+      }
+    }
+    if self.rate_limit_rps > 10_000 {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: rate_limit_rps must be 0..=10000"
+      )));
+    }
+    if self.rate_limit_burst > 100_000 {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: rate_limit_burst must be 0..=100000"
+      )));
+    }
+    if self.rate_limit_rps == 0 && self.rate_limit_burst != 0 {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: rate_limit_burst requires rate_limit_rps > 0"
+      )));
+    }
     Ok(())
+  }
+
+  pub fn has_http_policy(&self) -> bool {
+    !self.allow_methods.is_empty()
+      || self.rate_limit_rps > 0
+      || self.rate_limit_burst > 0
+      || self.require_share
+  }
+
+  pub fn effective_rate_burst(&self) -> u32 {
+    if self.rate_limit_rps == 0 {
+      0
+    } else if self.rate_limit_burst == 0 {
+      self.rate_limit_rps
+    } else {
+      self.rate_limit_burst
+    }
   }
 }
 
@@ -983,6 +1062,122 @@ impl AccessConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     for (id, rule) in &self.tunnels {
       rule.validate(id)?;
+    }
+    Ok(())
+  }
+}
+
+pub const DEFAULT_SHARE_REGISTRY_FILE: &str = "shares.json";
+pub const DEFAULT_SHARE_MAX_TTL_SECS: u64 = 2_592_000;
+pub const DEFAULT_SHARE_SESSION_TTL_SECS: u64 = 86_400;
+pub const DEFAULT_SHARE_MAX_SESSIONS: usize = 10_000;
+
+/// v0.9：访客会话 Cookie Secure 属性策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CookieSecureMode {
+  #[default]
+  Auto,
+  Always,
+  Never,
+}
+
+impl CookieSecureMode {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "auto" => Some(Self::Auto),
+      "always" => Some(Self::Always),
+      "never" => Some(Self::Never),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Auto => "auto",
+      Self::Always => "always",
+      Self::Never => "never",
+    }
+  }
+}
+
+/// v0.9：临时分享链接与访客会话配置（仅 server；默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareConfig {
+  pub enabled: bool,
+  pub registry_file: String,
+  pub max_ttl_secs: u64,
+  pub session_ttl_secs: u64,
+  pub max_sessions: usize,
+  pub cookie_secure: CookieSecureMode,
+}
+
+impl Default for ShareConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      registry_file: DEFAULT_SHARE_REGISTRY_FILE.to_string(),
+      max_ttl_secs: DEFAULT_SHARE_MAX_TTL_SECS,
+      session_ttl_secs: DEFAULT_SHARE_SESSION_TTL_SECS,
+      max_sessions: DEFAULT_SHARE_MAX_SESSIONS,
+      cookie_secure: CookieSecureMode::Auto,
+    }
+  }
+}
+
+impl ShareConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if self.registry_file.trim().is_empty() {
+      return Err(IntraxError::InvalidData(
+        "share.registry_file must not be empty".into(),
+      ));
+    }
+    if self.max_ttl_secs == 0 || self.max_ttl_secs > 2_592_000 {
+      return Err(IntraxError::InvalidData(
+        "share.max_ttl_secs must be 1..=2592000".into(),
+      ));
+    }
+    if !(60..=604_800).contains(&self.session_ttl_secs) {
+      return Err(IntraxError::InvalidData(
+        "share.session_ttl_secs must be 60..=604800".into(),
+      ));
+    }
+    if !(100..=100_000).contains(&self.max_sessions) {
+      return Err(IntraxError::InvalidData(
+        "share.max_sessions must be 100..=100000".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+pub const DEFAULT_INSPECTOR_MAX_EVENTS: usize = 500;
+
+/// v0.9：HTTP 请求观测 Inspector 配置（仅 server；默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorConfig {
+  pub enabled: bool,
+  pub max_events: usize,
+  pub capture_headers: bool,
+  pub strip_query: bool,
+}
+
+impl Default for InspectorConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      max_events: DEFAULT_INSPECTOR_MAX_EVENTS,
+      capture_headers: false,
+      strip_query: true,
+    }
+  }
+}
+
+impl InspectorConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !(10..=5000).contains(&self.max_events) {
+      return Err(IntraxError::InvalidData(
+        "inspector.max_events must be 10..=5000".into(),
+      ));
     }
     Ok(())
   }

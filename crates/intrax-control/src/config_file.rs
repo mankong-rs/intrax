@@ -1,9 +1,10 @@
 use intrax_core::config::{
-  AccessConfig, AcmeConfig, AlertsConfig, AuthConfig, AuthMode, DEFAULT_AUDIT_MAX_BYTES,
-  DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS, DEFAULT_DATA_MUX_STREAMS,
-  DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS, DashboardRole,
-  DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig, LimitsConfig,
-  LinuxConfig, LinuxToggle, ServerEndpoint, TelemetryConfig, TunnelAccessRule,
+  AccessConfig, AcmeConfig, AlertsConfig, AuthConfig, AuthMode, CookieSecureMode,
+  DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
+  DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
+  DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig,
+  InspectorConfig, LimitsConfig, LinuxConfig, LinuxToggle, ServerEndpoint, ShareConfig,
+  TelemetryConfig, TunnelAccessRule,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -238,6 +239,67 @@ fn parse_telemetry(t: TelemetryToml) -> Result<TelemetryConfig, String> {
   Ok(cfg)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ShareToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub registry_file: Option<String>,
+  #[serde(default)]
+  pub max_ttl_secs: Option<u64>,
+  #[serde(default)]
+  pub session_ttl_secs: Option<u64>,
+  #[serde(default)]
+  pub max_sessions: Option<usize>,
+  #[serde(default)]
+  pub cookie_secure: Option<String>,
+}
+
+fn parse_share(t: ShareToml) -> Result<ShareConfig, String> {
+  let d = ShareConfig::default();
+  let cookie_secure = match t.cookie_secure.as_deref() {
+    None => d.cookie_secure,
+    Some(v) => CookieSecureMode::parse(v)
+      .ok_or_else(|| format!("unknown share.cookie_secure {v} (expected auto|always|never)"))?,
+  };
+  let cfg = ShareConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    registry_file: t.registry_file.unwrap_or(d.registry_file),
+    max_ttl_secs: t.max_ttl_secs.unwrap_or(d.max_ttl_secs),
+    session_ttl_secs: t.session_ttl_secs.unwrap_or(d.session_ttl_secs),
+    max_sessions: t.max_sessions.unwrap_or(d.max_sessions),
+    cookie_secure,
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct InspectorToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub max_events: Option<usize>,
+  #[serde(default)]
+  pub capture_headers: Option<bool>,
+  #[serde(default)]
+  pub strip_query: Option<bool>,
+}
+
+fn parse_inspector(t: InspectorToml) -> Result<InspectorConfig, String> {
+  let d = InspectorConfig::default();
+  let cfg = InspectorConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    max_events: t.max_events.unwrap_or(d.max_events),
+    capture_headers: t.capture_headers.unwrap_or(d.capture_headers),
+    strip_query: t.strip_query.unwrap_or(d.strip_query),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
 fn parse_auth(t: AuthToml) -> Result<AuthConfig, String> {
   let mode = match t.mode.as_deref() {
     None => AuthMode::default(),
@@ -270,6 +332,14 @@ pub struct TunnelAccessToml {
   pub basic_auth_user: Option<String>,
   #[serde(default)]
   pub basic_auth_password_hash: Option<String>,
+  #[serde(default)]
+  pub allow_methods: Vec<String>,
+  #[serde(default)]
+  pub rate_limit_rps: u32,
+  #[serde(default)]
+  pub rate_limit_burst: u32,
+  #[serde(default)]
+  pub require_share: bool,
 }
 
 fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
@@ -285,6 +355,10 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
             deny_cidrs: r.deny_cidrs,
             basic_auth_user: r.basic_auth_user,
             basic_auth_password_hash: r.basic_auth_password_hash,
+            allow_methods: r.allow_methods,
+            rate_limit_rps: r.rate_limit_rps,
+            rate_limit_burst: r.rate_limit_burst,
+            require_share: r.require_share,
           },
         )
       })
@@ -356,6 +430,10 @@ pub struct ServerToml {
   pub acme: AcmeToml,
   #[serde(default)]
   pub telemetry: TelemetryToml,
+  #[serde(default)]
+  pub share: ShareToml,
+  #[serde(default)]
+  pub inspector: InspectorToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -539,6 +617,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     linux: parse_linux(t.linux)?,
     acme: parse_acme(t.acme)?,
     telemetry: parse_telemetry(t.telemetry)?,
+    share: parse_share(t.share)?,
+    inspector: parse_inspector(t.inspector)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -1416,6 +1496,67 @@ public_port = 2222
     ] {
       assert!(
         parse_server_toml(&format!("{SERVER_TOML}\n{case}")).is_err(),
+        "expected error for {case}"
+      );
+    }
+  }
+
+  #[test]
+  fn parse_access_v2_share_and_inspector_config() {
+    let toml = format!(
+      "{SERVER_TOML}\n[share]\nenabled = true\nregistry_file = \"/var/lib/intrax/shares.json\"\nmax_ttl_secs = 7200\nsession_ttl_secs = 300\nmax_sessions = 200\ncookie_secure = \"always\"\n[inspector]\nenabled = true\nmax_events = 120\ncapture_headers = true\nstrip_query = false\n[access.tunnels.\"http:app.example.com\"]\nallow_methods = [\"GET\", \"POST\"]\nrate_limit_rps = 10\nrate_limit_burst = 20\nrequire_share = true\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert!(cfg.share.enabled);
+    assert_eq!(cfg.share.registry_file, "/var/lib/intrax/shares.json");
+    assert_eq!(cfg.share.max_ttl_secs, 7200);
+    assert_eq!(cfg.share.session_ttl_secs, 300);
+    assert_eq!(cfg.share.max_sessions, 200);
+    assert_eq!(
+      cfg.share.cookie_secure,
+      intrax_core::config::CookieSecureMode::Always
+    );
+    assert!(cfg.inspector.enabled);
+    assert_eq!(cfg.inspector.max_events, 120);
+    assert!(cfg.inspector.capture_headers);
+    assert!(!cfg.inspector.strip_query);
+    let rule = &cfg.access.tunnels["http:app.example.com"];
+    assert_eq!(rule.allow_methods, vec!["GET", "POST"]);
+    assert_eq!(rule.rate_limit_rps, 10);
+    assert_eq!(rule.rate_limit_burst, 20);
+    assert_eq!(rule.effective_rate_burst(), 20);
+    assert!(rule.require_share);
+
+    let (defaults, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(!defaults.share.enabled);
+    assert!(!defaults.inspector.enabled);
+    assert_eq!(defaults.inspector.max_events, 500);
+    assert!(!defaults.inspector.capture_headers);
+    assert!(defaults.inspector.strip_query);
+  }
+
+  #[test]
+  fn parse_rejects_invalid_access_v2_share_and_inspector() {
+    let cases = [
+      "[access.tunnels.\"http:a\"]\nallow_methods = [\"get\"]\n",
+      "[access.tunnels.\"http:a\"]\nallow_methods = [\"GET\", \"GET\"]\n",
+      "[access.tunnels.\"http:a\"]\nallow_methods = [\"GET\"]\nrate_limit_rps = 0\nrate_limit_burst = 2\n",
+      "[access.tunnels.\"http:a\"]\nrate_limit_rps = 10001\n",
+      "[access.tunnels.\"http:a\"]\nrate_limit_rps = 1\nrate_limit_burst = 100001\n",
+      "[access.tunnels.\"tcp:1\"]\nallow_methods = [\"GET\"]\n",
+      "[access.tunnels.\"tcp:1\"]\nrequire_share = true\n",
+      "[access.tunnels.\"http:a\"]\nrequire_share = true\n",
+      "[share]\nenabled = true\nmax_ttl_secs = 0\n",
+      "[share]\nenabled = true\nsession_ttl_secs = 59\n",
+      "[share]\nenabled = true\nmax_sessions = 99\n",
+      "[share]\nenabled = true\ncookie_secure = \"bad\"\n",
+      "[inspector]\nmax_events = 9\n",
+      "[inspector]\nmax_events = 5001\n",
+    ];
+    for case in cases {
+      let toml = format!("{SERVER_TOML}\n{case}");
+      assert!(
+        parse_server_toml(&toml).is_err(),
         "expected error for {case}"
       );
     }

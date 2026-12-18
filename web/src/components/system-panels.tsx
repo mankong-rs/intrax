@@ -14,6 +14,7 @@ import {
 import type {
   AcmeStatus,
   BuildInfo,
+  InspectorStatus,
   CertificateInfo,
   ClientSystemConfig,
   LinuxProbeDetail,
@@ -695,6 +696,35 @@ export function TelemetryCard({ telemetry }: { telemetry?: TelemetryStatus | nul
             {telemetry.last_error}
           </div>
         ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function InspectorCard({ inspector }: { inspector?: InspectorStatus | null }) {
+  if (!inspector) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>请求观测 Inspector</CardTitle>
+        <CardDescription>
+          HTTP/HTTPS 终结请求的有界内存观测（默认关闭；不捕获正文，默认剥离 query 与 Header）。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className={inspector.enabled ? OK : undefined}>
+            {inspector.enabled ? "enabled" : "disabled"}
+          </Badge>
+          <Badge variant="outline" className="font-mono">
+            memory-only ring
+          </Badge>
+        </div>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+          <Field label="buffer" value={`${inspector.stored_events} / ${inspector.max_events}`} />
+          <Field label="evicted" value={String(inspector.evicted_total)} />
+          <Field label="scope" value="HTTP / HTTPS termination" />
+        </div>
       </CardContent>
     </Card>
   );

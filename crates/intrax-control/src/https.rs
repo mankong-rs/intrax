@@ -6,8 +6,7 @@ use intrax_io::error::IoError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::access::{RESPONSE_401, RESPONSE_403};
-use crate::http::{inject_forwarded, read_head};
+use crate::http::{HttpEvalOutcome, evaluate_terminated_request, read_head};
 use crate::server::ServerCore;
 
 pub const MAX_HELLO_SIZE: usize = 16 * 1024;
@@ -39,12 +38,14 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
       let host = sni.to_ascii_lowercase();
       let (key, terminate) = match core.route_for(&host).await {
         Some(v) => v,
-        None => return, // 未知域直接断开，不泄露信息
+        None => {
+          // 未知域：无法解析 TLS 内 HTTP；关闭连接不泄露信息。
+          return;
+        }
       };
       if terminate {
         // 终结模式：服务端持有证书，TLS 在此结束，之后按明文 HTTP 处理。
         // 注意 read_sni 已消费 ClientHello，需用 ReplayStream 把缓冲字节回灌给接受器。
-        let ip_allowed = core.visitor_ip_allowed(&key, peer.ip());
         let Some(acceptor) = core.terminator() else {
           return;
         };
@@ -56,34 +57,32 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
             return;
           }
         };
-        if !ip_allowed {
-          core.record_access_denied(&key, peer.ip(), "ip");
-          let _ = tls.write_all(RESPONSE_403).await;
-          return;
-        }
-        let ip = peer.ip().to_string();
         let (head, rest) =
           match tokio::time::timeout(std::time::Duration::from_secs(10), read_head(&mut tls)).await
           {
             Ok(Ok(v)) => v,
             _ => return,
           };
-        if !core.visitor_basic_auth_ok(&key, &head) {
-          core.record_access_denied(&key, peer.ip(), "basic_auth");
-          let _ = tls.write_all(RESPONSE_401).await;
-          return;
+        match evaluate_terminated_request(&core, &key, "https", &host, peer.ip(), &head, &rest)
+          .await
+        {
+          HttpEvalOutcome::Respond(resp) => {
+            let _ = tls.write_all(&resp).await;
+          }
+          HttpEvalOutcome::Forward(plan) => {
+            core
+              .handle_flow_observed(key, tls, plan.prefix, plan.observation)
+              .await;
+          }
         }
-        if core.admission_denied(&key).await {
-          let _ = tls
-            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
-            .await;
-          return;
-        }
-        let mut prefix = inject_forwarded(&head, &ip, "https");
-        prefix.extend_from_slice(&rest);
-        core.handle_flow(key, tls, prefix).await;
       } else {
-        // 透传模式：整段 TLS 字节原样转发；IP ACL 生效，Basic Auth 无法解析（需终结模式）。
+        // 透传模式：整段 TLS 字节原样转发；IP ACL 生效，HTTP-only 策略拒绝/不生效。
+        if core.access_rule(&key).has_http_policy() {
+          tracing::warn!(
+            "https passthrough tunnel {host} has HTTP-only access policy configured; refusing connection (enable tls_terminate=true)"
+          );
+          return;
+        }
         if !core.visitor_ip_allowed(&key, peer.ip()) {
           core.record_access_denied(&key, peer.ip(), "ip");
           return;

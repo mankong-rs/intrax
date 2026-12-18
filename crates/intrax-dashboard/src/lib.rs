@@ -17,6 +17,10 @@ use axum::{Json, Router};
 use intrax_control::acme::{AcmeStatus, AcmeStatusSnapshot};
 use intrax_control::alerts::AlertDispatcher;
 use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
+use intrax_control::inspector::{
+  Inspector, InspectorEventsView, InspectorQuery, InspectorStatusSnapshot,
+};
+use intrax_control::share::{CreateShareInput, ShareService};
 use intrax_control::state::LinuxProbeDetail;
 use intrax_control::telemetry::{TelemetryHandle, TelemetryStatusSnapshot};
 use intrax_core::ServerConfig;
@@ -68,6 +72,8 @@ struct AppState {
   alerts: Option<AlertDispatcher>,
   acme: Option<Arc<AcmeStatus>>,
   telemetry: Option<TelemetryHandle>,
+  shares: Option<Arc<ShareService>>,
+  inspector: Option<Arc<Inspector>>,
 }
 
 fn now_ts() -> u64 {
@@ -95,6 +101,8 @@ pub struct DashboardCtx {
   pub alerts: Option<AlertDispatcher>,
   pub acme: Option<Arc<AcmeStatus>>,
   pub telemetry: Option<TelemetryHandle>,
+  pub shares: Option<Arc<ShareService>>,
+  pub inspector: Option<Arc<Inspector>>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -128,6 +136,8 @@ pub async fn serve(
     alerts: ctx.alerts,
     acme: ctx.acme,
     telemetry: ctx.telemetry,
+    shares: ctx.shares,
+    inspector: ctx.inspector,
   };
 
   let hs = state.clone();
@@ -183,6 +193,18 @@ pub async fn serve(
       .route(
         "/api/v1/acme/renew",
         axum::routing::post(acme_renew_handler),
+      )
+      .route(
+        "/api/v1/shares",
+        get(shares_list_handler).post(create_share_handler),
+      )
+      .route(
+        "/api/v1/shares/{id}/revoke",
+        axum::routing::post(revoke_share_handler),
+      )
+      .route(
+        "/api/v1/inspector/events",
+        get(inspector_events_handler).delete(clear_inspector_handler),
       )
       .route("/api/v1/sessions", get(sessions_handler))
       .route(
@@ -250,6 +272,12 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(telemetry) = &state.telemetry {
     text.push_str(&telemetry.render_prometheus());
+  }
+  if let Some(shares) = &state.shares {
+    text.push_str(&shares.render_prometheus());
+  }
+  if let Some(inspector) = &state.inspector {
+    text.push_str(&inspector.render_prometheus());
   }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
@@ -855,6 +883,7 @@ struct SystemView {
   storage: StorageSnapshot,
   acme: Option<AcmeStatusSnapshot>,
   telemetry: Option<TelemetryStatusSnapshot>,
+  inspector: Option<InspectorStatusSnapshot>,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -961,6 +990,7 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     storage: storage_snapshot(cfg.ledger_dir.as_deref(), cfg.audit_log.as_deref()),
     acme: state.acme.as_ref().map(|a| a.snapshot()),
     telemetry: state.telemetry.as_ref().map(|t| t.snapshot()),
+    inspector: state.inspector.as_ref().map(|i| i.status_snapshot()),
   })
 }
 
@@ -1186,6 +1216,182 @@ async fn reload_handler(
     Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
   }
+}
+
+#[derive(Serialize)]
+struct SharesResponse {
+  enabled: bool,
+  shares: Vec<intrax_control::share::ShareView>,
+}
+
+async fn shares_list_handler(State(state): State<AppState>) -> Response {
+  let Some(shares) = &state.shares else {
+    return Json(SharesResponse {
+      enabled: false,
+      shares: Vec::new(),
+    })
+    .into_response();
+  };
+  if !shares.enabled() {
+    return Json(SharesResponse {
+      enabled: false,
+      shares: Vec::new(),
+    })
+    .into_response();
+  }
+  match shares.list(now_ts()) {
+    Ok(list) => Json(SharesResponse {
+      enabled: true,
+      shares: list,
+    })
+    .into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+  }
+}
+
+#[derive(Deserialize)]
+struct CreateShareBody {
+  tunnel: String,
+  #[serde(default)]
+  label: Option<String>,
+  ttl_secs: u64,
+  #[serde(default)]
+  max_uses: Option<u32>,
+}
+
+async fn create_share_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(body): Json<CreateShareBody>,
+) -> Response {
+  let Some(shares) = &state.shares else {
+    return (StatusCode::NOT_IMPLEMENTED, "share not enabled").into_response();
+  };
+  if !shares.enabled() {
+    return (StatusCode::NOT_IMPLEMENTED, "share not enabled").into_response();
+  }
+  let access = state
+    .core
+    .as_ref()
+    .map(|core| core.access_config())
+    .unwrap_or_else(|| state.config.access.clone());
+  let Some(rule) = access.tunnels.get(&body.tunnel) else {
+    return (
+      StatusCode::BAD_REQUEST,
+      format!(
+        "tunnel {} has no [access.tunnels] rule with require_share=true",
+        body.tunnel
+      ),
+    )
+      .into_response();
+  };
+  if !rule.require_share {
+    return (
+      StatusCode::BAD_REQUEST,
+      format!(
+        "tunnel {} must configure require_share=true in [access.tunnels]",
+        body.tunnel
+      ),
+    )
+      .into_response();
+  }
+  let input = CreateShareInput {
+    tunnel: body.tunnel,
+    label: body.label,
+    ttl_secs: body.ttl_secs,
+    max_uses: body.max_uses,
+    created_by: principal.name,
+  };
+  match shares.create(input, now_ts()) {
+    Ok(created) => (
+      StatusCode::CREATED,
+      Json(serde_json::json!({"share": created.share, "url": created.url})),
+    )
+      .into_response(),
+    Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+  }
+}
+
+async fn revoke_share_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+  let Some(shares) = &state.shares else {
+    return (StatusCode::NOT_IMPLEMENTED, "share not enabled").into_response();
+  };
+  if !shares.enabled() {
+    return (StatusCode::NOT_IMPLEMENTED, "share not enabled").into_response();
+  }
+  match shares.revoke(&id, &principal.name, now_ts()) {
+    Ok(view) => Json(view).into_response(),
+    Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, e).into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+  }
+}
+
+#[derive(Deserialize, Default)]
+struct InspectorQueryParams {
+  limit: Option<usize>,
+  before_id: Option<u64>,
+  tunnel: Option<String>,
+  method: Option<String>,
+  status: Option<u16>,
+  status_class: Option<String>,
+  decision: Option<String>,
+  search: Option<String>,
+}
+
+async fn inspector_events_handler(
+  State(state): State<AppState>,
+  Query(params): Query<InspectorQueryParams>,
+) -> Response {
+  let Some(inspector) = &state.inspector else {
+    return Json(InspectorEventsView {
+      enabled: false,
+      max_events: 0,
+      stored_events: 0,
+      evicted_total: 0,
+      events: Vec::new(),
+    })
+    .into_response();
+  };
+  if let Some(limit) = params.limit
+    && (limit == 0 || limit > 500)
+  {
+    return (StatusCode::BAD_REQUEST, "limit must be 1..=500").into_response();
+  }
+  let query = InspectorQuery {
+    limit: params.limit.unwrap_or(100),
+    before_id: params.before_id,
+    tunnel: params.tunnel,
+    method: params.method,
+    status: params.status,
+    status_class: params.status_class,
+    decision: params.decision,
+    search: params.search,
+  };
+  Json(inspector.query(&query)).into_response()
+}
+
+async fn clear_inspector_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
+  let Some(inspector) = &state.inspector else {
+    return (StatusCode::NOT_IMPLEMENTED, "inspector not enabled").into_response();
+  };
+  if !inspector.enabled() {
+    return (StatusCode::NOT_IMPLEMENTED, "inspector not enabled").into_response();
+  }
+  let removed = inspector.clear();
+  if let Some(audit) = &state.audit {
+    let _ = audit.record(
+      AuditEvent::new("inspector.clear", &principal.name, "inspector", "ok")
+        .with_detail(serde_json::json!({"removed": removed})),
+    );
+  }
+  Json(serde_json::json!({"cleared": removed})).into_response()
 }
 
 async fn acme_renew_handler(
@@ -1702,6 +1908,8 @@ mod tests {
       alerts: None,
       acme: None,
       telemetry: None,
+      shares: None,
+      inspector: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1761,6 +1969,8 @@ mod tests {
       alerts: None,
       acme: None,
       telemetry: None,
+      shares: None,
+      inspector: None,
     }
   }
 
@@ -2049,5 +2259,175 @@ mod tests {
         "missing audit {action}"
       );
     }
+  }
+
+  #[tokio::test]
+  async fn share_admin_handlers_create_list_revoke_and_audit() {
+    let tmp = TempDir::new("shares");
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let share_cfg = intrax_core::config::ShareConfig {
+      enabled: true,
+      registry_file: tmp.0.join("shares.json").to_string_lossy().into_owned(),
+      ..Default::default()
+    };
+    let shares = Arc::new(
+      ShareService::open(share_cfg.clone())
+        .unwrap()
+        .with_observability(Some(audit.clone()), None),
+    );
+    let mut s = state(None, None);
+    s.audit = Some(audit.clone());
+    s.config.share = share_cfg;
+    s.config.access.tunnels.insert(
+      "http:app.example.com".into(),
+      intrax_core::config::TunnelAccessRule {
+        require_share: true,
+        ..Default::default()
+      },
+    );
+    s.shares = Some(shares);
+    let resp = create_share_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(CreateShareBody {
+        tunnel: "http:app.example.com".into(),
+        label: Some("demo".into()),
+        ttl_secs: 600,
+        max_uses: Some(2),
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = body["share"]["id"].as_str().unwrap().to_string();
+    let url = body["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("http://app.example.com/.well-known/intrax/share/"));
+    assert!(body["share"].get("token_sha256").is_none());
+    assert_eq!(body["share"]["status"], "active");
+
+    let resp = shares_list_handler(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["enabled"], true);
+    assert_eq!(list["shares"].as_array().unwrap().len(), 1);
+
+    let resp = revoke_share_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path(id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = revoke_share_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path("sh_missing".into()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(!audit.query(Some("share.create"), None, 10).is_empty());
+    assert!(!audit.query(Some("share.revoke"), None, 10).is_empty());
+
+    let mut disabled = state(None, None);
+    disabled.config.share.enabled = false;
+    let resp = shares_list_handler(State(disabled)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["enabled"], false);
+  }
+
+  #[tokio::test]
+  async fn inspector_handlers_query_clear_and_audit() {
+    let tmp = TempDir::new("inspector");
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let inspector = Arc::new(Inspector::new(intrax_core::config::InspectorConfig {
+      enabled: true,
+      max_events: 10,
+      capture_headers: false,
+      strip_query: true,
+    }));
+    inspector.record_completed(
+      intrax_control::inspector::RequestMeta {
+        tunnel: "http:a".into(),
+        scheme: "http".into(),
+        method: "GET".into(),
+        host: "a".into(),
+        path: "/x".into(),
+        query_stripped: true,
+        client_ip: "203.0.113.1".into(),
+      },
+      "rid123".into(),
+      "allow",
+      Some(200),
+      None,
+      None,
+      Some(3),
+      10,
+      20,
+      None,
+    );
+    let mut s = state(None, None);
+    s.audit = Some(audit.clone());
+    s.inspector = Some(inspector.clone());
+    let resp = inspector_events_handler(
+      State(s.clone()),
+      Query(InspectorQueryParams {
+        limit: Some(10),
+        tunnel: Some("http:a".into()),
+        ..Default::default()
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["events"].as_array().unwrap().len(), 1);
+    assert_eq!(body["events"][0]["path"], "/x");
+    let resp = inspector_events_handler(
+      State(s.clone()),
+      Query(InspectorQueryParams {
+        limit: Some(0),
+        ..Default::default()
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp =
+      clear_inspector_handler(State(s.clone()), Extension(Principal::anonymous_admin())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!audit.query(Some("inspector.clear"), None, 10).is_empty());
+    assert_eq!(inspector.status_snapshot().stored_events, 0);
+
+    let mut disabled = state(None, None);
+    disabled.inspector = Some(Arc::new(Inspector::new(
+      intrax_core::config::InspectorConfig::default(),
+    )));
+    let resp = clear_inspector_handler(
+      State(disabled.clone()),
+      Extension(Principal::anonymous_admin()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let resp =
+      inspector_events_handler(State(disabled), Query(InspectorQueryParams::default())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["enabled"], false);
   }
 }

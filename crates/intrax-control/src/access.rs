@@ -1,6 +1,9 @@
 //! 访客访问策略：IP CIDR 匹配与 HTTP Basic Auth 校验。
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use base64::Engine;
@@ -101,6 +104,135 @@ pub fn basic_auth_ok(rule: &TunnelAccessRule, head: &[u8]) -> bool {
   constant_time_eq(got_user.as_bytes(), user.as_bytes()) && verify_password(password, hash)
 }
 
+/// 解析 HTTP 请求行（仅 HTTP/1.x 终结路径使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTarget<'a> {
+  pub method: &'a str,
+  pub target: &'a str,
+  pub path: &'a str,
+  pub query: Option<&'a str>,
+}
+
+pub fn parse_request_line(head: &[u8]) -> Option<RequestTarget<'_>> {
+  let text = std::str::from_utf8(head).ok()?;
+  let line = text.split("\r\n").next()?;
+  let mut parts = line.split_whitespace();
+  let method = parts.next()?;
+  let target = parts.next()?;
+  let version = parts.next()?;
+  if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+    return None;
+  }
+  let (path, query) = match target.split_once('?') {
+    Some((p, q)) => (p, Some(q)),
+    None => (target, None),
+  };
+  Some(RequestTarget {
+    method,
+    target,
+    path,
+    query,
+  })
+}
+
+pub fn method_allowed(rule: &TunnelAccessRule, method: &str) -> bool {
+  rule.allow_methods.is_empty() || rule.allow_methods.iter().any(|m| m == method)
+}
+
+/// 构造空 body HTTP 错误响应（可选 `X-Request-Id` 与额外头）。
+pub fn error_response(
+  status: u16,
+  reason: &str,
+  extra_headers: &[(&str, &str)],
+  request_id: Option<&str>,
+) -> Vec<u8> {
+  let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+  for (k, v) in extra_headers {
+    out.push_str(&format!("{k}: {v}\r\n"));
+  }
+  if let Some(id) = request_id {
+    out.push_str(&format!("X-Request-Id: {id}\r\n"));
+  }
+  out.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+  out.into_bytes()
+}
+
+#[derive(Debug, Clone)]
+struct RateBucket {
+  tokens: f64,
+  last_refill: Instant,
+  last_seen: Instant,
+}
+
+const RATE_LIMIT_MAX_KEYS: usize = 65_536;
+const RATE_LIMIT_IDLE: Duration = Duration::from_secs(300);
+
+/// 按 (隧道, 访客 IP) 的 HTTP 请求令牌桶限速器（有界）。
+#[derive(Default)]
+pub struct HttpRequestRateLimiter {
+  buckets: Mutex<HashMap<(String, IpAddr), RateBucket>>,
+}
+
+impl HttpRequestRateLimiter {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn check(&self, tunnel: &str, ip: IpAddr, rps: u32, burst: u32, now: Instant) -> bool {
+    if rps == 0 {
+      return true;
+    }
+    let burst = if burst == 0 { rps } else { burst };
+    let burst_f = burst as f64;
+    let rps_f = rps as f64;
+    let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (tunnel.to_string(), ip);
+    if map.len() >= RATE_LIMIT_MAX_KEYS && !map.contains_key(&key) {
+      map.retain(|_, b| {
+        now
+          .checked_duration_since(b.last_seen)
+          .is_none_or(|idle| idle < RATE_LIMIT_IDLE)
+      });
+      if map.len() >= RATE_LIMIT_MAX_KEYS
+        && let Some(oldest) = map
+          .iter()
+          .min_by_key(|(_, b)| b.last_seen)
+          .map(|(k, _)| k.clone())
+      {
+        map.remove(&oldest);
+      }
+    }
+    let bucket = map.entry(key).or_insert_with(|| RateBucket {
+      tokens: burst_f,
+      last_refill: now,
+      last_seen: now,
+    });
+    let elapsed = now
+      .checked_duration_since(bucket.last_refill)
+      .map(|d| d.as_secs_f64())
+      .unwrap_or(0.0);
+    if elapsed > 0.0 {
+      bucket.tokens = (bucket.tokens + elapsed * rps_f).min(burst_f);
+      bucket.last_refill = now;
+    }
+    bucket.last_seen = now;
+    if bucket.tokens >= 1.0 {
+      bucket.tokens -= 1.0;
+      true
+    } else {
+      false
+    }
+  }
+
+  pub fn len(&self) -> usize {
+    self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -111,7 +243,58 @@ mod tests {
       deny_cidrs: vec!["10.1.0.0/16".into()],
       basic_auth_user: None,
       basic_auth_password_hash: None,
+      ..Default::default()
     }
+  }
+
+  #[test]
+  fn method_allowlist_and_request_line_parsing() {
+    let line = parse_request_line(b"POST /x?y=1 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(line.method, "POST");
+    assert_eq!(line.path, "/x");
+    assert_eq!(line.query, Some("y=1"));
+    let r = TunnelAccessRule {
+      allow_methods: vec!["GET".into(), "POST".into()],
+      ..Default::default()
+    };
+    assert!(method_allowed(&r, "POST"));
+    assert!(!method_allowed(&r, "DELETE"));
+    let all = TunnelAccessRule::default();
+    assert!(method_allowed(&all, "PATCH"));
+    assert!(parse_request_line(b"GET / HTTP/2.0\r\n").is_some());
+    assert!(parse_request_line(b"bad\r\n").is_none());
+  }
+
+  #[test]
+  fn request_rate_limiter_allows_burst_then_refills() {
+    let limiter = HttpRequestRateLimiter::new();
+    let now = Instant::now();
+    let ip: IpAddr = "203.0.113.7".parse().unwrap();
+    assert!(limiter.check("https:a", ip, 2, 3, now));
+    assert!(limiter.check("https:a", ip, 2, 3, now));
+    assert!(limiter.check("https:a", ip, 2, 3, now));
+    assert!(!limiter.check("https:a", ip, 2, 3, now));
+    assert!(limiter.check("https:a", ip, 2, 3, now + Duration::from_millis(500)));
+    assert!(!limiter.check("https:a", ip, 2, 3, now + Duration::from_millis(500)));
+    assert!(limiter.check("https:a", ip, 2, 3, now + Duration::from_secs(1)));
+    assert_eq!(limiter.len(), 1);
+    assert!(limiter.check("https:b", ip, 0, 0, now));
+    assert_eq!(limiter.len(), 1);
+  }
+
+  #[test]
+  fn error_response_has_request_id_and_extra_headers() {
+    let resp = error_response(
+      405,
+      "Method Not Allowed",
+      &[("Allow", "GET, HEAD")],
+      Some("abc"),
+    );
+    let text = String::from_utf8(resp).unwrap();
+    assert!(text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+    assert!(text.contains("Allow: GET, HEAD\r\n"));
+    assert!(text.contains("X-Request-Id: abc\r\n"));
+    assert!(text.ends_with("\r\n\r\n"));
   }
 
   #[test]

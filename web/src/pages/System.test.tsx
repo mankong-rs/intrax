@@ -135,6 +135,12 @@ describe("System page", () => {
           last_error_at: null,
           last_error: null,
         },
+        inspector: {
+          enabled: true,
+          max_events: 500,
+          stored_events: 12,
+          evicted_total: 3,
+        },
         runtime: {
           sessions_online: 1,
           handshake_failures_total: 0,
@@ -186,6 +192,8 @@ describe("System page", () => {
     expect(await screen.findByText("http://127.0.0.1:4318")).toBeInTheDocument();
     expect(await screen.findByText("OTEL_EXPORTER_OTLP_HEADERS (configured)")).toBeInTheDocument();
     expect(await screen.findByText("4 ok / 0 failed")).toBeInTheDocument();
+    expect(await screen.findByText("请求观测 Inspector")).toBeInTheDocument();
+    expect(await screen.findByText("12 / 500")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "立即检查/续期" }));
     await waitFor(() =>
       expect(

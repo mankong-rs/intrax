@@ -10,6 +10,7 @@ import {
   ConfigSummaryCard,
   FastpathCard,
   HostProcessCard,
+  InspectorCard,
   MuxCard,
   PeerCard,
   ServersCard,
@@ -141,6 +142,7 @@ export function System() {
           renewing={renewing}
         />
         <TelemetryCard telemetry={data.telemetry} />
+        <InspectorCard inspector={data.inspector} />
       </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CertificateCard certificates={data.certificates} />

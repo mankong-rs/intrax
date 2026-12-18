@@ -34,4 +34,4 @@
    ```
    生产环境请使用正规 PKI；证书与 token 需定期轮换。
 5. Linux 平台加速（可选）见配置示例中的 `[linux]` 注释。完整说明见仓库 `docs/usage.md`
-   与 `README.md`。`server.toml` 支持的运行期热更新字段为 `[limits]` 与 `dashboard_token`。
+   与 `README.md`。`[share]`/`[inspector]` 配置变更需重启；运行期可热更新字段与重启边界见 `docs/usage.md`。

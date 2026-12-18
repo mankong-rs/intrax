@@ -446,6 +446,12 @@ impl RuntimeConfig {
       "telemetry",
       &mut report.warnings,
     );
+    warn(new.share != stored.share, "share", &mut report.warnings);
+    warn(
+      new.inspector != stored.inspector,
+      "inspector",
+      &mut report.warnings,
+    );
     warn(
       new.data_mux != stored.data_mux,
       "data_mux",

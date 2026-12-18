@@ -44,6 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     handle_client_cli(&args[2..])?;
     return Ok(());
   }
+  if args.len() >= 2 && args[1] == "share" {
+    handle_share_cli(&args[2..])?;
+    return Ok(());
+  }
   if args.len() >= 2 && args[1] == "backup" {
     let cfg_path = args
       .get(2)
@@ -296,6 +300,156 @@ fn handle_client_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
   Ok(())
 }
 
+fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  use intrax_control::share::{CreateShareInput, ShareService};
+
+  let mut config_path = "server.toml".to_string();
+  let mut tunnel: Option<String> = None;
+  let mut ttl_secs: Option<u64> = None;
+  let mut max_uses: Option<u32> = None;
+  let mut label: Option<String> = None;
+  let mut positional: Vec<String> = Vec::new();
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => {
+        i += 1;
+        config_path = args.get(i).ok_or("--config requires a path")?.clone();
+      }
+      "--tunnel" => {
+        i += 1;
+        tunnel = Some(args.get(i).ok_or("--tunnel requires a value")?.clone());
+      }
+      "--ttl" => {
+        i += 1;
+        let raw = args.get(i).ok_or("--ttl requires seconds")?;
+        ttl_secs = Some(
+          raw
+            .parse()
+            .map_err(|_| "--ttl must be a positive integer")?,
+        );
+      }
+      "--max-uses" => {
+        i += 1;
+        let raw = args.get(i).ok_or("--max-uses requires a value")?;
+        max_uses = Some(
+          raw
+            .parse()
+            .map_err(|_| "--max-uses must be a positive integer")?,
+        );
+      }
+      "--label" => {
+        i += 1;
+        label = Some(args.get(i).ok_or("--label requires a value")?.clone());
+      }
+      other if other.starts_with("--") => {
+        return Err(format!("unknown share option {other}").into());
+      }
+      other => positional.push(other.to_string()),
+    }
+    i += 1;
+  }
+
+  let text = std::fs::read_to_string(&config_path)?;
+  let (cfg, _) = intrax_control::config_file::parse_server_toml(&text)?;
+  if !cfg.share.enabled {
+    return Err("share is not enabled in config (set [share] enabled=true)".into());
+  }
+  let audit = match &cfg.audit_log {
+    Some(path) => Some(intrax_control::audit::AuditLog::open_with_rotation(
+      path,
+      None,
+      cfg.audit_max_bytes,
+      cfg.audit_max_files,
+    )?),
+    None => None,
+  };
+  let svc = ShareService::open(cfg.share.clone())?.with_observability(audit, None);
+  let now = now_unix();
+  match positional.first().map(String::as_str) {
+    Some("create") => {
+      let tunnel = tunnel.ok_or("usage: intrax-server share create --tunnel http:<domain> --ttl <secs> [--max-uses N] [--label TEXT]")?;
+      let ttl_secs = ttl_secs.ok_or("--ttl <secs> is required for share create")?;
+      let rule = cfg.access.tunnels.get(&tunnel).ok_or_else(|| {
+        format!("tunnel {tunnel} has no [access.tunnels] rule with require_share=true")
+      })?;
+      if !rule.require_share {
+        return Err(
+          format!("tunnel {tunnel} must configure require_share=true in [access.tunnels]").into(),
+        );
+      }
+      let created = svc.create(
+        CreateShareInput {
+          tunnel,
+          label,
+          ttl_secs,
+          max_uses,
+          created_by: "cli".into(),
+        },
+        now,
+      )?;
+      println!("share {} created (link shown once):", created.share.id);
+      println!(
+        "tunnel={} label={} expires_at={} max_uses={}",
+        created.share.tunnel,
+        if created.share.label.is_empty() {
+          "-"
+        } else {
+          &created.share.label
+        },
+        created.share.expires_at,
+        created
+          .share
+          .max_uses
+          .map(|v| v.to_string())
+          .unwrap_or_else(|| "unlimited".into())
+      );
+      println!("url: {}", created.url);
+    }
+    Some("list") => {
+      let shares = svc.list(now)?;
+      if shares.is_empty() {
+        println!("no shares");
+      } else {
+        println!(
+          "{:<14} {:<28} {:<10} {:<14} {:<10} {:<12} label",
+          "id", "tunnel", "status", "expires_at", "uses", "created_by"
+        );
+        for s in shares {
+          let uses = match s.max_uses {
+            Some(max) => format!("{}/{}", s.used_total, max),
+            None => format!("{}", s.used_total),
+          };
+          println!(
+            "{:<14} {:<28} {:<10} {:<14} {:<10} {:<12} {}",
+            s.id,
+            s.tunnel,
+            s.status,
+            s.expires_at,
+            uses,
+            s.created_by,
+            if s.label.is_empty() { "-" } else { &s.label }
+          );
+        }
+      }
+    }
+    Some("revoke") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server share revoke <id>")?;
+      let view = svc.revoke(id, "cli", now)?;
+      println!("share {id} revoked (tunnel {})", view.tunnel);
+    }
+    _ => {
+      return Err(
+        "usage: intrax-server share [--config server.toml] create --tunnel http:<domain> --ttl <secs> [--max-uses N] [--label TEXT] | list | revoke <id>"
+          .into(),
+      );
+    }
+  }
+  Ok(())
+}
+
 async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let input = std::fs::read_to_string(config_path)?;
   #[allow(unused_mut)]
@@ -423,10 +577,25 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   } else {
     None
   };
+  let inspector = Arc::new(intrax_control::inspector::Inspector::new(
+    config.inspector.clone(),
+  ));
+  let share_service = Arc::new({
+    let svc = if config.share.enabled {
+      intrax_control::share::ShareService::open(config.share.clone()).map_err(|e| {
+        Box::<dyn std::error::Error>::from(format!("share registry load failed: {e}"))
+      })?
+    } else {
+      intrax_control::share::ShareService::disabled(config.share.clone())
+    };
+    svc.with_observability(audit.clone(), alerts.clone())
+  });
   let telemetry = {
     let rt_metrics = runtime_metrics.clone();
     let registry = metrics.clone();
     let acme_for_tel = acme_status.clone();
+    let inspector_for_tel = inspector.clone();
+    let shares_for_tel = share_service.clone();
     let source: intrax_control::telemetry::MetricsSource = Arc::new(move |_sys| {
       let mut out = intrax_control::telemetry::runtime_metrics_points(
         &rt_metrics.snapshot(),
@@ -438,6 +607,13 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       if let Some(acme) = &acme_for_tel {
         out.extend(intrax_control::telemetry::acme_metrics(&acme.snapshot()));
       }
+      out.extend(intrax_control::telemetry::inspector_metrics(
+        &inspector_for_tel.status_snapshot(),
+        &inspector_for_tel.http,
+      ));
+      out.extend(intrax_control::telemetry::share_metrics(
+        &shares_for_tel.status_snapshot(now_unix()),
+      ));
       out
     });
     intrax_control::telemetry::spawn_telemetry_exporter(
@@ -614,7 +790,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_metrics(metrics.clone())
     .with_limiter(limiter.clone())
     .with_runtime_metrics(runtime_metrics.clone())
-    .with_telemetry(telemetry.clone());
+    .with_telemetry(telemetry.clone())
+    .with_share_service(share_service.clone())
+    .with_inspector(inspector.clone());
   if let Some(ledger) = &ledger {
     server = server.with_ledger(ledger.clone());
   }
@@ -678,6 +856,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       alerts: alerts.clone(),
       acme: acme_status.clone(),
       telemetry: Some(telemetry.clone()),
+      shares: Some(share_service.clone()),
+      inspector: Some(inspector.clone()),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {

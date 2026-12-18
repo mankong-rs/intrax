@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  IconActivity,
   IconChartBar,
   IconDashboard,
   IconFileDescription,
@@ -8,6 +9,7 @@ import {
   IconListDetails,
   IconReport,
   IconSettings,
+  IconShare,
   IconStack2,
   IconUsers,
 } from "@tabler/icons-react";
@@ -30,6 +32,8 @@ const serverNav = [
   { title: "Overview", url: "/", icon: IconDashboard, end: true },
   { title: "Tunnels", url: "/tunnels", icon: IconListDetails },
   { title: "Clients", url: "/clients", icon: IconUsers },
+  { title: "Shares", url: "/shares", icon: IconShare },
+  { title: "Inspector", url: "/inspector", icon: IconActivity },
   { title: "Traffic", url: "/traffic", icon: IconChartBar },
   { title: "Limits", url: "/limits", icon: IconGauge },
   { title: "Audit", url: "/audit", icon: IconFileDescription },

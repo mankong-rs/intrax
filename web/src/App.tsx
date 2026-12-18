@@ -7,6 +7,8 @@ import { useAppStore } from "@/store/app";
 
 const Audit = lazy(() => import("@/pages/Audit").then((m) => ({ default: m.Audit })));
 const Clients = lazy(() => import("@/pages/Clients").then((m) => ({ default: m.Clients })));
+const Inspector = lazy(() => import("@/pages/Inspector").then((m) => ({ default: m.Inspector })));
+const Shares = lazy(() => import("@/pages/Shares").then((m) => ({ default: m.Shares })));
 const ClientLogs = lazy(() =>
   import("@/pages/client/ClientLogs").then((m) => ({ default: m.ClientLogs })),
 );
@@ -51,6 +53,8 @@ export function App() {
                 <Route index element={<Overview />} />
                 <Route path="tunnels" element={<Tunnels />} />
                 <Route path="clients" element={<Clients />} />
+                <Route path="shares" element={<Shares />} />
+                <Route path="inspector" element={<Inspector />} />
                 <Route path="traffic" element={<Traffic />} />
                 <Route path="limits" element={<Limits />} />
                 <Route path="audit" element={<Audit />} />
