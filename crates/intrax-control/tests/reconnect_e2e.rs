@@ -126,6 +126,7 @@ async fn edited_startup_tunnels_stay_edited_after_reconnect() {
         error: None,
         server_version: None,
         server_platform: None,
+        mux_token: None,
       }))
       .await
       .unwrap();

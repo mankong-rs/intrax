@@ -42,6 +42,48 @@ pub struct LinuxConfig {
   pub zero_copy: LinuxToggle,
 }
 
+/// 数据面多路复用开关（TCP；默认 off）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataMuxMode {
+  #[default]
+  Off,
+  Auto,
+}
+
+impl DataMuxMode {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "off" => Some(Self::Off),
+      "auto" => Some(Self::Auto),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Off => "off",
+      Self::Auto => "auto",
+    }
+  }
+}
+
+pub const DEFAULT_DATA_MUX_CONNECTIONS: u32 = 4;
+pub const DEFAULT_DATA_MUX_STREAMS: u32 = 512;
+fn validate_data_mux(mode: DataMuxMode, connections: u32, streams: u32) -> Result<(), IntraxError> {
+  let _ = mode;
+  if !(1..=16).contains(&connections) {
+    return Err(IntraxError::InvalidData(
+      "data_mux_connections must be 1..=16".into(),
+    ));
+  }
+  if !(1..=4096).contains(&streams) {
+    return Err(IntraxError::InvalidData(
+      "data_mux_streams must be 1..=4096".into(),
+    ));
+  }
+  Ok(())
+}
+
 /// 客户端身份绑定模式：默认 off 兼容旧行为；warn 仅审计/指标；enforce 拒绝不匹配握手。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IdentityBind {
@@ -389,6 +431,10 @@ pub struct ServerConfig {
   pub identity: IdentityConfig,
   /// 主动告警配置（默认关闭）。
   pub alerts: AlertsConfig,
+  /// TCP 数据面多路复用（默认 off）。
+  pub data_mux: DataMuxMode,
+  pub data_mux_connections: u32,
+  pub data_mux_streams: u32,
   /// 审计日志路径（可选；缺省关闭审计）。
   pub audit_log: Option<String>,
   /// 审计日志轮转阈值（字节；0=不轮转）。
@@ -424,6 +470,9 @@ impl Default for ServerConfig {
       dashboard_tokens: Vec::new(),
       identity: IdentityConfig::default(),
       alerts: AlertsConfig::default(),
+      data_mux: DataMuxMode::default(),
+      data_mux_connections: DEFAULT_DATA_MUX_CONNECTIONS,
+      data_mux_streams: DEFAULT_DATA_MUX_STREAMS,
       audit_log: None,
       audit_max_bytes: DEFAULT_AUDIT_MAX_BYTES,
       audit_max_files: DEFAULT_AUDIT_MAX_FILES,
@@ -437,6 +486,11 @@ impl ServerConfig {
     self.limits.validate()?;
     self.identity.validate()?;
     self.alerts.validate()?;
+    validate_data_mux(
+      self.data_mux,
+      self.data_mux_connections,
+      self.data_mux_streams,
+    )?;
     validate_dashboard_tokens(&self.dashboard_tokens)?;
     if self.audit_max_files == 0 || self.audit_max_files > 100 {
       return Err(IntraxError::InvalidData(
@@ -509,6 +563,10 @@ pub struct ClientConfig {
   pub dashboard_tokens: Vec<DashboardTokenConfig>,
   /// 主动告警配置（默认关闭）。
   pub alerts: AlertsConfig,
+  /// TCP 数据面多路复用（默认 off）。
+  pub data_mux: DataMuxMode,
+  pub data_mux_connections: u32,
+  pub data_mux_streams: u32,
   /// Linux 平台加速开关。
   pub linux: LinuxConfig,
 }
@@ -530,6 +588,9 @@ impl Default for ClientConfig {
       dashboard_token: None,
       dashboard_tokens: Vec::new(),
       alerts: AlertsConfig::default(),
+      data_mux: DataMuxMode::default(),
+      data_mux_connections: DEFAULT_DATA_MUX_CONNECTIONS,
+      data_mux_streams: DEFAULT_DATA_MUX_STREAMS,
       linux: LinuxConfig::default(),
     }
   }
@@ -539,6 +600,11 @@ impl ClientConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     validate_dashboard_tokens(&self.dashboard_tokens)?;
     self.alerts.validate()?;
+    validate_data_mux(
+      self.data_mux,
+      self.data_mux_connections,
+      self.data_mux_streams,
+    )?;
     if let Some(id) = &self.client_id {
       validate_client_id(id)?;
     }

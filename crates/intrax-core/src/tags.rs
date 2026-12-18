@@ -35,6 +35,8 @@ pub const HR_ERR_MSG: u16 = 4;
 pub const HR_SERVER_VERSION: u16 = 5;
 /// 可选服务端平台 `<os>/<arch>`（协议 v1.2，非 critical）；UTF-8，最多 64 字节。
 pub const HR_SERVER_PLATFORM: u16 = 6;
+/// 可选 mux 会话绑定 token（协议 v1.3，非 critical）；固定 16 字节原始值。
+pub const HR_MUX_TOKEN: u16 = 8;
 
 // OpenTunnel
 pub const OT_SPEC: u16 = 1;

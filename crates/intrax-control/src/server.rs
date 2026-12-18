@@ -684,6 +684,7 @@ impl ServerCore {
           }),
           server_version: None,
           server_platform: None,
+          mux_token: None,
         }))
         .await;
       return Ok(());
@@ -725,6 +726,7 @@ impl ServerCore {
             }),
             server_version: None,
             server_platform: None,
+            mux_token: None,
           }))
           .await;
         return Ok(());
@@ -744,6 +746,7 @@ impl ServerCore {
           }),
           server_version: None,
           server_platform: None,
+          mux_token: None,
         }))
         .await;
       return Ok(());
@@ -775,6 +778,7 @@ impl ServerCore {
             }),
             server_version: None,
             server_platform: None,
+            mux_token: None,
           }))
           .await;
         return Ok(());
@@ -813,6 +817,7 @@ impl ServerCore {
                 }),
                 server_version: None,
                 server_platform: None,
+                mux_token: None,
               }))
               .await;
             return Ok(());
@@ -841,6 +846,7 @@ impl ServerCore {
           }),
           server_version: None,
           server_platform: None,
+          mux_token: None,
         }))
         .await;
       return Ok(());
@@ -856,6 +862,7 @@ impl ServerCore {
         error: None,
         server_version: Some(build.version.to_string()),
         server_platform: Some(build.platform()),
+        mux_token: None,
       }))
       .await?;
 

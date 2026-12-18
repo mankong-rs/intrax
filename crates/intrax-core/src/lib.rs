@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod frame;
 pub mod msg;
+pub mod mux;
 pub mod tags;
 pub mod tlv;
 pub mod tunnel;
@@ -23,6 +24,7 @@ pub use error::{
 };
 pub use frame::FrameHeader;
 pub use msg::{FromTlvs, Message, ToTlvs};
+pub use mux::{MuxBind, MuxBindAck, MuxFrame, MuxFrameType, MuxStreamDecoder};
 pub use tlv::Tlv;
 pub use tunnel::{TunnelKey, TunnelSelector, TunnelSpec};
 pub use version::ProtocolVersion;

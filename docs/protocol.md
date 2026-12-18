@@ -63,11 +63,13 @@
 ## 5. 版本与能力协商
 
 - `Hello.version`（major.minor）与服务端取：major 必须相等，minor 取较小值；否则 `VersionMismatch`。
-- 当前协议版本：`1.2`（`PROTO_MINOR = 2`）。
+- 当前协议版本：`1.3`（`PROTO_MINOR = 3`）。
   - v1.1 新增可选 `Hello.client_id`（TLV tag 4，非 critical，UTF-8 1..64 字节，字符集 `[A-Za-z0-9._-]`，首字符字母/数字）。
   - v1.2 新增可选展示元数据（全部非 critical，仅用于面板展示，不参与认证/权限）：
     - `Hello`：tag 5 `client_version`（UTF-8，≤32 字节，字符集 `[A-Za-z0-9._+-]`）、tag 6 `client_platform`（`<os>/<arch>`，≤64 字节，字符集 `[A-Za-z0-9._/+\-]`）、tag 7 `client_transport`（`tcp`/`quic`）。
     - `HelloResponse`：tag 5 `server_version`、tag 6 `server_platform`。
+  - v1.3 新增可选数据面多路复用能力：`Capabilities.extensions` 扩展 ID `1 = EXT_DATA_MUX`；
+    `HelloResponse` tag 8 `mux_token` 为 16 字节会话绑定 token（非 critical，仅双方协商 v1.3 且启用 mux 时下发）。
   - 空值、超长、非法字符/未知 transport 等非法可选字段按“未提供”忽略；TLV 结构损坏/重复 tag/未知 critical 仍按既有协议错误处理。v1.0/v1.1 对端忽略未知非 critical tag 并协商到较低 minor。
 - `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
 - `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
@@ -94,3 +96,25 @@ TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 
 - `ingress`：访客 → 服务端。
 
 面板与 Prometheus 均按此命名（`bytes_egress`/`bytes_ingress`），旧 `in`/`out` 作为别名保留。
+
+
+## 9. 数据面多路复用（协议 v1.3）
+
+- 仅 TCP 传输启用（QUIC 原生每流 `bi` 流已复用连接）；双方 `data_mux = "auto"` 且协商 v1.3 时启用。
+- 持久数据连接 ALPN=`intrax-data` 的 TLS 1.3 mTLS 连接；连接首帧 `Bind` 携带
+  `session_id u64 + mux_token[16] + max_streams u32 + initial_connection_window u32`；服务端回 `BindAck`
+  （`connection_id u32 + max_streams u32 + initial_connection_window u32`）。首帧/鉴权失败发 `Goaway(code)` 并关闭。
+- 帧格式（10 字节头 + payload ≤ 64 KiB）：
+
+```
++ stream_id u32(BE) | type u8 | flags u8 | len u32(BE) | payload[len]
+```
+
+- `type`：`1=Bind`、`2=BindAck`、`3=Open`（payload=TunnelKey TLV 序列）、`4=OpenAck`
+  （payload=`initial_stream_window u32`）、`5=Data`、`6=WindowUpdate`（payload=`increment u32`，
+  `stream_id=0` 表示连接级窗口）、`7=Fin`、`8=Reset`（payload=错误码 `u32`）、`9=Goaway`
+  （payload=错误码 `u32`）、`10=Ping`。
+- `flags`：bit0 `FIN`、bit1 `ACK`、bit2 `ERR`；错误码常量见 `intrax-core::mux`（1 protocol、
+  2 flow_control、3 stream_limit、4 unknown_stream、5 cancelled、6 auth、7 internal）。
+- 流控初始窗口：单流 256 KiB、连接 4 MiB；`stream_id` 由服务端 `OpenFlow` 分配，客户端只能对
+  pending stream 发 `Open`，服务端校验控制会话/mux token/owner/tunnel key 后回 `OpenAck`。

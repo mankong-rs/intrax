@@ -1227,7 +1227,7 @@ mod tests {
     let meta = meta_payload(s.started_at);
     assert_eq!(meta.role, "server");
     assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(meta.protocol_version, "1.2");
+    assert_eq!(meta.protocol_version, "1.3");
     assert!(!meta.build.target.is_empty());
     assert!(meta.build.features.contains(&"quic".to_string()));
 
@@ -1237,7 +1237,7 @@ mod tests {
       .unwrap();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(text.contains("\"build\""));
-    assert!(text.contains("\"protocol_version\":\"1.2\""));
+    assert!(text.contains("\"protocol_version\":\"1.3\""));
     assert!(text.contains("\"probe\""));
     assert!(text.contains("\"config_path\":\"/tmp/server.toml\""));
     assert!(text.contains("\"certificates\""));

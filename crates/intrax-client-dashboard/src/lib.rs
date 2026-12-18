@@ -597,7 +597,7 @@ mod tests {
     let m = meta_payload(100, 5);
     assert_eq!(m.role, "client");
     assert_eq!(m.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(m.protocol_version, "1.2");
+    assert_eq!(m.protocol_version, "1.3");
     assert_eq!(m.started_at, 100);
     assert_eq!(m.uptime_secs, 5);
   }

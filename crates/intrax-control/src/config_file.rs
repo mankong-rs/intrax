@@ -1,6 +1,7 @@
 use intrax_core::config::{
-  AlertsConfig, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DashboardRole,
-  DashboardTokenConfig, IdentityBind, IdentityConfig, LimitsConfig, LinuxConfig, LinuxToggle,
+  AlertsConfig, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
+  DEFAULT_DATA_MUX_STREAMS, DashboardRole, DashboardTokenConfig, DataMuxMode, IdentityBind,
+  IdentityConfig, LimitsConfig, LinuxConfig, LinuxToggle,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -143,6 +144,15 @@ fn parse_dashboard_tokens(
   Ok(out)
 }
 
+fn parse_data_mux(mode: Option<String>) -> Result<DataMuxMode, String> {
+  match mode {
+    None => Ok(DataMuxMode::default()),
+    Some(v) => {
+      DataMuxMode::parse(&v).ok_or_else(|| format!("unknown data_mux {v} (expected off|auto)"))
+    }
+  }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerToml {
@@ -183,6 +193,12 @@ pub struct ServerToml {
   pub identity: IdentityToml,
   #[serde(default)]
   pub alerts: AlertsToml,
+  #[serde(default)]
+  pub data_mux: Option<String>,
+  #[serde(default)]
+  pub data_mux_connections: Option<u32>,
+  #[serde(default)]
+  pub data_mux_streams: Option<u32>,
   #[serde(default)]
   pub audit_log: Option<String>,
   #[serde(default)]
@@ -251,6 +267,12 @@ pub struct ClientToml {
   pub dashboard_tokens: Vec<DashboardTokenToml>,
   #[serde(default)]
   pub alerts: AlertsToml,
+  #[serde(default)]
+  pub data_mux: Option<String>,
+  #[serde(default)]
+  pub data_mux_connections: Option<u32>,
+  #[serde(default)]
+  pub data_mux_streams: Option<u32>,
   #[serde(default)]
   pub linux: LinuxToml,
 }
@@ -328,6 +350,11 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_tokens,
     identity,
     alerts: parse_alerts(t.alerts),
+    data_mux: parse_data_mux(t.data_mux)?,
+    data_mux_connections: t
+      .data_mux_connections
+      .unwrap_or(DEFAULT_DATA_MUX_CONNECTIONS),
+    data_mux_streams: t.data_mux_streams.unwrap_or(DEFAULT_DATA_MUX_STREAMS),
     audit_log: t.audit_log,
     audit_max_bytes: t.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES),
     audit_max_files: t.audit_max_files.unwrap_or(DEFAULT_AUDIT_MAX_FILES),
@@ -378,6 +405,11 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     dashboard_token: t.dashboard_token,
     dashboard_tokens: parse_dashboard_tokens(t.dashboard_tokens)?,
     alerts: parse_alerts(t.alerts),
+    data_mux: parse_data_mux(t.data_mux)?,
+    data_mux_connections: t
+      .data_mux_connections
+      .unwrap_or(DEFAULT_DATA_MUX_CONNECTIONS),
+    data_mux_streams: t.data_mux_streams.unwrap_or(DEFAULT_DATA_MUX_STREAMS),
     linux: parse_linux(t.linux)?,
   };
   config.validate().map_err(|e| e.to_string())?;
@@ -595,6 +627,27 @@ dashboard_bind = "0.0.0.0"
     assert!(write_server_limits(&path, &limits).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn parse_data_mux_config_and_validation() {
+    let text = format!(
+      "{SERVER_TOML}\ndata_mux = \"auto\"\ndata_mux_connections = 8\ndata_mux_streams = 1024\n"
+    );
+    let (cfg, _) = parse_server_toml(&text).unwrap();
+    assert_eq!(cfg.data_mux, intrax_core::config::DataMuxMode::Auto);
+    assert_eq!(cfg.data_mux_connections, 8);
+    assert_eq!(cfg.data_mux_streams, 1024);
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert_eq!(def.data_mux, intrax_core::config::DataMuxMode::Off);
+    assert_eq!(def.data_mux_connections, 4);
+    assert_eq!(def.data_mux_streams, 512);
+    assert!(parse_server_toml(&format!("{SERVER_TOML}\ndata_mux = \"maybe\"\n")).is_err());
+    assert!(parse_server_toml(&format!("{SERVER_TOML}\ndata_mux_connections = 0\n")).is_err());
+    assert!(parse_server_toml(&format!("{SERVER_TOML}\ndata_mux_streams = 4097\n")).is_err());
+    let client = CLIENT_TOML.replace("[[tunnels]]", "data_mux = \"auto\"\n[[tunnels]]");
+    let (ccfg, _) = parse_client_toml(&client).unwrap();
+    assert_eq!(ccfg.data_mux, intrax_core::config::DataMuxMode::Auto);
   }
 
   #[test]

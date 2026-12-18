@@ -4,11 +4,12 @@ use crate::error::IntraxError;
 use crate::tags::{
   DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ,
   HELLO_CAPABILITIES, HELLO_CLIENT_ID, HELLO_CLIENT_PLATFORM, HELLO_CLIENT_TRANSPORT,
-  HELLO_CLIENT_VERSION, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_NEGOTIATED_VERSION,
-  HR_SERVER_PLATFORM, HR_SERVER_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN, MTYPE_ERROR,
-  MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE, MTYPE_OPEN_FLOW,
-  MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY,
-  OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
+  HELLO_CLIENT_VERSION, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_MUX_TOKEN,
+  HR_NEGOTIATED_VERSION, HR_SERVER_PLATFORM, HR_SERVER_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN,
+  MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE,
+  MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED,
+  MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE,
+  TO_ERR_MSG, TO_KEY,
 };
 use crate::tlv::{Tlv, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
@@ -207,6 +208,8 @@ pub struct HelloResponse {
   pub server_version: Option<String>,
   /// 可选服务端平台 `<os>/<arch>`（协议 v1.2）。
   pub server_platform: Option<String>,
+  /// 可选 mux 会话绑定 token（协议 v1.3，16 字节随机值）。
+  pub mux_token: Option<[u8; 16]>,
 }
 
 impl ToTlvs for HelloResponse {
@@ -236,6 +239,9 @@ impl ToTlvs for HelloResponse {
       MAX_META_PLATFORM,
       valid_platform_char,
     );
+    if let Some(token) = &self.mux_token {
+      out.push(Tlv::new(HR_MUX_TOKEN, token.to_vec()));
+    }
     out
   }
 }
@@ -278,12 +284,21 @@ impl FromTlvs for HelloResponse {
       MAX_META_PLATFORM,
       valid_platform_char,
     )?;
+    let mux_token = match find_tlv(tlvs, HR_MUX_TOKEN)? {
+      Some(t) if t.value.len() == 16 => {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(&t.value);
+        Some(arr)
+      }
+      _ => None,
+    };
     Ok(HelloResponse {
       negotiated_version,
       session_id,
       error,
       server_version,
       server_platform,
+      mux_token,
     })
   }
 }
@@ -740,6 +755,27 @@ mod tests {
   }
 
   #[test]
+  fn hello_response_mux_token_round_trip_and_invalid_ignored() {
+    let msg = HelloResponse {
+      negotiated_version: ProtocolVersion { major: 1, minor: 3 },
+      session_id: 9,
+      error: None,
+      server_version: Some("0.7.0".into()),
+      server_platform: Some("linux/x86_64".into()),
+      mux_token: Some([0xAB; 16]),
+    };
+    round_trip(Message::HelloResponse(msg.clone()));
+    let mut tlvs = msg.to_tlvs();
+    // 非法长度 token 按未提供忽略（非 critical 前向兼容）
+    tlvs.retain(|t| t.tag != crate::tags::HR_MUX_TOKEN);
+    tlvs.push(Tlv::new(crate::tags::HR_MUX_TOKEN, vec![1, 2, 3]));
+    let decoded = HelloResponse::from_tlvs(&tlvs).unwrap();
+    assert_eq!(decoded.mux_token, None);
+    let decoded = HelloResponse::from_tlvs(&msg.to_tlvs()).unwrap();
+    assert_eq!(decoded.mux_token, Some([0xAB; 16]));
+  }
+
+  #[test]
   fn hello_response_round_trip_ok_and_err() {
     round_trip(Message::HelloResponse(HelloResponse {
       negotiated_version: ProtocolVersion { major: 1, minor: 0 },
@@ -747,6 +783,7 @@ mod tests {
       error: None,
       server_version: Some("0.4.0".into()),
       server_platform: Some("linux/x86_64".into()),
+      mux_token: None,
     }));
     round_trip(Message::HelloResponse(HelloResponse {
       negotiated_version: ProtocolVersion { major: 1, minor: 0 },
@@ -757,6 +794,7 @@ mod tests {
       }),
       server_version: None,
       server_platform: None,
+      mux_token: None,
     }));
   }
 
