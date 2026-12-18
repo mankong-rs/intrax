@@ -43,7 +43,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup", type=float, default=2.0, help="预热时长（秒）")
     p.add_argument("--connections", type=int, default=1, help="并发连接数")
     p.add_argument("--chunk", type=int, default=65536, help="传输块大小（字节）")
-    p.add_argument("--port-base", type=int, default=18000, help="端口基址（占用 base..base+4）")
+    p.add_argument("--port-base", type=int, default=8100, help="端口基址（占用 base..base+4）")
     p.add_argument("--out", default="", help="可选：JSON 结果输出路径")
     return p.parse_args()
 
