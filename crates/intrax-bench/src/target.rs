@@ -105,6 +105,9 @@ pub async fn run(args: &[String]) -> ExitCode {
         continue;
       }
     };
+    // 目标端所有连接都禁用 Nagle：HTTP/2 小帧往返（h2c 握手、gRPC 消息）否则会被延迟 ACK
+    // 拖成 ~40ms 一步（基准工具自身的测量伪影，不是被测数据面行为）。
+    let _ = stream.set_nodelay(true);
     let stats = stats.clone();
     if proto == "http" {
       tokio::spawn(async move {
@@ -134,7 +137,6 @@ async fn handle(mut stream: TcpStream, stats: Arc<Stats>) {
   if stream.read_exact(&mut mode).await.is_err() {
     return;
   }
-  let _ = stream.set_nodelay(true);
   match mode[0] {
     b'D' => send_forever(&mut stream, &stats).await,
     b'U' => recv_count(&mut stream, &stats).await,
