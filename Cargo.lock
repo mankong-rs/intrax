@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-client"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "async-trait",
  "intrax-client-dashboard",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-client-dashboard"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "axum",
  "intrax-control",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-control"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-core"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "criterion",
  "proptest",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-dashboard"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-dashboard-web"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "axum",
  "http-body-util",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-io"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-metrics"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "async-trait",
  "intrax-core",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "intrax-server"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "intrax-control",
  "intrax-core",

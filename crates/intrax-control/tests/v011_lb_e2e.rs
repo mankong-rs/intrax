@@ -226,6 +226,128 @@ async fn tcp_group_round_robin_member_leave_and_active_health() {
   );
 }
 
+/// v0.11.3 回归夹具：开启主动探测的服务端 + 一个本地目标为 `local_host:local_port` 的 TCP 隧道客户端。
+/// 返回服务端核心句柄与公网端口（返回时公网端口已开始监听）。
+async fn start_probe_fixture(
+  local_host: &str,
+  local_port: u16,
+) -> (intrax_control::server::ServerCore, u16) {
+  let certs = generate_test_certs();
+  let server_tls = server_tls_config(&certs).unwrap();
+  let control_cfg = client_tls_config(&certs, ALPN_CONTROL).unwrap();
+  let data_cfg = client_tls_config(&certs, ALPN_DATA).unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+  let public_port = free_port().await;
+  let cfg = ServerConfig {
+    token: "probe-token".into(),
+    lb: LbConfig {
+      health_interval_secs: 1,
+      health_timeout_secs: 1,
+      failure_threshold: 2,
+      cooldown_secs: 30,
+      ..Default::default()
+    },
+    ..ServerConfig::default()
+  };
+  let server = Server::new(cfg);
+  let core = server.core_handle();
+  tokio::spawn(server.run(Box::new(c_acc), Box::new(d_acc)));
+  let dialer = TcpDialer {
+    server_addr: ctrl_addr,
+    control_config: control_cfg,
+    data_config: data_cfg,
+  };
+  let client_cfg = ClientConfig {
+    server_addr: "127.0.0.1".into(),
+    server_port: 0,
+    token: "probe-token".into(),
+    client_cert_path: "c.pem".into(),
+    client_key_path: "k.pem".into(),
+    ca_cert_path: "ca.pem".into(),
+    transport: Transport::Tcp,
+    tunnels: vec![TunnelSpec {
+      tunnel_type: TunnelType::Tcp,
+      local_host: local_host.into(),
+      local_port,
+      public_port: Some(public_port),
+      domain: None,
+      tls_terminate: false,
+      group: None,
+      extra: vec![],
+    }],
+    ..Default::default()
+  };
+  tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
+  let mut listening = false;
+  for _ in 0..400 {
+    if TcpStream::connect(("127.0.0.1", public_port)).await.is_ok() {
+      listening = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(listening, "tunnel did not register");
+  (core, public_port)
+}
+
+/// v0.11.3：本地后端拒绝连接时，访客 flow 必须以 EOF 结束（本地拨号失败 → 数据流打开即关闭）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_dial_failure_closes_visitor_flow() {
+  // 先绑定再释放，得到一个当前已关闭的本地端口。
+  let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let dead_port = dead.local_addr().unwrap().port();
+  drop(dead);
+  let (_core, public_port) = start_probe_fixture("127.0.0.1", dead_port).await;
+
+  let mut sock = TcpStream::connect(("127.0.0.1", public_port))
+    .await
+    .unwrap();
+  let mut buf = Vec::new();
+  let read = tokio::time::timeout(Duration::from_secs(10), sock.read_to_end(&mut buf)).await;
+  assert!(
+    read.is_ok(),
+    "visitor flow should be closed after local dial failure"
+  );
+  assert!(buf.is_empty(), "unexpected bytes: {buf:?}");
+}
+
+/// v0.11.3：本地后端不可达（拨号挂起/失败）时，TCP 主动探测必须判定不健康。
+/// 修复前数据流先于本地拨号打开，探测读到 150ms 静默即判健康，宕机后端永远摘不掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_probe_marks_unreachable_backend_unhealthy() {
+  // TEST-NET-1（RFC 5737 文档地址）：任何网络下都不会有服务接受连接。
+  let (core, public_port) = start_probe_fixture("192.0.2.1", 9).await;
+  let key = TunnelKey {
+    tunnel_type: TunnelType::Tcp,
+    selector: TunnelSelector::Port(public_port),
+  };
+  let mut unhealthy = false;
+  for _ in 0..240 {
+    let views = core.lb_health_views(&key);
+    if views
+      .iter()
+      .any(|(_, v)| v.status == "unhealthy" || v.status == "half_open")
+    {
+      unhealthy = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(
+    unhealthy,
+    "unreachable local backend must be marked unhealthy by active probes"
+  );
+  assert!(
+    core
+      .lb_health_views(&key)
+      .iter()
+      .any(|(_, v)| v.last_error.is_some()),
+    "unhealthy member should carry last_error"
+  );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn obfuscated_client_without_v14_capability_cannot_join_group() {
   // 通过底层控制通道构造 v1.3 客户端：Hello 声明 v1.3 且不含 EXT_TUNNEL_GROUP，
