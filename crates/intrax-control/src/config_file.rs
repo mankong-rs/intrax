@@ -1916,8 +1916,14 @@ public_port = 2222
 
   #[test]
   fn v011_parse_http2_lb_dns01_trace_and_group_and_writeback() {
+    // TOML 基本字符串中的 dns_hook 值需为当前平台绝对路径（Windows 盘符路径需转义反斜杠）。
+    let (toml_hook, expected_hook) = if cfg!(windows) {
+      ("C:\\\\hook.exe", "C:\\hook.exe")
+    } else {
+      ("/usr/local/bin/hook", "/usr/local/bin/hook")
+    };
     let toml = format!(
-      "{SERVER_TOML}\n[http2]\nenabled = true\nenable_h2c = true\nmax_concurrent_streams = 256\nmax_header_list_size = 65536\nupstream_handshake_timeout_secs = 7\n[lb]\nstrategy = \"least_connections\"\nmax_members = 8\nfailure_threshold = 2\ncooldown_secs = 15\nhealth_interval_secs = 10\nhealth_timeout_secs = 3\n[lb.tunnels.\"http:app.example.com\"]\nhealth_path = \"/healthz\"\nhealth_expected_status_min = 200\nhealth_expected_status_max = 204\n[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\ntrace_context = \"propagate\"\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nchallenge = \"dns-01\"\ndns_hook = \"/usr/local/bin/hook\"\ndns_propagation_secs = 5\ndns_hook_timeout_secs = 12\n[access.tunnels.\"http:app.example.com\"]\nupstream_http2 = true\n"
+      "{SERVER_TOML}\n[http2]\nenabled = true\nenable_h2c = true\nmax_concurrent_streams = 256\nmax_header_list_size = 65536\nupstream_handshake_timeout_secs = 7\n[lb]\nstrategy = \"least_connections\"\nmax_members = 8\nfailure_threshold = 2\ncooldown_secs = 15\nhealth_interval_secs = 10\nhealth_timeout_secs = 3\n[lb.tunnels.\"http:app.example.com\"]\nhealth_path = \"/healthz\"\nhealth_expected_status_min = 200\nhealth_expected_status_max = 204\n[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\ntrace_context = \"propagate\"\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nchallenge = \"dns-01\"\ndns_hook = \"{toml_hook}\"\ndns_propagation_secs = 5\ndns_hook_timeout_secs = 12\n[access.tunnels.\"http:app.example.com\"]\nupstream_http2 = true\n"
     );
     let (cfg, _) = parse_server_toml(&toml).unwrap();
     assert!(cfg.http2.enabled && cfg.http2.enable_h2c);
@@ -1936,7 +1942,7 @@ public_port = 2222
     assert_eq!(cfg.telemetry.trace_context, TraceContextMode::Propagate);
     assert!(cfg.acme.enabled);
     assert_eq!(cfg.acme.challenge, AcmeChallengeType::Dns01);
-    assert_eq!(cfg.acme.dns_hook.as_deref(), Some("/usr/local/bin/hook"));
+    assert_eq!(cfg.acme.dns_hook.as_deref(), Some(expected_hook));
     assert_eq!(cfg.acme.dns_propagation_secs, 5);
     assert_eq!(cfg.acme.dns_hook_timeout_secs, 12);
     assert!(cfg.access.tunnels["http:app.example.com"].upstream_http2);

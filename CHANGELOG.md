@@ -2,6 +2,10 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.11.2（2026-12-19）
+
+- **修复**：`config_file` v0.11 DNS-01 配置解析单测在 Windows 上使用 `/usr/local/bin/hook`，被 `Path::is_absolute()` 判定为非绝对路径；测试按平台生成 TOML 转义后的绝对 `dns_hook` 路径（仅测试修复，产品代码不变）。不移动 `v0.11.0`/`v0.11.1` tag。
+
 ## v0.11.1（2026-12-19）
 
 - **修复**：Windows CI 上 `intrax-client/intrax-server config validate` 单元测试夹具在 TOML 基本字符串中直接写入反斜杠路径导致解析失败；改用转义后的 TOML 路径（仅测试修复，产品行为不变）。
