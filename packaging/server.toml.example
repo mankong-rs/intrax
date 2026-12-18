@@ -95,6 +95,26 @@ dashboard_bind = "127.0.0.1"
 # ktls = "auto"
 # zero_copy = "auto"
 
+# v0.8：ACME HTTP-01 自动证书（可选，默认关闭；仅用于 HTTPS 访客终结，不接管控制面 mTLS 内部 CA 证书）
+# 启用条件：同时配置 http_port（HTTP-01 挑战）与 https_port（HTTPS 终结）；HTTPS 证书路径自动解析为
+# <storage_dir>/cert.pem 与 <storage_dir>/key.pem，无需再手工维护 https_cert_path/https_key_path。
+# [acme]
+# enabled = false
+# domains = ["app.example.com"]
+# email = "ops@example.com"
+# directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+# storage_dir = "/var/lib/intrax/acme"   # account.json/cert.pem/key.pem 均 0600 原子写
+# renew_before_days = 30                  # 1..=365
+# check_interval_secs = 3600              # 1..=86400
+
+# v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭；保留 Prometheus 为主）
+# [telemetry]
+# enabled = false
+# otlp_endpoint = "http://127.0.0.1:4318" # 导出 /v1/metrics 与 /v1/traces
+# service_name = "intrax-server"
+# interval_secs = 15                      # 1..=3600
+# timeout_secs = 5                        # 1..=30
+
 # 配额与限速（可选；隧道 + 客户端双作用域）。
 # [limits.default]
 # daily_egress_bytes = 0   # 字节/日；0 = 不限

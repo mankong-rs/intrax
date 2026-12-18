@@ -448,6 +448,11 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
   };
+  let acme_obs = intrax_control::acme::AcmeObservability {
+    audit: audit.clone(),
+    alerts: alerts.clone(),
+    telemetry: Some(telemetry.clone()),
+  };
   if let Some(status) = &acme_status {
     let store = intrax_control::acme::AcmeChallengeStore::new();
     intrax_control::acme::ensure_startup_certificate(
@@ -456,9 +461,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       acme_http_port.expect("validated acme requires http_port"),
       &store,
       status,
-      audit.as_ref(),
-      alerts.as_ref(),
-      Some(&telemetry),
+      &acme_obs,
     )
     .await
     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -647,9 +650,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       acme_config.clone(),
       acme_challenges,
       status,
-      audit.clone(),
-      alerts.clone(),
-      Some(telemetry.clone()),
+      acme_obs,
       on_renewed,
       shutdown_rx.clone(),
     );

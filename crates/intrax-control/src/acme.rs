@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use crate::alerts::{Alert, AlertDispatcher};
 use crate::audit::{AuditEvent, AuditLog};
+use crate::telemetry::TelemetryHandle;
 
 const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 const MAX_CHALLENGE_TOKEN_LEN: usize = 256;
@@ -636,6 +637,14 @@ fn record_issue_success(
   );
 }
 
+/// ACME 观测/告警依赖集合（审计、告警与可选 OTel span）。
+#[derive(Clone, Default)]
+pub struct AcmeObservability {
+  pub audit: Option<AuditLog>,
+  pub alerts: Option<AlertDispatcher>,
+  pub telemetry: Option<TelemetryHandle>,
+}
+
 /// 启动阶段：若无有效 ACME 证书，则临时绑定 `http_port` 提供 HTTP-01 挑战并完成首次签发。
 pub async fn ensure_startup_certificate(
   cfg: &AcmeConfig,
@@ -643,8 +652,7 @@ pub async fn ensure_startup_certificate(
   http_port: u16,
   store: &AcmeChallengeStore,
   status: &AcmeStatus,
-  audit: Option<&AuditLog>,
-  alerts: Option<&AlertDispatcher>,
+  obs: &AcmeObservability,
 ) -> Result<(), String> {
   let cert = inspect_certificate("acme", &cfg.certificate_path());
   let has_valid_cert = cert.error.is_none() && !cert.expired && cert.not_after.is_some();
@@ -658,16 +666,33 @@ pub async fn ensure_startup_certificate(
   let server_store = store.clone();
   let server_task = tokio::spawn(serve_challenge_listener(listener, server_store, stop_rx));
   status.record_attempt();
+  let mut span = obs.telemetry.as_ref().and_then(|t| t.span("acme.issue"));
+  if let Some(span) = span.as_mut() {
+    span.add_attr("operation", "initial");
+    span.add_attr("domains", cfg.domains.join(","));
+  }
   let result = issue_certificate(cfg, store).await;
   let _ = stop_tx.send(true);
   let _ = server_task.await;
   match result {
     Ok(info) => {
-      record_issue_success(status, audit, alerts, &info, "acme.issued");
+      if let Some(span) = span.as_mut() {
+        span.set_failed(false);
+      }
+      record_issue_success(
+        status,
+        obs.audit.as_ref(),
+        obs.alerts.as_ref(),
+        &info,
+        "acme.issued",
+      );
       Ok(())
     }
     Err(e) => {
-      record_issue_failure(status, &e, audit, alerts, cfg);
+      if let Some(span) = span.as_mut() {
+        span.set_failed(true);
+      }
+      record_issue_failure(status, &e, obs.audit.as_ref(), obs.alerts.as_ref(), cfg);
       Err(format!("ACME initial certificate issuance failed: {e}"))
     }
   }
@@ -689,8 +714,7 @@ pub fn spawn_renewal_task(
   cfg: AcmeConfig,
   store: AcmeChallengeStore,
   status: Arc<AcmeStatus>,
-  audit: Option<AuditLog>,
-  alerts: Option<AlertDispatcher>,
+  obs: AcmeObservability,
   on_renewed: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
   mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -703,12 +727,20 @@ pub fn spawn_renewal_task(
       let mut sleep_secs = base_interval;
       if due {
         status.record_attempt();
+        let mut span = obs.telemetry.as_ref().and_then(|t| t.span("acme.issue"));
+        if let Some(span) = span.as_mut() {
+          span.add_attr("operation", "renewal");
+          span.add_attr("domains", cfg.domains.join(","));
+        }
         match issue_certificate(&cfg, &store).await {
           Ok(info) => {
+            if let Some(span) = span.as_mut() {
+              span.set_failed(false);
+            }
             record_issue_success(
               &status,
-              audit.as_ref(),
-              alerts.as_ref(),
+              obs.audit.as_ref(),
+              obs.alerts.as_ref(),
               &info,
               "acme.renewed",
             );
@@ -716,13 +748,13 @@ pub fn spawn_renewal_task(
               tracing::error!("ACME certificate hot reload failed: {e}");
               let detail = serde_json::json!({"domains": cfg.domains, "error": e});
               record_audit(
-                audit.as_ref(),
+                obs.audit.as_ref(),
                 "acme.reload_failed",
                 "error",
                 detail.clone(),
               );
               dispatch_alert(
-                alerts.as_ref(),
+                obs.alerts.as_ref(),
                 "acme.reload_failed",
                 "error",
                 format!("ACME certificate hot reload failed: {e}"),
@@ -732,8 +764,11 @@ pub fn spawn_renewal_task(
             retry_delay = base_interval;
           }
           Err(e) => {
+            if let Some(span) = span.as_mut() {
+              span.set_failed(true);
+            }
             tracing::warn!("ACME certificate renewal failed: {e}");
-            record_issue_failure(&status, &e, audit.as_ref(), alerts.as_ref(), &cfg);
+            record_issue_failure(&status, &e, obs.audit.as_ref(), obs.alerts.as_ref(), &cfg);
             retry_delay = retry_delay.saturating_mul(2).clamp(base_interval, 3600);
             sleep_secs = retry_delay;
           }

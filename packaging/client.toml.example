@@ -45,6 +45,14 @@ transport = "tcp"            # tcp 或 quic
 # ktls = "auto"
 # zero_copy = "auto"
 
+# v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭；保留 Prometheus 为主）
+# [telemetry]
+# enabled = false
+# otlp_endpoint = "http://127.0.0.1:4318" # 导出 /v1/metrics 与 /v1/traces
+# service_name = "intrax-client"
+# interval_secs = 15                      # 1..=3600
+# timeout_secs = 5                        # 1..=30
+
 # 本地面板（可选；阶段 2 支持增删改隧道）。
 # dashboard_port = 7600
 # dashboard_bind = "127.0.0.1"   # 非 loopback 时必须配置 dashboard_token
