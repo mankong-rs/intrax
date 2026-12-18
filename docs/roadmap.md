@@ -2,8 +2,8 @@
 
 - 日期：2026-09-11
 - 定位回顾：**把内网服务安全地暴露给外部访客**的反向隧道（ngrok/frp 类），**不做 P2P**（对端是任意公网访客，无法打洞）。
-- 最近更新：2026-12-18（v0.10.0 已发布；v0.11.0 完成设计：HTTP/2/gRPC、隧道分组高可用、ACME DNS-01 与 Inspector 实时/导出）
-- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6.0 安全边界、热轮换与性能门禁设计](superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7.0 高速多路复用与零信任多租户设计](superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8.0 生产收口、ACME 与可观测设计](superpowers/specs/2026-12-18-v0.8-production-acme-design.md) · [v0.9.0 访客分享、访问策略与请求观测设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md) · [v0.10 竞品差距分析与规划参考](superpowers/specs/2026-12-18-v0.10-competitor-gap-analysis.md) · [v0.10.0 身份感知访客认证与完整 HTTP/1.1 代理设计](superpowers/specs/2026-12-18-v0.10-oidc-http-proxy-design.md) · [v0.10.0 验证记录](experiments/2026-12-18-v0.10-oidc-http-proxy-validation.md) · [v0.11.0 HTTP/2、隧道分组与自动化设计](superpowers/specs/2026-12-18-v0.11-http2-tunnel-groups-design.md) · [v0.11.0 验证记录](experiments/2026-12-18-v0.11-http2-tunnel-groups-validation.md)
+- 最近更新：2026-12-19（v0.11 已发布，当前补丁 v0.11.2；v0.12.0 完成设计：§7.2 性能门禁收口、LB/ACME 补强与 HTTP 数据面补全）
+- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6.0 安全边界、热轮换与性能门禁设计](superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7.0 高速多路复用与零信任多租户设计](superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8.0 生产收口、ACME 与可观测设计](superpowers/specs/2026-12-18-v0.8-production-acme-design.md) · [v0.9.0 访客分享、访问策略与请求观测设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md) · [v0.10 竞品差距分析与规划参考](superpowers/specs/2026-12-18-v0.10-competitor-gap-analysis.md) · [v0.10.0 身份感知访客认证与完整 HTTP/1.1 代理设计](superpowers/specs/2026-12-18-v0.10-oidc-http-proxy-design.md) · [v0.10.0 验证记录](experiments/2026-12-18-v0.10-oidc-http-proxy-validation.md) · [v0.11.0 HTTP/2、隧道分组与自动化设计](superpowers/specs/2026-12-18-v0.11-http2-tunnel-groups-design.md) · [v0.11.0 验证记录](experiments/2026-12-18-v0.11-http2-tunnel-groups-validation.md) · [v0.12.0 性能门禁收口与 HTTP 数据面补全设计](superpowers/specs/2026-12-19-v0.12-perf-gate-dataplane-design.md)
 
 ---
 
@@ -75,7 +75,8 @@
 
 ### 2.3 技术债 / 风险（本轮加固后仍存）
 
-- Linux kTLS/splice 快路径已接入但默认关闭；性能基准、ARM64 强制环境验证与默认 auto 决策待完成；io_uring 仍仅实验模块（不参与生产数据面）。
+- Linux kTLS/splice 快路径已接入但默认关闭；性能基准、ARM64 强制环境验证与默认 auto 决策待完成；io_uring 仍仅实验模块（不参与生产数据面）。v0.12.0 M1 计划执行完整 §7.2 门禁并做出书面默认值决策。
+- `data_mux` 默认 `off`：短连接收益明确但大流量吞吐低于逐流连接，完整门禁与默认值决策同样在 v0.12.0 M1 处理。
 - 无压缩；无 TLS 会话复用/0-RTT 调优。
 - 前端无 e2e；dashboard HTTP 覆盖有限。
 - kTLS/splice 仅在 x86_64 PVE 测试机验证；ARM64 与真实双机性能/尾延迟尚未验证，io_uring 未在生产路径验证。
@@ -142,12 +143,17 @@
   2. 路径前缀/通配符路由：`app.example.com/docs`、`*.example.com`，精确 host/最长前缀/最长后缀优先级，http/https 端口隔离；`[access.tunnels]` 请求/响应 Header 增删策略与严格校验；分享/OIDC 保留端点支持路径前缀隧道，分享公开端口配置与分享通配符限制（需具体主机）写入校验；
   3. 访客 OIDC/SSO：`[oidc]` Authorization Code + PKCE、Discovery/JWKS 缓存、RS/ES/EdDSA ID Token 验签、邮箱/域名/组白名单、内存会话 Cookie、上游可信身份头（`X-Intrax-Oidc-*`）、保留端点/审计/指标/System 卡片；协议保持 v1.3；分享/OIDC 保留端点支持路径前缀隧道，分享链接支持公开端口配置；
   4. 面板 Inspector 精确状态码过滤/JSON-CSV 导出、System OIDC 卡片与客户端 Tunnels 路由提示。
-- **v0.11.0（设计中）**：HTTP/2/gRPC 终结、隧道分组负载均衡与健康检查、ACME DNS-01 通配符、Inspector 实时流/导出与配置校验 CLI，详见 [v0.11.0 设计](superpowers/specs/2026-12-18-v0.11-http2-tunnel-groups-design.md)
+- **v0.11.0（已发布；v0.11.1/v0.11.2 为 Windows 测试夹具修复补丁）**：HTTP/2/gRPC 终结、隧道分组负载均衡与健康检查、ACME DNS-01 通配符、Inspector 实时流/导出与配置校验 CLI，详见 [v0.11.0 设计](superpowers/specs/2026-12-18-v0.11-http2-tunnel-groups-design.md)
   1. HTTP/2/gRPC 终结（服务端能力，协议 v1.3 不变）：HTTPS ALPN `h2` + 可选 h2c；流式多路复用、trailers、策略/Share/OIDC/Inspector 复用；上游翻译 HTTP/1.1 或按 `upstream_http2=true` h2c 端到端（gRPC）；
   2. 隧道分组与健康检查（协议 v1.4）：`group` 多成员同键负载均衡（round_robin/least_connections）、被动失败摘除 + 冷却 half-open + 可选主动 HTTP/TCP 探测、成员状态/面板/指标/审计；`group` 支持 TCP/HTTP/HTTPS（UDP 仅被动不分组）；
   3. ACME DNS-01 通配符：本地 hook 进程（present/cleanup、约束 env/argv、超时/清理兜底）、`*.example.com` 证书与 v0.10 通配符路由联动；
   4. Inspector SSE 实时流（Last-Event-ID/resync）、W3C `traceparent` 传播（off/propagate/generate）、服务端导出 API 与 `intrax-server/client config validate` CLI。
-- **v0.12+ 候选**：多边缘与远程客户端配置管理、管理员 OIDC/RBAC/作用域 token、客户端 enrollment/证书自动轮换、Inspector 正文 opt-in/重放与 SIEM 转发、内置 DNS provider SDK、SDK/K8s Operator/Terraform；完整差距矩阵与优先级见 [v0.10 竞品差距分析与规划参考](superpowers/specs/2026-12-18-v0.10-competitor-gap-analysis.md)。
+- **v0.12.0（设计中）**：清偿 v0.11 遗留技术债，详见 [v0.12.0 设计](superpowers/specs/2026-12-19-v0.12-perf-gate-dataplane-design.md)
+  1. §7.2 性能/长稳门禁收口：Rust 负载生成器 `intrax-bench`、双机链路、60s×5/1·32·128 矩阵与 30 分钟 soak，按预登记规则对 `data_mux` 与 `[linux] ktls/zero_copy` 做出书面默认值决策；
+  2. LB 可观测补强：OTLP `intrax.lb.*`、h2c/TLS/gRPC health 主动探测、成员健康转换告警；
+  3. ACME DNS-01 收口：进程内 mock CA + DNS 全流程 e2e、内置 Cloudflare/阿里云/DNSPod provider；
+  4. HTTP 数据面补全：上游 TLS、上游连接复用池、h2 WebSocket（RFC 8441）、固定目标 CONNECT 隧道；协议保持 v1.4。
+- **v0.13+ 候选**：HTTP/3（设计见 v0.12.0 设计 §9）、多边缘与远程客户端配置管理、管理员 OIDC/RBAC/作用域 token、客户端 enrollment/证书自动轮换、Inspector 正文 opt-in/重放与 SIEM 转发、RFC 2136 DNS 更新、SDK/K8s Operator/Terraform；完整差距矩阵与优先级见 [v0.10 竞品差距分析与规划参考](superpowers/specs/2026-12-18-v0.10-competitor-gap-analysis.md)。
 
 ## 5. 明确不做 / 暂缓
 
