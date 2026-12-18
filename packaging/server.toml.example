@@ -144,6 +144,8 @@ dashboard_bind = "127.0.0.1"
 # enabled = false
 # webhook_url = "https://hooks.example.com/intrax"
 # webhook_timeout_secs = 5
+# v0.13：webhook HMAC-SHA256 签名密钥环境变量名（可选；缺失/空值启动失败；头 X-Intrax-Timestamp 与 X-Intrax-Signature: sha256=<hex，签名 "{ts}.{body}">）
+# webhook_secret_env = "INTRAX_ALERT_WEBHOOK_SECRET"
 # min_interval_secs = 300
 # lb_transitions = true             # v0.12：LB 成员健康转换告警（lb.member_unhealthy/recovered、lb.no_healthy_member）
 # lb_min_interval_secs = 60         # v0.12：同一 tunnel+owner+方向 LB 健康告警最小间隔（1..=3600）
@@ -201,13 +203,20 @@ dashboard_bind = "127.0.0.1"
 # v0.12：DNS-01 记录提供方（默认 hook）；内置 cloudflare/alidns/dnspod 经 HTTPS API 增删 TXT，
 # 仅从环境变量读取凭据，不写入配置。cloudflare: INTRAX_CF_API_TOKEN；
 # alidns: INTRAX_ALICLOUD_ACCESS_KEY_ID/INTRAX_ALICLOUD_ACCESS_KEY_SECRET；dnspod: INTRAX_TENCENTCLOUD_SECRET_ID/INTRAX_TENCENTCLOUD_SECRET_KEY。
-# dns_provider = "hook"                   # hook | cloudflare | alidns | dnspod（非 hook 仅支持 dns-01）
+# dns_provider = "hook"                   # hook | cloudflare | alidns | dnspod | rfc2136（非 hook 仅支持 dns-01）
 # dns_hook = "/usr/local/libexec/intrax-acme-dns-hook" # provider=hook 时 dns-01 必填：本地可执行文件绝对路径（固定 argv/env，无 shell）
 # dns_timeout_secs = 30                   # 内置 provider 单次 API 超时 1..=300（hook 仍用 dns_hook_timeout_secs）
 # dns_propagation_secs = 15               # present 后等待 TXT 传播 0..=600
 # dns_hook_timeout_secs = 30              # hook 单次超时 1..=120
-# [acme.dns]                              # 可选：内置 provider 的托管区（缺省按域名逐级推断）
+# [acme.dns]                              # 可选：内置 provider 的托管区（缺省按域名逐级推断）；rfc2136 必填
 # zone = "example.com"
+# v0.13：RFC 2136 DNS-01（仅 UDP；TSIG hmac-sha1/hmac-sha256/hmac-sha512；失败不回落 TCP；zone 必填）
+# [acme.dns.rfc2136]
+# server = "dns.internal:53"              # 必填 host[:port]，缺省端口 53；仅 UDP
+# tsig_key_name = "acme-key"              # 必填 TSIG key name（FQDN 或相对名）
+# tsig_algorithm = "hmac-sha256"          # hmac-sha1 | hmac-sha256 | hmac-sha512
+# tsig_secret_env = "INTRAX_ACME_RFC2136_SECRET" # 必填：环境变量名（值 base64；不写入配置/日志）
+# ttl = 60                                # 1..=86400：新增 TXT TTL
 # eab_kid = "your-eab-key-id"             # 可选；部分 ACME 服务商要求 External Account Binding（与 eab_hmac_env 成对）
 # eab_hmac_env = "INTRAX_ACME_EAB_HMAC"   # 环境变量保存 base64url/标准 base64 编码的 EAB HMAC 密钥，不写入配置
 # 面板 admin 可在 System 页点击「立即检查/续期」或 POST /api/v1/acme/renew 触发一次强制续期。

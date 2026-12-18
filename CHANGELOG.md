@@ -2,6 +2,27 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.13.0（2026-12-19）
+
+HTTP/3 访客终结、ACME RFC 2136 DNS-01 与告警 webhook 签名（协议仍为 v1.4；新能力默认安全关闭）：
+
+- **HTTP/3 终结（M0–M4）**：
+  - 新增依赖 `h3 = "=0.0.9"`、`h3-quinn = "=0.0.12"`（复用 workspace `quinn 0.11`/`rustls 0.23`，无重复主版本）。
+  - 共享访客流转发抽象（`http_visitor.rs`）：h2 与 h3 复用请求体/trailers/响应/错误映射/上游 h1（含 TLS/连接池）与 h2（含 gRPC）转发，h2 行为与既有测试保持；h3 仅支持普通 HTTP 请求（`CONNECT` 405、Extended CONNECT `:protocol` 501；不支持 h3 上游/h3 WebSocket/0-RTT/datagram/WebTransport）。
+  - 新增 `[http3]` 配置：`enabled`（默认 false；启用需 `https_port` 且 `port == https_port`）、`port`(443)、`max_concurrent_streams`(128, 1..=1024)、`max_connections`(1024, 1..=65535)、`idle_timeout_secs`(30, 5..=300)、`advertise_alt_svc`(true)；请求头大小复用 `[http2] max_header_list_size`；`[http3]` 其他字段需重启。
+  - QUIC 监听（`Server::bind_http3`/`run_with_shutdown` 绑定 UDP，失败使启动失败）：TLS 1.3 only + ALPN `h3`，证书复用 HTTPS 有效终结证书（ACME 同源）；连接上限信号量 + `Incoming::refuse`、握手/HTTP3 初始化超时 10s、空闲超时、优雅关闭（GOAWAY 后等待在途请求至多 5s 再关闭）；`ReloadableHttp3Config` + `TlsReload.http3` 接入 ACME/面板/SIGHUP 证书热替换（新连接用新证书、旧连接保持，构建失败保留旧配置）。
+  - `Alt-Svc: h3=":<port>"; ma=86400` 仅监听成功且 `advertise_alt_svc=true` 时注入 HTTPS h1/h2 响应（含策略/Share/OIDC 本地响应）；已有 Alt-Svc 不覆盖，尊重 `remove_response_headers` 的 `alt-svc`；plain HTTP/h2c 与 h3 自身响应不追加；关闭时逐字节保持旧行为。
+  - 指标与 API：Prometheus `intrax_http3_enabled`、`intrax_http3_connections_active`、`intrax_http3_connections_total{result="accepted|closed|rejected|handshake_failed"}`、`intrax_http3_streams_active`（请求计数复用 `intrax_http_requests_total`）；OTLP `intrax.http3.enabled`/`connections_active`/`connections_total`/`streams_active`；`/api/v1/system.http3` 与 System 页面「HTTP/3」状态卡片（shadcn Card/Badge，旧后端兼容）；Inspector `protocol="h3"`。
+  - `intrax-bench`：`target --proto h3`（QUIC TLS1.3 + h3，GET 确定性负载/POST 回显校验）与 `load --workload h3`（连接复用 + `--streams-per-conn` 并发流、延迟/校验/JSON 输出）；`bench-run.py`/`bench-linux-fastpath-matrix.py` 支持 `h3` 工作负载（服务端自动写入 `[http3]`）。
+- **ACME DNS-01 `rfc2136` provider（M5）**：
+  - `[acme] dns_provider="rfc2136"` + 必填 `[acme.dns] zone` + `[acme.dns.rfc2136] server`（host[:port]，缺省 53，仅 UDP）、`tsig_key_name`、`tsig_algorithm`（hmac-sha1/hmac-sha256 默认/hmac-sha512）、`tsig_secret_env`（环境变量名为 base64 密钥，不落配置/日志）、`ttl`(60, 1..=86400)；`[acme.dns.rfc2136]` 与其他 provider 组合校验报错。
+  - RFC 2136 UDP UPDATE（present：精确删除同名同值 TXT + 新增 TXT；cleanup：精确删除 TXT）与 RFC 8945 TSIG 请求签名/响应 MAC/时间窗口（fudge 300s）/RCODE 校验；UDP 超时/网络错误最多重试 3 次并受 `dns_timeout_secs` 总时长约束，TC 截断按错误处理（不回落 TCP），RCODE/TSIG 失败不重试；`missing_env_vars`/`config validate --check-files` 报告缺失密钥变量名；状态/指标/审计/cleanup 告警沿用既有路径。无新依赖（`ring` HMAC）。真实 BIND/Windows DNS 验收未执行（本地 mock UDP RFC 2136/TSIG 测试与固定 golden 向量覆盖）。
+- **告警 webhook HMAC 签名（M6）**：
+  - `[alerts] webhook_secret_env`（可选环境变量名，校验合法性）；配置后启动时读取密钥，缺失/空值启动失败并指出变量名，`--check-files` 输出 warning；未配置时行为与请求不变。
+  - 投递/重试追加 `X-Intrax-Timestamp: <unix_seconds>` 与 `X-Intrax-Signature: sha256=<hex(HMAC-SHA256(secret, "{timestamp}.{raw_body}"))>`（每次重试重新生成时间戳/签名），密钥不写日志/审计/配置/状态 API。
+- **配置、文档与前端**：`packaging/server.toml.example` 增加 `[http3]`/`[acme.dns.rfc2136]`/`webhook_secret_env`；`README.md`、`docs/usage.md`（HTTP/3 使用与排查、rfc2136、签名验证示例、故障排查）、`docs/roadmap.md`、`docs/protocol.md`（仍 v1.4 注记）同步；System 页新增 HTTP/3 卡片，`web/src/lib/api.ts` 同步 `Http3Status`。
+- **验证与未执行项（如实记录）**：详见 `docs/experiments/2026-12-19-v0.13-http3-ops-validation.md`。默认 `[http3] enabled=false`、`data_mux`、`[linux] ktls/zero_copy`、`upstream_pool` 默认值保持 `off`；M1 完整性能门禁矩阵/30 分钟 soak/默认值决策继续挂起；真实 DNS 服务商与真实 RFC2136/BIND/Windows DNS 验收未执行；ARM64 kTLS/splice 对照未执行。
+
 ## v0.12.0（2026-12-19）
 
 HTTP 数据面补全、ACME DNS-01 与可观测扩展（协议仍为 v1.4；新增能力默认安全关闭）：

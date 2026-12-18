@@ -313,6 +313,33 @@ drain_timeout_secs = 5       # 0..=60
 
 - 已知限制：不支持 HTTP/3；HTTP/1.1 访客普通请求访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游（WebSocket Upgrade 例外，见下）。
 
+### HTTP/3 终结（v0.13，默认关闭）
+
+`[http3]` 在 HTTPS 终结端口上同时提供 QUIC/UDP 的 HTTP/3（TLS 1.3 only、ALPN `h3`、无客户端证书、无 0-RTT）。默认 `enabled=false`；启用时要求已配置 `https_port` 且 `http3.port == https_port`（同一数字端口的 TCP 与 UDP）。
+
+```toml
+https_port = 8443
+https_cert_path = "/etc/intrax/certs/server.crt"
+https_key_path = "/etc/intrax/certs/server.key"
+
+[http3]
+enabled = true
+port = 8443
+max_concurrent_streams = 128   # 1..=1024，每 QUIC 连接并发请求流上限
+max_connections = 1024         # 1..=65535，每进程活跃 QUIC 连接上限（超额 refuse）
+idle_timeout_secs = 30         # 5..=300
+advertise_alt_svc = true       # 监听成功时对 HTTPS h1/h2 响应广告 Alt-Svc
+```
+
+- 证书复用 HTTPS 有效终结证书（启用 `[acme]` 时为 ACME `cert.pem`/`key.pem`）；启动时证书加载或 UDP 绑定失败会直接启动失败并输出原因（不静默退回）。ACME 续期/面板 reload/SIGHUP 通过 `Endpoint::set_server_config` 热轮换：新连接使用新证书，旧连接继续使用旧配置；新证书无效时保留旧配置并记录错误。
+- 请求头大小上限复用 `[http2] max_header_list_size`（同时约束 HTTP/2 与 HTTP/3），单请求最多 100 个头；`CONNECT` 返回 405，Extended CONNECT（`:protocol=websocket`/`connect-udp` 等）返回 501；h3 仅支持普通 HTTP 方法，经统一路由/访问策略/Share/OIDC/Header 策略/Inspector/上游 h1 或 h2（含 TLS 与连接池）转发，支持流式请求/响应与 trailers；gRPC 需 `[access.tunnels."https:..."] upstream_http2=true`（与 h2 相同）。
+- 不支持：h3 上游、h3 WebSocket（RFC 9220）、h3/QUIC CONNECT 隧道、0-RTT、WebTransport/QUIC datagram（请求被拒绝或忽略，不提供对应能力）。WebSocket/CONNECT 仍使用 HTTP/1.1 或 HTTP/2。
+- `advertise_alt_svc=true` 且监听成功时，HTTPS h1/h2 响应（含策略拒绝、Share/OIDC 重定向等由 HTTPS 终结层生成的响应）追加 `Alt-Svc: h3=":<port>"; ma=86400`；不覆盖上游或 `set_response_headers` 已有 `Alt-Svc`；若规则 `remove_response_headers` 包含 `alt-svc`（大小写不敏感）则不注入；plain HTTP/h2c 与 h3 自身响应不追加。
+- 关闭 `[http3]` 或 `advertise_alt_svc=false` 时响应逐字节保持 v0.12 行为。`[http3]` 其他字段变更需重启（reload warnings 提示）。
+- 验证：`curl --http3-only -v https://localhost:8443/`（curl 需支持 HTTP/3；证书与域名匹配）、`curl --http3-only --resolve localhost:8443:127.0.0.1 --cacert ca.crt https://localhost:8443/`；防火墙需放行 `https_port/UDP`，可按需调大 `sysctl net.core.rmem_max/wmem_max`（QUIC 大窗口推荐 16–32 MiB；不是强制项）。浏览器在 HTTPS 响应收到 `Alt-Svc` 后会尝试 h3，失败自动回退 h2/h1。
+- 负载/基准：`intrax-bench target --proto h3 --cert server.crt --key server.key --port P --body-size N` 与 `intrax-bench load --workload h3 --host 127.0.0.1 --port P --sni localhost --ca ca.crt --streams-per-conn 8 --body-size N`；经 intrax 服务端测量可用 `python3 scripts/bench-run.py --bin-dir target/release --workload h3 --seconds 15 --warmup 5 --streams-per-conn 8 --body-size 1048576`（自动启用 `[http3]`；仅短基准参考，不恢复 v0.12 M1 长测/默认值决策）。
+- 指标：Prometheus `intrax_http3_enabled`、`intrax_http3_connections_active`、`intrax_http3_connections_total{result="accepted|closed|rejected|handshake_failed"}`、`intrax_http3_streams_active`（HTTP 请求计数继续复用 `intrax_http_requests_total`）；OTLP `intrax.http3.*`；`/api/v1/system.http3` 与 System 页「HTTP/3」卡片展示状态与计数；Inspector 记录 `protocol="h3"`。
+
 ### h2 WebSocket（RFC 8441，v0.12 M4.3）
 
 ```toml
@@ -394,6 +421,33 @@ zone = "example.com"
 - 所有 provider 在 present 成功后等待 `dns_propagation_secs` 再触发验证；hook 非零退出/超时/不可执行、内置 provider 鉴权/API 错误/超时在签发前/失败审计中明确报告，不影响现有证书；续期/热替换/账本/指标沿用 v0.8。
 - 观测：`/api/v1/system.acme` 新增 `challenge`/`dns_hook_configured`/`dns_provider`；Prometheus `intrax_acme_dns_operations_total{provider,result}`；审计 `acme.dns_present`/`acme.dns_cleanup`（记录 provider/domain/dns_name/结果，不含凭据与 TXT 值）。`--check-files` 对内置 provider 在缺少环境变量时输出警告。
 
+#### ACME DNS-01 RFC 2136 provider（v0.13）
+
+```toml
+[acme]
+enabled = true
+domains = ["example.com", "*.example.com"]
+email = "ops@example.com"
+challenge = "dns-01"
+dns_provider = "rfc2136"
+dns_timeout_secs = 30
+
+[acme.dns]
+zone = "example.com"              # rfc2136 必填，不做逐级推断
+
+[acme.dns.rfc2136]
+server = "dns.internal:53"        # host[:port]，缺省端口 53；仅 UDP
+tsig_key_name = "acme-key"
+tsig_algorithm = "hmac-sha256"    # hmac-sha1 | hmac-sha256（默认）| hmac-sha512
+tsig_secret_env = "INTRAX_ACME_RFC2136_SECRET" # env 值为 base64 密钥，不写入配置/日志
+ttl = 60                          # 1..=86400
+```
+
+- present 发送精确删除同名同值 TXT + 新增 TXT；cleanup 按精确 TXT 值删除；均带 RFC 8945 TSIG 请求签名并校验响应 TSIG MAC/时间窗口（fudge 300s）与 RCODE（仅 `NOERROR` 成功）。
+- 仅 UDP；响应 TC（截断）按错误提示且**不回落 TCP**。UDP 超时/网络错误最多重试 3 次（指数退避，总时长受 `dns_timeout_secs` 约束）；DNS RCODE/TSIG 校验失败为永久错误不重试。
+- 缺少 `tsig_secret_env` 指定环境变量时，签发前报清晰错误（仅变量名），`config validate --check-files` 输出 warning；`[acme.dns.rfc2136]` 仅在 `dns_provider="rfc2136"` 时允许。
+- 状态/Prometheus/审计沿用：`/api/v1/system.acme` 的 `dns_provider`、`intrax_acme_dns_operations_total{provider="rfc2136",result}`、`acme.dns_present`/`acme.dns_cleanup`。真实 BIND/Windows DNS 服务器验收本次未执行，仅通过本地 mock UDP RFC 2136/TSIG 服务器验证。
+
 ### Inspector 实时流、服务端导出与 Trace Context（v0.11）
 
 - `GET /api/v1/inspector/stream`：SSE 实时流（viewer 可读；未启用 501；并发上限 32 超限 503）。支持与 events 相同过滤参数、`Last-Event-ID` 头或 `last_event_id` query 断线续传；仅推送已完成事件（`id: <id>\nevent: request\ndata: <json>\n\n`），15 秒发送 `: keepalive`，慢客户端 lagged 发送 `event: resync`。前端 Inspector 页「实时流」开关使用 `fetch` + `ReadableStream`（Authorization 头）解析 SSE，`resync` 自动重新拉取列表。
@@ -456,6 +510,32 @@ cert_warn_days = 30
 - 有界队列（满时丢弃并计数）、每事件 3 次重试、冷却去重；发送不阻塞主流程。Webhook 发送 JSON，SMTP 密码只从 env/文件读取。
 - Prometheus 输出 `intrax_alerts_sent_total{event,result="ok|error|skipped|dropped"}` 与 `intrax_alerts_queue_depth`。
 - 支持热更新 `[alerts]`（面板 reload/SIGHUP）；失败仅记录告警/日志。
+
+#### 告警 Webhook HMAC 签名（v0.13）
+
+配置 `[alerts] webhook_secret_env = "INTRAX_ALERT_WEBHOOK_SECRET"`（环境变量名，非密钥本身）后，webhook 投递追加：
+
+- `X-Intrax-Timestamp: <unix_seconds>`（每次投递/重试使用当前时间重新生成）
+- `X-Intrax-Signature: sha256=<小写 hex>`，签名输入为 `"{timestamp}." + raw_body_bytes`，算法 HMAC-SHA256，密钥为环境变量值原始字节；JSON body 与原行为一致。
+
+未配置 `webhook_secret_env` 时请求逐字节不变（无签名头）；配置后环境变量缺失/为空使服务端启动失败并指出变量名，`--check-files` 给出 warning；密钥值不写入日志/审计/配置/面板。建议接收端校验时间戳在 ±300s 内并按签名/事件 ID 防重放。验证示例：
+
+```python
+import hmac, hashlib
+expected = "sha256=" + hmac.new(secret_bytes, f"{ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
+assert hmac.compare_digest(expected, header_signature)
+```
+
+```js
+const expected = "sha256=" + crypto.createHmac("sha256", secret).update(`${ts}.`).update(rawBody).digest("hex");
+```
+
+```go
+mac := hmac.New(sha256.New, []byte(secret))
+mac.Write([]byte(ts + "."))
+mac.Write(rawBody)
+expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+```
 
 ### ACME 自动证书（v0.8，可选，默认关闭）
 
@@ -857,6 +937,11 @@ curl -s -H "Authorization: Bearer <token>" \
 | 分享/OIDC 配置校验失败 | `require_share` 支持根精确与路径前缀隧道（通配符拒绝，需具体主机）；`require_oidc` 支持根精确/路径前缀/通配符；两者同时启用时两个 Cookie 都需具备，带隧道前缀的保留路径彼此豁免；`path_prefix` 输入必须位于隧道路径前缀内 |
 | 分享链接端口/路径不对 | 确认隧道 domain 是否含路径前缀（保留路径为 `<prefix>/.well-known/intrax/share/<token>`）；非 80/443 端口请配置 `[share] public_http_port`/`public_https_port`；反向代理场景同时核对公开主机/端口与 Host 头 |
 | 上游看不到 OIDC 用户信息 | 确认隧道启用 `require_oidc=true` 且访问带有效 `intrax_oidc` 会话；注入头为 `X-Intrax-Oidc-Subject/Email/Groups`，访客伪造值会被剥离；subject/email/groups 仅可打印 ASCII 值注入（非 ASCII 跳过）；Header 策略不能设置/移除这些头 |
+
+- **HTTP/3 无法连接**：确认 `[http3] enabled=true` 且 `http3.port == https_port`、防火墙放行 UDP `https_port`；检查启动日志是否有 `bind http3 udp ...` 失败；客户端需信任签发该终结证书的 CA（启用 ACME 时使用 ACME 证书）；curl 需支持 HTTP/3 并加 `--http3-only`。
+- **Alt-Svc 未出现或未切换**：检查 `advertise_alt_svc` 是否被设为 false、是否在 plain HTTP 请求上观察、规则 `remove_response_headers` 是否含 `Alt-Svc`、上游是否已返回 `Alt-Svc`（已有值不覆盖）；h3 响应自身不添加 Alt-Svc。
+- **ACME rfc2136 更新失败**：确认 `[acme.dns] zone` 精确匹配托管区、`[acme.dns.rfc2136] server` 仅走 UDP 且 DNS 服务器允许来自本机的 UPDATE；查看错误中的 RCODE/TSIG 信息；`config validate --check-files` 会警告缺失 `tsig_secret_env` 环境变量；TSIG 密钥为 base64；响应 TC 表示需要改用 TCP（本实现不支持 TCP 回落）。
+- **告警 webhook 验签失败**：确认使用原始请求体字节与 `X-Intrax-Timestamp` 头组成 `"{ts}.{body}"`，不要重新序列化 JSON；检查服务端启动/check-files 是否提示 `webhook_secret_env` 缺失；重试会带新时间戳与新签名。
 
 ## 7. 安全建议
 
