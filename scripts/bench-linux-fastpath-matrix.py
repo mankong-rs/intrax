@@ -9,6 +9,7 @@
 
 说明：
 - 每个 (mode, workload, connections) 组合重复调用基准脚本并聚合中位数/min/max；
+- `--shuffle-seed N` 按固定种子打乱 (mode, workload, connections) 测量顺序（§4.3 协议）；
 - 30 分钟 128 并发 soak 可单独传入 --seconds 1800 （或使用 --soak 追加一个
   connections=128, workload=download, seconds=1800 的条目）；
 - 只产出测量报告，不自动修改 `[linux]` 默认值；默认 auto 决策仍需完整 §7.2 门禁；
@@ -21,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import random
 import statistics
 import subprocess
 import sys
@@ -61,6 +63,7 @@ def main() -> int:
     p.add_argument("--streams-per-conn", type=int, default=1, help="HTTP 负载：每条 h2 连接的并发流数")
     p.add_argument("--body-size", type=int, default=16384, help="HTTP 负载：http1/h2 响应体字节数")
     p.add_argument("--message-size", type=int, default=1024, help="gRPC 负载：每条消息的字节数")
+    p.add_argument("--shuffle-seed", type=int, default=None, help="按固定种子打乱 (mode, workload, connections) 测量顺序")
     args = p.parse_args()
     if args.repeats < 1:
         print("--repeats must be >= 1", file=sys.stderr)
@@ -91,6 +94,8 @@ def main() -> int:
     if args.soak:
         for mode in parse_list(args.modes):
             entries.append((mode, "download", 128, args.soak_seconds))
+    if args.shuffle_seed is not None:
+        random.Random(args.shuffle_seed).shuffle(entries)
     results = []
     port = args.port_base
     for mode, workload, conn, seconds in entries:
