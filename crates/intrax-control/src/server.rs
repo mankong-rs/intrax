@@ -2632,6 +2632,8 @@ impl ServerCore {
           Ok(v) => v,
           Err(_) => continue,
         };
+        // 与 HTTP/HTTPS 入口一致：访客侧小帧（请求-应答）不被 Nagle 延迟。
+        let _ = socket.set_nodelay(true);
         if !core.visitor_ip_allowed(&k, peer.ip()) {
           core.record_access_denied(&k, peer.ip(), "ip");
           continue;
