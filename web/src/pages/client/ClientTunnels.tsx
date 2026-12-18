@@ -22,6 +22,7 @@ import {
   type TunnelInput,
 } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { useAppStore } from "@/store/app";
 
 const emptyForm: TunnelInput = {
   type: "tcp",
