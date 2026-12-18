@@ -2,6 +2,33 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.7.0（2026-12-18）
+
+高速多路复用、零信任多租户与完整热轮换：
+
+- **协议 v1.3 与 TCP 数据面多路复用（默认 `data_mux = "off"`）**：
+  - `PROTO_MINOR=3`、`Capabilities.extensions` `EXT_DATA_MUX`、`HelloResponse` tag 8 `mux_token`；独立 ALPN=`intrax-mux` mTLS 连接承载逻辑流（帧头 10 字节，Open/Data/WindowUpdate/Fin/Reset/Goaway/Ping）。
+  - 多路复用引擎：每流 256 KiB / 连接 4 MiB 窗口流控、半关闭、重置、有界流表与增量解码；服务端按 session/token 校验绑定并路由 pending stream_id，超出连接/流上限拒绝。
+  - 客户端持久 mux 连接池（懒创建最多 `data_mux_connections`，轮询/失败替换），会话结束关闭释放；任一方关闭/能力不满足/mux 打开失败自动回退 v1.2 逐流连接；QUIC 不参与 mux。
+  - 指标与展示：服务端 `intrax_mux_connections_active/total`、`intrax_mux_streams_total`、`intrax_mux_auth_failures_total`；客户端 `intrax_mux_enabled/connections_active/streams_total/fallbacks_total`；System 页面 mux 配置/计数卡片、ClientOverview 状态行。
+- **零信任认证与访问控制**：
+  - `[auth] mode = "legacy|registry"` + `registry_file`（`clients.json`，0600 原子写）：每客户端 token 加盐 SHA-256、启用/过期/吊销检查、证书指纹绑定/首次 TOFU、失败统一 AuthFailed(code 1) 并审计细分原因；mtime 热加载，吊销/禁用/过期踢在线会话；legacy identity 规则叠加生效。
+  - `allow_tunnels` 隧道注册 ACL（tunnel_type/public_ports/domain_suffix，空不限）；拒绝返回 code 14、审计 `tunnel.reject` reason=acl 与 `intrax_tunnel_rejects_total{reason="acl"}`。
+  - 访客 `[access.tunnels."<id>"]`：IPv4/IPv6 CIDR allow/deny（TCP/UDP/HTTP/HTTPS 全入口，deny 优先）、HTTP/HTTPS 终结 Basic Auth（argon2id/bcrypt，401 + `WWW-Authenticate`，透传 HTTPS 限制文档化）；审计 `access.denied` 与 `intrax_access_denied_total{tunnel,reason}`。
+  - CLI：`intrax-server client add|list|revoke|rotate-token|bind-cert`（支持 `--config`/`--registry`、`--fingerprint`、`--expires`、`--allow`；token 仅显示一次并写审计）；面板 admin API `GET/POST /api/v1/clients` 与 revoke/rotate-token/bind-cert、Clients 页「客户端凭据」tab（viewer 写操作 403；新建/轮换 token 仅显示一次）。
+- **客户端多服务端故障转移与回切**：
+  - `[[servers]]` 列表（name/addr/port/priority/可选 transport/token，与 legacy `server_addr`/`server_port` 互斥）；按 priority 顺序尝试，连续失败阈值 `failover_after_failures` 切换下一服务端，退避封顶 `failover_backoff_max_secs`。
+  - `failback = "auto|manual"`：auto 在会话稳定后后台轻量探测更高优先级 server，探测成功才回切；manual 仅失败切换；`/api/v1/status` 与 `/api/v1/system` 返回 `servers`/`failover`/`failover_history`，`intrax_client_failover_total{from,to,reason}`；客户端面板服务端表格与 admin 手动切换 `POST /api/v1/switch-server`。
+- **完整热轮换**：
+  - QUIC 证书通过 `quinn::Endpoint::set_server_config` 热替换（新连接生效、旧连接保持）；服务端 reload/SIGHUP 扩展热更新 `[access]`、注册表内容、`ledger_flush_secs`，并保持 v0.6 证书/HTTPS/CA/TLS/identity/tokens/limits/alerts 热更新与失败保留旧态；绑定/端口/auth 模式/registry_file/data_mux*/审计轮转/linux 等需重启字段显式 warning。
+  - 客户端 SIGHUP 热更新证书/token、多服务端列表、failover/failback 与 `data_mux*` 后重连生效。
+- **性能门禁与发布签名**：
+  - 基准脚本支持 `--mux off|auto`、采集 `/api/v1/system` mux 计数、校验 fastpath/mux 实际生效并在回退时标记 `inconclusive`（避免旧内核静默回退误比较）；矩阵聚合请求速率/CPU/request/fd 等。
+  - 新增 `scripts/bench-compare.py` 回归阈值比较（shortconn p50/p99/fd/CPU 与吞吐/CPU/GiB）、`.github/workflows/bench.yml` 手动/nightly 缩减矩阵（含 mux）与基线 artifact 对比、`scripts/bench-full-gate.sh` 完整 §7.2 门禁编排。
+  - 新增 `.github/workflows/release-sign.yml`：配置 `GPG_PRIVATE_KEY` 时为 `sha256.sum` 生成 `sha256.sum.asc`（可选公钥附件）；未配置时显式告警跳过、不声称已签名。
+- **测试与验证**：新增 mux/registry/access/failover/hot-reload/QUIC 轮换等集成测试与前端凭据面板测试；本地、Linux x86_64 与 ARM64 验证记录见 `docs/experiments/2026-12-18-v0.7-mux-zerotrust-validation.md`。
+- **已知限制**：Linux §7.2 完整性能门禁（60s×5、1/32/128 并发、30 分钟 soak、支持 online_rekey 的 ARM64）尚未完成，`[linux] ktls/zero_copy` 默认仍为 `off`；`data_mux` 默认仍为 `off`，首版 mux 数据连接走用户态 TLS，服务端 `data_mux*` 变更需重启；`data_mux` ACL 校验在流接管处执行（引擎对未知 pending 流会在接管后立即 Reset）；可选 ACME/OpenTelemetry 未纳入本版本。
+
 ## v0.6.2（2026-12-18）
 
 v0.6.1 的 CI 修复补丁（发布资产与功能与 v0.6.1 一致）：

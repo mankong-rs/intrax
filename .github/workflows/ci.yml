@@ -147,7 +147,7 @@ jobs:
       - name: Download previous release binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMPAT_TAG: v0.5.0
+          COMPAT_TAG: v0.6.2
         run: |
           mkdir -p compat-old
           for app in intrax-server intrax-client; do

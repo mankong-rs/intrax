@@ -3,9 +3,10 @@
 内网穿透 / 反向隧道工具：将内网服务通过一条受 TLS 保护的控制通道暴露到公网服务器。
 支持 TCP、UDP（含 QUIC 原生 datagram）、HTTP/HTTPS（按域名路由 + 服务端 TLS 终结）。
 
-- 传输层：`tcp` 或 `quic`（QUIC 下 UDP 隧道走原生 datagram，零额外封装）
+- 传输层：`tcp` 或 `quic`（QUIC 下 UDP 隧道走原生 datagram，零额外封装）；v0.7 支持 TCP 数据面多路复用（协议 v1.3，`data_mux="auto"`，默认 `off`）
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
+- 多路复用、零信任与高可用（v0.7，默认安全回退）：TCP 数据面 mux（`intrax-mux` ALPN、流控/回退）、客户端凭据注册表/TOFU/隧道 ACL、访客 IP CIDR/Basic Auth、`[[servers]]` 多服务端故障转移/自动回切、客户端/服务端完整热轮换（含 QUIC 证书）与基准回归/GPG 签名工程
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
 - 安全边界、热轮换与运维闭环（v0.6）：客户端 `client_id` 证书指纹绑定、面板 viewer/admin 多角色、服务端/客户端证书与 token 热轮换、Webhook/SMTP 主动告警、账本审计备份恢复、Playwright E2E 与发布签名证明/跨版本 CI
 - 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）与 CSV/JSONL 导出、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板与控制端口握手鉴权失败限速、账本/审计存储占用观测、前端路由拆包与 Linux 基准脚本

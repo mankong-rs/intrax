@@ -72,12 +72,13 @@
     `HelloResponse` tag 8 `mux_token` 为 16 字节会话绑定 token（非 critical，仅双方协商 v1.3 且启用 mux 时下发）。
   - 空值、超长、非法字符/未知 transport 等非法可选字段按“未提供”忽略；TLV 结构损坏/重复 tag/未知 critical 仍按既有协议错误处理。v1.0/v1.1 对端忽略未知非 critical tag 并协商到较低 minor。
 - `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
-- `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
+- `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时、`10` 握手认证限速、`11` identity 绑定不匹配。v1.3 新增错误码常量 `12` `ERR_CLIENT_UNKNOWN`、`13` `ERR_CLIENT_REVOKED`（registry 模式对外统一返回 `1` 避免枚举，审计 `session.auth_failed` 细分原因，稳定码保留给测试/审计）、`14` `ERR_TUNNEL_ACL`（`TunnelOpened.error`，客户端 `allow_tunnels` 拒绝）。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
 
 ## 6. ALPN
 
 - 控制连接：`intrax-ctl`
-- 数据连接：`intrax-data`
+- 逐流数据连接：`intrax-data`
+- 数据面多路复用连接（协议 v1.3）：`intrax-mux`
 
 TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 校验客户端证书）。
 

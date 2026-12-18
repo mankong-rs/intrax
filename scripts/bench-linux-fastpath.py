@@ -404,8 +404,8 @@ tls_key_path = "certs/server.key"
 token = "{token}"
 dashboard_port = {server_dash}
 dashboard_bind = "127.0.0.1"
-{linux_sec}
-data_mux = "{args.mux}"'''
+data_mux = "{args.mux}"
+{linux_sec}'''
         )
         client_cfg.write_text(
             f'''server_addr = "127.0.0.1"
@@ -418,8 +418,8 @@ transport = "tcp"
 client_id = "bench-client"
 dashboard_port = {client_dash}
 dashboard_bind = "127.0.0.1"
-{linux_sec}
 data_mux = "{args.mux}"
+{linux_sec}
 [[tunnels]]
 type = "tcp"
 local_host = "127.0.0.1"
