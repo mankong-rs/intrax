@@ -16,7 +16,8 @@ use intrax_control::client::Client;
 use intrax_control::server::Server;
 use intrax_core::TunnelType;
 use intrax_core::config::{
-  AccessConfig, Http2Config, InspectorConfig, TelemetryConfig, TunnelAccessRule, UpstreamScheme,
+  AccessConfig, HealthHttpVersion, HealthScheme, Http2Config, InspectorConfig, LbConfig,
+  LbTunnelHealthConfig, TelemetryConfig, TunnelAccessRule, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec};
 use intrax_io::cert::{
@@ -584,3 +585,123 @@ async fn unknown_ca_and_invalid_ca_path_return_502_without_alpn_metric() {
 // 防止未使用导入警告（VecDeque 供以后扩展）
 #[allow(dead_code)]
 fn _keep_imports(_: VecDeque<u8>) {}
+
+/// v0.12 M2：`health_scheme = "https"` 主动探测（经上游 TLS + health_host SNI + 规则 CA）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_health_probe_uses_upstream_tls_and_marks_unhealthy_when_tls_fails() {
+  let certs = generate_test_certs();
+  let ca_file = write_ca_file(&certs, "probe-https");
+  let (backend, _recs) = spawn_tls_h1_backend(&certs, &[b"http/1.1"]).await;
+
+  let certs2 = generate_test_certs();
+  let server_tls = server_tls_config(&certs2).unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+
+  let mut tunnels_cfg = std::collections::BTreeMap::new();
+  tunnels_cfg.insert(
+    "https:probe-tls.example.com".to_string(),
+    LbTunnelHealthConfig {
+      health_path: Some("/healthz".into()),
+      health_scheme: HealthScheme::Https,
+      health_http_version: HealthHttpVersion::Http1,
+      health_host: Some("localhost".into()),
+      ..Default::default()
+    },
+  );
+  let mut access = AccessConfig::default();
+  access.tunnels.insert(
+    "https:probe-tls.example.com".to_string(),
+    TunnelAccessRule {
+      upstream_ca_cert_path: Some(ca_file.to_string_lossy().into_owned()),
+      ..Default::default()
+    },
+  );
+  let server = Server::new(ServerConfig {
+    token: "v012".into(),
+    access,
+    lb: LbConfig {
+      health_interval_secs: 1,
+      health_timeout_secs: 2,
+      failure_threshold: 2,
+      cooldown_secs: 1,
+      tunnels: tunnels_cfg,
+      ..Default::default()
+    },
+    ..ServerConfig::default()
+  });
+  let core = server.core_handle();
+  tokio::spawn(server.run(Box::new(c_acc), Box::new(d_acc)));
+  let dialer = TcpDialer {
+    server_addr: ctrl_addr,
+    control_config: client_tls_config(&certs2, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs2, ALPN_DATA).unwrap(),
+  };
+  tokio::spawn(
+    Client::new(ClientConfig {
+      token: "v012".into(),
+      client_cert_path: "c.pem".into(),
+      client_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      transport: Transport::Tcp,
+      tunnels: vec![TunnelSpec {
+        tunnel_type: TunnelType::Https,
+        local_host: "127.0.0.1".into(),
+        local_port: backend.port(),
+        public_port: None,
+        domain: Some("probe-tls.example.com".into()),
+        tls_terminate: true,
+        group: Some("pool".into()),
+        extra: vec![],
+      }],
+      ..Default::default()
+    })
+    .run(Box::new(dialer)),
+  );
+  let key = intrax_core::TunnelKey {
+    tunnel_type: TunnelType::Https,
+    selector: intrax_core::TunnelSelector::Domain("probe-tls.example.com".into()),
+  };
+  for _ in 0..300 {
+    if !core.tunnel_members(&key).await.is_empty() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  let mut ok = false;
+  for _ in 0..100 {
+    let views = core.lb_health_views(&key);
+    if views
+      .iter()
+      .any(|(_, v)| v.last_check_at.is_some() && v.status == "healthy")
+    {
+      ok = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert!(
+    ok,
+    "https health probe with rule CA + health_host SNI should succeed"
+  );
+
+  // 换用无 CA 的规则（内置根证书不信任测试 CA）→ TLS 握手失败 → unhealthy
+  let mut bad_access = AccessConfig::default();
+  bad_access.tunnels.insert(
+    "https:probe-tls.example.com".to_string(),
+    TunnelAccessRule::default(),
+  );
+  core.set_access_config(bad_access);
+  let mut unhealthy = false;
+  for _ in 0..120 {
+    let views = core.lb_health_views(&key);
+    if views.iter().any(|(_, v)| v.status == "unhealthy") {
+      unhealthy = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert!(unhealthy, "unknown upstream CA should fail the https probe");
+  let _ = std::fs::remove_dir_all(ca_file.parent().unwrap());
+}
