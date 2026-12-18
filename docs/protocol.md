@@ -63,21 +63,23 @@
 ## 5. 版本与能力协商
 
 - `Hello.version`（major.minor）与服务端取：major 必须相等，minor 取较小值；否则 `VersionMismatch`。
-- 当前协议版本：`1.3`（`PROTO_MINOR = 3`）。
+- 当前协议版本：`1.4`（`PROTO_MINOR = 4`）。
   - v1.1 新增可选 `Hello.client_id`（TLV tag 4，非 critical，UTF-8 1..64 字节，字符集 `[A-Za-z0-9._-]`，首字符字母/数字）。
   - v1.2 新增可选展示元数据（全部非 critical，仅用于面板展示，不参与认证/权限）：
     - `Hello`：tag 5 `client_version`（UTF-8，≤32 字节，字符集 `[A-Za-z0-9._+-]`）、tag 6 `client_platform`（`<os>/<arch>`，≤64 字节，字符集 `[A-Za-z0-9._/+\-]`）、tag 7 `client_transport`（`tcp`/`quic`）。
     - `HelloResponse`：tag 5 `server_version`、tag 6 `server_platform`。
   - v1.3 新增可选数据面多路复用能力：`Capabilities.extensions` 扩展 ID `1 = EXT_DATA_MUX`；
     `HelloResponse` tag 8 `mux_token` 为 16 字节会话绑定 token（非 critical，仅双方协商 v1.3 且启用 mux 时下发）。
+  - v1.4 新增可选隧道分组能力：`Capabilities.extensions` 扩展 ID `2 = EXT_TUNNEL_GROUP`；`TunnelSpec` 新增可选非 critical TLV tag `7 = SPEC_GROUP`（UTF-8 1..64 字节，`[A-Za-z0-9._-]`，UDP 隧道禁止使用）；带 `group` 的注册要求双方协商版本 ≥1.4 且具备该扩展，否则返回 `ERR_TUNNEL_GROUP=15`（fail-closed，不静默降级）；非分组隧道仍兼容 v1.3。
   - 空值、超长、非法字符/未知 transport 等非法可选字段按“未提供”忽略；TLV 结构损坏/重复 tag/未知 critical 仍按既有协议错误处理。v1.0/v1.1 对端忽略未知非 critical tag 并协商到较低 minor。
 - `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
-- `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时、`10` 握手认证限速、`11` identity 绑定不匹配。v1.3 新增错误码常量 `12` `ERR_CLIENT_UNKNOWN`、`13` `ERR_CLIENT_REVOKED`（registry 模式对外统一返回 `1` 避免枚举，审计 `session.auth_failed` 细分原因，稳定码保留给测试/审计）、`14` `ERR_TUNNEL_ACL`（`TunnelOpened.error`，客户端 `allow_tunnels` 拒绝）。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
+- `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时、`10` 握手认证限速、`11` identity 绑定不匹配。v1.3 新增错误码常量 `12` `ERR_CLIENT_UNKNOWN`、`13` `ERR_CLIENT_REVOKED`（registry 模式对外统一返回 `1` 避免枚举，审计 `session.auth_failed` 细分原因，稳定码保留给测试/审计）、`14` `ERR_TUNNEL_ACL`（`TunnelOpened.error`，客户端 `allow_tunnels` 拒绝）、v1.4 新增 `15` `ERR_TUNNEL_GROUP`（`TunnelOpened.error`：协议/能力不支持分组、组名不一致、成员已满、同 owner 重复、TCP 分组缺显式 `public_port` 等）。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
 
 ## 6. ALPN
 
 - 控制连接：`intrax-ctl`
 - 逐流数据连接：`intrax-data`
+- 访客 HTTPS 终结（v0.11）：`h2`、`http/1.1`（`[http2] enabled=false` 时仅 `http/1.1`）；HTTP 明文 h2c 使用 prior knowledge 前言（默认关闭）
 - 数据面多路复用连接（协议 v1.3）：`intrax-mux`
 
 TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 校验客户端证书）。
