@@ -181,6 +181,8 @@ pub struct AcmeToml {
   pub renew_before_days: Option<u32>,
   #[serde(default)]
   pub check_interval_secs: Option<u64>,
+  #[serde(default)]
+  pub timeout_secs: Option<u64>,
 }
 
 fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
@@ -193,6 +195,7 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
     storage_dir: t.storage_dir.unwrap_or(d.storage_dir),
     renew_before_days: t.renew_before_days.unwrap_or(d.renew_before_days),
     check_interval_secs: t.check_interval_secs.unwrap_or(d.check_interval_secs),
+    timeout_secs: t.timeout_secs.unwrap_or(d.timeout_secs),
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -208,6 +211,8 @@ pub struct TelemetryToml {
   #[serde(default)]
   pub service_name: Option<String>,
   #[serde(default)]
+  pub headers_env: Option<String>,
+  #[serde(default)]
   pub interval_secs: Option<u64>,
   #[serde(default)]
   pub timeout_secs: Option<u64>,
@@ -219,6 +224,7 @@ fn parse_telemetry(t: TelemetryToml) -> Result<TelemetryConfig, String> {
     enabled: t.enabled.unwrap_or(d.enabled),
     otlp_endpoint: t.otlp_endpoint,
     service_name: t.service_name,
+    headers_env: t.headers_env,
     interval_secs: t.interval_secs.unwrap_or(d.interval_secs),
     timeout_secs: t.timeout_secs.unwrap_or(d.timeout_secs),
   };
@@ -1297,13 +1303,14 @@ public_port = 2222
   #[test]
   fn parse_server_acme_config_and_effective_paths() {
     let toml = format!(
-      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"app.example.com\", \"api.example.com\"]\nemail = \"ops@example.com\"\ndirectory_url = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\nstorage_dir = \"/var/lib/intrax/acme\"\nrenew_before_days = 20\ncheck_interval_secs = 600\n"
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"app.example.com\", \"api.example.com\"]\nemail = \"ops@example.com\"\ndirectory_url = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\nstorage_dir = \"/var/lib/intrax/acme\"\nrenew_before_days = 20\ncheck_interval_secs = 600\ntimeout_secs = 90\n"
     );
     let (cfg, _) = parse_server_toml(&toml).unwrap();
     assert!(cfg.acme.enabled);
     assert_eq!(cfg.acme.domains.len(), 2);
     assert_eq!(cfg.acme.renew_before_days, 20);
     assert_eq!(cfg.acme.check_interval_secs, 600);
+    assert_eq!(cfg.acme.timeout_secs, 90);
     assert_eq!(
       cfg.effective_https_cert_path(),
       "/var/lib/intrax/acme/cert.pem"
@@ -1335,6 +1342,8 @@ public_port = 2222
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ndirectory_url = \"ftp://acme\"\n",
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\nrenew_before_days = 0\n",
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ncheck_interval_secs = 0\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ntimeout_secs = 0\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ntimeout_secs = 601\n",
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\nstorage_dir = \"  \"\n",
     ];
     for case in cases {
@@ -1354,7 +1363,7 @@ public_port = 2222
   #[test]
   fn parse_telemetry_config_and_validation() {
     let server = format!(
-      "{SERVER_TOML}\n[telemetry]\nenabled = true\notlp_endpoint = \"https://collector.example.com:4318\"\nservice_name = \"intrax-edge\"\ninterval_secs = 30\ntimeout_secs = 8\n"
+      "{SERVER_TOML}\n[telemetry]\nenabled = true\notlp_endpoint = \"https://collector.example.com:4318\"\nservice_name = \"intrax-edge\"\nheaders_env = \"OTEL_EXPORTER_OTLP_HEADERS\"\ninterval_secs = 30\ntimeout_secs = 8\n"
     );
     let (cfg, _) = parse_server_toml(&server).unwrap();
     assert!(cfg.telemetry.enabled);
@@ -1363,15 +1372,20 @@ public_port = 2222
       Some("https://collector.example.com:4318")
     );
     assert_eq!(cfg.telemetry.service_name.as_deref(), Some("intrax-edge"));
+    assert_eq!(
+      cfg.telemetry.headers_env.as_deref(),
+      Some("OTEL_EXPORTER_OTLP_HEADERS")
+    );
     assert_eq!(cfg.telemetry.interval_secs, 30);
     assert_eq!(cfg.telemetry.timeout_secs, 8);
 
     let client = CLIENT_TOML.replace(
       "[[tunnels]]",
-      "[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\n[[tunnels]]",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\nheaders_env = \"OTEL_HEADERS\"\n[[tunnels]]",
     );
     let (ccfg, _) = parse_client_toml(&client).unwrap();
     assert!(ccfg.telemetry.enabled);
+    assert_eq!(ccfg.telemetry.headers_env.as_deref(), Some("OTEL_HEADERS"));
     assert_eq!(ccfg.telemetry.interval_secs, 15);
     assert_eq!(ccfg.telemetry.timeout_secs, 5);
 
@@ -1385,6 +1399,8 @@ public_port = 2222
       "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\ninterval_secs = 0\n",
       "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\ntimeout_secs = 31\n",
       "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\nservice_name = \"bad name\"\n",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\nheaders_env = \"BAD-NAME\"\n",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\nheaders_env = \"\"\n",
     ] {
       assert!(
         parse_server_toml(&format!("{SERVER_TOML}\n{case}")).is_err(),

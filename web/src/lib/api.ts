@@ -664,3 +664,14 @@ export function bindRegistryCert(clientId: string, fingerprint: string): Promise
 export function switchClientServer(name: string): Promise<void> {
   return sendJson("POST", "/api/v1/switch-server", { name });
 }
+
+export async function renewAcme(): Promise<void> {
+  const res = await fetch("/api/v1/acme/renew", {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (res.status === 403) throw new Error("forbidden: admin role required");
+  if (res.status === 404 || res.status === 501) throw new Error("ACME not enabled");
+  if (!res.ok) throw new Error(`POST /api/v1/acme/renew -> ${res.status}`);
+}

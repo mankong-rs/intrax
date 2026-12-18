@@ -776,8 +776,60 @@ async fn tls_connect(
     .map_err(|e| e.to_string())
 }
 
-async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
+fn valid_header_name(name: &str) -> bool {
+  !name.is_empty()
+    && name.len() <= 128
+    && name
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn percent_decode(input: &str) -> String {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = (
+        (bytes[i + 1] as char).to_digit(16),
+        (bytes[i + 2] as char).to_digit(16),
+      )
+    {
+      out.push(((hi << 4) | lo) as u8);
+      i += 3;
+      continue;
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 解析 OTLP headers env 值：逗号分隔 `key=value`，值支持 `%XX` 百分号编码；非法条目丢弃。
+fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  for part in raw.split(',') {
+    let Some((k, v)) = part.split_once('=') else {
+      continue;
+    };
+    let key = k.trim();
+    let value = percent_decode(v.trim());
+    if valid_header_name(key) && !value.contains('\r') && !value.contains('\n') && !value.is_empty()
+    {
+      out.push((key.to_string(), value));
+    }
+  }
+  out
+}
+
+async fn post_json(url: &str, headers: &[(String, String)], body: &[u8]) -> Result<(), String> {
   let u = parse_url(url)?;
+  for (k, v) in headers {
+    if !valid_header_name(k) || v.contains('\r') || v.contains('\n') {
+      return Err("invalid HTTP header for telemetry request".into());
+    }
+  }
   let tcp = TcpStream::connect((u.host, u.port))
     .await
     .map_err(|e| e.to_string())?;
@@ -787,12 +839,17 @@ async fn post_json(url: &str, body: &[u8]) -> Result<(), String> {
   } else {
     format!("{}:{}", u.host, u.port)
   };
+  let mut extra = String::new();
+  for (k, v) in headers {
+    extra.push_str(&format!("{k}: {v}\r\n"));
+  }
   let head = format!(
-    "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: intrax/{}\r\n\r\n",
+    "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: intrax/{}\r\n{}\r\n",
     u.path,
     host_header,
     body.len(),
-    env!("CARGO_PKG_VERSION")
+    env!("CARGO_PKG_VERSION"),
+    extra
   );
   let response = if u.tls {
     let mut tls = tls_connect(tcp, u.host).await?;
@@ -847,6 +904,18 @@ pub async fn spawn_telemetry_exporter(
     .service_name
     .clone()
     .unwrap_or_else(|| default_service_name.to_string());
+  let extra_headers = match config.headers_env.as_deref() {
+    Some(var) => match std::env::var(var) {
+      Ok(raw) => parse_otlp_headers(&raw),
+      Err(_) => {
+        tracing::warn!(
+          "telemetry.headers_env {var} is not set; exporting without custom OTLP headers"
+        );
+        Vec::new()
+      }
+    },
+    None => Vec::new(),
+  };
   let (tx, mut rx) = mpsc::channel::<TelemetrySpan>(EVENT_QUEUE_CAPACITY);
   let stats = Arc::new(Stats::default());
   let handle = TelemetryHandle {
@@ -887,7 +956,11 @@ pub async fn spawn_telemetry_exporter(
           metrics.extend(source(&sys));
           let metrics_json = build_metrics_payload(&service_name, &metrics, now_unix_nanos());
           let metrics_body = serde_json::to_vec(&metrics_json).unwrap_or_default();
-          let res = tokio::time::timeout(timeout, post_json(&metrics_url, &metrics_body)).await;
+          let res = tokio::time::timeout(
+            timeout,
+            post_json(&metrics_url, &extra_headers, &metrics_body),
+          )
+          .await;
           let result = match res {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e),
@@ -900,7 +973,11 @@ pub async fn spawn_telemetry_exporter(
           if !span_batch.is_empty() {
             let traces_json = build_traces_payload(&service_name, &span_batch);
             let traces_body = serde_json::to_vec(&traces_json).unwrap_or_default();
-            let res = tokio::time::timeout(timeout, post_json(&traces_url, &traces_body)).await;
+            let res = tokio::time::timeout(
+              timeout,
+              post_json(&traces_url, &extra_headers, &traces_body),
+            )
+            .await;
             let result = match res {
               Ok(Ok(())) => Ok(()),
               Ok(Err(e)) => Err(e),
@@ -1051,6 +1128,44 @@ mod tests {
     assert!(prom.contains("intrax_telemetry_enabled 0"));
   }
 
+  #[test]
+  fn parse_headers_env_supports_percent_encoding_and_drops_invalid_entries() {
+    let parsed = parse_otlp_headers(
+      "Authorization=Bearer%20tok, X-Test=ok, malformed, =empty, bad key=v, X-Empty=, X-Bad=a\nb, X-Tab=\t",
+    );
+    assert_eq!(
+      parsed,
+      vec![
+        ("Authorization".to_string(), "Bearer tok".to_string()),
+        ("X-Test".to_string(), "ok".to_string()),
+      ]
+    );
+    assert!(parse_otlp_headers("").is_empty());
+  }
+
+  #[tokio::test]
+  async fn post_json_sends_custom_headers_and_accepts_2xx() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      let mut buf = vec![0u8; 4096];
+      let n = socket.read(&mut buf).await.unwrap();
+      let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+      let _ = socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
+      request
+    });
+    let headers = vec![("Authorization".to_string(), "Bearer token-abc".to_string())];
+    post_json(&format!("http://{addr}/v1/metrics"), &headers, b"{}")
+      .await
+      .unwrap();
+    let request = server.await.unwrap();
+    assert!(request.starts_with("POST /v1/metrics HTTP/1.1\r\n"));
+    assert!(request.contains("Authorization: Bearer token-abc\r\n"));
+  }
+
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn exporter_posts_metrics_and_traces_to_mock_collector() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1132,6 +1247,7 @@ mod tests {
       enabled: true,
       otlp_endpoint: Some(format!("http://{addr}")),
       service_name: Some("intrax-test".into()),
+      headers_env: None,
       interval_secs: 1,
       timeout_secs: 2,
     };
@@ -1182,6 +1298,7 @@ mod tests {
       enabled: true,
       otlp_endpoint: Some("http://127.0.0.1:1".into()),
       service_name: None,
+      headers_env: None,
       interval_secs: 1,
       timeout_secs: 1,
     };

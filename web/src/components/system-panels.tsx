@@ -563,7 +563,17 @@ export function MuxCard({
   );
 }
 
-export function AcmeCard({ acme }: { acme?: AcmeStatus | null }) {
+export function AcmeCard({
+  acme,
+  onRenew,
+  canRenew = true,
+  renewing = false,
+}: {
+  acme?: AcmeStatus | null;
+  onRenew?: () => void | Promise<void>;
+  canRenew?: boolean;
+  renewing?: boolean;
+}) {
   if (!acme) return null;
   return (
     <Card>
@@ -579,6 +589,16 @@ export function AcmeCard({ acme }: { acme?: AcmeStatus | null }) {
           <Badge variant="outline" className="font-mono">
             renew_before={acme.renew_before_days}d
           </Badge>
+          {onRenew ? (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!canRenew || renewing || !acme.enabled}
+              onClick={() => void onRenew()}
+            >
+              {renewing ? "请求中…" : "立即检查/续期"}
+            </Button>
+          ) : null}
         </div>
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
           <Field label="domains" value={acme.domains.join(", ") || "—"} />

@@ -7,13 +7,14 @@
 生产可用性收口、ACME 自动证书与可观测增强：
 
 - **ACME HTTP-01 自动证书（默认关闭）**：
-  - 新增 `[acme]` 配置（`enabled`/`domains`/`email`/`directory_url`/`storage_dir`/`renew_before_days`/`check_interval_secs`）与严格校验；启用要求同时配置 `http_port`（HTTP-01 挑战）与 `https_port`（HTTPS 终结）。
+  - 新增 `[acme]` 配置（`enabled`/`domains`/`email`/`directory_url`/`storage_dir`/`renew_before_days`/`check_interval_secs`/`timeout_secs`）与严格校验；启用要求同时配置 `http_port`（HTTP-01 挑战）与 `https_port`（HTTPS 终结）；单次 ACME 操作受 `timeout_secs` 限制，避免 ACME 服务端停滞阻塞启动/续期。
   - ACME 证书专用于 HTTPS 访客终结，自动解析为 `<storage_dir>/cert.pem`/`key.pem`（0600 原子写），不覆盖控制面 mTLS/QUIC 内部 CA 证书；账号凭据 `account.json`（0600）记录 directory 并拒绝不匹配目录静默复用。
   - 首次无有效证书时启动阶段临时绑定 `http_port` 完成签发（失败则启动失败并报错）；已有证书时后台到期前自动续期，成功后调用 runtime 热替换 HTTPS 终结证书，失败保留旧证书并指数退避重试。
   - HTTP 路由优先响应 `GET /.well-known/acme-challenge/<token>`（不进隧道路由/ACL/流计数）；审计 `acme.issued`/`acme.renewed`/`acme.failed`/`acme.reload_failed`、告警与 Prometheus `intrax_acme_*` 指标；`/api/v1/system.acme` 与 System 页「ACME 自动证书」卡片展示状态，证书列表 kind=`acme`。
+  - 面板 admin 可通过 System 页「立即检查/续期」按钮或 `POST /api/v1/acme/renew` 请求后台续期任务立即执行一次强制签发（审计 `acme.renew_requested`，viewer 403）。
   - 使用 `instant-acme` 0.8（ring 后端）并增加本地 mock ACME HTTPS 集成测试，覆盖账号/下单/HTTP-01/ready/finalize/下载、0600 落盘与账号目录校验。
 - **可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭）**：
-  - 新增 server/client `[telemetry]` 配置（`enabled`/`otlp_endpoint`/`service_name`/`interval_secs`/`timeout_secs`）；默认关闭，保留 Prometheus 为主指标通道；配置变更需重启。
+  - 新增 server/client `[telemetry]` 配置（`enabled`/`otlp_endpoint`/`service_name`/`headers_env`/`interval_secs`/`timeout_secs`）；默认关闭，保留 Prometheus 为主指标通道；配置变更需重启。可选 `headers_env` 从环境变量读取 OTLP 附加 HTTP 头（`key=value,key2=value2`，值支持 `%XX` 编码），避免把 collector 凭据写入配置文件。
   - 轻量 exporter 向 `<otlp_endpoint>/v1/metrics` 与 `/v1/traces` 周期导出主机/进程、运行态、mux/fastpath、tunnel/client、ACME 指标，以及 session/flow.relay/mux.connection/config.reload/acme.issue/failover spans（带 `request.id` 等脱敏属性）；有界队列丢弃计数，不阻塞热路径。
   - `/api/v1/system.telemetry`、`/metrics`（`intrax_telemetry_*`）与 System 页「OpenTelemetry 导出」卡片展示导出状态；补齐客户端 OpenFlow 生命周期流级计数（mux/legacy/UDP），面板 active/total flows 收敛。
 - **mux 观测与健壮性**：

@@ -406,6 +406,8 @@ pub struct TelemetryConfig {
   pub enabled: bool,
   pub otlp_endpoint: Option<String>,
   pub service_name: Option<String>,
+  /// 可选环境变量名，内容为 OTLP HTTP 附加头（`key=value,key2=value2`，值支持 `%XX` 编码）。
+  pub headers_env: Option<String>,
   pub interval_secs: u64,
   pub timeout_secs: u64,
 }
@@ -416,6 +418,7 @@ impl Default for TelemetryConfig {
       enabled: false,
       otlp_endpoint: None,
       service_name: None,
+      headers_env: None,
       interval_secs: DEFAULT_TELEMETRY_INTERVAL_SECS,
       timeout_secs: DEFAULT_TELEMETRY_TIMEOUT_SECS,
     }
@@ -445,6 +448,17 @@ impl TelemetryConfig {
         "telemetry.service_name must be 1..=128 [A-Za-z0-9._-]".into(),
       ));
     }
+    if let Some(var) = &self.headers_env {
+      let mut bytes = var.bytes();
+      let first_ok = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+      if !first_ok || var.len() > 128 || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(IntraxError::InvalidData(
+          "telemetry.headers_env must be a valid environment variable name".into(),
+        ));
+      }
+    }
     if let Some(endpoint) = &self.otlp_endpoint
       && (!(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
         || endpoint.chars().any(char::is_whitespace))
@@ -472,6 +486,7 @@ pub const DEFAULT_ACME_DIRECTORY_URL: &str = "https://acme-v02.api.letsencrypt.o
 pub const DEFAULT_ACME_STORAGE_DIR: &str = "acme";
 pub const DEFAULT_ACME_RENEW_BEFORE_DAYS: u32 = 30;
 pub const DEFAULT_ACME_CHECK_INTERVAL_SECS: u64 = 3600;
+pub const DEFAULT_ACME_TIMEOUT_SECS: u64 = 120;
 
 fn validate_acme_domain(domain: &str) -> Result<(), IntraxError> {
   let bad = || {
@@ -510,6 +525,8 @@ pub struct AcmeConfig {
   pub storage_dir: String,
   pub renew_before_days: u32,
   pub check_interval_secs: u64,
+  /// 单次 ACME 下单/挑战/签发操作超时（秒），避免 ACME 服务端停滞阻塞启动或续期任务。
+  pub timeout_secs: u64,
 }
 
 impl Default for AcmeConfig {
@@ -522,6 +539,7 @@ impl Default for AcmeConfig {
       storage_dir: DEFAULT_ACME_STORAGE_DIR.to_string(),
       renew_before_days: DEFAULT_ACME_RENEW_BEFORE_DAYS,
       check_interval_secs: DEFAULT_ACME_CHECK_INTERVAL_SECS,
+      timeout_secs: DEFAULT_ACME_TIMEOUT_SECS,
     }
   }
 }
@@ -561,6 +579,11 @@ impl AcmeConfig {
     if self.check_interval_secs == 0 || self.check_interval_secs > 86_400 {
       return Err(IntraxError::InvalidData(
         "acme.check_interval_secs must be 1..=86400".into(),
+      ));
+    }
+    if self.timeout_secs == 0 || self.timeout_secs > 600 {
+      return Err(IntraxError::InvalidData(
+        "acme.timeout_secs must be 1..=600".into(),
       ));
     }
     if !(self.directory_url.starts_with("https://") || self.directory_url.starts_with("http://"))

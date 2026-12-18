@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,14 +18,29 @@ import {
 } from "@/components/system-panels";
 import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
-import { fetchSystem } from "@/lib/api";
+import { fetchSystem, renewAcme } from "@/lib/api";
 import { usePolling } from "@/lib/hooks";
 import { useAppStore } from "@/store/app";
 
 export function System() {
   const meta = useAppStore((s) => s.meta);
   const role = useAppStore((s) => s.role);
+  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
+  const [renewing, setRenewing] = useState(false);
   const { data, error, loading, updatedAt } = usePolling(fetchSystem, 5000, true);
+
+  const requestAcmeRenew = async () => {
+    if (renewing) return;
+    setRenewing(true);
+    try {
+      await renewAcme();
+      toast.success("已请求 ACME 检查/续期");
+    } catch (e) {
+      toast.error(`ACME 续期请求失败: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setRenewing(false);
+    }
+  };
 
   if (loading && !data) {
     return <Empty title="加载系统信息…" />;
@@ -117,7 +134,12 @@ export function System() {
         }
       />
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <AcmeCard acme={data.acme} />
+        <AcmeCard
+          acme={data.acme}
+          onRenew={role === "server" ? requestAcmeRenew : undefined}
+          canRenew={canWrite}
+          renewing={renewing}
+        />
         <TelemetryCard telemetry={data.telemetry} />
       </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

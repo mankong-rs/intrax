@@ -180,6 +180,10 @@ pub async fn serve(
       .route("/api/v1/audit", get(audit_handler))
       .route("/api/v1/audit/export", get(audit_export_handler))
       .route("/api/v1/config/reload", axum::routing::post(reload_handler))
+      .route(
+        "/api/v1/acme/renew",
+        axum::routing::post(acme_renew_handler),
+      )
       .route("/api/v1/sessions", get(sessions_handler))
       .route(
         "/api/v1/sessions/{owner}/disconnect",
@@ -1184,6 +1188,31 @@ async fn reload_handler(
   }
 }
 
+async fn acme_renew_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
+  let Some(acme) = &state.acme else {
+    return (StatusCode::NOT_IMPLEMENTED, "acme not enabled").into_response();
+  };
+  if !acme.request_renewal() {
+    return (StatusCode::NOT_IMPLEMENTED, "acme not enabled").into_response();
+  }
+  if let Some(audit) = &state.audit {
+    let _ = audit.record(AuditEvent::new(
+      "acme.renew_requested",
+      &principal.name,
+      "acme",
+      "ok",
+    ));
+  }
+  (
+    StatusCode::ACCEPTED,
+    Json(serde_json::json!({"requested": true})),
+  )
+    .into_response()
+}
+
 async fn sessions_handler(State(state): State<AppState>) -> Response {
   match &state.core {
     Some(core) => Json(core.sessions().await).into_response(),
@@ -1885,6 +1914,33 @@ mod tests {
     assert_eq!(limiter.limits_config().default.daily_egress_bytes, 9);
 
     let disabled = reload_handler(
+      State(state(None, None)),
+      Extension(Principal::anonymous_admin()),
+    )
+    .await;
+    assert_eq!(disabled.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn acme_renew_handler_accepts_enabled_and_rejects_disabled() {
+    let tmp = TempDir::new("acme-renew");
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let cfg = intrax_core::config::AcmeConfig {
+      enabled: true,
+      domains: vec!["app.example.com".into()],
+      ..Default::default()
+    };
+    let status = Arc::new(AcmeStatus::new(&cfg));
+    let mut s = state(None, None);
+    s.acme = Some(status);
+    s.audit = Some(audit.clone());
+    let resp = acme_renew_handler(State(s), Extension(Principal::anonymous_admin())).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let events = audit.query(Some("acme.renew_requested"), None, 10);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].actor, "anonymous");
+
+    let disabled = acme_renew_handler(
       State(state(None, None)),
       Extension(Principal::anonymous_admin()),
     )

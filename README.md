@@ -99,17 +99,17 @@ intrax-server gencert ./certs
 | `audit_max_files`    | u32?    | 审计保留文件数（含当前，1..=100），默认 5；轮转为 `.1..N` |
 | `[auth]`             | table?  | v0.7 客户端认证：`mode = "legacy|registry"`，registry 需 `registry_file`（clients.json） |
 | `[access.tunnels."<id>"]` | table? | v0.7 访客访问策略：`allow_cidrs`/`deny_cidrs`（v4/v6 CIDR，deny 优先）、HTTP/HTTPS 终结 Basic Auth（argon2id/bcrypt 哈希） |
-| `[acme]`             | table?  | v0.8 ACME HTTP-01 自动证书（默认关闭）：`enabled`/`domains`/`email`/`directory_url`/`storage_dir`/`renew_before_days`/`check_interval_secs`；启用需 `http_port` 与 `https_port` |
-| `[telemetry]`        | table?  | v0.8 可选 OTLP/HTTP JSON 导出（默认关闭）：`enabled`/`otlp_endpoint`/`service_name`/`interval_secs`/`timeout_secs` |
+| `[acme]`             | table?  | v0.8 ACME HTTP-01 自动证书（默认关闭）：`enabled`/`domains`/`email`/`directory_url`/`storage_dir`/`renew_before_days`/`check_interval_secs`/`timeout_secs`；启用需 `http_port` 与 `https_port` |
+| `[telemetry]`        | table?  | v0.8 可选 OTLP/HTTP JSON 导出（默认关闭）：`enabled`/`otlp_endpoint`/`service_name`/`headers_env`/`interval_secs`/`timeout_secs` |
 | `data_mux`           | string? | TCP 数据面多路复用 `off`（默认）/`auto`；双方 auto 且协议 v1.3 协商成功启用 |
 | `data_mux_connections` | u32?  | mux 持久连接数上限 1..=16，默认 4（服务端为每会话连接上限） |
 | `data_mux_streams`   | u32?    | 单条 mux 连接最大流数 1..=4096，默认 512（协商取双方较小值） |
 
 > `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6/v0.7 起 SIGHUP/面板 reload 热更新证书（TLS/HTTPS/CA/QUIC）、注册 token、`[identity]`、`[[dashboard_tokens]]`、`[limits]`、`[alerts]`、`[access]`（新连接/新请求生效，旧连接保持）、`ledger_flush_secs` 与 `clients.json` 注册表；QUIC 经 `Endpoint::set_server_config` 轮换证书且不中断旧连接；审计轮转/日志路径、bind/端口、`auth` 模式/registry_file、`data_mux*`、`transport`、`[linux]`、`[acme]`、`[telemetry]` 等需重启（reload warnings 明确提示）。客户端 SIGHUP 重新加载凭据、多服务端列表、failover/failback 与 data_mux/面板 tokens 后重连生效；`[telemetry]` 变更需重启。
 >
-> **ACME 自动证书（v0.8）**：`[acme] enabled=true` 时为 HTTPS 访客终结（`https_port`）通过 HTTP-01 自动签发/续期证书；`http_port` 用于响应 `/.well-known/acme-challenge/<token>`（不进入隧道路由/ACL/计数），证书与账号密钥以 0600 原子写入 `storage_dir`（`account.json`/`cert.pem`/`key.pem`），续期成功后自动热替换 HTTPS 终止证书；控制面 mTLS/QUIC 仍使用内部 CA 的 `tls_cert_path`/`ca_cert_path`，不会被 ACME 覆盖。状态与指标见 `/api/v1/system.acme`、`intrax_acme_*`、System 页「ACME 自动证书」卡片。首次无有效证书启动时需可绑定 `http_port`，失败则启动失败并输出原因。
+> **ACME 自动证书（v0.8）**：`[acme] enabled=true` 时为 HTTPS 访客终结（`https_port`）通过 HTTP-01 自动签发/续期证书；`http_port` 用于响应 `/.well-known/acme-challenge/<token>`（不进入隧道路由/ACL/计数），证书与账号密钥以 0600 原子写入 `storage_dir`（`account.json`/`cert.pem`/`key.pem`），单次 ACME 操作受 `timeout_secs` 限制；续期成功后自动热替换 HTTPS 终止证书；控制面 mTLS/QUIC 仍使用内部 CA 的 `tls_cert_path`/`ca_cert_path`，不会被 ACME 覆盖。状态与指标见 `/api/v1/system.acme`、`intrax_acme_*`、System 页「ACME 自动证书」卡片，admin 可点击「立即检查/续期」或调用 `POST /api/v1/acme/renew` 触发一次强制续期（审计 `acme.renew_requested`）。首次无有效证书启动时需可绑定 `http_port`，失败则启动失败并输出原因。
 >
-> **OpenTelemetry 导出（v0.8）**：`[telemetry] enabled=true` 且配置 `otlp_endpoint` 时，server/client 周期向 `<endpoint>/v1/metrics` 与 `/v1/traces` 发送 OTLP/HTTP JSON（默认 15s 一次，默认关闭）；导出主机/进程、运行态、mux/fastpath、隧道/客户端与 ACME 指标，以及 session/flow/mux/config.reload/acme/failover spans（有界队列、丢弃计数、不阻塞热路径）。状态见 `/api/v1/system.telemetry`、`intrax_telemetry_*` 与 System 页「OpenTelemetry 导出」卡片；`[telemetry]`/`[acme]` 变更需重启，续期证书热轮换不受影响。
+> **OpenTelemetry 导出（v0.8）**：`[telemetry] enabled=true` 且配置 `otlp_endpoint` 时，server/client 周期向 `<endpoint>/v1/metrics` 与 `/v1/traces` 发送 OTLP/HTTP JSON（默认 15s 一次，默认关闭）；导出主机/进程、运行态、mux/fastpath、隧道/客户端与 ACME 指标，以及 session/flow/mux/config.reload/acme/failover spans（有界队列、丢弃计数、不阻塞热路径）。可选 `headers_env` 指向环境变量（`key=value,key2=value2`，`%XX` 编码值）附加 collector 认证头，避免写入配置文件。状态见 `/api/v1/system.telemetry`、`intrax_telemetry_*` 与 System 页「OpenTelemetry 导出」卡片；`[telemetry]`/`[acme]` 变更需重启，续期证书热轮换不受影响。
 > 面板支持多 token 角色（`viewer`/`admin`，legacy `dashboard_token` 视为 admin，viewer 写操作 403）；`[identity] bind="warn|enforce"` 可将 `client_id` 绑定到客户端叶子证书 SHA-256 指纹（错误码 11）。`[alerts]` 可选配置 Webhook JSON 与 SMTP 告警（默认关闭，支持热更新）。详见 `docs/usage.md` 与 `packaging/*.toml.example`。
 >
 > 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
@@ -232,7 +232,7 @@ intrax-server server.toml
 | `data_mux`         | string? | TCP 数据面多路复用 `off`（默认）/`auto`；需服务端同时 auto |
 | `data_mux_connections` | u32? | 客户端持久 mux 连接池上限 1..=16，默认 4 |
 | `data_mux_streams` | u32?    | 单连接最大流数 1..=4096，默认 512 |
-| `[telemetry]`      | table?  | v0.8 可选 OTLP/HTTP JSON 导出（默认关闭）：`enabled`/`otlp_endpoint`/`service_name`/`interval_secs`/`timeout_secs` |
+| `[telemetry]`      | table?  | v0.8 可选 OTLP/HTTP JSON 导出（默认关闭）：`enabled`/`otlp_endpoint`/`service_name`/`headers_env`/`interval_secs`/`timeout_secs` |
 | `[linux]`          | table?  | Linux 平台加速开关 `ktls`/`zero_copy`（`off`/`auto`，默认 `off`） |
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。

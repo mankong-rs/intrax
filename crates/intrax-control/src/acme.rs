@@ -3,7 +3,7 @@
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -198,6 +198,8 @@ pub struct AcmeStatus {
   success_total: AtomicU64,
   failure_total: AtomicU64,
   next_check_at: AtomicU64,
+  force_renew: AtomicBool,
+  wake: tokio::sync::Notify,
   last_error: Mutex<Option<String>>,
 }
 
@@ -211,8 +213,24 @@ impl AcmeStatus {
       success_total: AtomicU64::new(0),
       failure_total: AtomicU64::new(0),
       next_check_at: AtomicU64::new(0),
+      force_renew: AtomicBool::new(false),
+      wake: tokio::sync::Notify::new(),
       last_error: Mutex::new(None),
     }
+  }
+
+  /// 请求后台续期任务立即执行一次签发（即使证书尚未到期）；未启用 ACME 返回 false。
+  pub fn request_renewal(&self) -> bool {
+    if !self.cfg.enabled {
+      return false;
+    }
+    self.force_renew.store(true, Ordering::Release);
+    self.wake.notify_one();
+    true
+  }
+
+  fn take_forced_renewal(&self) -> bool {
+    self.force_renew.swap(false, Ordering::AcqRel)
   }
 
   pub fn record_attempt(&self) {
@@ -494,15 +512,16 @@ async fn issue_certificate_with_builder<F>(
 where
   F: FnMut() -> Result<AccountBuilder, String>,
 {
-  let account = load_or_create_account(cfg, &mut factory).await?;
-  let identifiers: Vec<Identifier> = cfg.domains.iter().cloned().map(Identifier::Dns).collect();
-  let new_order = NewOrder::new(&identifiers);
-  let mut order = account
-    .new_order(&new_order)
-    .await
-    .map_err(|e| format!("ACME order create: {e}"))?;
+  let timeout_secs = cfg.timeout_secs.max(1);
   let mut inserted = Vec::new();
-  let result = async {
+  let work = async {
+    let account = load_or_create_account(cfg, &mut factory).await?;
+    let identifiers: Vec<Identifier> = cfg.domains.iter().cloned().map(Identifier::Dns).collect();
+    let new_order = NewOrder::new(&identifiers);
+    let mut order = account
+      .new_order(&new_order)
+      .await
+      .map_err(|e| format!("ACME order create: {e}"))?;
     let status = order.state().status;
     if status == OrderStatus::Pending {
       {
@@ -552,8 +571,11 @@ where
       .await
       .map_err(|e| format!("ACME certificate download: {e}"))?;
     install_certificate(cfg, &certificate_chain_pem, &private_key_pem)
-  }
-  .await;
+  };
+  let result = match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
+    Ok(result) => result,
+    Err(_) => Err(format!("ACME issuance timed out after {timeout_secs}s")),
+  };
   for token in inserted {
     store.remove(&token);
   }
@@ -722,8 +744,9 @@ pub fn spawn_renewal_task(
     let base_interval = cfg.check_interval_secs.max(1);
     let mut retry_delay = base_interval;
     loop {
+      let forced = status.take_forced_renewal();
       let cert = inspect_certificate("acme", &cfg.certificate_path());
-      let due = cert_needs_renewal(&cert, now_unix() as i64, cfg.renew_before_days);
+      let due = forced || cert_needs_renewal(&cert, now_unix() as i64, cfg.renew_before_days);
       let mut sleep_secs = base_interval;
       if due {
         status.record_attempt();
@@ -734,6 +757,7 @@ pub fn spawn_renewal_task(
         }
         match issue_certificate(&cfg, &store).await {
           Ok(info) => {
+            status.force_renew.store(false, Ordering::Release);
             if let Some(span) = span.as_mut() {
               span.set_failed(false);
             }
@@ -784,6 +808,7 @@ pub fn spawn_renewal_task(
             break;
           }
         }
+        _ = status.wake.notified() => {}
       }
     }
   })
@@ -807,6 +832,7 @@ mod tests {
       ),
       renew_before_days: 30,
       check_interval_secs: 3600,
+      timeout_secs: 120,
     }
   }
 
@@ -908,6 +934,55 @@ mod tests {
     let snap = status.snapshot();
     assert_eq!(snap.renewals_success_total, 1);
     assert!(snap.last_error.is_none());
+  }
+
+  #[tokio::test]
+  async fn request_renewal_wakes_enabled_status_only() {
+    let cfg = test_cfg();
+    let status = AcmeStatus::new(&cfg);
+    let wait = status.wake.notified();
+    assert!(status.request_renewal());
+    tokio::time::timeout(Duration::from_millis(100), wait)
+      .await
+      .expect("wake notification should resolve");
+    assert!(status.take_forced_renewal());
+    let mut disabled_cfg = cfg.clone();
+    disabled_cfg.enabled = false;
+    let disabled = AcmeStatus::new(&disabled_cfg);
+    assert!(!disabled.request_renewal());
+  }
+
+  #[tokio::test]
+  async fn startup_skips_issuance_when_existing_certificate_is_valid() {
+    let mut cfg = test_cfg();
+    let dir = PathBuf::from(&cfg.storage_dir);
+    let certs_dir = dir.join("certs");
+    intrax_io::cert::gencert_files(&certs_dir).unwrap();
+    let storage = dir.join("acme");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::copy(certs_dir.join("server.crt"), storage.join("cert.pem")).unwrap();
+    std::fs::copy(certs_dir.join("server.key"), storage.join("key.pem")).unwrap();
+    cfg.storage_dir = storage.to_string_lossy().into_owned();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let status = AcmeStatus::new(&cfg);
+    let result = ensure_startup_certificate(
+      &cfg,
+      "127.0.0.1",
+      port,
+      &AcmeChallengeStore::new(),
+      &status,
+      &AcmeObservability::default(),
+    )
+    .await;
+    assert!(
+      result.is_ok(),
+      "valid cert should skip initial issuance: {result:?}"
+    );
+    assert!(!cfg.account_path().exists());
+    assert_eq!(status.snapshot().renewals_success_total, 0);
+    drop(occupied);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]
@@ -1196,6 +1271,7 @@ mod tests {
       storage_dir: dir.join("acme").to_string_lossy().into_owned(),
       renew_before_days: 30,
       check_interval_secs: 3600,
+      timeout_secs: 120,
     };
     let result = issue_certificate_with_builder(&cfg, &store, || {
       Account::builder_with_root(&ca_pem_path).map_err(|e| format!("ACME test client init: {e}"))

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { System } from "./System";
 import { useAppStore } from "@/store/app";
@@ -21,7 +21,7 @@ describe("System page", () => {
       role: "server",
       meta: { role: "server", version: "0.4.0", protocol_version: "1.2" },
     });
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       jsonResponse({
         build: {
           version: "0.4.0",
@@ -178,6 +178,16 @@ describe("System page", () => {
     expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
     expect(await screen.findByText("http://127.0.0.1:4318")).toBeInTheDocument();
     expect(await screen.findByText("4 ok / 0 failed")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "立即检查/续期" }));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([input, init]) =>
+            String(input) === "/api/v1/acme/renew" &&
+            (init as RequestInit | undefined)?.method === "POST",
+        ),
+      ).toBe(true),
+    );
     unmount();
   });
 
