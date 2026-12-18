@@ -69,7 +69,8 @@ token = "change-me"
 `data_mux`/`data_mux_connections`/`data_mux_streams`（TCP 数据面多路复用，默认关闭）、
 `[acme]`（v0.8 ACME HTTP-01 自动证书，默认关闭）、`[telemetry]`（v0.8 OTLP 导出，默认关闭）、
 `[share]`/`[inspector]`（v0.9 临时分享与请求观测，默认关闭）、`[oidc]`（v0.10 访客 OIDC/SSO，默认关闭）、
-`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
+`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。客户端可选 `local_dial_timeout_secs`（v0.12，本地目标拨号超时，
+默认 10，范围 1..=60；本地拨号失败时对 >=0.12.0 服务端直接发 `FlowClosed` 结束 pending flow，不再为失败拨号建数据连接）。完整字段见
 [server.toml.example](../packaging/server.toml.example) 或
 [README 第 3 节](../README.md#3-服务端配置servertoml)。
 
@@ -283,7 +284,18 @@ upstream_handshake_timeout_secs = 5 # 1..=30
 upstream_http2 = true   # 需 [http2] enabled=true；上游本地服务需支持 h2c prior knowledge
 ```
 
-- 已知限制：不支持 HTTP/3、h2 WebSocket（RFC 8441）、CONNECT 隧道、上游 TLS h2；HTTP/1.1 访客访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游。
+- 上游 TLS（v0.12，仅 HTTP/HTTPS 隧道；服务端经隧道 flow 与本地服务做 TLS 握手，客户端仍只转发字节，协议不变）：
+
+```toml
+[access.tunnels."https:api.example.com"]
+upstream_scheme = "https"       # http（默认）| https
+upstream_sni = "api.internal"   # 可选；缺省取隧道 domain（通配符隧道取访客 Host）
+upstream_ca_cert_path = "/etc/intrax/upstream-ca.pem" # 可选；自签/私有 CA（PEM），缺省使用内置根证书；无跳过校验
+```
+
+  ALPN 随 `upstream_http2`：`true` 仅 `h2`，`false` 仅 `http/1.1`；`upstream_http2=true` 但对端未协商到 `h2` 返回 502 并计入 `intrax_http_upstream_alpn_mismatch_total{tunnel}`（不静默降级）。`config validate --check-files` 校验 `upstream_ca_cert_path` 可解析。
+
+- 已知限制：不支持 HTTP/3、h2 WebSocket（RFC 8441）、CONNECT 隧道；HTTP/1.1 访客访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游。
 
 ### 隧道分组与健康检查（v0.11，协议 v1.4）
 

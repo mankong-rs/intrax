@@ -404,6 +404,10 @@ pub struct ServerCore {
   lb: Arc<LbConfig>,
   lb_runtime: Arc<std::sync::Mutex<LbRuntime>>,
   trace_context: TraceContextMode,
+  /// v0.12：上游 TLS 客户端配置缓存（access 热加载时清空）。
+  upstream_tls_cache: Arc<crate::upstream::UpstreamTlsCache>,
+  /// v0.12：`intrax_http_upstream_alpn_mismatch_total{tunnel}` 计数。
+  upstream_alpn_mismatch: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -521,14 +525,6 @@ pub(crate) struct FlowExchange {
 }
 
 impl FlowExchange {
-  pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-    self.reader.read(buf).await
-  }
-
-  pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<(), IoError> {
-    self.writer.write(data).await
-  }
-
   pub(crate) fn mark_failed(&self) {
     self.cleanup.mark_failed();
   }
@@ -1144,7 +1140,12 @@ impl ServerCore {
     }
     let stream = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
       Ok(Ok(s)) => s,
-      _ => {
+      failed => {
+        let reason = match failed {
+          Ok(Err(_)) => "flow closed by client (local dial failed)",
+          Err(_) => "data stream timeout",
+          Ok(Ok(_)) => unreachable!(),
+        };
         if let Some(c) = &tcounters {
           c.flow_ended(true);
         }
@@ -1155,8 +1156,8 @@ impl ServerCore {
           span.set_failed(true);
         }
         self.pending.lock().await.remove(&sid);
-        self.mark_member_failure(key, &owner, "data stream timeout");
-        return Err("data stream timeout".into());
+        self.mark_member_failure(key, &owner, reason);
+        return Err(reason.into());
       }
     };
     let (egress_targets, ingress_targets) =
@@ -1610,6 +1611,50 @@ impl ServerCore {
 
   pub fn set_access_config(&self, cfg: AccessConfig) {
     *self.access.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    // 上游 TLS 配置（CA/SNI/ALPN）随访问规则变化，清空缓存以便重新读取 CA 文件。
+    self.upstream_tls_cache.clear();
+  }
+
+  /// v0.12：按访问规则解析上游 TLS 参数（`upstream_scheme = https` 时返回 Some）。
+  pub(crate) fn upstream_tls(
+    &self,
+    rule: &intrax_core::config::TunnelAccessRule,
+    key: &TunnelKey,
+    request_host: Option<&str>,
+  ) -> Result<Option<crate::upstream::UpstreamTls>, crate::upstream::UpstreamError> {
+    crate::upstream::resolve_tls(&self.upstream_tls_cache, rule, key, request_host)
+  }
+
+  /// 上游连接/握手超时（复用 `[http2] upstream_handshake_timeout_secs`）。
+  pub(crate) fn upstream_handshake_timeout(&self) -> Duration {
+    Duration::from_secs(self.http2.upstream_handshake_timeout_secs.max(1))
+  }
+
+  /// v0.12：上游 ALPN 不匹配计数（`upstream_http2=true` 但对端未协商到 h2）。
+  pub(crate) fn record_upstream_alpn_mismatch(&self, tunnel: &str) {
+    let mut map = self
+      .upstream_alpn_mismatch
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    *map.entry(tunnel.to_string()).or_insert(0) += 1;
+  }
+
+  /// v0.12：上游 HTTP 指标（ALPN 不匹配）。
+  pub fn http_upstream_prometheus(&self) -> String {
+    let map = self
+      .upstream_alpn_mismatch
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let mut out = String::new();
+    out.push_str("# TYPE intrax_http_upstream_alpn_mismatch_total counter\n");
+    for (tunnel, n) in map.iter() {
+      out.push_str(&format!(
+        "intrax_http_upstream_alpn_mismatch_total{{tunnel=\"{}\", protocol=\"h2\"}} {}\n",
+        tunnel.replace('\\', "\\\\").replace('"', "\\\""),
+        n
+      ));
+    }
+    out
   }
 
   pub fn registry_path(&self) -> Option<std::path::PathBuf> {
@@ -2481,6 +2526,23 @@ impl ServerCore {
               Message::Ping(Ping { seq }) => {
                 control.send(&Message::Pong(Pong { seq })).await?;
               }
+              // v0.12：客户端本地拨号失败时直接告知服务端结束 pending flow（不再建立数据连接）。
+              // 移除 PendingFlow 会丢弃 oneshot 发送端，等待方立即得到失败并按被动失败结算。
+              Message::FlowClosed(FlowClosed { stream_id }) => {
+                let removed = self.pending.lock().await.remove(&stream_id);
+                match removed {
+                  Some(p) if p.owner == owner => {
+                    tracing::debug!("client reported local dial failure for flow {stream_id}");
+                  }
+                  Some(p) => {
+                    self.pending.lock().await.insert(stream_id, p);
+                    tracing::warn!(
+                      "flow closed message ignored: stream {stream_id} belongs to another owner"
+                    );
+                  }
+                  None => {}
+                }
+              }
               _ => {}
             }
           }
@@ -2816,6 +2878,8 @@ impl Server {
         http2: config.http2.clone(),
         lb: Arc::new(config.lb.clone()),
         lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
+        upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
+        upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         trace_context: config.telemetry.trace_context,
       },
     })
@@ -3129,6 +3193,8 @@ mod session_tests {
       http2: Http2Config::default(),
       lb: Arc::new(LbConfig::default()),
       lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
+      upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
+      upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
       trace_context: TraceContextMode::Off,
     }
   }

@@ -20,6 +20,7 @@ const TOML_PATH_KEYS: &[&str] = &[
   "ledger_dir",
   "audit_log",
   "dns_hook",
+  "upstream_ca_cert_path",
 ];
 
 const ALLOWED_HELPERS: &[&str] = &[

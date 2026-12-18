@@ -69,6 +69,10 @@ dashboard_bind = "127.0.0.1"
 # remove_response_headers = ["Server"]
 # v0.11：gRPC/HTTP/2 上游（需 [http2] enabled=true；本地服务需支持 h2c prior knowledge；默认 false）
 # upstream_http2 = true
+# v0.12：上游 TLS（在服务端经隧道 flow 与本地服务握手；客户端仍只转发字节，协议不变；仅 HTTP/HTTPS 隧道）
+# upstream_scheme = "https"           # http（默认）| https
+# upstream_sni = "api.internal"       # 可选；上游证书 SNI/校验名，缺省取隧道 domain（通配符隧道用访客 Host）
+# upstream_ca_cert_path = "/etc/intrax/upstream-ca.pem" # 可选；自签/私有 CA（PEM）；缺省使用内置根证书；无跳过校验开关
 # 禁止逐跳/帧界定/转发敏感头（Host/Connection/Content-Length/Transfer-Encoding/Upgrade/X-Forwarded-*/X-Request-Id 等）。
 
 

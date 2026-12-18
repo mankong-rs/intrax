@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use intrax_core::capability::EXT_DATA_MUX;
 use intrax_core::config::{DataMuxMode, FailbackMode, ServerEndpoint};
-use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
+use intrax_core::msg::{FlowClosed, Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
 use intrax_core::{
   ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelSpec,
   TunnelType,
@@ -27,8 +27,6 @@ const REGISTER_RETRIES: u32 = 10;
 const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// 与 IntraxError::PortConflict 对应的控制面错误码。
 const PORT_CONFLICT_CODE: u16 = 4;
-/// v0.11.3：本地目标拨号超时；超时按拨号失败处理，避免挂起的拨号长期占用任务。
-const LOCAL_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 同时进行的数据流握手上限（v0.12 并发打开数据流）；超出的打开请求排队等待。
 const MAX_CONCURRENT_OPENS: usize = 64;
 
@@ -49,7 +47,26 @@ struct LocalDial {
   result: Result<DialConnected, (String, ClientFlowGuard)>,
 }
 
+/// v0.12：服务端是否支持客户端发来的 `FlowClosed`（本地拨号失败时免建数据连接）。
+///
+/// 设计 §2 约定 M1–M4 协议保持 v1.4、不新增 TLV 与能力位，因此按 `HelloResponse.server_version`
+/// 判定：`0.12.0+` 视为支持；缺失/无法解析/旧版本一律按旧服务端行为（开流即关传 EOF）。
+pub(crate) fn supports_flow_closed(server_version: Option<&str>) -> bool {
+  let Some(v) = server_version else {
+    return false;
+  };
+  let mut parts = v.trim().trim_start_matches('v').split('.');
+  let major = parts.next().and_then(|p| p.parse::<u64>().ok());
+  let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
+  match (major, minor) {
+    (Some(maj), _) if maj >= 1 => true,
+    (Some(0), Some(min)) => min >= 12,
+    _ => false,
+  }
+}
+
 /// v0.11.3：在独立任务中拨号本地目标，结果经通道交回控制循环（不阻塞控制循环）。
+#[allow(clippy::too_many_arguments)]
 fn spawn_local_dial(
   tx: mpsc::UnboundedSender<LocalDial>,
   stream_id: u32,
@@ -58,15 +75,12 @@ fn spawn_local_dial(
   spec: &TunnelSpec,
   counters: Option<Arc<intrax_metrics::Counters>>,
   guard: ClientFlowGuard,
+  timeout: Duration,
 ) {
   let host = spec.local_host.clone();
   let port = spec.local_port;
   tokio::spawn(async move {
-    let outcome = tokio::time::timeout(
-      LOCAL_DIAL_TIMEOUT,
-      TcpStream::connect((host.as_str(), port)),
-    )
-    .await;
+    let outcome = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port))).await;
     let (socket, reason) = match outcome {
       Ok(Ok(socket)) => {
         // 交互式/请求-应答流量（gRPC 双向流、小请求）在本地链路上不要被 Nagle 延迟。
@@ -81,7 +95,7 @@ fn spawn_local_dial(
         None,
         Some(format!(
           "connect local {host}:{port} timed out after {}s",
-          LOCAL_DIAL_TIMEOUT.as_secs()
+          timeout.as_secs()
         )),
       ),
     };
@@ -620,6 +634,9 @@ impl Client {
       ))));
     }
     let supports_groups = resp.negotiated_version.minor >= 4;
+    // v0.12：服务端 >= 0.12.0 才处理客户端发来的 FlowClosed（不新增协议能力位，按版本判定）。
+    let flow_closed_supported = supports_flow_closed(resp.server_version.as_deref());
+    let local_dial_timeout = Duration::from_secs(cfg.local_dial_timeout_secs.max(1));
     if let Some(st) = &self.state {
       st.set_mux_status(false, 0, 0, 0);
     }
@@ -870,6 +887,7 @@ impl Client {
                     spec,
                     counters,
                     flow_guard,
+                    local_dial_timeout,
                   );
                 }
               } else {
@@ -929,6 +947,22 @@ impl Client {
               m.fallback_total,
             );
           }
+          // v0.12：拨号失败且服务端 >= 0.12.0 时直接发送 FlowClosed 结束 pending flow，
+          // 不再为失败拨号建立数据连接（旧服务端保持 v0.11.3 的“开流后立即关闭”以传 EOF）。
+          let result = match result {
+            Err((reason, guard)) if flow_closed_supported => {
+              if let Err(e) = control
+                .send(&Message::FlowClosed(FlowClosed { stream_id }))
+                .await
+              {
+                tracing::warn!("send flow closed failed: {e}");
+              }
+              tracing::warn!("{reason}");
+              drop(guard);
+              continue;
+            }
+            other => other,
+          };
           if let Some(opener) = &data_opener {
             let opener = opener.clone();
             let state = self.state.clone();
@@ -1266,6 +1300,7 @@ mod flow_open_tests {
     outgoing: mpsc::UnboundedSender<Message>,
     key: TunnelKey,
     flows: u32,
+    server_version: Option<String>,
   }
 
   #[async_trait::async_trait]
@@ -1280,7 +1315,7 @@ mod flow_open_tests {
         negotiated_version: ProtocolVersion::CURRENT,
         session_id: 1,
         error: None,
-        server_version: None,
+        server_version: self.server_version.clone(),
         server_platform: None,
         mux_token: None,
       }));
@@ -1341,6 +1376,7 @@ mod flow_open_tests {
         selector: TunnelSelector::Port(40000),
       },
       flows: FLOWS as u32,
+      server_version: None,
     };
     let server = ServerEndpoint {
       name: "primary".into(),
@@ -1383,5 +1419,130 @@ mod flow_open_tests {
     let _ = gate_tx.send(true);
     session.abort();
     accept_task.abort();
+  }
+
+  #[test]
+  fn flow_closed_supported_only_for_v012_plus() {
+    assert!(!supports_flow_closed(None));
+    assert!(!supports_flow_closed(Some("")));
+    assert!(!supports_flow_closed(Some("garbage")));
+    assert!(!supports_flow_closed(Some("0.11.3")));
+    assert!(!supports_flow_closed(Some("0.11.99")));
+    assert!(supports_flow_closed(Some("0.12.0")));
+    assert!(supports_flow_closed(Some("0.12.5")));
+    assert!(supports_flow_closed(Some("v0.12.0")));
+    assert!(supports_flow_closed(Some("1.0.0")));
+  }
+
+  /// 拨号失败场景：本地目标指向不可达的 TEST-NET-1（192.0.2.1:9，1 秒超时即失败）。
+  async fn run_dial_failure(
+    server_version: Option<&str>,
+  ) -> (
+    Vec<Message>,
+    Arc<GatedOpener>,
+    tokio::task::JoinHandle<Result<SessionExit, IoError>>,
+    mpsc::UnboundedReceiver<Message>,
+  ) {
+    let client = Client::new(ClientConfig {
+      tunnels: vec![TunnelSpec {
+        tunnel_type: TunnelType::Tcp,
+        local_host: "192.0.2.1".into(),
+        local_port: 9,
+        public_port: Some(40001),
+        domain: None,
+        tls_terminate: false,
+        group: None,
+        extra: vec![],
+      }],
+      local_dial_timeout_secs: 1,
+      ..ClientConfig::default()
+    });
+    let (_gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let opener = Arc::new(GatedOpener {
+      in_flight: AtomicUsize::new(0),
+      gate: gate_rx,
+    });
+    let serial_opens = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let dialer = ScriptedDialer {
+      opener: opener.clone(),
+      serial_opens: serial_opens.clone(),
+      outgoing: tx,
+      key: TunnelKey {
+        tunnel_type: TunnelType::Tcp,
+        selector: TunnelSelector::Port(40001),
+      },
+      flows: 1,
+      server_version: server_version.map(str::to_string),
+    };
+    let server = ServerEndpoint {
+      name: "primary".into(),
+      addr: "127.0.0.1".into(),
+      port: 1,
+      priority: 0,
+      transport: None,
+      token: None,
+    };
+    let connected = AtomicBool::new(false);
+    let session = tokio::spawn(async move {
+      let mut cmd_rx = None;
+      client
+        .session(&dialer, &server, "token", &mut cmd_rx, &connected, &[])
+        .await
+    });
+    let mut msgs = Vec::new();
+    // 收集握手阶段消息（Hello/OpenTunnel）；随后拨号 1 秒超时。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+      match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+        Ok(Some(m)) => {
+          let done = matches!(m, Message::FlowClosed(_));
+          msgs.push(m);
+          if done {
+            break;
+          }
+        }
+        Ok(None) => break,
+        Err(_) => {
+          if opener.in_flight.load(Ordering::SeqCst) > 0 {
+            // 旧服务端路径：已开始打开数据流（opener 被调用）。
+            break;
+          }
+        }
+      }
+    }
+    (msgs, opener, session, rx)
+  }
+
+  #[tokio::test]
+  async fn dial_failure_sends_flow_closed_to_v012_server_without_data_stream() {
+    let (msgs, opener, session, _rx) = run_dial_failure(Some(env!("CARGO_PKG_VERSION"))).await;
+    assert!(
+      msgs
+        .iter()
+        .any(|m| matches!(m, Message::FlowClosed(fc) if fc.stream_id == 1)),
+      "expected FlowClosed(1), got {msgs:?}"
+    );
+    assert_eq!(
+      opener.in_flight.load(Ordering::SeqCst),
+      0,
+      "data stream must not be opened on dial failure with v0.12+ server"
+    );
+    session.abort();
+  }
+
+  #[tokio::test]
+  async fn dial_failure_keeps_open_then_close_for_old_server() {
+    let (msgs, opener, session, _rx) = run_dial_failure(Some("0.11.3")).await;
+    assert!(
+      !msgs.iter().any(|m| matches!(m, Message::FlowClosed(_))),
+      "old server must not receive client FlowClosed, got {msgs:?}"
+    );
+    assert_eq!(
+      opener.in_flight.load(Ordering::SeqCst),
+      1,
+      "old server keeps v0.11.3 open-then-close data stream behavior"
+    );
+    session.abort();
   }
 }

@@ -40,6 +40,8 @@ transport = "tcp"            # tcp 或 quic
 # data_mux = "off"            # off | auto
 # data_mux_connections = 4    # 客户端持久数据连接池上限 1..=16
 # data_mux_streams = 512      # 单连接最大流数 1..=4096
+# v0.12：本地目标拨号超时（秒，默认 10，范围 1..=60）；超时按拨号失败处理
+# local_dial_timeout_secs = 10
 
 # [linux]
 # ktls = "auto"

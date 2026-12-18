@@ -209,6 +209,13 @@ fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<Stri
       }
     }
   }
+  for (id, rule) in &cfg.access.tunnels {
+    if let Some(ca_path) = &rule.upstream_ca_cert_path
+      && let Err(e) = intrax_io::cert::load_cert_chain(Path::new(ca_path))
+    {
+      errors.push(format!("upstream CA {id} {ca_path}: {e}"));
+    }
+  }
   if !errors.is_empty() {
     return Err(errors.join("; "));
   }
@@ -1236,6 +1243,75 @@ mod cli_tests {
         .is_err()
       );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn config_validate_check_files_upstream_ca_cert() {
+    let dir = temp_dir("validate-upstream-ca");
+    let certs = dir.join("certs");
+    intrax_io::cert::gencert_files(&certs).unwrap();
+    let valid_base = format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n",
+      intrax_control::config_file::toml_path_value(&certs.join("server.crt")),
+      intrax_control::config_file::toml_path_value(&certs.join("server.key")),
+      intrax_control::config_file::toml_path_value(&certs.join("ca.crt"))
+    );
+    // 合法 CA（PEM）通过
+    let ok_cfg = format!(
+      "{valid_base}[access.tunnels.\"http:api.example.com\"]\nupstream_scheme = \"https\"\nupstream_sni = \"api.internal\"\nupstream_ca_cert_path = \"{}\"\n",
+      intrax_control::config_file::toml_path_value(&certs.join("ca.crt"))
+    );
+    let ok_path = dir.join("upstream-ok.toml");
+    std::fs::write(&ok_path, ok_cfg).unwrap();
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        ok_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_ok()
+    );
+    // 缺失/不可解析的 upstream_ca_cert_path 报错
+    let missing_cfg = format!(
+      "{valid_base}[access.tunnels.\"http:api.example.com\"]\nupstream_scheme = \"https\"\nupstream_ca_cert_path = \"{}\"\n",
+      intrax_control::config_file::toml_path_value(&dir.join("missing-ca.pem"))
+    );
+    let missing_path = dir.join("upstream-missing.toml");
+    std::fs::write(&missing_path, missing_cfg).unwrap();
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        missing_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_err()
+    );
+    // 非 PEM 内容报错
+    let bad_pem = dir.join("bad-ca.pem");
+    std::fs::write(&bad_pem, "not a pem").unwrap();
+    let bad_cfg = format!(
+      "{valid_base}[access.tunnels.\"http:api.example.com\"]\nupstream_scheme = \"https\"\nupstream_ca_cert_path = \"{}\"\n",
+      intrax_control::config_file::toml_path_value(&bad_pem)
+    );
+    let bad_path = dir.join("upstream-bad.toml");
+    std::fs::write(&bad_path, bad_cfg).unwrap();
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        bad_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_err()
+    );
+    // 不带 --check-files 时仅校验配置结构（文件存在性不检查）
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        missing_path.to_string_lossy().into_owned()
+      ])
+      .is_ok()
+    );
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

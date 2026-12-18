@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use intrax_core::TunnelKey;
 use intrax_core::config::TunnelAccessRule;
 use intrax_io::error::IoError;
-use intrax_io::transport::{DataRead, DataWrite};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::access;
@@ -15,7 +14,8 @@ use crate::http::{
   ForwardPlan, HttpEvalOutcome, evaluate_terminated_request, record_route_not_found,
 };
 use crate::inspector::{Inspector, parse_headers_from_head};
-use crate::server::{FlowCleanup, FlowExchange, ServerCore};
+use crate::server::ServerCore;
+use crate::upstream::{UpstreamIo, open_upstream};
 
 pub(crate) const MAX_HEAD_SIZE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
@@ -399,10 +399,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
     }
   }
 
-  async fn forward_fixed_body(
+  async fn forward_fixed_body<U: UpstreamIo>(
     &mut self,
     mut left: u64,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     req_bytes: &mut u64,
   ) -> Result<(), BodyErr> {
     while left > 0 {
@@ -425,9 +425,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
     Ok(())
   }
 
-  async fn forward_chunked_body(
+  async fn forward_chunked_body<U: UpstreamIo>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     req_bytes: &mut u64,
   ) -> Result<(), BodyErr> {
     let mut trailers = 0usize;
@@ -515,7 +515,7 @@ impl FlowBuf {
     out
   }
 
-  pub(crate) async fn fill(&mut self, flow: &mut FlowExchange) -> Result<usize, String> {
+  pub(crate) async fn fill<U: UpstreamIo>(&mut self, flow: &mut U) -> Result<usize, String> {
     self.compact();
     let mut tmp = [0u8; 16 * 1024];
     let n = match tokio::time::timeout(UPSTREAM_READ_TIMEOUT, flow.read(&mut tmp)).await {
@@ -535,9 +535,9 @@ impl FlowBuf {
     Ok(n)
   }
 
-  pub(crate) async fn read_head(
+  pub(crate) async fn read_head<U: UpstreamIo>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
   ) -> Result<Option<Vec<u8>>, String> {
     loop {
       if let Some(rel) = self.data[self.pos..]
@@ -564,9 +564,9 @@ impl FlowBuf {
     }
   }
 
-  pub(crate) async fn read_line(
+  pub(crate) async fn read_line<U: UpstreamIo>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     max: usize,
   ) -> Result<Vec<u8>, String> {
     loop {
@@ -589,9 +589,9 @@ impl FlowBuf {
   }
 
   /// v0.11：读取下一段可用响应体字节（优先缓冲，最多 `max` 字节）；EOF 返回 None。
-  pub(crate) async fn read_up_to(
+  pub(crate) async fn read_up_to<U: UpstreamIo>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     max: usize,
   ) -> Result<Option<Vec<u8>>, String> {
     if self.available() == 0 {
@@ -607,9 +607,9 @@ impl FlowBuf {
   }
 
   /// v0.11：精确读取响应体字节；不足则报错并标记成员失败。
-  pub(crate) async fn read_exact_bytes(
+  pub(crate) async fn read_exact_bytes<U: UpstreamIo>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     n: usize,
   ) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(n.min(64 * 1024));
@@ -628,15 +628,16 @@ impl FlowBuf {
     Ok(out)
   }
 
-  async fn forward_exact_to_visitor<S>(
+  async fn forward_exact_to_visitor<S, U>(
     &mut self,
     mut left: u64,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     conn: &mut ConnBuf<S>,
     resp_bytes: &mut u64,
   ) -> Result<(), String>
   where
     S: AsyncRead + AsyncWrite + Unpin,
+    U: UpstreamIo,
   {
     while left > 0 {
       if self.available() == 0 {
@@ -659,14 +660,15 @@ impl FlowBuf {
     Ok(())
   }
 
-  async fn forward_chunked_to_visitor<S>(
+  async fn forward_chunked_to_visitor<S, U>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     conn: &mut ConnBuf<S>,
     resp_bytes: &mut u64,
   ) -> Result<(), String>
   where
     S: AsyncRead + AsyncWrite + Unpin,
+    U: UpstreamIo,
   {
     let mut trailers = 0usize;
     loop {
@@ -719,14 +721,15 @@ impl FlowBuf {
     }
   }
 
-  async fn forward_until_eof<S>(
+  async fn forward_until_eof<S, U>(
     &mut self,
-    flow: &mut FlowExchange,
+    flow: &mut U,
     conn: &mut ConnBuf<S>,
     resp_bytes: &mut u64,
   ) -> Result<(), String>
   where
     S: AsyncRead + AsyncWrite + Unpin,
+    U: UpstreamIo,
   {
     loop {
       if self.available() > 0 {
@@ -988,14 +991,10 @@ pub(crate) fn finish_http_event(
   }
 }
 
-async fn pump_visitor_to_flow<R, W>(
-  vr: &mut R,
-  fw: &mut W,
-  cleanup: &FlowCleanup,
-) -> Result<u64, String>
+async fn pump_visitor_to_upstream<R, W>(vr: &mut R, uw: &mut W) -> Result<u64, String>
 where
   R: AsyncRead + Unpin,
-  W: DataWrite + ?Sized,
+  W: AsyncWrite + Unpin,
 {
   let mut buf = vec![0u8; 64 * 1024];
   let mut total = 0u64;
@@ -1005,33 +1004,28 @@ where
       .await
       .map_err(|e| format!("visitor read: {e}"))?;
     if n == 0 {
-      let _ = fw.shutdown().await;
+      let _ = uw.shutdown().await;
       return Ok(total);
     }
-    fw.write(&buf[..n]).await.map_err(|e| {
-      cleanup.mark_failed();
-      format!("flow write: {e}")
-    })?;
+    uw.write_all(&buf[..n])
+      .await
+      .map_err(|e| format!("upstream write: {e}"))?;
     total += n as u64;
   }
 }
 
-async fn pump_flow_to_visitor<R, W>(
-  fr: &mut R,
-  vw: &mut W,
-  cleanup: &FlowCleanup,
-) -> Result<u64, String>
+async fn pump_upstream_to_visitor<R, W>(ur: &mut R, vw: &mut W) -> Result<u64, String>
 where
-  R: DataRead + ?Sized,
+  R: AsyncRead + Unpin,
   W: AsyncWrite + Unpin,
 {
   let mut buf = vec![0u8; 64 * 1024];
   let mut total = 0u64;
   loop {
-    let n = fr.read(&mut buf).await.map_err(|e| {
-      cleanup.mark_failed();
-      format!("flow read: {e}")
-    })?;
+    let n = ur
+      .read(&mut buf)
+      .await
+      .map_err(|e| format!("upstream read: {e}"))?;
     if n == 0 {
       let _ = vw.shutdown().await;
       return Ok(total);
@@ -1043,48 +1037,46 @@ where
   }
 }
 
-async fn relay_upgrade<S>(
+async fn relay_upgrade<S, U>(
   visitor_io: &mut S,
-  flow_reader: Box<dyn DataRead>,
-  flow_writer: Box<dyn DataWrite>,
-  cleanup: FlowCleanup,
+  up: &mut U,
   req_bytes: &mut u64,
   resp_bytes: &mut u64,
 ) -> Result<(), String>
 where
   S: AsyncRead + AsyncWrite + Unpin,
+  U: UpstreamIo,
 {
-  let (mut vr, mut vw) = tokio::io::split(visitor_io);
-  let mut fr = flow_reader;
-  let mut fw = flow_writer;
-  let cleanup_ref = &cleanup;
-  let a = pump_visitor_to_flow(&mut vr, &mut *fw, cleanup_ref);
-  let b = pump_flow_to_visitor(&mut *fr, &mut vw, cleanup_ref);
-  tokio::pin!(a);
-  tokio::pin!(b);
-  let mut a_res: Option<Result<u64, String>> = None;
-  let mut b_res: Option<Result<u64, String>> = None;
-  while a_res.is_none() || b_res.is_none() {
-    tokio::select! {
-      r = &mut a, if a_res.is_none() => {
-        let failed = r.is_err();
-        a_res = Some(r);
-        if failed { break; }
-      }
-      r = &mut b, if b_res.is_none() => {
-        let failed = r.is_err();
-        b_res = Some(r);
-        if failed { break; }
+  let (a_res, b_res) = {
+    let (mut vr, mut vw) = tokio::io::split(&mut *visitor_io);
+    let (mut ur, mut uw) = tokio::io::split(&mut *up);
+    let a = pump_visitor_to_upstream(&mut vr, &mut uw);
+    let b = pump_upstream_to_visitor(&mut ur, &mut vw);
+    tokio::pin!(a);
+    tokio::pin!(b);
+    let mut a_res: Option<Result<u64, String>> = None;
+    let mut b_res: Option<Result<u64, String>> = None;
+    while a_res.is_none() || b_res.is_none() {
+      tokio::select! {
+        r = &mut a, if a_res.is_none() => {
+          let failed = r.is_err();
+          a_res = Some(r);
+          if failed { break; }
+        }
+        r = &mut b, if b_res.is_none() => {
+          let failed = r.is_err();
+          b_res = Some(r);
+          if failed { break; }
+        }
       }
     }
-  }
-  let ar = a_res.unwrap_or(Ok(0));
-  let br = b_res.unwrap_or(Ok(0));
-  *req_bytes += ar.as_ref().copied().unwrap_or(0);
-  *resp_bytes += br.as_ref().copied().unwrap_or(0);
-  let err = ar.err().or_else(|| br.err());
+    (a_res.unwrap_or(Ok(0)), b_res.unwrap_or(Ok(0)))
+  };
+  *req_bytes += a_res.as_ref().copied().unwrap_or(0);
+  *resp_bytes += b_res.as_ref().copied().unwrap_or(0);
+  let err = a_res.err().or_else(|| b_res.err());
   if err.is_some() {
-    cleanup_ref.mark_failed();
+    up.mark_failed();
   }
   match err {
     Some(e) => Err(e),
@@ -1109,7 +1101,7 @@ where
   let mut req_bytes = 0u64;
   let mut resp_bytes = 0u64;
 
-  let mut flow = match core
+  let flow = match core
     .open_http_flow(
       key,
       plan.request_id.as_deref(),
@@ -1143,6 +1135,59 @@ where
         status as u64,
         0,
         Some(format!("flow open failed: {e}")),
+      );
+      return false;
+    }
+  };
+  // v0.12：上游 TLS（upstream_scheme = https）在服务端经流握手；配置错误直接 502。
+  let tls = match core.upstream_tls(&plan.rule, key, req.host.as_deref()) {
+    Ok(t) => t,
+    Err(e) => {
+      flow.mark_failed();
+      let _ = conn
+        .write_all(&access::error_response(
+          502,
+          "Bad Gateway",
+          &[],
+          plan.request_id.as_deref(),
+        ))
+        .await;
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        None,
+        0,
+        0,
+        Some(format!("upstream tls config failed: {}", e.message())),
+      );
+      return false;
+    }
+  };
+  let mut flow = match open_upstream(flow, tls, core.upstream_handshake_timeout()).await {
+    Ok(f) => f,
+    Err(e) => {
+      if e.is_alpn_mismatch() {
+        core.record_upstream_alpn_mismatch(&plan.tunnel);
+      }
+      let _ = conn
+        .write_all(&access::error_response(
+          502,
+          "Bad Gateway",
+          &[],
+          plan.request_id.as_deref(),
+        ))
+        .await;
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        None,
+        0,
+        0,
+        Some(format!("upstream connect failed: {}", e.message())),
       );
       return false;
     }
@@ -1388,17 +1433,9 @@ where
       }
       req_bytes += visitor_leftover.len() as u64;
     }
-    let (fr, fw, cleanup) = flow.into_halves();
-    let err = relay_upgrade(
-      &mut conn.io,
-      fr,
-      fw,
-      cleanup,
-      &mut req_bytes,
-      &mut resp_bytes,
-    )
-    .await
-    .err();
+    let err = relay_upgrade(&mut conn.io, &mut flow, &mut req_bytes, &mut resp_bytes)
+      .await
+      .err();
     finish_http_event(
       &inspector,
       event_id,

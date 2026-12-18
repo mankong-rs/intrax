@@ -291,6 +291,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(core) = &state.core {
     text.push_str(&core.lb_prometheus());
+    text.push_str(&core.http_upstream_prometheus());
   }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }

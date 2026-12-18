@@ -2,10 +2,10 @@ use intrax_core::config::{
   AccessConfig, AcmeChallengeType, AcmeConfig, AlertsConfig, AuthConfig, AuthMode,
   CookieSecureMode, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
-  DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, Http2Config, IdentityBind,
-  IdentityConfig, InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig, LimitsConfig,
-  LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
-  TraceContextMode, TunnelAccessRule,
+  DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode,
+  Http2Config, IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy,
+  LbTunnelHealthConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint,
+  ShareConfig, TelemetryConfig, TraceContextMode, TunnelAccessRule, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -540,35 +540,58 @@ pub struct TunnelAccessToml {
   pub remove_response_headers: Vec<String>,
   #[serde(default)]
   pub upstream_http2: bool,
+  #[serde(default)]
+  pub upstream_scheme: Option<String>,
+  #[serde(default)]
+  pub upstream_sni: Option<String>,
+  #[serde(default)]
+  pub upstream_ca_cert_path: Option<String>,
+}
+
+/// `upstream_scheme` 取值：`http`（默认）/ `https`。
+fn parse_upstream_scheme(value: Option<String>) -> Result<UpstreamScheme, String> {
+  match value.as_deref() {
+    None | Some("http") => Ok(UpstreamScheme::Http),
+    Some("https") => Ok(UpstreamScheme::Https),
+    Some(other) => Err(format!(
+      "upstream_scheme must be \"http\" or \"https\" (got {other:?})"
+    )),
+  }
 }
 
 fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
+  let tunnels = t
+    .tunnels
+    .into_iter()
+    .map(|(id, r)| {
+      let upstream_scheme = parse_upstream_scheme(r.upstream_scheme)
+        .map_err(|e| format!("access.tunnels.{id}: {e}"))?;
+      Ok((
+        id,
+        TunnelAccessRule {
+          allow_cidrs: r.allow_cidrs,
+          deny_cidrs: r.deny_cidrs,
+          basic_auth_user: r.basic_auth_user,
+          basic_auth_password_hash: r.basic_auth_password_hash,
+          allow_methods: r.allow_methods,
+          rate_limit_rps: r.rate_limit_rps,
+          rate_limit_burst: r.rate_limit_burst,
+          require_share: r.require_share,
+          require_oidc: r.require_oidc,
+          set_request_headers: r.set_request_headers,
+          remove_request_headers: r.remove_request_headers,
+          set_response_headers: r.set_response_headers,
+          remove_response_headers: r.remove_response_headers,
+          upstream_http2: r.upstream_http2,
+          upstream_scheme,
+          upstream_sni: r.upstream_sni,
+          upstream_ca_cert_path: r.upstream_ca_cert_path,
+        },
+      ))
+    })
+    .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
   let cfg = AccessConfig {
-    tunnels: t
-      .tunnels
-      .into_iter()
-      .map(|(id, r)| {
-        (
-          id,
-          TunnelAccessRule {
-            allow_cidrs: r.allow_cidrs,
-            deny_cidrs: r.deny_cidrs,
-            basic_auth_user: r.basic_auth_user,
-            basic_auth_password_hash: r.basic_auth_password_hash,
-            allow_methods: r.allow_methods,
-            rate_limit_rps: r.rate_limit_rps,
-            rate_limit_burst: r.rate_limit_burst,
-            require_share: r.require_share,
-            require_oidc: r.require_oidc,
-            set_request_headers: r.set_request_headers,
-            remove_request_headers: r.remove_request_headers,
-            set_response_headers: r.set_response_headers,
-            remove_response_headers: r.remove_response_headers,
-            upstream_http2: r.upstream_http2,
-          },
-        )
-      })
-      .collect(),
+    tunnels,
     trusted_proxies: t.trusted_proxies,
   };
   cfg.validate().map_err(|e| e.to_string())?;
@@ -728,6 +751,8 @@ pub struct ClientToml {
   pub linux: LinuxToml,
   #[serde(default)]
   pub telemetry: TelemetryToml,
+  #[serde(default)]
+  pub local_dial_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -976,6 +1001,9 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     data_mux_streams: t.data_mux_streams.unwrap_or(DEFAULT_DATA_MUX_STREAMS),
     linux: parse_linux(t.linux)?,
     telemetry: parse_telemetry(t.telemetry)?,
+    local_dial_timeout_secs: t
+      .local_dial_timeout_secs
+      .unwrap_or(DEFAULT_LOCAL_DIAL_TIMEOUT_SECS),
   };
   config.validate().map_err(|e| e.to_string())?;
   Ok((config, transport))
@@ -2041,5 +2069,58 @@ public_port = 2222
     let doc = format!("path = \"{}\"\n", toml_path_value(unix));
     let value: toml::Value = toml::from_str(&doc).unwrap();
     assert_eq!(value["path"].as_str(), Some("/tmp/intrax hook"));
+  }
+
+  #[test]
+  fn parse_v012_upstream_tls_and_dial_timeout() {
+    let toml = format!(
+      "{SERVER_TOML}\n[access.tunnels.\"https:api.example.com\"]\nupstream_scheme = \"https\"\nupstream_sni = \"api.internal\"\nupstream_ca_cert_path = \"/etc/intrax/upstream-ca.pem\"\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    let rule = &cfg.access.tunnels["https:api.example.com"];
+    assert_eq!(rule.upstream_scheme, UpstreamScheme::Https);
+    assert_eq!(rule.upstream_sni.as_deref(), Some("api.internal"));
+    assert_eq!(
+      rule.upstream_ca_cert_path.as_deref(),
+      Some("/etc/intrax/upstream-ca.pem")
+    );
+    assert!(rule.has_http_policy());
+    let (defaults, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(defaults.access.tunnels.is_empty());
+
+    let explicit_http = format!(
+      "{SERVER_TOML}\n[access.tunnels.\"https:api.example.com\"]\nupstream_scheme = \"http\"\n"
+    );
+    let (hc, _) = parse_server_toml(&explicit_http).unwrap();
+    assert_eq!(
+      hc.access.tunnels["https:api.example.com"].upstream_scheme,
+      UpstreamScheme::Http
+    );
+
+    let invalid = [
+      "[access.tunnels.\"https:a\"]\nupstream_scheme = \"ftp\"\n",
+      "[access.tunnels.\"https:a\"]\nupstream_sni = \"api.internal\"\n",
+      "[access.tunnels.\"https:a\"]\nupstream_ca_cert_path = \"/etc/ca.pem\"\n",
+      "[access.tunnels.\"tcp:443\"]\nupstream_scheme = \"https\"\n",
+      "[access.tunnels.\"https:a\"]\nupstream_scheme = \"https\"\nupstream_sni = \"bad host\"\n",
+    ];
+    for extra in invalid {
+      let bad = format!("{SERVER_TOML}\n{extra}");
+      assert!(parse_server_toml(&bad).is_err(), "extra={extra}");
+    }
+
+    // 客户端：local_dial_timeout_secs 解析与范围校验（顶层键须在 [[tunnels]] 之前）
+    let with_timeout = |n: u64| {
+      CLIENT_TOML.replace(
+        "[[tunnels]]",
+        &format!("local_dial_timeout_secs = {n}\n\n[[tunnels]]"),
+      )
+    };
+    let (ccfg, _) = parse_client_toml(&with_timeout(25)).unwrap();
+    assert_eq!(ccfg.local_dial_timeout_secs, 25);
+    let (cdef, _) = parse_client_toml(CLIENT_TOML).unwrap();
+    assert_eq!(cdef.local_dial_timeout_secs, 10);
+    assert!(parse_client_toml(&with_timeout(0)).is_err());
+    assert!(parse_client_toml(&with_timeout(61)).is_err());
   }
 }

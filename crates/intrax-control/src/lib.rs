@@ -26,3 +26,5 @@ pub mod state;
 pub mod telemetry;
 pub mod trace_context;
 pub mod udp;
+
+mod upstream;

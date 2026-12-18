@@ -1443,6 +1443,28 @@ impl AuthConfig {
   }
 }
 
+/// v0.12：上游协议（`[access.tunnels] upstream_scheme`，默认 http）。
+///
+/// `https` 时服务端在隧道 flow 上对本地服务做 TLS 握手（客户端仍只转发字节，协议不变）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpstreamScheme {
+  #[default]
+  Http,
+  Https,
+}
+
+impl UpstreamScheme {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      UpstreamScheme::Http => "http",
+      UpstreamScheme::Https => "https",
+    }
+  }
+}
+
+/// 客户端本地拨号超时默认值（秒）；v0.12 可经 `local_dial_timeout_secs` 配置。
+pub const DEFAULT_LOCAL_DIAL_TIMEOUT_SECS: u64 = 10;
+
 /// 访客访问策略（按隧道 metrics id，如 `tcp:2222` / `http:app.example.com`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TunnelAccessRule {
@@ -1470,6 +1492,12 @@ pub struct TunnelAccessRule {
   pub remove_response_headers: Vec<String>,
   /// v0.11：HTTP/2 访客流以 h2c prior knowledge 转发到本地服务（gRPC 需要；默认 false）。
   pub upstream_http2: bool,
+  /// v0.12：上游协议；`https` 时服务端在隧道 flow 上做 TLS 握手（默认 http）。
+  pub upstream_scheme: UpstreamScheme,
+  /// v0.12：上游 TLS SNI/校验证书名（默认取隧道 domain）。
+  pub upstream_sni: Option<String>,
+  /// v0.12：上游 TLS 的 CA 证书路径（PEM）；缺省使用内置根证书。
+  pub upstream_ca_cert_path: Option<String>,
 }
 
 fn valid_http_method(method: &str) -> bool {
@@ -1478,6 +1506,24 @@ fn valid_http_method(method: &str) -> bool {
     && method
       .bytes()
       .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_upstream_sni(s: &str) -> bool {
+  if s.parse::<std::net::IpAddr>().is_ok() {
+    return true;
+  }
+  if s.is_empty() || s.len() > 253 {
+    return false;
+  }
+  s.split('.').all(|label| {
+    !label.is_empty()
+      && label.len() <= 63
+      && !label.starts_with('-')
+      && !label.ends_with('-')
+      && label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+  })
 }
 
 fn valid_cidr(s: &str) -> bool {
@@ -1673,7 +1719,28 @@ impl TunnelAccessRule {
     }
     if self.has_http_policy() && !(id.starts_with("http:") || id.starts_with("https:")) {
       return Err(IntraxError::InvalidData(format!(
-        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies/upstream_http2 are only valid for http/https tunnels"
+        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies/upstream_http2/upstream_scheme/upstream_sni/upstream_ca_cert_path are only valid for http/https tunnels"
+      )));
+    }
+    if self.upstream_scheme != UpstreamScheme::Https
+      && (self.upstream_sni.is_some() || self.upstream_ca_cert_path.is_some())
+    {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: upstream_sni/upstream_ca_cert_path require upstream_scheme = \"https\""
+      )));
+    }
+    if let Some(sni) = &self.upstream_sni
+      && !valid_upstream_sni(sni)
+    {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: invalid upstream_sni {sni:?} (hostname or IP literal, max 253 chars)"
+      )));
+    }
+    if let Some(ca) = &self.upstream_ca_cert_path
+      && (ca.is_empty() || ca.contains('\n') || ca.contains('\r') || ca.contains('\0'))
+    {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: invalid upstream_ca_cert_path"
       )));
     }
     if self.require_share
@@ -1781,6 +1848,9 @@ impl TunnelAccessRule {
       || !self.set_response_headers.is_empty()
       || !self.remove_response_headers.is_empty()
       || self.upstream_http2
+      || self.upstream_scheme != UpstreamScheme::Http
+      || self.upstream_sni.is_some()
+      || self.upstream_ca_cert_path.is_some()
   }
 
   pub fn effective_rate_burst(&self) -> u32 {
@@ -2022,6 +2092,8 @@ pub struct ClientConfig {
   pub linux: LinuxConfig,
   /// v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭）。
   pub telemetry: TelemetryConfig,
+  /// v0.12：本地目标拨号超时（秒，默认 10，范围 1..=60）。
+  pub local_dial_timeout_secs: u64,
 }
 
 impl Default for ClientConfig {
@@ -2050,6 +2122,7 @@ impl Default for ClientConfig {
       data_mux_streams: DEFAULT_DATA_MUX_STREAMS,
       linux: LinuxConfig::default(),
       telemetry: TelemetryConfig::default(),
+      local_dial_timeout_secs: DEFAULT_LOCAL_DIAL_TIMEOUT_SECS,
     }
   }
 }
@@ -2092,6 +2165,11 @@ impl ClientConfig {
     if !(1..=10).contains(&self.failover_after_failures) {
       return Err(IntraxError::InvalidData(
         "client: failover_after_failures must be 1..=10".into(),
+      ));
+    }
+    if !(1..=60).contains(&self.local_dial_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "client: local_dial_timeout_secs must be 1..=60".into(),
       ));
     }
     if !(1..=600).contains(&self.failover_backoff_max_secs) {
@@ -2573,6 +2651,83 @@ mod tests {
     let mut bad_step = dns.clone();
     bad_step.domains = vec!["a.*.example.com".into()];
     assert!(bad_step.validate().is_err());
+  }
+
+  #[test]
+  fn v012_upstream_tls_and_dial_timeout_validation() {
+    // 默认保持旧行为：http 上游、无 SNI/CA 覆盖、不算 HTTP 策略
+    let rule = TunnelAccessRule::default();
+    assert_eq!(rule.upstream_scheme, UpstreamScheme::Http);
+    assert!(rule.upstream_sni.is_none());
+    assert!(rule.upstream_ca_cert_path.is_none());
+    assert!(!rule.has_http_policy());
+    assert!(rule.validate("http:a.example.com").is_ok());
+
+    let https_rule = TunnelAccessRule {
+      upstream_scheme: UpstreamScheme::Https,
+      upstream_sni: Some("api.internal".into()),
+      upstream_ca_cert_path: Some("/etc/intrax/upstream-ca.pem".into()),
+      ..Default::default()
+    };
+    assert!(https_rule.validate("https:a.example.com").is_ok());
+    assert!(https_rule.has_http_policy());
+    // 仅 HTTP/HTTPS 隧道允许 upstream_* 字段
+    assert!(https_rule.validate("tcp:443").is_err());
+    // sni/ca 仅在 upstream_scheme = https 下有效
+    let mut bad = https_rule.clone();
+    bad.upstream_scheme = UpstreamScheme::Http;
+    assert!(bad.validate("https:a.example.com").is_err());
+    // 非法 SNI
+    for sni in [
+      "",
+      "bad host",
+      "*.example.com",
+      "-x.example.com",
+      "a_b.example.com",
+    ] {
+      let r = TunnelAccessRule {
+        upstream_scheme: UpstreamScheme::Https,
+        upstream_sni: Some(sni.into()),
+        ..Default::default()
+      };
+      assert!(r.validate("https:a.example.com").is_err(), "sni={sni}");
+    }
+    // 合法 SNI：IP 字面量也可
+    let ip_rule = TunnelAccessRule {
+      upstream_scheme: UpstreamScheme::Https,
+      upstream_sni: Some("127.0.0.1".into()),
+      ..Default::default()
+    };
+    assert!(ip_rule.validate("https:a.example.com").is_ok());
+    // 空 CA 路径非法
+    let bad_ca = TunnelAccessRule {
+      upstream_scheme: UpstreamScheme::Https,
+      upstream_ca_cert_path: Some(String::new()),
+      ..Default::default()
+    };
+    assert!(bad_ca.validate("https:a.example.com").is_err());
+
+    // 客户端本地拨号超时：默认 10，范围 1..=60
+    assert_eq!(DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, 10);
+    let cfg = ClientConfig::default();
+    assert_eq!(cfg.local_dial_timeout_secs, 10);
+    let mut c = ClientConfig {
+      server_addr: "127.0.0.1".into(),
+      server_port: 7000,
+      token: "t".into(),
+      client_cert_path: "c.pem".into(),
+      client_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      ..Default::default()
+    };
+    c.local_dial_timeout_secs = 0;
+    assert!(c.validate().is_err());
+    c.local_dial_timeout_secs = 61;
+    assert!(c.validate().is_err());
+    c.local_dial_timeout_secs = 1;
+    assert!(c.validate().is_ok());
+    c.local_dial_timeout_secs = 60;
+    assert!(c.validate().is_ok());
   }
 
   #[test]

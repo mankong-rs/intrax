@@ -29,6 +29,7 @@ use crate::http_proxy::{
 };
 use crate::inspector::parse_headers_from_head;
 use crate::server::{FlowCleanup, FlowExchange, ServerCore};
+use crate::upstream::{UpstreamIo, open_upstream, tls_wrap};
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -636,7 +637,7 @@ async fn forward_h2_request(
     );
     return;
   }
-  let mut flow = match core
+  let flow = match core
     .open_http_flow(
       key,
       plan.request_id.as_deref(),
@@ -664,21 +665,68 @@ async fn forward_h2_request(
       return;
     }
   };
+  // v0.12：上游 TLS（upstream_scheme = https）参数解析；配置错误直接 502。
+  let tls = match core.upstream_tls(&plan.rule, key, parsed.host.as_deref()) {
+    Ok(t) => t,
+    Err(e) => {
+      flow.mark_failed();
+      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+      finish_h2_event(
+        &plan,
+        Some(502),
+        part_request_bytes(&plan, 0),
+        0,
+        Some(format!("upstream tls config failed: {}", e.message())),
+      );
+      return;
+    }
+  };
   if plan.rule.upstream_http2 {
-    forward_h2_to_h2(core, plan, parsed, receiver, respond, flow, protocol).await;
+    forward_h2_to_h2(core, plan, parsed, receiver, respond, flow, tls, protocol).await;
   } else {
-    forward_h2_to_h1(plan, parsed, &mut receiver, respond, &mut flow, protocol).await;
+    forward_h2_to_h1(
+      core,
+      plan,
+      parsed,
+      &mut receiver,
+      respond,
+      flow,
+      tls,
+      protocol,
+    )
+    .await;
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_h2_to_h1(
+  core: &ServerCore,
   plan: ForwardPlan,
   parsed: crate::http_proxy::ParsedRequest,
   receiver: &mut RecvStream,
   mut respond: SendResponse<Bytes>,
-  flow: &mut FlowExchange,
+  flow: FlowExchange,
+  tls: Option<crate::upstream::UpstreamTls>,
   _protocol: &'static str,
 ) {
+  let mut upstream = match open_upstream(flow, tls, core.upstream_handshake_timeout()).await {
+    Ok(u) => u,
+    Err(e) => {
+      if e.is_alpn_mismatch() {
+        core.record_upstream_alpn_mismatch(&plan.tunnel);
+      }
+      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+      finish_h2_event(
+        &plan,
+        Some(502),
+        part_request_bytes(&plan, 0),
+        0,
+        Some(format!("upstream connect failed: {}", e.message())),
+      );
+      return;
+    }
+  };
+  let flow = &mut upstream;
   let content_length: Option<u64> = parsed
     .headers
     .iter()
@@ -1099,10 +1147,35 @@ impl H2FlowBridge {
   }
 }
 
+/// 在任意上游 IO 上完成 h2 客户端握手并启动连接驱动任务。
+async fn h2_client_over<IO>(
+  io: IO,
+  handshake_timeout: Duration,
+  cleanup: Arc<FlowCleanup>,
+) -> Result<(SendRequest<Bytes>, tokio::task::JoinHandle<()>), crate::upstream::UpstreamError>
+where
+  IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  let (send_req, conn) = tokio::time::timeout(handshake_timeout, h2::client::handshake(io))
+    .await
+    .map_err(|_| crate::upstream::UpstreamError::Other("upstream h2 handshake timed out".into()))?
+    .map_err(|e| {
+      crate::upstream::UpstreamError::Other(format!("upstream h2 handshake failed: {e}"))
+    })?;
+  let driver_task = tokio::spawn(async move {
+    if let Err(e) = conn.await {
+      tracing::debug!("upstream h2 connection error: {e}");
+      cleanup.mark_failed();
+    }
+  });
+  Ok((send_req, driver_task))
+}
+
 async fn open_h2_upstream(
   flow: FlowExchange,
+  tls: Option<crate::upstream::UpstreamTls>,
   handshake_timeout: Duration,
-) -> Result<(SendRequest<Bytes>, H2FlowBridge), String> {
+) -> Result<(SendRequest<Bytes>, H2FlowBridge), crate::upstream::UpstreamError> {
   let (dr, dw, cleanup) = flow.into_halves();
   let cleanup = Arc::new(cleanup);
   let (h2_io, bridge) = tokio::io::duplex(64 * 1024);
@@ -1145,34 +1218,30 @@ async fn open_h2_upstream(
     }
     let _ = dw.shutdown().await;
   });
-  let handshake = tokio::time::timeout(handshake_timeout, h2::client::handshake(h2_io))
-    .await
-    .map_err(|_| "upstream h2 handshake timed out".to_string())?;
-  let (send_req, conn) = match handshake {
-    Ok(v) => v,
+  let result = match tls {
+    None => h2_client_over(h2_io, handshake_timeout, cleanup.clone()).await,
+    Some(t) => match tls_wrap(h2_io, t, handshake_timeout).await {
+      Ok(io) => h2_client_over(io, handshake_timeout, cleanup.clone()).await,
+      Err(e) => Err(e),
+    },
+  };
+  match result {
+    Ok((send_req, driver_task)) => Ok((
+      send_req,
+      H2FlowBridge {
+        reader_task,
+        writer_task,
+        driver_task,
+        cleanup,
+      },
+    )),
     Err(e) => {
       cleanup.mark_failed();
       reader_task.abort();
       writer_task.abort();
-      return Err(format!("upstream h2 handshake failed: {e}"));
+      Err(e)
     }
-  };
-  let cleanup_driver = cleanup.clone();
-  let driver_task = tokio::spawn(async move {
-    if let Err(e) = conn.await {
-      tracing::debug!("upstream h2 connection error: {e}");
-      cleanup_driver.mark_failed();
-    }
-  });
-  Ok((
-    send_req,
-    H2FlowBridge {
-      reader_task,
-      writer_task,
-      driver_task,
-      cleanup,
-    },
-  ))
+  }
 }
 
 fn strip_trailers_map(mut map: HeaderMap) -> HeaderMap {
@@ -1238,7 +1307,11 @@ fn build_h2_upstream_request(
   let authority = host
     .or_else(|| parsed.host_header.clone())
     .ok_or("upstream request missing host")?;
-  let uri: Uri = format!("http://{authority}{}", parsed.target)
+  let scheme = match plan.rule.upstream_scheme {
+    intrax_core::config::UpstreamScheme::Http => "http",
+    intrax_core::config::UpstreamScheme::Https => "https",
+  };
+  let uri: Uri = format!("{scheme}://{authority}{}", parsed.target)
     .parse()
     .map_err(|e| format!("invalid upstream uri: {e}"))?;
   let mut req = Request::builder()
@@ -1303,6 +1376,7 @@ fn h2_header_pairs(map: &HeaderMap) -> Result<Vec<(String, String)>, String> {
   Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_h2_to_h2(
   core: &ServerCore,
   plan: ForwardPlan,
@@ -1310,19 +1384,30 @@ async fn forward_h2_to_h2(
   mut receiver: RecvStream,
   mut respond: SendResponse<Bytes>,
   flow: FlowExchange,
+  tls: Option<crate::upstream::UpstreamTls>,
   _protocol: &'static str,
 ) {
   let cfg = core.http2_config();
   let (send_req, bridge) = match open_h2_upstream(
     flow,
-    Duration::from_secs(cfg.upstream_handshake_timeout_secs),
+    tls,
+    Duration::from_secs(cfg.upstream_handshake_timeout_secs.max(1)),
   )
   .await
   {
     Ok(v) => v,
     Err(e) => {
+      if e.is_alpn_mismatch() {
+        core.record_upstream_alpn_mismatch(&plan.tunnel);
+      }
       let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(&plan, Some(502), 0, 0, Some(e));
+      finish_h2_event(
+        &plan,
+        Some(502),
+        0,
+        0,
+        Some(format!("upstream connect failed: {}", e.message())),
+      );
       return;
     }
   };
