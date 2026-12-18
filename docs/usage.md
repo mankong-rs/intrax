@@ -68,7 +68,7 @@ token = "change-me"
 `[limits.clients."office-nas"]`）、`[auth]`/`[access]`（v0.7/v0.9 零信任注册表与访客访问策略，默认关闭/兼容）、
 `data_mux`/`data_mux_connections`/`data_mux_streams`（TCP 数据面多路复用，默认关闭）、
 `[acme]`（v0.8 ACME HTTP-01 自动证书，默认关闭）、`[telemetry]`（v0.8 OTLP 导出，默认关闭）、
-`[share]`/`[inspector]`（v0.9 临时分享与请求观测，默认关闭）、
+`[share]`/`[inspector]`（v0.9 临时分享与请求观测，默认关闭）、`[oidc]`（v0.10 访客 OIDC/SSO，默认关闭）、
 `[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
 [server.toml.example](../packaging/server.toml.example) 或
 [README 第 3 节](../README.md#3-服务端配置servertoml)。
@@ -153,9 +153,9 @@ rate_limit_burst = 40                   # 0 时默认等于 rate_limit_rps（上
 require_share = true                    # 需要有效分享链接会话（需同时启用 [share] enabled=true）
 ```
 
-- 检查顺序：ACME challenge（仅 `/.well-known/acme-challenge/`）→ Host 路由 → IP CIDR allow/deny → 方法白名单（405 + `Allow`）→ 每访客 IP 请求令牌桶（429 + `Retry-After`，按 tunnel+IP 有界表）→ Basic Auth（401 + `WWW-Authenticate`）→ Share 会话/兑换（401；或 302 兑换）→ 准入/配额（429）→ 转发。
+- 检查顺序：ACME challenge（仅 `/.well-known/acme-challenge/`）→ Host+path 路由 → IP CIDR allow/deny → 方法白名单（405 + `Allow`）→ 每访客 IP 请求令牌桶（429 + `Retry-After`，按 tunnel+IP 有界表）→ Basic Auth（401 + `WWW-Authenticate`）→ Share 会话/兑换（401；或 302 兑换）→ OIDC 会话（v0.10，302 登录或 401/403）→ 准入/配额（429）→ 转发。
 - 方法名大小写敏感且配置必须大写；`HEAD`/`OPTIONS` 不做隐式放行。`rate_limit_burst` 必须与 `rate_limit_rps` 成对（rps=0 时 burst 必须为 0）。
-- 启用 Inspector 或上述新 HTTP 策略/`require_share` 时，对上游请求改写 `Connection: close`（移除 `Keep-Alive`/`Proxy-Connection`）让每个访客连接对应一个 HTTP 请求，保证逐请求鉴权/限速/分享/采集准确；Linux 上同时跳过 splice 零拷贝快路径（走用户态 relay，若启用 kTLS 仍为 ktls_copy）。未启用相关能力时行为与旧版本一致。
+- v0.10 起 HTTP/HTTPS 终结路径统一由完整 HTTP/1.1 代理逐请求处理（见下节）：访客连接可 keep-alive 复用，但每个请求都会重新执行上述检查顺序；每个上游请求使用独立 flow 并发送 `Connection: close`，避免上游跨请求身份/策略串扰。HTTP/HTTPS 终结不再进入 Linux splice 快路径（用户态代理转发）；TCP/UDP 与 HTTPS 透传路径不变。
 - 拒绝请求写 `access.denied` 审计（reason=`ip|method|rate_limit|basic_auth|share`），指标 `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`，并在 Inspector 开启时记录事件。
 - **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。
 
@@ -171,7 +171,7 @@ max_sessions = 10000                    # 内存活跃会话上限 100..=100000
 cookie_secure = "auto"                  # auto（HTTPS 终结加 Secure）| always（TLS 卸载在前）| never（仅测试）
 ```
 
-- 目标隧道必须在 `[access.tunnels]` 配置 `require_share = true`；未配置 `require_share` 的隧道访问行为不变（分享链接不会生效）。
+- 目标隧道必须在 `[access.tunnels]` 配置 `require_share = true`；未配置 `require_share` 的隧道访问行为不变（分享链接不会生效）。`require_share` 仅支持根精确 host 隧道（`http:app.example.com` / `https:app.example.com`），路径前缀与通配符隧道在配置校验时拒绝（保留命名空间与链接 host 生成限制）。
 - CLI（服务端主机执行，服务端进程可同时运行；CLI 修改 `shares.json` 后服务端按 mtime 热加载）：
   ```bash
   intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 --max-uses 3 --label "客户预览" [--path-prefix /docs]
@@ -196,12 +196,70 @@ capture_headers = false   # 默认关闭；开启仅保存脱敏后的请求/响
 strip_query = true        # 默认剥离 query string，仅记录 path
 ```
 
-- 仅采集 HTTP / HTTPS **终结**请求（HTTPS 透传 `tls_terminate=false` 无法解析 HTTP，不采集）；HTTP/1.x。事件字段：`id/ts/request_id/tunnel/scheme/method/host/path/query_stripped/status/status_class/decision/client_ip/latency_ms/request_bytes/response_bytes/user_agent/request_headers/response_headers/error`；`decision` 含 `allow/deny_ip/deny_method/deny_rate_limit/deny_basic_auth/deny_share/deny_admission/route_not_found/bad_request/forward_error`。
+- 仅采集 HTTP / HTTPS **终结**请求（HTTPS 透传 `tls_terminate=false` 无法解析 HTTP，不采集）；HTTP/1.x。事件字段：`id/ts/request_id/tunnel/scheme/method/host/path/query_stripped/status/status_class/decision/client_ip/latency_ms/request_bytes/response_bytes/user_agent/request_headers/response_headers/error`；`decision` 含 `allow/oidc_redirect/deny_ip/deny_method/deny_rate_limit/deny_basic_auth/deny_share/deny_oidc/deny_admission/route_not_found/bad_request/forward_error`。
 - 有界内存环形缓冲，满时淘汰最旧并累加 `evicted_total`，不落盘、不进账本/审计、重启清空；默认不捕获正文、不记录 query（`strip_query=false` 时保留完整 target，注意 query 可能含敏感参数）、不捕获 Header。`capture_headers=true` 时 Header 总量上限 4 KiB/事件、值截断到 1 KiB，`Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`/`X-Api-Key`/`X-Auth-Token` 及名称含 `token/secret/password/api-key` 的字段统一替换为 `[REDACTED]`。
 - 启用时每个请求生成 16 hex `request_id`，覆盖/注入上游 `X-Request-Id` 并把同一值写入响应头（拒绝响应同样带）；`flow.relay` span 附带 `request_id` 属性；响应状态/Header 通过观察器解析（最多缓存 16 KiB 响应头，不改变转发字节），若 Inspector 开启则 HTTP/HTTPS 终结流走用户态 relay（跳过 splice 快路径，Linux kTLS 为 ktls_copy）。
 - API：`GET /api/v1/inspector/events?limit=100&before_id=&tunnel=&method=&status=&status_class=&decision=&search=`（viewer/admin 可读；limit 1..=500，默认 100；返回 `{enabled,max_events,stored_events,evicted_total,events}`，按 id 倒序，`search` 仅匹配 host/path）；`DELETE /api/v1/inspector/events`（admin 清空并写 `inspector.clear` 审计，viewer 403，未启用 501）。
 - 状态/指标：`/api/v1/system.inspector`（enabled/max_events/stored_events/evicted_total）与 System 页「请求观测 Inspector」卡片；Prometheus `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`、`intrax_inspector_enabled`、`intrax_inspector_stored_events`、`intrax_inspector_events_evicted_total`；OTLP 同步导出 `intrax.inspector.*`/`intrax.http.*`/`intrax.share.*` 指标与 `flow.relay` `request_id` 属性。面板 **Inspector** 页支持过滤/搜索/暂停刷新/详情 Sheet（脱敏 Header、字节、耗时、request_id）与 admin 清空。
 - 安全提示：Inspector 事件可能包含 URL path 与客户端 IP；生产环境请限制面板访问并仅在需要时开启。分享 token 仅出现在兑换 URL 中，Inspector 对 `/.well-known/intrax/share/` 路径统一记录为 `<redacted>`，不会把 token 写入事件/日志/指标。
+
+### 完整 HTTP/1.1 终结代理、路径/通配符路由与 Header 策略（v0.10，默认生效于终结路径）
+
+HTTP `http_port` 与 HTTPS 终结（`https_port`，需 `tls_terminate=true` 或 ACME）由统一代理处理：
+
+- **keep-alive 与逐请求治理**：HTTP/1.1 连接可连续发送多个请求（HTTP/1.0 需 `Connection: keep-alive`）；每个请求独立重新执行路由/IP/方法/限速/Basic/Share/OIDC/准入与 Inspector 检查。`Connection: close` 或不可复用响应（无分帧的 EOF body、Upgrade 请求）在响应后关闭连接；空闲 60 秒关闭。
+- **请求/响应分帧**：支持 `Content-Length`、`Transfer-Encoding: chunked`（含 chunk extension/trailers）流式转发与 `Expect: 100-continue`（代理在放行并建流后先回 `100 Continue`、剥离上游 `Expect`）；HEAD/1xx/204/304 无 body。请求头上限 16 KiB / 100 个 Header；严格拒绝同时携带 `Content-Length` 与 `Transfer-Encoding`、冲突的多个 `Content-Length`、非法 Header/折叠行、缺失或重复 `Host`（400；不支持 HTTP 版本 505；未知 `Expect` 417；非 chunked `Transfer-Encoding` 501）。
+- **上游改写**：每个上游请求独立 flow 并发送 `Connection: close`（移除 `Keep-Alive`/`Proxy-Connection`），剥离访客伪造的 `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto`/`X-Request-Id` 后注入服务端计算值（可信代理规则见访问策略 v0.9；Inspector 启用时生成 `X-Request-Id`）；响应头剥离上游逐跳头，按需注入本次 `X-Request-Id` 并改写 `Connection: keep-alive|close`。`101 Switching Protocols`（WebSocket 等 Upgrade）在策略放行后转发 101 头并进入双向原始字节透传（支持 half-close），Inspector 记录状态 101。
+- **路径前缀与通配符路由**（隧道 `domain` / `[[tunnels]] domain`）：
+  - `app.example.com/docs`：该隧道仅匹配 `/docs` 与 `/docs/...`（段边界，不匹配 `/docs2`）；同 host 多条路径按最长前缀优先；规范化尾斜杠，路径区分大小写；非法路径/`..`/query/fragment/反斜杠/控制字符在客户端/服务端配置校验拒绝。
+  - `*.example.com`：匹配任意子域（`a.example.com`、`x.y.example.com`），不匹配裸域 `example.com`；精确 host 优先于通配符，通配符按最长后缀优先；精确 host 已存在但路径不匹配时不回退通配符（404）。
+  - HTTP 与 HTTPS 路由按端口/隧道类型隔离（同域名可分别配置 `http:` 与 `https:`）；同一 host（含通配符）下所有路径隧道必须具有相同 `tls_terminate`，否则注册拒绝；HTTPS 透传（`tls_terminate=false`）禁止路径前缀。旧服务端收到带 `/path` 或 `*.` 的 domain 不会匹配真实 Host（失败关闭）；协议仍为 v1.3。
+  - 访问规则/分享/Inspector/指标/审计键为完整 metrics id，如 `http:app.example.com/docs`、`http:*.example.com`。
+- **Header/响应策略**（`[access.tunnels]`，仅 HTTP/HTTPS 终结生效，默认空）：
+  ```toml
+  [access.tunnels."http:app.example.com/docs"]
+  set_request_headers = { "X-Env" = "prod" }
+  remove_request_headers = ["X-Internal"]
+  set_response_headers = { "X-Frame-Options" = "DENY", "Strict-Transport-Security" = "max-age=31536000" }
+  remove_response_headers = ["Server"]
+  ```
+  - 应用顺序：请求 = 剥离伪造转发/逐跳头 → remove → set → 注入转发头/`X-Request-Id`/Connection；响应 = 剥离上游逐跳头与上游 `X-Request-Id` → remove → set → 注入本次 `X-Request-Id`/Connection。同名 Header 先移除再添加。
+  - 校验：Header 名为合法 token（≤128）、值仅可打印 ASCII/制表符且 ≤4096、每类最多 64 项；set 与 remove 同名校验拒绝（大小写不敏感）；禁止策略设置/移除逐跳与帧界定/转发敏感头（请求：`host`/`content-length`/`transfer-encoding`/`connection`/`keep-alive`/`proxy-connection`/`upgrade`/`te`/`trailer`/`expect`/`x-forwarded-for`/`x-real-ip`/`x-forwarded-proto`/`x-request-id`；响应：`content-length`/`transfer-encoding`/`connection`/`keep-alive`/`proxy-connection`/`upgrade`/`te`/`trailer`/`x-request-id`）。Header 策略属于 HTTP-only 策略：非 HTTP/HTTPS 键与 HTTPS 透传隧道拒绝。
+- **限制与性能**：不支持 HTTP/2/gRPC 终结、上游连接复用或并发请求体流式与早期响应（`Expect` 除外）；请求体按顺序流式发送后读取响应。所有 HTTP/HTTPS 终结请求走用户态逐请求转发（不参与 splice 快路径），启用配额/限速对 egress 仍生效；Inspector 逐请求记录状态、字节、延迟与脱敏 Header。
+- **错误**：入站非法请求 400/417/501/505 并关闭；建流/响应头解析/写上游失败返回 502 并关闭；响应已开始后出错直接关闭连接并在 Inspector 记录 error。
+
+### 访客 OIDC/SSO 认证（v0.10，可选，默认关闭）
+
+```toml
+[oidc]
+enabled = true                                # 需重启
+issuer_url = "https://idp.example.com"        # Discovery: <issuer>/.well-known/openid-configuration
+client_id = "intrax"
+client_secret_env = "INTRAX_OIDC_CLIENT_SECRET" # 可选：环境变量名保存 client secret（Basic 客户端认证）
+scopes = ["openid", "email", "profile"]       # 必须包含 openid
+allowed_emails = ["alice@example.com"]        # 可选：精确邮箱（大小写不敏感）
+allowed_domains = ["example.com"]             # 可选：邮箱域名
+allowed_groups = ["devs"]                     # 可选：组（groups_claim，默认 groups）
+groups_claim = "groups"                       # 支持点路径如 "realm.groups"
+session_ttl_secs = 28800                      # 60..=604800
+max_sessions = 10000                          # 100..=100000
+cookie_secure = "auto"                        # auto | always | never
+
+[access.tunnels."https:app.example.com"]
+require_oidc = true                           # 需 oidc.enabled=true；不支持路径前缀隧道
+```
+
+- 登录流程（保留命名空间 `/.well-known/intrax/oidc/`，仅对 `require_oidc=true` 隧道拦截；Inspector 中路径脱敏为 `/.well-known/intrax/oidc/<redacted>`，永不记录 code/state/token）：
+  1. 未认证的普通请求（无有效 `intrax_oidc` Cookie）→ `302` 跳转 `/.well-known/intrax/oidc/login?next=<原相对路径+query>`（`Cache-Control: no-store`；`next` 仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/`#`）。
+  2. `GET /.well-known/intrax/oidc/login`：懒加载并缓存 Discovery（1 小时），生成一次性随机 `state`/`nonce`/PKCE `verifier`（S256），302 跳转 IdP `authorization_endpoint`（`response_type=code`、`client_id`、`redirect_uri={scheme}://{Host}/.well-known/intrax/oidc/callback`、`scope`、`state`、`nonce`、`code_challenge`/`code_challenge_method=S256`）。pending state 仅内存、TTL 300 秒、容量 4096、一次性使用。
+  3. `GET /.well-known/intrax/oidc/callback?code=&state=`：校验 state/nonce；向 `token_endpoint` 以 `application/x-www-form-urlencoded` + PKCE `code_verifier` 交换（配置 `client_secret_env` 时使用 HTTP Basic `client_id:secret`；`client_secret_env` 必须在服务端进程环境变量中存在）；校验 `id_token` JWT 签名（JWKS 缓存 1 小时，未知 kid 强制刷新一次）与 claims：`iss`（去尾斜杠等于配置）、`aud` 包含 `client_id`、`exp` 未过期（60s 时钟偏差）、`nbf` 未到未来、`nonce` 等于本次、`sub` 非空；算法白名单 `RS256/RS384/RS512/ES256/ES384/EdDSA`（拒绝 `none`/`HS*`）。
+  4. 白名单：`allowed_emails`/`allowed_domains`/`allowed_groups` 各自非空时均须匹配（多白名单之间为 AND；同列表内任一匹配）；`email` 缺失时邮箱/域名白名单判定失败。组来自 `groups_claim`（字符串或字符串数组，支持点路径）。
+  5. 成功创建随机 256-bit 内存会话（上限 `max_sessions`，过期清理；满返回 503），`302` 跳回 `next` 并 `Set-Cookie: intrax_oidc=<sid>; Path=/; HttpOnly; SameSite=Lax; Max-Age=<ttl>[; Secure]`（`cookie_secure` 同分享策略）。
+  6. 失败返回通用状态（400 state/code/参数错误；401 token 无效/验签失败；403 白名单拒绝；429 失败限速；502 IdP Discovery/JWKS/Token 失败；503 容量满）；不向访客回显 IdP/令牌细节。回调按来源 IP 限速：60 秒内 20 次失败封禁 60 秒。
+- `GET /.well-known/intrax/oidc/logout`：删除当前 Cookie 对应会话并下发 `intrax_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax[; Secure]`，返回 200。
+- 检查顺序：Share 在 OIDC 之前；同时配置 `require_share` 与 `require_oidc` 时两个会话都必须具备，但 `/.well-known/intrax/share/*` 与 `/.well-known/intrax/oidc/*` 彼此豁免（先兑换分享链接、再完成 OIDC 登录）；`require_oidc` 支持根精确 host 与通配符 host 隧道（回调按请求 Host 生成），不支持路径前缀隧道（配置校验拒绝）；HTTPS 透传不支持 OIDC。
+- 面板/API/观测：`/api/v1/system.oidc` 返回 `{enabled,issuer_url,client_id,client_secret_configured,scopes,allowed_emails,allowed_domains,allowed_groups,groups_claim,active_sessions,max_sessions,session_ttl_secs,cookie_secure}`（不返回 secret）；System 页「访客 OIDC/SSO」卡片；Prometheus `intrax_oidc_enabled`、`intrax_oidc_sessions_active`、`intrax_oidc_logins_total{result="ok|denied|error|rate_limited"}` 并同步 OTLP `intrax.oidc.*`；审计 `oidc.login`（ok/denied，detail 含 client_ip/email/sub 或 reason，不含 token/code/secret）、`oidc.logout`、`oidc.metadata_error`（Discovery/JWKS/Token 拉取失败，同时触发告警）。会话仅存内存，重启后需重新登录；不请求 refresh token，会话有效期仅由 `session_ttl_secs` 控制（不随 ID Token exp 自动失效）；仅支持单 IdP；不实现 RP-initiated end_session 跳转。
+- 部署提示：在 IdP 为每个访问主机登记回调地址 `<scheme>://<tunnel-host>/.well-known/intrax/oidc/callback`（通配符隧道需登记通配符/对应子域回调）；`issuer_url` 使用 HTTPS（`http://` 仅允许 loopback 用于本地测试）；`client_secret_env` 仅存环境变量名，避免把密钥写入配置文件/仓库；公共 PKCE 客户端可不配 secret。
 
 ### 数据面多路复用（v0.7，可选，默认关闭）
 
@@ -460,11 +518,11 @@ tls_terminate = true
 | **Tunnels** | 全部隧道：类型/路由/本地目标/owner/client 版本/流/速率/累计流量/配额/错误/`limited` 状态 | 排序、按 id/type/route/client 过滤 |
 | **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown） | 过滤、刷新、**断开**某会话（踢下线） |
 | **Shares** | v0.9 临时分享链接列表（id/tunnel/label/status/expires/uses/created_by）；创建后一次性展示完整链接与复制按钮 | 新建分享（需 admin 且 `[share] enabled=true`）、撤销；viewer 只读；未启用/旧后端显示明确提示 |
-| **Inspector** | v0.9 HTTP 请求事件表（时间/方法/host+path/状态/decision/延迟/客户端 IP/tunnel/request_id）、buffer/evicted 状态；详情 Sheet 展示脱敏 Header 与字节数 | 按 tunnel/method/status class/decision/path 搜索过滤、刷新/暂停自动刷新、admin 清空；viewer 只读 |
+| **Inspector** | v0.9/v0.10 HTTP 请求事件表（时间/方法/host+path/状态/decision/延迟/客户端 IP/tunnel/request_id）、buffer/evicted 状态；详情 Sheet 展示脱敏 Header 与字节数 | 按 tunnel/method/status class/精确 status code/decision/path 搜索过滤、刷新/暂停自动刷新、当前结果导出 JSON/CSV、admin 清空；viewer 只读 |
 | **Traffic** | 按区间的账本报表（需 `ledger_dir`）：总 egress/ingress/flows/errors、Top 隧道图与表、客户端表 | 今日/7 天/30 天/自定义区间、导出 CSV |
 | **Limits** | 实时用量（quota/used/reserved/remaining/limited）+ `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
 | **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载、**导出 CSV**（当前过滤条件） |
-| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用、ACME/Telemetry/Inspector 状态卡片 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
+| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用、ACME/Telemetry/Inspector/OIDC 状态卡片 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
 | **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、重载配置 | 保存 token、重载配置并查看 warnings |
 
 典型操作：
@@ -491,7 +549,7 @@ dashboard_bind = "127.0.0.1"
 | **Settings** | 版本与构建摘要、dashboard token 设置 | 保存 |
 
 - 增删改隧道会**热应用**（走现有控制通道，无需重启）并**写回 `client.toml`**，重启后仍生效。
-- 校验：`tcp`/`udp` 需 `public_port`；`http`/`https` 需 `domain`；端口/域名冲突会被拒绝。
+- 校验：`tcp`/`udp` 需 `public_port`；`http`/`https` 需 `domain`（v0.10 支持 `app.example.com/docs` 路径前缀与 `*.example.com` 通配符，HTTPS 透传 `tls_terminate=false` 不支持路径前缀）；端口/域名（规范化后）冲突会被拒绝。
 - 断开/重连：Tunnels 页「重连」立即结束当前会话并重连。
 
 ## 5. 常见任务速查
@@ -620,7 +678,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | 客户端计量每次重连分段 | 未配置 `client_id`：在 `client.toml` 设置稳定 `client_id` 并重启客户端 |
 | 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
-| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access/registry/ledger_flush_secs；bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry 需重启 |
+| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access/registry/ledger_flush_secs；bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/share/inspector/oidc 需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
 | 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
 | 客户端握手错误码 10 / too many authentication failures | 同一对端 IP token 校验失败达到 10 次/60 秒被封禁 60 秒；确认客户端 token 正确，等待后重连（服务端重启会清空限速状态） |
@@ -638,6 +696,12 @@ curl -s -H "Authorization: Bearer <token>" \
 | 分享链接创建失败/未生效 | 确认 `[share] enabled=true` 且目标隧道为 `http:`/`https:` 终结（`tls_terminate=true`）并在 `[access.tunnels]` 配置 `require_share=true`；`https` 透传不被允许；链接是否过期/撤销/已达 max_uses（410）或 token 错误（404）；查看 `/api/v1/system` 日志与 `share.*` 审计 |
 | 分享兑换后仍 401 | 浏览器未携带 `Cookie: intrax_share=...`（检查 cookie_secure：HTTP 部署使用 `always` 需要 TLS 关闭前置或改 `auto/never`）；分享已撤销/过期；服务端重启后会话清空（重新打开仍在有效期与次数内的链接）；请求 Host 需匹配目标隧道；请求路径超出分享 `path_prefix` 范围 |
 | Inspector 无事件/无 Header | 确认 `[inspector] enabled=true` 且访问的是 HTTP 或 HTTPS 终结隧道（`tls_terminate=false` 透传不采集）；`capture_headers=false` 时 Header 为未捕获；环形缓冲满会淘汰旧事件（看 `evicted_total`）；旧后端不支持会显示降级提示 |
+| HTTP 400/505/417/501 | 请求走私防护/语法校验：不要同时发送 `Content-Length` 与 `Transfer-Encoding`，不要重复/缺失 Host、非法 Header 或折叠行；`Expect` 仅支持 `100-continue`，`Transfer-Encoding` 仅支持 `chunked`；代理仅支持 HTTP/1.0、HTTP/1.1 |
+| 上游收到意外 Header/连接关闭 | 检查 `[access.tunnels]` Header 策略（禁止逐跳/转发敏感头，配置校验会报错）；上游每个请求固定 `Connection: close` 属预期；`X-Request-Id` 仅在 Inspector 启用时注入并覆盖上游值 |
+| 路径/通配符路由 404 或命中错误隧道 | 精确 host 优先于通配符，精确 host 存在但路径不匹配不会回退通配符；路径前缀按段边界且区分大小写（`/docs` 不匹配 `/docs2`）；通配符 `*.example.com` 不匹配裸域；HTTP/HTTPS 路由按端口隔离；访问规则/分享键需使用完整 metrics id（如 `http:app.example.com/docs`） |
+| OIDC 登录 400/401/403/502/429 | 400：state 过期/重放、`next` 非法、缺少 code/state 或 IdP 返回 error；401：ID Token 验签/iss/aud/exp/nonce 失败或 token endpoint 拒绝（检查 `client_secret_env` 环境变量、client_id 与 PKCE）；403：邮箱/域名/组白名单不匹配；502：Discovery/JWKS/Token 拉取失败（查看 `oidc.metadata_error` 审计/告警与 `/api/v1/system.oidc`）；429：失败过多等待 `Retry-After`；确认 IdP 登记了 `<scheme>://<host>/.well-known/intrax/oidc/callback` |
+| OIDC 始终跳转登录/会话失效 | 会话仅存内存：服务端重启后需重新登录；超过 `session_ttl_secs` 或点击 logout 后失效；Cookie 为 host-only，访问不同域名需分别登录；ID Token 校验通过后不再逐请求回源 IdP |
+| 分享/OIDC 配置校验失败 | `require_share` 仅支持根精确 host 隧道（路径前缀/通配符拒绝）；`require_oidc` 不支持路径前缀隧道（支持根精确/通配符）；两者同时启用时两个 Cookie 都需具备，保留路径彼此豁免 |
 
 ## 7. 安全建议
 
@@ -648,5 +712,7 @@ curl -s -H "Authorization: Bearer <token>" \
 - 启用 `[telemetry]` 时仅向受信任的 collector 发送数据（HTTPS endpoint 校验系统根证书，不提供跳过验证选项）；导出仅包含脱敏指标/属性，不包含 token、证书或私钥。
 - 分享链接 Token 相当于临时访问凭据：仅在创建时显示一次，按需设置较短 TTL 与 `max_uses`，通过 HTTPS 发送并避免在不可信日志/聊天中留存；泄露或不再需要时立即在面板/CLI 撤销。`shares.json` 权限 0600，仅保存 token 哈希。
 - Inspector 默认不捕获 Header、不捕获 query、永不保存正文；如开启 `capture_headers=true` 或 `strip_query=false`，请确认面板访问者可信并适配隐私要求。事件仅存内存，清空操作由 admin 执行并审计。
+- 启用 OIDC 时保持 `issuer_url` 为 HTTPS（仅 loopback 测试允许 `http://`），在 IdP 严格登记回调地址；client secret 只通过 `client_secret_env` 指向环境变量提供，不写入配置/仓库/日志；白名单遵循最小权限；会话 Cookie 为 HttpOnly/SameSite=Lax，HTTPS 终结请使用 `cookie_secure="auto"` 或 `"always"`；logout 仅清理本服务会话，如需同时退出 IdP 请在 IdP 侧配置。
+- HTTP 终结复用访客连接时每个请求都会重新验证会话/策略；不要依赖上游连接复用传递认证状态（上游每请求独立连接且 `Connection: close`）。Header 策略可能影响缓存/安全策略，请避免注入不可信值并在变更后重载/验证。
 - 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换；证书内容替换后 SIGHUP/reload 即可热更新（TCP/HTTPS/QUIC 均支持，旧连接保持），证书路径变更需重启。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。

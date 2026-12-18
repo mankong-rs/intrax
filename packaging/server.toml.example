@@ -45,6 +45,8 @@ dashboard_bind = "127.0.0.1"
 # 吊销/禁用/过期会踢在线会话；首次无指纹握手按 TOFU 绑定客户端叶子证书指纹。
 
 # v0.7：访客访问策略（按隧道键，如 "tcp:2222" / "http:app.example.com"；规则为空不限）
+# v0.10：HTTP/HTTPS 隧道键支持路径前缀（http:app.example.com/docs，最长前缀优先）与通配符域名
+#        （http:*.example.com；精确 host 优先，裸域不匹配通配符）；HTTP 与 HTTPS 路由按端口隔离。
 # v0.9：可信反向代理/CDN 的 CIDR（仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For 作为访客 IP）
 # [access]
 # trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
@@ -58,7 +60,14 @@ dashboard_bind = "127.0.0.1"
 # allow_methods = ["GET", "HEAD", "POST"] # 空=不限；必须为合法大写 HTTP method token
 # rate_limit_rps = 20                     # 每访客 IP 每隧道请求令牌速率，0=关闭（上限 10000）
 # rate_limit_burst = 40                   # 令牌桶突发；0 时默认等于 rate_limit_rps
-# require_share = true                    # 需要有效分享链接会话；需同时启用 [share] enabled=true
+# require_share = true                    # 需要有效分享链接会话；需同时启用 [share] enabled=true；仅根精确 host 隧道（不支持 path 前缀/通配符）
+# require_oidc = true                     # v0.10 需要有效 OIDC 访客会话；需同时启用 [oidc] enabled=true；不支持 path 前缀隧道
+# v0.10 请求/响应 Header 策略（可选；仅 HTTP/HTTPS 终结生效）：
+# set_request_headers = { "X-Env" = "prod" }
+# remove_request_headers = ["X-Internal"]
+# set_response_headers = { "X-Frame-Options" = "DENY", "Strict-Transport-Security" = "max-age=31536000" }
+# remove_response_headers = ["Server"]
+# 禁止逐跳/帧界定/转发敏感头（Host/Connection/Content-Length/Transfer-Encoding/Upgrade/X-Forwarded-*/X-Request-Id 等）。
 
 # v0.6：主动告警（默认关闭；webhook 与/或 SMTP 至少配置一个通道；密码仅通过 env/file 提供）
 # [alerts]
@@ -146,6 +155,24 @@ dashboard_bind = "127.0.0.1"
 # max_events = 500                # 10..=5000
 # capture_headers = false         # true 时采集脱敏后的请求/响应头（Authorization/Cookie 等永不采集）
 # strip_query = true              # true 时 path 记录不含 ?query
+
+# v0.10：访客 OIDC/SSO 认证（可选，默认关闭；变更需重启）。Authorization Code + PKCE(S256)、Discovery/JWKS、
+# ID Token 验签（RS256/384/512、ES256/384、EdDSA）与 iss/aud/exp/nbf/nonce 校验；会话 Cookie 内存有界。
+# IdP 需登记回调地址：<scheme>://<tunnel-host>/.well-known/intrax/oidc/callback
+# 按隧道启用：[access.tunnels."https:app.example.com"] require_oidc = true（不支持 path 前缀隧道）
+# [oidc]
+# enabled = false
+# issuer_url = "https://idp.example.com"          # Discovery: <issuer>/.well-known/openid-configuration（http 仅允许 loopback 测试）
+# client_id = "intrax"
+# client_secret_env = "INTRAX_OIDC_CLIENT_SECRET" # 可选；env 名保存 client secret（Basic 认证）；公共 PKCE 客户端可不配
+# scopes = ["openid", "email", "profile"]         # 必须含 openid
+# allowed_emails = []                             # 精确邮箱白名单（大小写不敏感）
+# allowed_domains = ["example.com"]               # 邮箱域名白名单
+# allowed_groups = []                             # 组白名单（groups_claim 默认 groups；多个白名单之间为 AND）
+# groups_claim = "groups"                         # 支持点路径如 "realm.groups"
+# session_ttl_secs = 28800                        # 60..=604800
+# max_sessions = 10000                            # 100..=100000
+# cookie_secure = "auto"                          # auto（HTTPS 终结加 Secure）| always | never
 
 # 配额与限速（可选；隧道 + 客户端双作用域）。
 # [limits.default]

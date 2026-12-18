@@ -78,7 +78,7 @@ public_port = 2222
 
 # [[tunnels]]
 # type = "http"
-# domain = "web.example.com"
+# domain = "web.example.com"        # v0.10：支持路径前缀 "web.example.com/docs" 与通配符 "*.example.com"
 # local_host = "127.0.0.1"
 # local_port = 3000
 
@@ -87,4 +87,4 @@ public_port = 2222
 # domain = "app.example.com"
 # local_host = "127.0.0.1"
 # local_port = 8443
-# tls_terminate = true   # true: 服务端终结 TLS；false: 透传给本地服务终结
+# tls_terminate = true   # true: 服务端终结 TLS；false: 透传给本地服务终结（透传不支持路径前缀与 HTTP-only 策略）

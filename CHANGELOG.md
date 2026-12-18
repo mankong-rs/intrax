@@ -2,6 +2,29 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.10.0（2026-12-18）
+
+身份感知访客认证与完整 HTTP/1.1 终结代理（协议仍为 v1.3，默认安全关闭 OIDC；HTTP 终结行为升级）：
+
+- **完整 HTTP/1.1 终结代理（HTTP/HTTPS 终结路径，行为升级）**：
+  - 访客连接支持 HTTP/1.1 keep-alive 多请求复用（HTTP/1.0 需 `Connection: keep-alive`，空闲 60s 关闭）；每个请求重新执行路由、IP CIDR、方法白名单、每访客请求限速、Basic Auth、分享会话/兑换、OIDC 会话与准入配额检查，并生成独立 16 hex `X-Request-Id`、Inspector 事件与计数；`Connection: close`、不可复用响应或 Upgrade 后关闭连接。
+  - 每个上游请求使用独立 flow 并发送 `Connection: close`（移除 `Keep-Alive`/`Proxy-Connection`），剥离访客伪造的 `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto`/`X-Request-Id` 后注入可信值与上游改写头；上游响应剥离逐跳头并注入本次 `X-Request-Id` 与 `Connection: keep-alive|close`，Inspector 记录最终响应头。
+  - 严格请求/响应头解析（16 KiB / 100 Header 上限；拒绝 `Content-Length`+`Transfer-Encoding`、冲突的 `Content-Length`、obs-fold/非法 Header/缺失或重复 Host 等 → 400；不支持的 HTTP 版本 505；非 `100-continue` Expect 417；非 chunked Transfer-Encoding 501）；流式转发 `Content-Length` 与 `chunked` 请求/响应体（chunk extension/trailers、HEAD/1xx/204/304 无 body），`Expect: 100-continue` 由代理回 100 并剥离上游 `Expect`；`101 Switching Protocols`（WebSocket 等）在策略放行后双向原始字节透传（支持 half-close）；建流/上游失败/响应分帧错误返回 502 或关闭连接并记录 Inspector error。
+  - HTTP/HTTPS 终结统一走用户态逐请求代理（不再进入 splice 快路径）；TCP/UDP 与 HTTPS 透传路径不变；既有 mTLS/协议 v1.3/客户端兼容不变。
+- **路径前缀/通配符路由与 Header/响应策略**：
+  - HTTP/HTTPS 隧道 `domain` 支持路径前缀（`app.example.com/docs`，最长前缀优先、段边界匹配、区分大小写、禁止 `..`/query/fragment/反斜杠/控制字符）与通配符（`*.example.com`，匹配子域不匹配裸域、最长后缀优先）；精确 host 优先于通配符，精确 host 已存在但路径不匹配时不回退通配符；HTTP 与 HTTPS 路由按端口/隧道类型隔离；同 host 下 `tls_terminate` 必须一致，HTTPS 透传禁止路径前缀。旧服务端不会匹配带 `/` 或 `*.` 的 Host（失败关闭）。
+  - `[access.tunnels]` 新增 `set_request_headers`/`remove_request_headers`/`set_response_headers`/`remove_response_headers`：大小写不敏感去重、禁止逐跳/帧界定/转发敏感头、值 ≤4096 可打印 ASCII、每类 ≤64 项；应用顺序与同名替换；非法/非 HTTP 键/透传隧道在配置或注册时拒绝（reload 后既有透传隧道命中 fail-closed）。
+  - `require_share` 仅支持根精确 host 隧道；`require_oidc` 不支持路径前缀隧道（通配符支持）；配置校验明确报错。
+- **访客 OIDC/SSO 认证（`[oidc]`，默认关闭；`require_oidc` 按隧道启用）**：
+  - 配置 `enabled`/`issuer_url`/`client_id`/`client_secret_env`/`scopes`/`allowed_emails`/`allowed_domains`/`allowed_groups`/`groups_claim`/`session_ttl_secs`/`max_sessions`/`cookie_secure`；启用时校验 issuer（HTTPS，`http://` 仅 loopback 测试）、scopes 含 `openid`、env 名/白名单/TTL/会话上限；`require_oidc` 需 `oidc.enabled=true`。
+  - 保留端点 `/.well-known/intrax/oidc/{login,callback,logout}`：Discovery/JWKS 缓存（1h，未知 kid 刷新一次）、Authorization Code + PKCE(S256)、一次性 state/nonce（内存有界 TTL 300s）、可选 client secret Basic 认证（仅环境变量读取）、ID Token 验签（ring 实现 RS256/RS384/RS512、ES256/ES384、EdDSA；拒绝 none/HS*）与 iss/aud/exp/nbf/nonce/sub 校验、邮箱/域名/组白名单（多白名单 AND、组声明支持点路径）。
+  - 成功创建内存有界会话（`max_sessions`、`session_ttl_secs`）并下发 `intrax_oidc` Cookie（HttpOnly/SameSite=Lax/Secure 策略）；失败通用响应 + 按 IP 限速（20 次/60s 封禁 60s）；回调错误/撤销/过期/重放处理；id_token/code/state/client secret 不进入日志/审计/Inspector，OIDC/分享保留路径统一脱敏。
+  - 状态/可观测：`/api/v1/system.oidc` 快照与 System 页「访客 OIDC/SSO」卡片；Prometheus `intrax_oidc_enabled`/`intrax_oidc_sessions_active`/`intrax_oidc_logins_total{result}` 与 OTLP `intrax.oidc.*`；审计 `oidc.login`/`oidc.logout`/`oidc.metadata_error`（失败告警）；Inspector 新增 `oidc_redirect`/`deny_oidc` 决策。
+- **前端面板**：
+  - Inspector 页新增精确 status code 过滤、当前过滤结果 JSON/CSV 导出与 OIDC 决策项；System 页新增 OIDC 状态卡片（issuer/client/白名单计数/sessions/TTL/cookie_secure）；客户端 Tunnels 表单提示路径前缀与通配符域名语法；`api.ts` 同步 `OidcStatus`/`SystemInfo.oidc`。
+- **文档与配置**：`server.toml.example`/`client.toml.example`、`README.md`、`docs/usage.md` 同步 `[oidc]`、Header 策略、路径/通配符路由、完整 HTTP/1.1 代理语义与限制；新增设计与验证记录。
+- **验证与已知限制**：本地门禁（fmt/clippy `-D warnings`/workspace tests/deny/前端 check/test/build/dist plan+generate/配置归档确定性）、PVE x86_64 与 ARM64 复验记录见 `docs/experiments/2026-12-18-v0.10-oidc-http-proxy-validation.md`。不包含 HTTP/2/gRPC 终结与上游连接复用、隧道分组负载均衡/健康检查、客户端 enrollment/证书轮换、管理员 OIDC/RBAC、分享 passcode/二维码、Inspector 正文捕获/重放、ACME DNS-01；OIDC 仅支持单 IdP、无 refresh token/end_session、会话仅内存；分享/OIDC 不支持路径前缀隧道（OIDC 支持通配符，分享需根精确 host）；分享链接未自动添加非标准端口；`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`，完整 §7.2 门禁、ACME 外部真实签发、GPG Secrets 等既有未完成项不变。
+
 ## v0.9.0（2026-12-18）
 
 访客安全分享、访问策略升级与 HTTP 请求观测（竞品调研后的访问/可观测增强）：
