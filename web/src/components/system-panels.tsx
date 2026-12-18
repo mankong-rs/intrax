@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import {
@@ -563,9 +564,13 @@ export function MuxCard({
 export function ServersCard({
   servers,
   failover,
+  onSwitch,
+  canSwitch = false,
 }: {
   servers?: ServerStatus[] | null;
   failover?: FailoverStatus | null;
+  onSwitch?: (name: string) => void;
+  canSwitch?: boolean;
 }) {
   if (!servers || servers.length === 0) return null;
   return (
@@ -588,6 +593,7 @@ export function ServersCard({
               <TableHead>status</TableHead>
               <TableHead>last success</TableHead>
               <TableHead>last error</TableHead>
+              {onSwitch ? <TableHead>actions</TableHead> : null}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -629,6 +635,18 @@ export function ServersCard({
                 >
                   {sv.last_error ?? "—"}
                 </TableCell>
+                {onSwitch ? (
+                  <TableCell>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!canSwitch || sv.active}
+                      onClick={() => onSwitch(sv.name)}
+                    >
+                      切换
+                    </Button>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
           </TableBody>

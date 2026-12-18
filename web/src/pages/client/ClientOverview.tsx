@@ -6,7 +6,7 @@ import { ServersCard } from "@/components/system-panels";
 import { VersionSkewBadge } from "@/components/version-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { fetchClientStatus, fetchSystem, type ClientStatus } from "@/lib/api";
+import { fetchClientStatus, fetchSystem, switchClientServer, type ClientStatus } from "@/lib/api";
 import { formatBps, formatBytes, formatDuration } from "@/lib/format";
 import { usePolling } from "@/lib/hooks";
 import { useAppStore } from "@/store/app";
@@ -40,6 +40,7 @@ export function ClientOverview() {
   const [status, setStatus] = useState<ClientStatus | null>(null);
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const prev = useRef<{ t: number; e: number; i: number } | null>(null);
+  const canSwitch = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const { data: system } = usePolling(fetchSystem, 5000, true);
 
   useEffect(() => {
@@ -224,7 +225,12 @@ export function ClientOverview() {
 
       <SectionCards items={cards} />
 
-      <ServersCard servers={status.servers} failover={status.failover} />
+      <ServersCard
+        servers={status.servers}
+        failover={status.failover}
+        canSwitch={canSwitch}
+        onSwitch={(name) => void switchClientServer(name).catch(() => {})}
+      />
 
       {probe ? (
         <Card>

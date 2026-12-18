@@ -101,7 +101,7 @@ intrax-server gencert ./certs
 | `data_mux_connections` | u32?  | mux 持久连接数上限 1..=16，默认 4（服务端为每会话连接上限） |
 | `data_mux_streams`   | u32?    | 单条 mux 连接最大流数 1..=4096，默认 512（协商取双方较小值） |
 
-> `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6 起 SIGHUP/面板 reload 还会热更新证书（TLS/HTTPS/CA）、注册 token、`[identity]` 与 `[[dashboard_tokens]]`（新连接生效、旧连接保持；失败保留旧态）；客户端 SIGHUP 重新加载凭据并重连。
+> `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6/v0.7 起 SIGHUP/面板 reload 热更新证书（TLS/HTTPS/CA/QUIC）、注册 token、`[identity]`、`[[dashboard_tokens]]`、`[limits]`、`[alerts]`、`[access]`（新连接/新请求生效，旧连接保持）、`ledger_flush_secs` 与 `clients.json` 注册表；QUIC 经 `Endpoint::set_server_config` 轮换证书且不中断旧连接；审计轮转/日志路径、bind/端口、`auth` 模式/registry_file、`data_mux*`、`transport`、`[linux]` 等需重启（reload warnings 明确提示）。客户端 SIGHUP 重新加载凭据、多服务端列表、failover/failback 与 data_mux/面板 tokens 后重连生效。
 > 面板支持多 token 角色（`viewer`/`admin`，legacy `dashboard_token` 视为 admin，viewer 写操作 403）；`[identity] bind="warn|enforce"` 可将 `client_id` 绑定到客户端叶子证书 SHA-256 指纹（错误码 11）。`[alerts]` 可选配置 Webhook JSON 与 SMTP 告警（默认关闭，支持热更新）。详见 `docs/usage.md` 与 `packaging/*.toml.example`。
 >
 > 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
@@ -228,7 +228,7 @@ intrax-server server.toml
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
 
-> **多服务端故障转移（v0.7）**：客户端可用 `[[servers]]` 替代 `server_addr`/`server_port`（二者互斥）。连接失败按 `failover_after_failures` 阈值切换到下一个 priority 服务端（同优先级按配置顺序），退避封顶 `failover_backoff_max_secs`；`failback="auto"` 在当前会话稳定后后台探测更高优先级 server，探测成功才回切；`failback="manual"` 不自动回切。面板 `/api/v1/status` 与 `/api/v1/system` 返回 `servers`/`failover` 状态与历史，`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`。当前 `[[servers]]`/`failover` 变更需重启客户端。
+> **多服务端故障转移（v0.7）**：客户端可用 `[[servers]]` 替代 `server_addr`/`server_port`（二者互斥）。连接失败按 `failover_after_failures` 阈值切换到下一个 priority 服务端（同优先级按配置顺序），退避封顶 `failover_backoff_max_secs`；`failback="auto"` 在当前会话稳定后后台探测更高优先级 server，探测成功才回切；`failback="manual"` 不自动回切。面板 `/api/v1/status` 与 `/api/v1/system` 返回 `servers`/`failover` 状态与历史，`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`；admin 可经客户端面板 `POST /api/v1/switch-server`（ClientOverview 服务端表格「切换」按钮）立即手动切换。客户端 SIGHUP 可热更新 `[[servers]]`/token/failover 策略与 `data_mux*`，重连生效。
 >
 
 
@@ -356,7 +356,7 @@ tls_terminate = true
 ## 5. Linux 部署要点
 
 - **防火墙**：开放 `control_port`（客户端↔服务端复用通道），以及所有对外 `public_port` / `http_port` / `https_port`。
-- **TCP 数据面多路复用（v0.7，默认关闭）**：两端配置 `data_mux = "auto"` 后，协议 v1.3 协商成功时经 ALPN=`intrax-mux` 的持久 mTLS 连接承载逻辑流（流控/半关闭/重置），任一方关闭或 mux 失败自动回退 v1.2 逐流连接；QUIC 不参与。指标 `intrax_mux_connections_active`、`intrax_mux_connections_total`、`intrax_mux_streams_total`、`intrax_mux_auth_failures_total`（客户端另有 `intrax_mux_enabled`/`intrax_mux_fallbacks_total`），System 页展示 mux 配置与计数。`data_mux*` 变更需重启。
+- **TCP 数据面多路复用（v0.7，默认关闭）**：两端配置 `data_mux = "auto"` 后，协议 v1.3 协商成功时经 ALPN=`intrax-mux` 的持久 mTLS 连接承载逻辑流（流控/半关闭/重置），任一方关闭或 mux 失败自动回退 v1.2 逐流连接；QUIC 不参与。指标 `intrax_mux_connections_active`、`intrax_mux_connections_total`、`intrax_mux_streams_total`、`intrax_mux_auth_failures_total`（客户端另有 `intrax_mux_enabled`/`intrax_mux_fallbacks_total`），System 页展示 mux 配置与计数。服务端 `data_mux*` 变更需重启；客户端 `data_mux*` 可经 SIGHUP 重连生效。
 - **Linux 平台加速（v0.3，默认关闭）**：在两端配置中显式开启后才启用：
   ```toml
   [linux]

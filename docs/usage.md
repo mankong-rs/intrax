@@ -151,7 +151,7 @@ data_mux_streams = 512      # 单连接最大流数，1..=4096（协商取双方
 - 指标：服务端 `intrax_mux_connections_active`、`intrax_mux_connections_total`、`intrax_mux_streams_total`、
   `intrax_mux_auth_failures_total`；客户端 `/metrics` 另有 `intrax_mux_enabled`、`intrax_mux_connections_active`、
   `intrax_mux_streams_total`、`intrax_mux_fallbacks_total`；`/api/v1/system` 与 System 页展示 mux 配置和计数。
-- 当前 `data_mux*` 变更需重启生效（热加载在后续里程碑完善）；首版 mux 数据连接走用户态 TLS。
+- 服务端 `data_mux*` 变更需重启（reload warnings 提示）；客户端 `data_mux*` 可随 SIGHUP 热更新并在重连后生效。首版 mux 数据连接走用户态 TLS。
 
 ### 主动告警（v0.6，可选，默认关闭）
 
@@ -176,10 +176,12 @@ cert_warn_days = 30
 - Prometheus 输出 `intrax_alerts_sent_total{event,result="ok|error|skipped|dropped"}` 与 `intrax_alerts_queue_depth`。
 - 支持热更新 `[alerts]`（面板 reload/SIGHUP）；失败仅记录告警/日志。
 
-`server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA 证书、注册 token、identity 配置与面板 tokens，
-新连接生效、旧连接保持；失败保留旧运行态并写错误审计。客户端 SIGHUP 会重新读取证书/CA/token 与面板
-tokens，成功后触发重连并写日志；transport/`[linux]` 变更仍需重启。QUIC 控制连接的证书热轮换限制见
-System/reload warnings（需重启）。
+`server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA/QUIC 证书、注册 token、identity、面板 tokens、
+`[limits]`、`[alerts]`、`[access]`、`clients.json` 注册表内容与 `ledger_flush_secs`；新连接/新请求生效、旧连接保持，
+失败保留旧运行态并写错误审计/告警。QUIC 证书通过 `quinn::Endpoint::set_server_config` 热替换且旧连接不断开；
+`auth` 模式/registry_file、`bind`/端口、审计日志路径/轮转参数、`data_mux*`、`ledger_dir`、`[linux]` 仍需重启
+（reload warnings 会明确列出）。客户端 SIGHUP 会重新读取证书/CA/token、多服务端 `[[servers]]` 列表、
+failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写日志；top-level `transport`/`[linux]` 变更仍需重启。
 
 ### 2.2 启动
 
@@ -212,7 +214,7 @@ kill -HUP <intrax-server-pid>
 curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/config/reload
 ```
 
-- 返回 `{"changed": [...], "warnings": [...]}`；`warnings` 列出需重启才生效的字段（bind/端口/证书/ledger/audit_log 等）。
+- 返回 `{"changed": [...], "warnings": [...]}`；`warnings` 列出需重启才生效的字段（bind/端口、auth 模式、data_mux*、ledger_dir、audit_log/audit_max_*、linux 等）。
 - 配置解析或校验失败时保持旧运行态，返回 400（SIGHUP 仅记录日志），并写 `config.reload` 错误审计。
 - 轮换 `dashboard_token` 后旧 token 立即对新请求失效，已有 `/ws` 连接会收到关闭帧；请在面板 Settings 更新 token。
 - 面板 Limits 页保存该页时已自动写回并热应用，无需额外 reload。
@@ -248,7 +250,7 @@ public_port = 2222
 
 - `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。
 - 同一服务端上相同 `client_id` 的新连接会**接管**旧会话：旧会话被踢并完成账本落账/资源清理后新会话才注册；接管超时返回错误码 `9`（客户端按退避重试）。请勿在多台设备复用同一 `client_id`。
-- 可选 `data_mux` / `data_mux_connections` / `data_mux_streams`（TCP 数据面多路复用，默认 `off`，需服务端同时 `auto`）、多服务端 `[[servers]]` 与 `failover_*`/`failback`（见下文）以及 `[linux]` 表（`ktls`、`zero_copy` 取 `off`/`auto`，默认 `off`）需重启生效；说明见第 2.1 节与第 5 节。
+- 可选 `data_mux` / `data_mux_connections` / `data_mux_streams`（TCP 数据面多路复用，默认 `off`，需服务端同时 `auto`）、多服务端 `[[servers]]` 与 `failover_*`/`failback`（见下文）以及 `[linux]` 表；其中 `data_mux*`/`[[servers]]`/failover 可经 SIGHUP 热更新并在重连后生效，`transport`/`[linux]` 仍需重启。说明见第 2.1 节与第 5 节。
 
 #### 多服务端故障转移（v0.7）
 
@@ -275,7 +277,7 @@ failback = "auto"            # auto（稳定后探测更高优先级）| manual
 
 - 连接/握手失败按指数退避重试当前 server；连续失败达到阈值后切换到下一 priority 条目并记录切换历史/事件；握手成功后重置失败计数与退避。
 - 当前会话稳定 `60s` 后若 `failback="auto"` 且有更高优先级 server，客户端在后台做一次 TLS/Hello 轻量探测；探测成功才在下一轮切换到高优先级 server，失败不影响当前会话并延后重试（`manual` 不自动回切）。
-- 状态与观测：`/api/v1/status` 返回 `servers`（name/addr/port/priority/transport/active/status/last_error/last_success）、`failover`（total/last）与 `failover_history`；`/api/v1/system` 返回 `servers`/`failover`；客户端面板显示多服务端表格与最近切换；`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`。`[[servers]]`/`failover_*` 变更当前需重启生效。
+- 状态与观测：`/api/v1/status` 返回 `servers`（name/addr/port/priority/transport/active/status/last_error/last_success）、`failover`（total/last）与 `failover_history`；`/api/v1/system` 返回 `servers`/`failover`；客户端面板显示多服务端表格与最近切换；`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`。`[[servers]]`/token/`failover_*`/`failback`/`data_mux*` 变更可在 SIGHUP 后随重连热生效；admin 可通过 `POST /api/v1/switch-server {"name":"primary"}` 或面板服务端表格「切换」按钮立即手动切换（写入切换事件，reason=manual）。
 
 ### 3.2 启动
 
@@ -504,7 +506,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | 客户端计量每次重连分段 | 未配置 `client_id`：在 `client.toml` 设置稳定 `client_id` 并重启客户端 |
 | 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
-| 热加载无变化/提示 warnings | 仅 `limits` 与 `dashboard_token` 可热更新；bind/端口/证书/ledger/audit_log 需重启 |
+| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access/registry/ledger_flush_secs；bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_* 需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
 | 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
 | 客户端握手错误码 10 / too many authentication failures | 同一对端 IP token 校验失败达到 10 次/60 秒被封禁 60 秒；确认客户端 token 正确，等待后重连（服务端重启会清空限速状态） |
@@ -522,5 +524,5 @@ curl -s -H "Authorization: Bearer <token>" \
 - 面板绑定非 loopback 时务必设置强 `dashboard_token`，并用防火墙限制来源。
 - `*.key` 与 `token.txt` 权限 `600`。
 - 定期轮换证书与 token；`gencert` 生成的为自签名测试证书，生产请用正规 PKI。
-- 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换（证书路径变更需重启）。
+- 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换；证书内容替换后 SIGHUP/reload 即可热更新（TCP/HTTPS/QUIC 均支持，旧连接保持），证书路径变更需重启。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。

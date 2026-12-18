@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use intrax_control::alerts::{Alert, AlertDispatcher, dispatch_certificate_alerts};
 use intrax_control::audit::{AuditEvent, AuditLog};
 use intrax_control::config_file::parse_server_toml;
-use intrax_control::server::{ControlReload, ReloadableTerminator};
+use intrax_control::server::{ControlReload, ReloadableTerminator, ServerCore};
 use intrax_core::ServerConfig;
 use intrax_core::config::DashboardRole;
 use intrax_dashboard_web::{AuthRole, AuthState, TokenSpec};
 use intrax_io::cert::{CertificateInfo, inspect_certificates, log_certificate_warnings};
 use intrax_io::limiter::Limiter;
+use intrax_io::quic::ReloadableQuicConfig;
 use intrax_io::tcp::ReloadableTls;
 use intrax_metrics::RuntimeMetrics;
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ pub struct ReloadReport {
 pub struct TlsReload {
   pub tcp: Option<ReloadableTls>,
   pub https: Option<ReloadableTerminator>,
+  pub quic: Option<ReloadableQuicConfig>,
   /// 启动时 kTLS 数据面 TLS acceptor 是否启用（由 linux 配置/探针决定，运行期不变）。
   pub data_enabled: bool,
 }
@@ -73,6 +75,9 @@ pub struct RuntimeConfig {
   tls_reload: Arc<Mutex<Option<TlsReload>>>,
   certificates: Option<Arc<RwLock<Vec<CertificateInfo>>>>,
   alerts: Option<AlertDispatcher>,
+  server_core: Arc<RwLock<Option<ServerCore>>>,
+  ledger_flush: Arc<RwLock<Option<tokio::sync::watch::Sender<u64>>>>,
+  tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 impl RuntimeConfig {
@@ -95,7 +100,18 @@ impl RuntimeConfig {
       tls_reload: Arc::new(Mutex::new(None)),
       certificates: None,
       alerts: None,
+      server_core: Arc::new(RwLock::new(None)),
+      ledger_flush: Arc::new(RwLock::new(None)),
+      tokio_handle: tokio::runtime::Handle::try_current().ok(),
     }
+  }
+
+  pub fn set_server_core(&self, core: ServerCore) {
+    *self.server_core.write().unwrap_or_else(|e| e.into_inner()) = Some(core);
+  }
+
+  pub fn set_ledger_flush(&self, tx: tokio::sync::watch::Sender<u64>) {
+    *self.ledger_flush.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
   }
 
   pub fn with_control_reload(mut self, control: ControlReload) -> Self {
@@ -221,13 +237,44 @@ impl RuntimeConfig {
         .map_err(|e| format!("load https certificate: {e}"))?;
         new_https = Some(TlsAcceptor::from(cfg));
       }
-      prepared_tls = Some((new_tcp, new_https));
+      let mut new_quic = None;
+      if handles.quic.is_some() {
+        let cfg = intrax_io::cert::quic_server_config_from_pem(
+          Path::new(&new.ca_cert_path),
+          Path::new(&new.tls_cert_path),
+          Path::new(&new.tls_key_path),
+        )
+        .map_err(|e| format!("load quic certificate: {e}"))?;
+        new_quic = Some(cfg);
+      }
+      prepared_tls = Some((new_tcp, new_https, new_quic));
     }
     let new_certs = inspect_certificates(&Self::server_cert_specs(&new));
     if tls_handles.is_some() && new_certs.iter().any(|c| !c.is_healthy()) {
       return Err("certificate expired or unreadable".into());
     }
 
+    let core = self
+      .server_core
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+    let auth_same =
+      new.auth.mode == stored.auth.mode && new.auth.registry_file == stored.auth.registry_file;
+    let mut registry_reloaded = false;
+    if auth_same
+      && new.auth.mode == intrax_core::config::AuthMode::Registry
+      && let Some(reg) = core.as_ref().and_then(|c| c.auth_registry_handle())
+    {
+      let before = reg.snapshot();
+      reg
+        .reload()
+        .map_err(|e| format!("reload auth registry: {e}"))?;
+      if before != reg.snapshot() {
+        registry_reloaded = true;
+        report.changed.push("registry".into());
+      }
+    }
     if new.alerts != stored.alerts {
       if let Some(alerts) = &self.alerts {
         alerts.update_config(new.alerts.clone());
@@ -267,6 +314,31 @@ impl RuntimeConfig {
       stored.identity = new.identity.clone();
       report.changed.push("identity".into());
     }
+    if !auth_same {
+      report.warnings.push("auth".into());
+    }
+    if new.access != stored.access {
+      if let Some(core_ref) = &core {
+        core_ref.set_access_config(new.access.clone());
+      }
+      stored.access = new.access.clone();
+      report.changed.push("access".into());
+    }
+    let wake_registry_kick = registry_reloaded;
+    if new.ledger_flush_secs != stored.ledger_flush_secs {
+      let tx = self
+        .ledger_flush
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+      if let Some(tx) = tx {
+        let _ = tx.send(new.ledger_flush_secs.max(1));
+        stored.ledger_flush_secs = new.ledger_flush_secs;
+        report.changed.push("ledger_flush_secs".into());
+      } else {
+        report.warnings.push("ledger_flush_secs".into());
+      }
+    }
 
     let warn = |changed: bool, name: &str, warnings: &mut Vec<String>| {
       if changed {
@@ -285,11 +357,16 @@ impl RuntimeConfig {
     let https_paths_changed =
       new.https_cert_path != stored.https_cert_path || new.https_key_path != stored.https_key_path;
     if tls_paths_changed || https_paths_changed {
-      if tls_handles.is_some() {
+      if let Some(handles) = &tls_handles {
         if tls_paths_changed {
-          report.changed.push("tls_cert".into());
+          if handles.tcp.is_some() {
+            report.changed.push("tls_cert".into());
+          }
+          if handles.quic.is_some() {
+            report.changed.push("quic_cert".into());
+          }
         }
-        if https_paths_changed {
+        if https_paths_changed && handles.https.is_some() {
           report.changed.push("https_cert".into());
         }
       } else {
@@ -328,11 +405,6 @@ impl RuntimeConfig {
       &mut report.warnings,
     );
     warn(
-      new.ledger_flush_secs != stored.ledger_flush_secs,
-      "ledger_flush_secs",
-      &mut report.warnings,
-    );
-    warn(
       new.ledger_retain_days != stored.ledger_retain_days,
       "ledger_retain_days",
       &mut report.warnings,
@@ -342,8 +414,33 @@ impl RuntimeConfig {
       "audit_log",
       &mut report.warnings,
     );
+    warn(
+      new.audit_max_bytes != stored.audit_max_bytes,
+      "audit_max_bytes",
+      &mut report.warnings,
+    );
+    warn(
+      new.audit_max_files != stored.audit_max_files,
+      "audit_max_files",
+      &mut report.warnings,
+    );
     warn(new.linux != stored.linux, "linux", &mut report.warnings);
-    if let Some((tcp, https)) = prepared_tls
+    warn(
+      new.data_mux != stored.data_mux,
+      "data_mux",
+      &mut report.warnings,
+    );
+    warn(
+      new.data_mux_connections != stored.data_mux_connections,
+      "data_mux_connections",
+      &mut report.warnings,
+    );
+    warn(
+      new.data_mux_streams != stored.data_mux_streams,
+      "data_mux_streams",
+      &mut report.warnings,
+    );
+    if let Some((tcp, https, quic)) = prepared_tls
       && let Some(handles) = &tls_handles
     {
       if let (Some(reloader), Some((control, data))) = (&handles.tcp, tcp) {
@@ -352,6 +449,15 @@ impl RuntimeConfig {
       if let (Some(terminator), Some(acceptor)) = (&handles.https, https) {
         terminator.replace(acceptor);
       }
+      if let (Some(handle), Some(cfg)) = (&handles.quic, quic) {
+        handle.set_server_config(cfg);
+      }
+    }
+    if wake_registry_kick && let (Some(core_ref), Some(handle)) = (&core, &self.tokio_handle) {
+      let core_ref = core_ref.clone();
+      handle.spawn(async move {
+        core_ref.kick_inactive_sessions().await;
+      });
     }
     if let Some(certs) = &self.certificates
       && tls_handles.is_some()
@@ -533,6 +639,7 @@ mod tests {
       .with_tls_reload(TlsReload {
         tcp: Some(tls.clone()),
         https: None,
+        quic: None,
         data_enabled: false,
       })
       .with_certificates(certs_handle.clone());
@@ -588,5 +695,181 @@ mod tests {
   fn runtime_config_is_clone_and_uses_fresh_limits_config_type() {
     let cfg = LimitsConfig::default();
     assert_eq!(cfg.clients.len(), 0);
+  }
+
+  #[tokio::test]
+  async fn reload_applies_registry_access_ledger_flush_and_preserves_on_error() {
+    let tmp = TempDir::new("hot-ext");
+    let registry = tmp.0.join("clients.json");
+    let path = tmp.0.join("server.toml");
+    let (_, token) = intrax_control::client_auth::add_client(
+      &registry,
+      "nas",
+      Some(&"a".repeat(64)),
+      None,
+      vec![],
+      1,
+    )
+    .unwrap();
+    assert!(!token.is_empty());
+    let initial_text = format!(
+      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"secret\"\nledger_flush_secs = 60\n[auth]\nmode = \"registry\"\nregistry_file = \"{}\"\n",
+      registry.display()
+    );
+    std::fs::write(&path, &initial_text).unwrap();
+    let (initial, _) = parse_server_toml(&initial_text).unwrap();
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = auth_state_from_config(&initial);
+    let metrics = Arc::new(RuntimeMetrics::new());
+    let core = intrax_control::server::Server::try_new(initial.clone())
+      .unwrap()
+      .core_handle();
+    let runtime = RuntimeConfig::new(&path, initial, limiter, auth, None, metrics);
+    runtime.set_server_core(core.clone());
+    let (flush_tx, flush_rx) = tokio::sync::watch::channel(60u64);
+    runtime.set_ledger_flush(flush_tx);
+
+    // 注册表内容变化 + access + ledger_flush_secs 均热应用
+    let (_, _) = intrax_control::client_auth::add_client(
+      &registry,
+      "office-nas",
+      Some(&"b".repeat(64)),
+      None,
+      vec![],
+      2,
+    )
+    .unwrap();
+    let next_text = format!(
+      "{}\n[access.tunnels.\"tcp:2222\"]\nallow_cidrs = [\"10.0.0.0/8\"]\n",
+      initial_text.replace("ledger_flush_secs = 60", "ledger_flush_secs = 5")
+    );
+    std::fs::write(&path, &next_text).unwrap();
+    let report = runtime.reload("admin").unwrap();
+    assert!(
+      report.changed.contains(&"registry".to_string()),
+      "{:?}",
+      report.changed
+    );
+    assert!(
+      report.changed.contains(&"access".to_string()),
+      "{:?}",
+      report.changed
+    );
+    assert!(
+      report.changed.contains(&"ledger_flush_secs".to_string()),
+      "{:?}",
+      report.changed
+    );
+    assert_eq!(*flush_rx.borrow(), 5);
+    assert_eq!(core.registry_clients().unwrap().len(), 2);
+    assert!(core.access_config().tunnels.contains_key("tcp:2222"));
+
+    // registry 格式错误导致整体 reload 失败并保留旧运行态
+    std::fs::write(&registry, "{ broken json").unwrap();
+    let bad_text = next_text
+      .replace("10.0.0.0/8", "192.168.0.0/16")
+      .replace("ledger_flush_secs = 5", "ledger_flush_secs = 9");
+    std::fs::write(&path, &bad_text).unwrap();
+    assert!(runtime.reload("admin").is_err());
+    assert_eq!(*flush_rx.borrow(), 5);
+    assert_eq!(
+      core.access_config().tunnels["tcp:2222"].allow_cidrs,
+      vec!["10.0.0.0/8"]
+    );
+    assert_eq!(core.registry_clients().unwrap().len(), 2);
+
+    // 恢复 registry 文件并验证 auth 模式变更需重启 warning
+    std::fs::write(&registry, "{ \"version\": 1, \"clients\": [] }").unwrap();
+    let legacy_text = "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"secret\"\nledger_flush_secs = 5\n";
+    std::fs::write(&path, legacy_text).unwrap();
+    let report = runtime.reload("admin").unwrap();
+    assert!(
+      report.warnings.contains(&"auth".to_string()),
+      "{:?}",
+      report.warnings
+    );
+  }
+
+  #[tokio::test]
+  async fn reload_rotates_quic_server_certificate() {
+    use intrax_io::transport::Dialer;
+    let dir = TempDir::new("quic-reload");
+    let c1 = dir.0.join("c1");
+    let c2 = dir.0.join("c2");
+    intrax_io::cert::gencert_files(&c1).unwrap();
+    intrax_io::cert::gencert_files(&c2).unwrap();
+    let d1 = c1.display().to_string().replace('\\', "/");
+    let d2 = c2.display().to_string().replace('\\', "/");
+    let text = |cdir: &str| {
+      format!(
+        "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"{cdir}/server.crt\"\ntls_key_path = \"{cdir}/server.key\"\nca_cert_path = \"{cdir}/ca.crt\"\ntoken = \"secret\"\n"
+      )
+    };
+    let path = dir.0.join("server.toml");
+    std::fs::write(&path, text(&d1)).unwrap();
+    let (initial, _) = parse_server_toml(&text(&d1)).unwrap();
+    let quic_cfg = intrax_io::cert::quic_server_config_from_pem(
+      &c1.join("ca.crt"),
+      &c1.join("server.crt"),
+      &c1.join("server.key"),
+    )
+    .unwrap();
+    let (_c_acc, _d_acc, addr, qreload) =
+      intrax_io::quic::QuicAcceptor::bind_with_reload("127.0.0.1:0".parse().unwrap(), quic_cfg)
+        .await
+        .unwrap();
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = auth_state_from_config(&initial);
+    let metrics = Arc::new(RuntimeMetrics::new());
+    let runtime =
+      RuntimeConfig::new(&path, initial, limiter, auth, None, metrics).with_tls_reload(TlsReload {
+        tcp: None,
+        https: None,
+        quic: Some(qreload),
+        data_enabled: false,
+      });
+    std::fs::write(&path, text(&d2)).unwrap();
+    let report = runtime.reload("admin").unwrap();
+    assert!(
+      report.changed.contains(&"quic_cert".to_string()),
+      "{:?}",
+      report.changed
+    );
+
+    let old_dialer = intrax_io::quic::QuicDialer {
+      server_addr: addr,
+      client_config: intrax_io::cert::quic_client_config_from_pem(
+        &c1.join("ca.crt"),
+        &c1.join("client.crt"),
+        &c1.join("client.key"),
+      )
+      .unwrap(),
+    };
+    if let Ok(Ok(_)) = tokio::time::timeout(
+      std::time::Duration::from_secs(3),
+      old_dialer.connect_control(),
+    )
+    .await
+    {
+      panic!("old CA client must fail after QUIC reload");
+    }
+    let new_dialer = intrax_io::quic::QuicDialer {
+      server_addr: addr,
+      client_config: intrax_io::cert::quic_client_config_from_pem(
+        &c2.join("ca.crt"),
+        &c2.join("client.crt"),
+        &c2.join("client.key"),
+      )
+      .unwrap(),
+    };
+    assert!(
+      tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        new_dialer.connect_control()
+      )
+      .await
+      .unwrap()
+      .is_ok()
+    );
   }
 }

@@ -215,11 +215,12 @@ async fn run(
   state.set_linux_config(config.linux);
   tracing::info!("intrax-client connecting to {}", config.server_addr);
   let dialer = ReloadableDialer {
-    config: shared_config,
+    config: shared_config.clone(),
     data_ktls_active,
   };
   state.set_client_id(config.client_id.clone());
   let client = intrax_control::client::Client::new(config)
+    .with_config_handle(shared_config.clone())
     .with_token_handle(token_handle)
     .with_state(state)
     .with_commands(cmd_rx);
@@ -331,19 +332,6 @@ fn reload_client_config(
   if new.linux != current.linux {
     return Err("client [linux] changes require restart".into());
   }
-  if new.data_mux != current.data_mux
-    || new.data_mux_connections != current.data_mux_connections
-    || new.data_mux_streams != current.data_mux_streams
-  {
-    return Err("client data_mux changes require restart".into());
-  }
-  if new.servers != current.servers
-    || new.failover_after_failures != current.failover_after_failures
-    || new.failover_backoff_max_secs != current.failover_backoff_max_secs
-    || new.failback != current.failback
-  {
-    return Err("client [[servers]]/failover changes require restart".into());
-  }
   let mut next = current.clone();
   next.server_addr = new.server_addr;
   next.server_port = new.server_port;
@@ -357,6 +345,10 @@ fn reload_client_config(
   next.data_mux = new.data_mux;
   next.data_mux_connections = new.data_mux_connections;
   next.data_mux_streams = new.data_mux_streams;
+  next.servers = new.servers;
+  next.failover_after_failures = new.failover_after_failures;
+  next.failover_backoff_max_secs = new.failover_backoff_max_secs;
+  next.failback = new.failback;
   let certs = intrax_io::cert::inspect_certificates(&[
     ("client", Path::new(&next.client_cert_path)),
     ("ca", Path::new(&next.ca_cert_path)),

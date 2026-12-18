@@ -346,6 +346,18 @@ impl DataAcceptor for QuicDataAcceptor {
   }
 }
 
+/// QUIC TLS 配置热替换句柄（新连接生效，已有连接保持）。
+#[derive(Clone)]
+pub struct ReloadableQuicConfig {
+  endpoint: quinn::Endpoint,
+}
+
+impl ReloadableQuicConfig {
+  pub fn set_server_config(&self, config: quinn::ServerConfig) {
+    self.endpoint.set_server_config(Some(config));
+  }
+}
+
 pub struct QuicAcceptor;
 
 impl QuicAcceptor {
@@ -353,11 +365,30 @@ impl QuicAcceptor {
     addr: SocketAddr,
     server_config: quinn::ServerConfig,
   ) -> Result<(QuicControlAcceptor, QuicDataAcceptor, SocketAddr), IoError> {
+    let (c, d, a, _reload) = Self::bind_with_reload(addr, server_config).await?;
+    Ok((c, d, a))
+  }
+
+  pub async fn bind_with_reload(
+    addr: SocketAddr,
+    server_config: quinn::ServerConfig,
+  ) -> Result<
+    (
+      QuicControlAcceptor,
+      QuicDataAcceptor,
+      SocketAddr,
+      ReloadableQuicConfig,
+    ),
+    IoError,
+  > {
     let endpoint =
       quinn::Endpoint::server(server_config, addr).map_err(|e| IoError::Quic(format!("{e:?}")))?;
     let local = endpoint
       .local_addr()
       .map_err(|e| IoError::Quic(format!("{e:?}")))?;
+    let reload = ReloadableQuicConfig {
+      endpoint: endpoint.clone(),
+    };
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (data_tx, data_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -425,6 +456,7 @@ impl QuicAcceptor {
       QuicControlAcceptor { rx: control_rx },
       QuicDataAcceptor { rx: data_rx },
       local,
+      reload,
     ))
   }
 }

@@ -627,3 +627,7 @@ export function bindRegistryCert(clientId: string, fingerprint: string): Promise
     fingerprint,
   });
 }
+
+export function switchClientServer(name: string): Promise<void> {
+  return sendJson("POST", "/api/v1/switch-server", { name });
+}

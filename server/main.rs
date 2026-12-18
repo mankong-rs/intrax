@@ -368,6 +368,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown_tx.send(true);
   });
 
+  let (ledger_flush_tx, mut ledger_flush_rx) =
+    tokio::sync::watch::channel(config.ledger_flush_secs.max(1));
   let ledger = if let Some(dir) = &config.ledger_dir {
     let ledger = Arc::new(intrax_metrics::ledger::Ledger::open(dir)?);
     ledger.restore_into(&metrics)?;
@@ -377,16 +379,16 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let l = ledger.clone();
     let m = metrics.clone();
     let mut sr = shutdown_rx.clone();
-    let flush_secs = config.ledger_flush_secs.max(1);
     tokio::spawn(async move {
-      let mut tick = tokio::time::interval(std::time::Duration::from_secs(flush_secs));
       loop {
+        let secs = (*ledger_flush_rx.borrow()).max(1);
         tokio::select! {
-          _ = tick.tick() => {
+          _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {
             if let Err(e) = l.flush(&m, now_unix()) {
               tracing::error!("ledger flush error: {e}");
             }
           }
+          _ = ledger_flush_rx.changed() => {}
           _ = sr.changed() => {
             if *sr.borrow() {
               let _ = l.flush(&m, now_unix());
@@ -442,6 +444,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_certificates(certificates.clone())
     .with_alerts_opt(alerts.clone()),
   );
+  if ledger.is_some() {
+    runtime.set_ledger_flush(ledger_flush_tx);
+  }
   #[cfg(unix)]
   {
     use tokio::signal::unix::{SignalKind, signal};
@@ -465,6 +470,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
 
   let mut tcp_tls_reload: Option<intrax_io::tcp::ReloadableTls> = None;
   let mut https_tls_reload: Option<intrax_control::server::ReloadableTerminator> = None;
+  let mut quic_tls_reload: Option<intrax_io::quic::ReloadableQuicConfig> = None;
   let mut data_tls_enabled = false;
   let (control_acc, data_acc, addr) = match transport {
     Transport::Tcp => {
@@ -519,7 +525,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         Path::new(&config.tls_key_path),
       )?;
       let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
-      let (c, d, a) = intrax_io::quic::QuicAcceptor::bind(bind, cfg).await?;
+      let (c, d, a, qreload) = intrax_io::quic::QuicAcceptor::bind_with_reload(bind, cfg).await?;
+      quic_tls_reload = Some(qreload);
       (
         Box::new(c) as Box<dyn ControlAcceptor>,
         Box::new(d) as Box<dyn DataAcceptor>,
@@ -559,8 +566,10 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   runtime.set_tls_reload(intrax_dashboard::TlsReload {
     tcp: tcp_tls_reload,
     https: https_tls_reload,
+    quic: quic_tls_reload,
     data_enabled: data_tls_enabled,
   });
+  runtime.set_server_core(server.core_handle());
 
   if let Some(port) = dashboard_port {
     let ctx = intrax_dashboard::DashboardCtx {

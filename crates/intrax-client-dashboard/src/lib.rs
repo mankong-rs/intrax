@@ -416,6 +416,31 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
   })
 }
 
+#[derive(Deserialize)]
+struct SwitchServerBody {
+  name: String,
+}
+
+async fn switch_server_handler(
+  State(s): State<AppState>,
+  Json(body): Json<SwitchServerBody>,
+) -> Response {
+  let Some(manager) = &s.manager else {
+    return (StatusCode::NOT_IMPLEMENTED, "manager not enabled").into_response();
+  };
+  match manager.switch_server(&body.name) {
+    Ok(()) => {
+      s.client.push_event(
+        "info",
+        "dashboard",
+        format!("manual switch server requested: {}", body.name),
+      );
+      StatusCode::NO_CONTENT.into_response()
+    }
+    Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+  }
+}
+
 async fn status_handler(State(s): State<AppState>) -> Json<ClientStatus> {
   Json(s.client.snapshot())
 }
@@ -622,6 +647,7 @@ pub async fn serve(
         )
         .route("/api/v1/reconnect", post(reconnect_handler))
         .route("/api/v1/logs", get(logs_handler))
+        .route("/api/v1/switch-server", post(switch_server_handler))
         .route("/ws", get(ws_handler)),
     ),
     auth,

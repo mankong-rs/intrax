@@ -378,3 +378,124 @@ async fn client_failback_returns_to_primary_when_healthy() {
   assert!(snap.failover.total >= 2, "failover={:?}", snap.failover);
   task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_config_handle_hot_swaps_server_list_and_mux_on_reconnect() {
+  use intrax_control::client::ClientHandle;
+  use intrax_core::config::DataMuxMode;
+
+  let certs = generate_test_certs();
+  let server_a_tls = server_tls_config(&certs).unwrap();
+  let (ac, ad, addr_a) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_a_tls)
+    .await
+    .unwrap();
+  let server_b_tls = server_tls_config(&certs).unwrap();
+  let (bc, bd, addr_b) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_b_tls)
+    .await
+    .unwrap();
+  let cfg_a = ServerConfig {
+    token: "token-a".into(),
+    data_mux: DataMuxMode::Auto,
+    ..ServerConfig::default()
+  };
+  let cfg_b = ServerConfig {
+    token: "token-b".into(),
+    data_mux: DataMuxMode::Off,
+    ..ServerConfig::default()
+  };
+  tokio::spawn(Server::new(cfg_a).run(Box::new(ac), Box::new(ad)));
+  tokio::spawn(Server::new(cfg_b).run(Box::new(bc), Box::new(bd)));
+
+  let control_config = client_tls_config(&certs, ALPN_CONTROL).unwrap();
+  let data_config = client_tls_config(&certs, ALPN_DATA).unwrap();
+  let state = Arc::new(ClientState::new());
+  let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+  let handle = ClientHandle::new(cmd_tx);
+  let initial = ClientConfig {
+    token: String::new(),
+    client_cert_path: "c.pem".into(),
+    client_key_path: "k.pem".into(),
+    ca_cert_path: "ca.pem".into(),
+    transport: Transport::Tcp,
+    servers: vec![ServerEndpoint {
+      name: "backup".into(),
+      addr: addr_b.ip().to_string(),
+      port: addr_b.port(),
+      priority: 1,
+      transport: Some(Transport::Tcp),
+      token: Some("token-b".into()),
+    }],
+    data_mux: DataMuxMode::Off,
+    failback: FailbackMode::Manual,
+    tunnels: vec![],
+    ..Default::default()
+  };
+  let shared = Arc::new(std::sync::RwLock::new(initial.clone()));
+  let dialer = MultiDialer {
+    primary: addr_a,
+    backup: addr_b,
+    primary_up: Arc::new(AtomicBool::new(true)),
+    primary_attempts: Arc::new(AtomicUsize::new(0)),
+    control_config,
+    data_config,
+  };
+  let task = tokio::spawn(
+    Client::new(initial.clone())
+      .with_config_handle(shared.clone())
+      .with_state(state.clone())
+      .with_commands(cmd_rx)
+      .run(Box::new(dialer)),
+  );
+
+  let mut on_b = false;
+  for _ in 0..200 {
+    let snap = state.snapshot();
+    if snap
+      .servers
+      .iter()
+      .any(|s| s.active && s.name == "backup" && s.status == "connected")
+    {
+      on_b = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(on_b, "client did not connect to single configured server-b");
+  assert!(!state.snapshot().mux.enabled);
+
+  // 模拟 SIGHUP 更新多服务端列表、每 server token 与 data_mux，并触发重连
+  {
+    let mut next = initial.clone();
+    next.servers = vec![ServerEndpoint {
+      name: "primary".into(),
+      addr: addr_a.ip().to_string(),
+      port: addr_a.port(),
+      priority: 1,
+      transport: Some(Transport::Tcp),
+      token: Some("token-a".into()),
+    }];
+    next.data_mux = DataMuxMode::Auto;
+    *shared.write().unwrap() = next;
+  }
+  handle.reconnect();
+  let mut on_a = false;
+  for _ in 0..250 {
+    let snap = state.snapshot();
+    if snap
+      .servers
+      .iter()
+      .any(|s| s.active && s.name == "primary" && s.status == "connected")
+      && snap.mux.enabled
+    {
+      on_a = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(
+    on_a,
+    "client did not apply hot-reloaded server list/mux: {:?}",
+    state.snapshot()
+  );
+  task.abort();
+}

@@ -116,6 +116,11 @@ impl ClientManager {
   pub fn reconnect(&self) {
     self.handle.reconnect();
   }
+
+  pub fn switch_server(&self, name: &str) -> Result<(), String> {
+    self.handle.ensure_running()?;
+    self.handle.switch_server(name)
+  }
 }
 
 #[cfg(test)]

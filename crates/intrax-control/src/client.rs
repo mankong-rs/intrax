@@ -48,6 +48,7 @@ pub enum ClientCommand {
   RemoveTunnel(TunnelKey),
   UpdateTunnel(TunnelKey, TunnelSpec),
   Reconnect,
+  SwitchServer(String),
 }
 
 /// 命令发送句柄。
@@ -82,11 +83,15 @@ impl ClientHandle {
   pub fn reconnect(&self) {
     let _ = self.tx.send(ClientCommand::Reconnect);
   }
+  pub fn switch_server(&self, name: impl Into<String>) -> Result<(), String> {
+    self.send(ClientCommand::SwitchServer(name.into()))
+  }
 }
 
 /// 单次会话结束原因。
 enum SessionExit {
   Failback(String),
+  Switch(String),
 }
 
 fn transport_name(t: intrax_core::Transport) -> &'static str {
@@ -100,6 +105,7 @@ const DEFAULT_FAILBACK_STABLE: Duration = Duration::from_secs(60);
 
 pub struct Client {
   config: ClientConfig,
+  config_handle: Option<Arc<std::sync::RwLock<ClientConfig>>>,
   token: Arc<std::sync::RwLock<String>>,
   heartbeat_interval: Duration,
   heartbeat_timeout: Duration,
@@ -116,6 +122,7 @@ impl Client {
     let token = Arc::new(std::sync::RwLock::new(config.token.clone()));
     Self {
       config,
+      config_handle: None,
       token,
       heartbeat_interval: Duration::from_secs(30),
       heartbeat_timeout: Duration::from_secs(90),
@@ -130,6 +137,20 @@ impl Client {
   pub fn with_token_handle(mut self, token: Arc<std::sync::RwLock<String>>) -> Self {
     self.token = token;
     self
+  }
+
+  /// 使用共享配置句柄（SIGHUP 更新多服务端列表/token/data_mux 后下一轮重连生效）。
+  pub fn with_config_handle(mut self, config: Arc<std::sync::RwLock<ClientConfig>>) -> Self {
+    self.config_handle = Some(config);
+    self
+  }
+
+  fn current_config(&self) -> ClientConfig {
+    self
+      .config_handle
+      .as_ref()
+      .map(|h| h.read().unwrap_or_else(|e| e.into_inner()).clone())
+      .unwrap_or_else(|| self.config.clone())
   }
 
   /// 挂载共享客户端状态（面板可读）。
@@ -165,18 +186,22 @@ impl Client {
       .unwrap_or_else(|| self.token.read().unwrap_or_else(|e| e.into_inner()).clone())
   }
 
-  fn hello_message(&self, transport: intrax_core::Transport, token: String) -> Message {
+  fn hello_message(
+    &self,
+    cfg: &ClientConfig,
+    transport: intrax_core::Transport,
+    token: String,
+  ) -> Message {
     let build = intrax_core::build_info::build_info();
     let mut capabilities = client_capabilities();
-    if self.config.data_mux == DataMuxMode::Auto && matches!(transport, intrax_core::Transport::Tcp)
-    {
+    if cfg.data_mux == DataMuxMode::Auto && matches!(transport, intrax_core::Transport::Tcp) {
       capabilities.extensions.insert(EXT_DATA_MUX);
     }
     Message::Hello(Hello {
       version: ProtocolVersion::CURRENT,
       token,
       capabilities,
-      client_id: self.config.client_id.clone(),
+      client_id: cfg.client_id.clone(),
       client_version: Some(build.version.to_string()),
       client_platform: Some(build.platform()),
       client_transport: Some(transport_name(transport).to_string()),
@@ -186,13 +211,16 @@ impl Client {
   /// 轻量探测更高优先级 server：仅完成 TLS/Hello 握手后关闭，不影响当前会话。
   async fn probe_server(
     &self,
+    cfg: &ClientConfig,
     dialer: &dyn Dialer,
     server: &ServerEndpoint,
   ) -> Result<(), IoError> {
-    let transport = self.config.transport_for(server);
+    let transport = cfg.transport_for(server);
     let token = self.token_for_server(server);
     let mut control = dialer.connect_server(server).await?;
-    control.send(&self.hello_message(transport, token)).await?;
+    control
+      .send(&self.hello_message(cfg, transport, token))
+      .await?;
     match control.recv().await? {
       Message::HelloResponse(r) => {
         if let Some(e) = r.error {
@@ -212,24 +240,39 @@ impl Client {
   /// 永不放弃的运行循环：多服务端按 priority 顺序尝试，连续失败达到阈值后故障转移，
   /// 会话失败后指数退避重连（封顶 failover_backoff_max_secs），握手成功即重置。
   pub async fn run(mut self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
-    if self.config.client_id.is_none() {
+    if self.current_config().client_id.is_none() {
       tracing::warn!(
         "client_id 未配置：重连后计量将按 session 分段，建议在 client.toml 设置稳定 client_id"
       );
     }
-    let servers = self.config.effective_servers();
-    if let Some(s) = &self.state {
-      s.init_servers(&servers);
-    }
-    let max_backoff = Duration::from_secs(self.config.failover_backoff_max_secs.max(1));
-    let failover_after = self.config.failover_after_failures.max(1);
-    let mut current_idx = 0usize;
+    let mut servers: Vec<ServerEndpoint> = Vec::new();
+    let mut current_name: Option<String> = None;
     let mut backoff = Duration::from_secs(1);
     let mut cmd_rx = self.cmd_rx.take();
     let connected = Arc::new(AtomicBool::new(false));
     let mut attempt: u32 = 0;
     let mut fail_streak: u32 = 0;
     loop {
+      let cfg = self.current_config();
+      let next_servers = cfg.effective_servers();
+      if next_servers != servers {
+        if let Some(s) = &self.state {
+          s.init_servers(&next_servers);
+        }
+        servers = next_servers;
+        if current_name
+          .as_ref()
+          .is_none_or(|n| !servers.iter().any(|s| &s.name == n))
+        {
+          current_name = servers.first().map(|s| s.name.clone());
+        }
+      }
+      let max_backoff = Duration::from_secs(cfg.failover_backoff_max_secs.max(1));
+      let failover_after = cfg.failover_after_failures.max(1);
+      let current_idx = servers
+        .iter()
+        .position(|s| Some(&s.name) == current_name.as_ref())
+        .unwrap_or(0);
       let server = servers[current_idx].clone();
       let better_servers: Vec<ServerEndpoint> = servers[..current_idx]
         .iter()
@@ -252,10 +295,8 @@ impl Client {
         )
         .await;
       let handshake_ok = connected.swap(false, Ordering::Relaxed);
-      if let Ok(SessionExit::Failback(name)) = &result {
-        if let Some(idx) = servers.iter().position(|s| &s.name == name) {
-          current_idx = idx;
-        }
+      if let Ok(SessionExit::Failback(name) | SessionExit::Switch(name)) = &result {
+        current_name = Some(name.clone());
         attempt = 0;
         fail_streak = 0;
         backoff = Duration::from_secs(1);
@@ -279,7 +320,7 @@ impl Client {
         }
       } else {
         let err_msg = match &result {
-          Ok(SessionExit::Failback(_)) => "failback".to_string(),
+          Ok(SessionExit::Failback(_)) | Ok(SessionExit::Switch(_)) => "switch".to_string(),
           Err(e) => e.to_string(),
         };
         tracing::warn!("connect/session failed: {err_msg}; retry in {backoff:?}");
@@ -298,7 +339,7 @@ impl Client {
             server.name,
             servers[next].name
           );
-          current_idx = next;
+          current_name = Some(servers[next].name.clone());
           attempt = 0;
           fail_streak = 0;
           backoff = Duration::from_secs(1);
@@ -326,10 +367,13 @@ impl Client {
     connected: &AtomicBool,
     better_servers: &[ServerEndpoint],
   ) -> Result<SessionExit, IoError> {
-    let transport = self.config.transport_for(server);
+    let cfg = self.current_config();
+    let transport = cfg.transport_for(server);
+    let linux_cfg = cfg.linux;
+    let _ = linux_cfg;
     let mut control = dialer.connect_server(server).await?;
     control
-      .send(&self.hello_message(transport, token.to_string()))
+      .send(&self.hello_message(&cfg, transport, token.to_string()))
       .await?;
     let resp = match control.recv().await? {
       Message::HelloResponse(r) => r,
@@ -350,15 +394,15 @@ impl Client {
       st.set_mux_status(false, 0, 0, 0);
     }
     if let Some(token) = resp.mux_token
-      && self.config.data_mux == DataMuxMode::Auto
+      && cfg.data_mux == DataMuxMode::Auto
       && matches!(transport, intrax_core::Transport::Tcp)
     {
       match control
         .enable_data_mux(
           session_id,
           token,
-          self.config.data_mux_connections,
-          self.config.data_mux_streams,
+          cfg.data_mux_connections,
+          cfg.data_mux_streams,
         )
         .await
       {
@@ -470,12 +514,12 @@ impl Client {
           ping_at = Some(tokio::time::Instant::now());
           control.send(&Message::Ping(Ping { seq })).await?;
         }
-        _ = tokio::time::sleep_until(next_failback_at), if !better_servers.is_empty() && self.config.failback == FailbackMode::Auto => {
+        _ = tokio::time::sleep_until(next_failback_at), if !better_servers.is_empty() && cfg.failback == FailbackMode::Auto => {
           let mut target_ok = None;
           for target in better_servers {
             match tokio::time::timeout(
               Duration::from_secs(10),
-              self.probe_server(dialer, target),
+              self.probe_server(&cfg, dialer, target),
             )
             .await
             {
@@ -532,10 +576,10 @@ impl Client {
                     let is_ktls = false;
                     #[cfg(target_os = "linux")]
                     let zero_copy_auto =
-                      self.config.linux.zero_copy == intrax_core::config::LinuxToggle::Auto;
+                      linux_cfg.zero_copy == intrax_core::config::LinuxToggle::Auto;
                     #[cfg(target_os = "linux")]
                     let ktls_auto =
-                      self.config.linux.ktls == intrax_core::config::LinuxToggle::Auto;
+                      linux_cfg.ktls == intrax_core::config::LinuxToggle::Auto;
                     if let Some(st) = &fastpath_state {
                       if is_ktls {
                         #[cfg(target_os = "linux")]
@@ -573,7 +617,7 @@ impl Client {
                       });
                     } else {
                       #[cfg(target_os = "linux")]
-                      let zero_copy = self.config.linux.zero_copy;
+                      let zero_copy = linux_cfg.zero_copy;
                       #[cfg(target_os = "linux")]
                       let task_state = fastpath_state;
                       tokio::spawn(async move {
@@ -674,6 +718,20 @@ impl Client {
               tracing::info!("reconnect requested by panel");
               return Err(IoError::Closed);
             }
+            Some(ClientCommand::SwitchServer(name)) => {
+              let cfg = self.current_config();
+              if !cfg.effective_servers().iter().any(|s| s.name == name) {
+                tracing::warn!("switch server ignored: unknown server {name}");
+                continue;
+              }
+              if let Some(st) = &self.state
+                && name != server.name
+              {
+                st.record_failover(&server.name, &name, "manual");
+              }
+              tracing::info!("manual switch server {} -> {name}", server.name);
+              return Ok(SessionExit::Switch(name));
+            }
             Some(ClientCommand::AddTunnel(spec)) => {
               if let Some(k) = spec_id(&spec) {
                 pending_specs.insert(k.clone(), spec.clone());
@@ -763,5 +821,10 @@ mod cmd_tests {
     let h = ClientHandle::new(tx);
     h.reconnect();
     assert!(matches!(rx.try_recv(), Ok(ClientCommand::Reconnect)));
+    h.switch_server("primary").unwrap();
+    assert!(matches!(
+      rx.try_recv(),
+      Ok(ClientCommand::SwitchServer(name)) if name == "primary"
+    ));
   }
 }

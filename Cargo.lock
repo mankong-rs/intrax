@@ -972,6 +972,7 @@ dependencies = [
  "intrax-dashboard-web",
  "intrax-io",
  "intrax-metrics",
+ "quinn",
  "serde",
  "serde_json",
  "tokio",

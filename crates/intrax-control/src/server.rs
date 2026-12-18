@@ -746,6 +746,22 @@ impl ServerCore {
     );
   }
 
+  pub fn auth_registry_handle(&self) -> Option<AuthRegistry> {
+    self.auth_registry.clone()
+  }
+
+  pub fn access_config(&self) -> AccessConfig {
+    self
+      .access
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub fn set_access_config(&self, cfg: AccessConfig) {
+    *self.access.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+  }
+
   pub fn registry_path(&self) -> Option<std::path::PathBuf> {
     self.auth_registry.as_ref().map(|r| r.path().to_path_buf())
   }
@@ -792,7 +808,7 @@ impl ServerCore {
     }
   }
 
-  async fn kick_inactive_sessions(&self) {
+  pub async fn kick_inactive_sessions(&self) {
     let Some(reg) = &self.auth_registry else {
       return;
     };
