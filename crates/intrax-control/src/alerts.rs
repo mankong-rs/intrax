@@ -579,9 +579,28 @@ mod tests {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
       let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = vec![0u8; 4096];
-      let n = sock.read(&mut buf).await.unwrap();
-      let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 1024];
+      loop {
+        let n = sock.read(&mut tmp).await.unwrap();
+        if n == 0 {
+          break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+          continue;
+        };
+        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+        let len = head
+          .lines()
+          .find_map(|l| l.strip_prefix("content-length:"))
+          .and_then(|v| v.trim().parse::<usize>().ok())
+          .unwrap_or(0);
+        if buf.len() >= pos + 4 + len {
+          break;
+        }
+      }
+      let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
       sock
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         .await
