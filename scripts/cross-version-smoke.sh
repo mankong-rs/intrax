@@ -5,6 +5,9 @@ set -eu
 OLD_DIR="${1:?old bin dir}"
 NEW_DIR="${2:?new bin dir}"
 BASE="${3:-42000}"
+# 后续用例会在临时目录内 cd，必须先将相对路径规范为绝对路径
+OLD_DIR="$(cd "$OLD_DIR" && pwd)"
+NEW_DIR="$(cd "$NEW_DIR" && pwd)"
 [ -x "$OLD_DIR/intrax-server" ] && [ -x "$OLD_DIR/intrax-client" ] || { echo "missing old binaries in $OLD_DIR" >&2; exit 2; }
 [ -x "$NEW_DIR/intrax-server" ] && [ -x "$NEW_DIR/intrax-client" ] || { echo "missing new binaries in $NEW_DIR" >&2; exit 2; }
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/intrax-cross-XXXXXX")"
@@ -73,4 +76,4 @@ EOF
   kill $p1 $p2 $p3 2>/dev/null || true; wait 2>/dev/null || true; PIDS=""
 }
 run_case "oldserver-newclient" "$OLD_DIR/intrax-server" "$NEW_DIR/intrax-client" "$BASE" "$((BASE + 222))" "$((BASE + 100))"
-run_case "newserver-oldclient" "$NEW_DIR/intrax-server" "$OLD_DIR/intrax-client" "$((BASE + 100))" "$((BASE + 223))" "$((BASE + 101))"
+run_case "newserver-oldclient" "$NEW_DIR/intrax-server" "$OLD_DIR/intrax-client" "$((BASE + 100))" "$((BASE + 223))" "$((BASE + 201))"
