@@ -2,6 +2,8 @@
 
 本文件描述 intrax 控制面/数据面的线路格式。实现以 `crates/intrax-core` 为准。
 
+> **v0.12.0**：线路格式与协议版本无变更（仍为协议 v1.4，无新增 TLV/能力位）。`FlowClosed` 复用既有消息类型，仅由 `HelloResponse.server_version >= 0.12.0` 门控；上游 TLS、上游连接池、h2 WebSocket（RFC 8441）、CONNECT 隧道、ACME DNS-01 provider 与 LB 观测扩展均为服务端本地/HTTP 层能力。
+
 ## 1. 帧
 
 每个消息编码为一帧：

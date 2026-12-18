@@ -2,6 +2,35 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.12.0（2026-12-19）
+
+HTTP 数据面补全、ACME DNS-01 与可观测扩展（协议仍为 v1.4；新增能力默认安全关闭）：
+
+- **上游 TLS 与本地拨号（M4.1）**：
+  - `[access.tunnels]` 新增 `upstream_scheme`（`http` 默认 / `https`）、`upstream_sni`、`upstream_ca_cert_path`（PEM 信任根，缺省内置根证书，无跳过校验开关）；`upstream_scheme="https"` 时服务端在隧道 flow 上完成上游 TLS 握手（HTTP/1.1 与 h2 上游），ALPN 随 `upstream_http2`（`true` 仅 `h2`、`false` 仅 `http/1.1`），不匹配返回 502 并计 `intrax_http_upstream_alpn_mismatch_total{tunnel,protocol="h2"}`。
+  - 客户端新增 `local_dial_timeout_secs`（1..=60，默认 10）；本地拨号失败/超时后对新服务端（`HelloResponse.server_version >= 0.12.0`）直接发送 `FlowClosed` 通知，服务端无需等待数据连接；协议保持 v1.4（无新增 TLV/能力位，旧客户端/服务端兼容）。`config validate --check-files` 校验上游 CA 文件。
+- **LB 可观测性与探测补强（M2）**：
+  - `[lb] health_success_threshold`（1..=10，默认 1）抑制探测抖动；`[lb.tunnels]` 新增 `health_http_version`（auto/http1/h2）/`health_scheme`（http/https，复用上游 TLS 与 CA）/`health_host`/`health_method`（GET/HEAD）/`health_grpc_service`（gRPC `grpc.health.v1.Health/Check`，期望 200 + `grpc-status: 0`）。
+  - 新增探测延迟直方图 `intrax_lb_probe_duration_seconds{tunnel,le}` 与成员 `last_probe_latency_ms`；OTLP 新增 5 个 `intrax.lb.*` 指标（members/members_healthy/health_checks_total/selections_total/health_transitions_total）；健康转换环形事件（200 条）经 `GET /api/v1/lb/events?limit=1..=200` 暴露；`[alerts] lb_transitions`（默认 true）/`lb_min_interval_secs`（默认 60）触发 `lb.member_unhealthy`/`lb.member_recovered`/`lb.no_healthy_member` 告警（独立限频窗口与 dedupe）；面板 Tunnels 成员 Sheet 展示探测延迟与最近健康转换。
+- **ACME DNS-01 内置 DNS Provider（M3）**：
+  - 新增 `[acme] dns_provider`（`hook` 默认 / `cloudflare` / `alidns` / `dnspod`）、`dns_timeout_secs`（1..=300，默认 30）与 `[acme.dns] zone`（内置 provider 托管区，缺省逐级推断）；内置 provider 仅支持 `dns-01`，凭据仅从环境变量读取（`INTRAX_CF_API_TOKEN`；`INTRAX_ALICLOUD_ACCESS_KEY_ID`+`INTRAX_ALICLOUD_ACCESS_KEY_SECRET`；`INTRAX_TENCENTCLOUD_SECRET_ID`+`INTRAX_TENCENTCLOUD_SECRET_KEY`），HMAC-SHA1 / TC3-HMAC-SHA256 签名、统一出站 HTTP（有限重试含 `Retry-After`）、缺环境变量清晰报错；`check-files` 警告缺失环境变量。
+  - `dns_apply` 记录 `intrax_acme_dns_operations_total{provider,result}`、审计 `acme.dns_present`/`acme.dns_cleanup`、cleanup 失败告警 `acme.dns_cleanup_failed`；`/api/v1/system.acme` 状态新增 `dns_provider`。新增进程内 mock ACME CA（RFC 8555 + 真实 ES256 JWS 验签 + UDP DNS 应答器 + CSR SAN 核对）与 7 个 DNS-01 全流程 e2e：通配符首次签发/热替换、短有效期续期、present 失败保留旧证书并 cleanup 已 present 挑战、present 超时 kill、TXT 不匹配（订单 invalid + 问题类型）、传播等待、JWS 验签拒绝可读错误。`#[ignore]` 真实服务商验收测试存在但本次未执行（无凭据）。
+- **上游连接复用池（M4.2）**：
+  - 新增 `[upstream_pool]`（`max_idle_per_tunnel`=8 / `max_conns_per_tunnel`=64 / `max_streams_per_conn`=100 / `idle_timeout_secs`=60 / `max_lifetime_secs`=600 / `drain_timeout_secs`=5）与按隧道 `[access.tunnels] upstream_pool = "off"|"on"`（默认 off）：h2 上游单连接多路复用（并发流取配置与上游 SETTINGS 较小值）；HTTP/1.1 上游 keep-alive 独占借出且仅完整响应、上游未要求关闭且无残留字节时归还；达到上限最多等待 `drain_timeout_secs` 后开溢出连接；连接级错误立即淘汰且只计一次成员被动失败；幂等请求在复用连接写请求头失败时新连接重试一次；101/Upgrade 不归还；成员移除/会话断开/访问规则热更新排空连接。池化连接占用客户端 flow 名额并沿用统一计量。
+  - 观测：Inspector 事件 `upstream_reused`；Prometheus `intrax_http_upstream_pool_connections{tunnel,state}`、`intrax_http_upstream_reuse_total{tunnel,reused}`；前端 Inspector 详情展示。
+- **h2 WebSocket（RFC 8441，M4.3）**：
+  - `[http2] enable_connect_protocol`（默认 false，广告 `SETTINGS_ENABLE_CONNECT_PROTOCOL`）与 `websocket_idle_timeout_secs`（10..=86400，默认 3600）；`:method=CONNECT` + `:protocol=websocket` 按 GET 评估访问策略，校验 `:authority`/`:path`/`sec-websocket-key`（base64 16 字节）/`sec-websocket-version: 13`，禁止 `content-length`/连接相关头；其他 `:protocol` 501，未开启 405。
+  - 转换矩阵：h2 访客 → HTTP/1.1 上游（合成 Upgrade 并转发访客 key，101→h2 200；按 RFC 8441 响应不包含 `Sec-WebSocket-Accept`）；h2 访客 → h2 上游（要求上游广告 Extended CONNECT，否则 502 明确原因）；HTTP/1.1 访客 → h2 上游（翻译为 Extended CONNECT，101 的 `Sec-WebSocket-Accept` 按访客 key 计算）。回传上游选定 `sec-websocket-protocol`/`sec-websocket-extensions`；空闲超时关闭；连接不进入连接池。
+  - 指标 `intrax_websocket_streams_active`、`intrax_websocket_streams_total{tunnel,visitor,h2_upstream,result}`；Inspector 记录 `upgrade=websocket`、h2 访客 `method=CONNECT`。
+- **CONNECT 隧道（固定目标，M4.4）**：
+  - `[http2] enable_connect_tunnel`（默认 false）与 `[access.tunnels."tcp:<port>"] connect_hosts`（精确或 `*.` 通配，小写，空拒绝）：无 `:protocol` 的 h2 CONNECT 与 HTTP/1.1 CONNECT 按 `:authority=host[:port]`（缺省 443）映射到已注册 `tcp:<port>` 隧道；非正向代理，不解析/拨号任意地址。
+  - 访问控制按该隧道规则评估 CIDR、每访客限速（429 + `Retry-After`）与 Basic Auth（`Proxy-Authorization` 或 `Authorization`，401 + `Proxy-Authenticate`）；`require_share`/`require_oidc` 返回 403；错误码 400/401/403/404/405/429/502/503。h2 返回 200 / HTTP/1.1 返回 `200 Connection Established` 后原始字节转发，半关闭映射为写侧 shutdown/END_STREAM，h2 同一连接支持并发 CONNECT 流；按 TCP 隧道 flow 计量并写 `connect.open` 审计（tunnel/authority/host/port/visitor_ip）。
+- **配置、文档与前端**：`packaging/server.toml.example`、`README.md`、`docs/usage.md`、`docs/roadmap.md` 同步新配置/行为/限制；Inspector 前端类型与详情新增 `upstream_reused`/`upgrade`；协议参考注明线协议仍 v1.4（上述均为 HTTP 层/服务端本地能力，无 wire 变更）。
+- **验证与未执行项（如实记录）**：
+  - 本地通过：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**476 passed，0 failed，1 ignored** —— 仅 `dns_provider::tests::live_provider_acceptance`，需真实服务商凭据）、前端 `npm run check`/`test`（18 文件 52 tests）/`build`。
+  - **未执行/挂起**：按用户 2026-12-19 指示，M1 完整 §4.4 性能门禁矩阵、30 分钟混合 soak、双机链路与默认值决策挂起未跑（仅保留 §7.0 并发建流前后对比实测记录于 `docs/experiments/2026-12-19-v0.12-perf-gate.md`）；`upstream_pool`/`data_mux`/`[linux] ktls/zero_copy` 默认值均保持 `off`（未做第二次默认值决策）；真实 DNS 服务商验收未执行（无凭据）；Pebble 冒烟（可选）未执行；ARM64 kTLS/splice 对照未执行（UTM Debian 13 内核 6.12.122 `online_rekey=false` 无法测在线换钥/splice 对比，仅执行 ARM64 全量 cargo 门禁）；HTTP/3 按决定延后至 v0.13.0。
+  - 详细验证记录见 `docs/experiments/2026-12-19-v0.12-perf-gate-dataplane-validation.md`。
+
 ## v0.11.3（2026-12-19）
 
 - **修复（客户端，行为变更）**：客户端收到 `OpenFlow` 后改为**先完成本地目标拨号、再打开数据流**（拨号在独立任务中执行，不阻塞控制循环；本地拨号超时 10 秒）。此前数据流先于本地拨号打开，服务端“数据流已打开”并不代表本地服务可达：TCP 主动健康探测在数据流打开后 150ms 内无数据即判健康，后端拒绝连接或不可达时仍可能被判为健康（Windows 上连接被拒约需 2 秒才返回，必现；Linux/macOS 上“不可达/拨号挂起”同样误判）。修复后探测在三个平台均能正确摘除宕机成员。
