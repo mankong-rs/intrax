@@ -124,6 +124,9 @@ impl StreamShared {
       let mut q = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
       q.eof = true;
       q.reset = Some(code);
+      q.chunks.clear();
+      q.front_off = 0;
+      q.queued = 0;
     }
     self.remote_fin.store(true, Ordering::Release);
     self.local_fin.store(true, Ordering::Release);
@@ -1013,9 +1016,15 @@ impl StreamShared {
     self.mark_reset(code);
     if let Some(shared) = self.shared.upgrade() {
       let frame = MuxFrame::new(self.id, MuxFrameType::Reset, 0, encode_u32(code));
-      let tx = shared.frame_tx.clone();
-      // 非阻塞尽力发送；若队列满/关闭由连接清理兜底。
-      let _ = tx.try_send(frame);
+      // 队列满时异步补发，避免 RESET 丢失导致对端持续占用连接窗口。
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let shared = shared.clone();
+        handle.spawn(async move {
+          let _ = shared.send_frame(frame).await;
+        });
+      } else {
+        let _ = shared.frame_tx.try_send(frame);
+      }
     }
   }
 }
@@ -1050,6 +1059,27 @@ pub struct MuxRead {
 
 pub struct MuxWrite {
   shared: Arc<StreamShared>,
+}
+
+impl Drop for MuxRead {
+  fn drop(&mut self) {
+    // 读半部在未收到对端 FIN 时被丢弃，说明调用方已放弃该流（如 relay 错误/取消）；
+    // 主动 RESET 以释放对端写窗口与流表资源。
+    if !self.shared.remote_fin.load(Ordering::Acquire) && !self.shared.reset.load(Ordering::Acquire)
+    {
+      self.shared.reset_stream(MUX_ERR_CANCELLED);
+    }
+  }
+}
+
+impl Drop for MuxWrite {
+  fn drop(&mut self) {
+    // 未显式 shutdown（FIN）即丢弃写半部，视为取消整条流。
+    if !self.shared.local_fin.load(Ordering::Acquire) && !self.shared.reset.load(Ordering::Acquire)
+    {
+      self.shared.reset_stream(MUX_ERR_CANCELLED);
+    }
+  }
 }
 
 #[async_trait]
@@ -1224,5 +1254,36 @@ mod tests {
       accepted += 1;
     }
     assert_eq!(accepted, 8);
+  }
+
+  #[tokio::test]
+  async fn dropping_stream_halves_resets_peer_and_releases_streams() {
+    let (a, b) = tokio::io::duplex(4096);
+    let client = MuxConnection::start(a, false, small_opts());
+    let mut server = MuxConnection::start(b, true, small_opts());
+    let stream = client.open_stream(1, key(2222)).await.unwrap();
+    let inc = tokio::time::timeout(Duration::from_secs(2), server.accept())
+      .await
+      .unwrap()
+      .unwrap();
+    let (_r, w) = Box::new(inc.stream).split();
+    drop(w);
+    drop(_r);
+    let mut client_stream = stream;
+    // RESET 到达后客户端读写都应失败，且两端流表回收
+    let mut buf = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(2), client_stream.read(&mut buf))
+      .await
+      .unwrap();
+    assert!(err.is_err());
+    let mut released = false;
+    for _ in 0..50 {
+      if client.active_streams() == 0 && server.active_streams() == 0 {
+        released = true;
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(released, "streams not released after reset");
   }
 }

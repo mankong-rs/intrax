@@ -33,10 +33,38 @@ where
   S: AsyncRead + AsyncWrite + Unpin,
 {
   let (mut sr, mut sw) = tokio::io::split(socket);
-  // 双向驱动至各自结束（join），避免单向 FIN 提前丢弃另一向（half-close）。
-  let a = stream_to_socket(&mut *dr, &mut sw);
-  let b = socket_to_stream_with_prefix(&mut sr, &mut *dw, prefix);
-  let (r1, r2) = tokio::join!(a, b);
+  // 双向独立驱动：任一侧正常 EOF 时保留另一向完成半关闭；任一侧出错则立即取消另一向
+  // （随后 drop 读/写半部触发 mux RESET，避免对端继续写入已放弃的流）。
+  let r1;
+  let r2;
+  {
+    let a = stream_to_socket(&mut *dr, &mut sw);
+    let b = socket_to_stream_with_prefix(&mut sr, &mut *dw, prefix);
+    tokio::pin!(a);
+    tokio::pin!(b);
+    let mut a_done: Option<Result<(), IoError>> = None;
+    let mut b_done: Option<Result<(), IoError>> = None;
+    while a_done.is_none() || b_done.is_none() {
+      tokio::select! {
+        res = &mut a, if a_done.is_none() => {
+          let failed = res.is_err();
+          a_done = Some(res);
+          if failed {
+            break;
+          }
+        }
+        res = &mut b, if b_done.is_none() => {
+          let failed = res.is_err();
+          b_done = Some(res);
+          if failed {
+            break;
+          }
+        }
+      }
+    }
+    r1 = a_done.unwrap_or(Ok(()));
+    r2 = b_done.unwrap_or(Ok(()));
+  }
   r1.and(r2)
 }
 
