@@ -890,6 +890,7 @@ impl ServerCore {
       max_streams: incoming.bind.max_streams.min(self.data_mux_streams).max(1),
       initial_stream_window: MUX_INITIAL_STREAM_WINDOW,
       initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+      auto_ack_open: false,
     };
     let mut conn = match incoming.accept(conn_id, options).await {
       Ok(c) => c,
@@ -922,6 +923,10 @@ impl ServerCore {
           };
           match tx {
             Some(tx) => {
+              if let Err(e) = inc.stream.accept_open().await {
+                tracing::warn!("mux OpenAck send failed for stream_id={stream_id}: {e}");
+                continue;
+              }
               self.runtime.mux_stream_opened();
               let _ = tx.send(Box::new(inc.stream));
             }
@@ -929,7 +934,7 @@ impl ServerCore {
               tracing::warn!(
                 "mux OPEN rejected: unknown/mismatched pending stream_id={stream_id} session_id={session_id}"
               );
-              inc.stream.reset(MUX_ERR_UNKNOWN_STREAM);
+              inc.stream.reject_open(MUX_ERR_UNKNOWN_STREAM).await;
             }
           }
         }

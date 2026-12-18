@@ -99,6 +99,7 @@ impl MuxClientPool {
       max_streams: self.max_streams,
       initial_stream_window: MUX_INITIAL_STREAM_WINDOW,
       initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+      auto_ack_open: true,
     };
     let (conn, _ack) = timeout(MUX_HANDSHAKE_TIMEOUT, connect_mux(tls, bind, options))
       .await

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use intrax_core::TunnelKey;
 use intrax_core::mux::{
   MUX_ERR_CANCELLED, MUX_ERR_FLOW_CONTROL, MUX_ERR_INTERNAL, MUX_ERR_PROTOCOL,
-  MUX_ERR_STREAM_LIMIT, MUX_FLAG_ERR, MUX_FLAG_FIN, MUX_INITIAL_CONNECTION_WINDOW,
+  MUX_ERR_STREAM_LIMIT, MUX_FLAG_ERR, MUX_FLAG_FIN, MUX_HEADER_LEN, MUX_INITIAL_CONNECTION_WINDOW,
   MUX_INITIAL_STREAM_WINDOW, MUX_MAX_FRAME_PAYLOAD, MUX_MAX_STREAMS_PER_CONNECTION, MuxBind,
   MuxBindAck, MuxFrame, MuxFrameType, MuxStreamDecoder, decode_open_payload, decode_u32,
   encode_open_payload, encode_u32,
@@ -37,6 +37,8 @@ pub struct MuxOptions {
   pub max_streams: u32,
   pub initial_stream_window: u32,
   pub initial_connection_window: u32,
+  /// 收到 OPEN 是否立即回 OPEN_ACK；服务端置 false，由接管 pending 校验后显式 accept/reject。
+  pub auto_ack_open: bool,
 }
 
 impl Default for MuxOptions {
@@ -45,6 +47,7 @@ impl Default for MuxOptions {
       max_streams: MUX_MAX_STREAMS_PER_CONNECTION.min(512),
       initial_stream_window: MUX_INITIAL_STREAM_WINDOW,
       initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+      auto_ack_open: true,
     }
   }
 }
@@ -565,18 +568,18 @@ async fn run_writer<S: AsyncWrite + Unpin>(
     let mut current = Some(frame);
     let mut disconnected = false;
     while let Some(frame) = current.take() {
-      let Ok(bytes) = frame.encode() else {
-        shared.close_all();
-        return;
-      };
-      if !batch.is_empty() && batch.len() + bytes.len() > WRITE_BATCH_MAX_BYTES {
+      let frame_len = MUX_HEADER_LEN + frame.payload.len();
+      if !batch.is_empty() && batch.len() + frame_len > WRITE_BATCH_MAX_BYTES {
         if write.write_all(&batch).await.is_err() {
           shared.close_all();
           return;
         }
         batch.clear();
       }
-      batch.extend_from_slice(&bytes);
+      if frame.encode_into(&mut batch).is_err() {
+        shared.close_all();
+        return;
+      }
       if batch.len() < WRITE_BATCH_MAX_BYTES {
         match rx.try_recv() {
           Ok(next) => current = Some(next),
@@ -702,14 +705,16 @@ async fn handle_frame(
           .await;
         return true;
       };
-      let ack = MuxFrame::new(
-        sid,
-        MuxFrameType::OpenAck,
-        0,
-        encode_u32(shared.options.initial_stream_window),
-      );
-      if shared.send_frame(ack).await.is_err() {
-        return false;
+      if shared.options.auto_ack_open {
+        let ack = MuxFrame::new(
+          sid,
+          MuxFrameType::OpenAck,
+          0,
+          encode_u32(shared.options.initial_stream_window),
+        );
+        if shared.send_frame(ack).await.is_err() {
+          return false;
+        }
       }
       let incoming = MuxIncoming {
         stream_id: sid,
@@ -1043,6 +1048,36 @@ impl MuxStream {
     self.shared.reset_stream(code);
   }
 
+  /// 服务端 pending 校验通过后回 OPEN_ACK（仅 auto_ack_open=false 时使用）。
+  pub async fn accept_open(&self) -> Result<(), IoError> {
+    let Some(shared) = self.shared.shared.upgrade() else {
+      return Err(IoError::Closed);
+    };
+    shared
+      .send_frame(MuxFrame::new(
+        self.shared.id,
+        MuxFrameType::OpenAck,
+        0,
+        encode_u32(shared.options.initial_stream_window),
+      ))
+      .await
+  }
+
+  /// 服务端 pending 校验失败：标记本地 RESET 并回 RESET(code)，不发送 OPEN_ACK。
+  pub async fn reject_open(&self, code: u32) {
+    self.shared.mark_reset(code);
+    if let Some(shared) = self.shared.shared.upgrade() {
+      let _ = shared
+        .send_frame(MuxFrame::new(
+          self.shared.id,
+          MuxFrameType::Reset,
+          0,
+          encode_u32(code),
+        ))
+        .await;
+    }
+  }
+
   pub fn inbound_queued(&self) -> usize {
     self
       .shared
@@ -1130,6 +1165,7 @@ mod tests {
   use super::*;
   use intrax_core::TunnelSelector;
   use intrax_core::TunnelType;
+  use intrax_core::mux::MUX_ERR_UNKNOWN_STREAM;
   use std::time::Duration;
 
   fn key(port: u16) -> TunnelKey {
@@ -1144,6 +1180,7 @@ mod tests {
       max_streams: 8,
       initial_stream_window: 4096,
       initial_connection_window: 16384,
+      auto_ack_open: true,
     }
   }
 
@@ -1285,5 +1322,137 @@ mod tests {
       tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(released, "streams not released after reset");
+  }
+
+  #[tokio::test]
+  async fn deferred_open_ack_validates_pending_before_opening_stream() {
+    let (a, b) = tokio::io::duplex(4096);
+    let client = MuxConnection::start(a, false, small_opts());
+    let server_opts = MuxOptions {
+      auto_ack_open: false,
+      ..small_opts()
+    };
+    let mut server = MuxConnection::start(b, true, server_opts);
+
+    let open1 = tokio::spawn(async move { client.open_stream(1, key(2222)).await });
+    let inc1 = tokio::time::timeout(Duration::from_secs(2), server.accept())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(inc1.stream_id, 1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+      !open1.is_finished(),
+      "client should wait for explicit OpenAck before validation"
+    );
+    inc1.stream.accept_open().await.unwrap();
+    let s1 = tokio::time::timeout(Duration::from_secs(2), open1)
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(s1.stream_id(), 1);
+
+    // 独立的拒绝路径
+    let (a2, b2) = tokio::io::duplex(4096);
+    let client2 = MuxConnection::start(a2, false, small_opts());
+    let server2_opts = MuxOptions {
+      auto_ack_open: false,
+      ..small_opts()
+    };
+    let mut server2 = MuxConnection::start(b2, true, server2_opts);
+    let open2 = tokio::spawn(async move { client2.open_stream(2, key(2223)).await });
+    let inc2 = tokio::time::timeout(Duration::from_secs(2), server2.accept())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(inc2.stream_id, 2);
+    inc2.stream.reject_open(MUX_ERR_UNKNOWN_STREAM).await;
+    let err = match tokio::time::timeout(Duration::from_secs(2), open2)
+      .await
+      .unwrap()
+      .unwrap()
+    {
+      Ok(_) => panic!("rejected open must not succeed"),
+      Err(e) => e,
+    };
+    assert!(matches!(err, IoError::Protocol(_)));
+  }
+
+  #[tokio::test]
+  async fn large_stream_does_not_starve_small_stream() {
+    let (a, b) = tokio::io::duplex(8192);
+    let client = MuxConnection::start(a, false, small_opts());
+    let mut server = MuxConnection::start(b, true, small_opts());
+    let large = client.open_stream(1, key(2222)).await.unwrap();
+    let small = client.open_stream(2, key(2223)).await.unwrap();
+    let inc1 = server.accept().await.unwrap();
+    let inc2 = server.accept().await.unwrap();
+    let mut s1 = inc1.stream;
+    let mut s2 = inc2.stream;
+    let (mut lr, mut lw) = Box::new(large).split();
+    let (mut sr, mut sw) = Box::new(small).split();
+    let large_echo = tokio::spawn(async move {
+      let mut buf = vec![0u8; 8192];
+      loop {
+        let n = s1.read(&mut buf).await.unwrap();
+        if n == 0 {
+          break;
+        }
+        s1.write(&buf[..n]).await.unwrap();
+      }
+      s1.shutdown().await.unwrap();
+    });
+    let small_echo = tokio::spawn(async move {
+      let mut buf = [0u8; 16];
+      for _ in 0..8 {
+        let n = s2.read(&mut buf).await.unwrap();
+        if n == 0 {
+          break;
+        }
+        s2.write(&buf[..n]).await.unwrap();
+      }
+    });
+    let payload = vec![7u8; 256 * 1024];
+    let writer = tokio::spawn(async move {
+      lw.write(&payload).await.unwrap();
+      lw.shutdown().await.unwrap();
+    });
+    let reader = tokio::spawn(async move {
+      let mut got = vec![0u8; 256 * 1024];
+      let mut off = 0;
+      while off < got.len() {
+        let n = lr.read(&mut got[off..]).await.unwrap();
+        assert!(n > 0);
+        off += n;
+      }
+      let _ = lr.read(&mut [0u8; 8]).await;
+    });
+    // 在大流传输过程中，小流请求应在 2s 内完成（共享连接不被大流独占）
+    let small_task = tokio::spawn(async move {
+      let mut got = [0u8; 16];
+      let mut off = 0;
+      let payload = [9u8; 16];
+      for _ in 0..8 {
+        sw.write(&payload).await.unwrap();
+        while off < 16 {
+          let n = sr.read(&mut got[off..]).await.unwrap();
+          if n == 0 {
+            break;
+          }
+          off += n;
+        }
+        assert_eq!(off, 16);
+        off = 0;
+      }
+    });
+    tokio::time::timeout(Duration::from_secs(2), small_task)
+      .await
+      .expect("small stream starved by large stream")
+      .unwrap();
+    writer.await.unwrap();
+    reader.await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), large_echo).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), small_echo).await;
   }
 }

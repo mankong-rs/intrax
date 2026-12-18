@@ -95,19 +95,26 @@ impl MuxFrame {
   }
 
   pub fn encode(&self) -> Result<Vec<u8>, IntraxError> {
+    let mut out = Vec::with_capacity(MUX_HEADER_LEN + self.payload.len());
+    self.encode_into(&mut out)?;
+    Ok(out)
+  }
+
+  /// 直接编码追加到既有缓冲，避免 writer 批量路径的中间分配与二次拷贝。
+  pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), IntraxError> {
     if self.payload.len() > MUX_MAX_FRAME_PAYLOAD {
       return Err(IntraxError::InvalidData(format!(
         "mux frame payload too large: {} > {MUX_MAX_FRAME_PAYLOAD}",
         self.payload.len()
       )));
     }
-    let mut out = Vec::with_capacity(MUX_HEADER_LEN + self.payload.len());
-    put_u32(&mut out, self.stream_id);
+    out.reserve(MUX_HEADER_LEN + self.payload.len());
+    put_u32(out, self.stream_id);
     out.push(self.kind as u8);
     out.push(self.flags);
-    put_u32(&mut out, self.payload.len() as u32);
+    put_u32(out, self.payload.len() as u32);
     out.extend_from_slice(&self.payload);
-    Ok(out)
+    Ok(())
   }
 
   pub fn decode(buf: &[u8]) -> Result<(Self, usize), IntraxError> {

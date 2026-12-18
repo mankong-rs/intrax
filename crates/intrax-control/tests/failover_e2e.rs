@@ -499,3 +499,114 @@ async fn client_config_handle_hot_swaps_server_list_and_mux_on_reconnect() {
   );
   task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_manual_switch_server_command_switches_immediately() {
+  use intrax_control::client::ClientHandle;
+
+  let certs = generate_test_certs();
+  let primary_tls = server_tls_config(&certs).unwrap();
+  let (pc, pd, primary_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), primary_tls)
+    .await
+    .unwrap();
+  let backup_tls = server_tls_config(&certs).unwrap();
+  let (bc, bd, backup_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), backup_tls)
+    .await
+    .unwrap();
+  tokio::spawn(
+    Server::new(ServerConfig {
+      token: "token-a".into(),
+      ..ServerConfig::default()
+    })
+    .run(Box::new(pc), Box::new(pd)),
+  );
+  tokio::spawn(
+    Server::new(ServerConfig {
+      token: "token-b".into(),
+      ..ServerConfig::default()
+    })
+    .run(Box::new(bc), Box::new(bd)),
+  );
+
+  let state = Arc::new(ClientState::new());
+  let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+  let handle = ClientHandle::new(cmd_tx);
+  // priority 上 backup 在前，先连 backup；再通过命令手动切到 primary。
+  let mut cfg = ClientConfig {
+    token: String::new(),
+    client_cert_path: "c.pem".into(),
+    client_key_path: "k.pem".into(),
+    ca_cert_path: "ca.pem".into(),
+    transport: Transport::Tcp,
+    failback: FailbackMode::Manual,
+    tunnels: vec![],
+    ..Default::default()
+  };
+  cfg.servers = vec![
+    ServerEndpoint {
+      name: "backup".into(),
+      addr: backup_addr.ip().to_string(),
+      port: backup_addr.port(),
+      priority: 1,
+      transport: Some(Transport::Tcp),
+      token: Some("token-b".into()),
+    },
+    ServerEndpoint {
+      name: "primary".into(),
+      addr: primary_addr.ip().to_string(),
+      port: primary_addr.port(),
+      priority: 2,
+      transport: Some(Transport::Tcp),
+      token: Some("token-a".into()),
+    },
+  ];
+  let dialer = MultiDialer {
+    primary: primary_addr,
+    backup: backup_addr,
+    primary_up: Arc::new(AtomicBool::new(true)),
+    primary_attempts: Arc::new(AtomicUsize::new(0)),
+    control_config: client_tls_config(&certs, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
+  };
+  let task = tokio::spawn(
+    Client::new(cfg)
+      .with_state(state.clone())
+      .with_commands(cmd_rx)
+      .run(Box::new(dialer)),
+  );
+  let mut on_backup = false;
+  for _ in 0..200 {
+    if state
+      .snapshot()
+      .servers
+      .iter()
+      .any(|s| s.active && s.name == "backup" && s.status == "connected")
+    {
+      on_backup = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(on_backup, "client did not connect to backup");
+  handle.switch_server("primary").unwrap();
+  let mut on_primary = false;
+  for _ in 0..250 {
+    let snap = state.snapshot();
+    if snap
+      .servers
+      .iter()
+      .any(|s| s.active && s.name == "primary" && s.status == "connected")
+      && snap
+        .failover
+        .last
+        .as_ref()
+        .is_some_and(|ev| ev.reason == "manual" && ev.to == "primary")
+    {
+      on_primary = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(on_primary, "manual switch failed: {:?}", state.snapshot());
+  task.abort();
+}
