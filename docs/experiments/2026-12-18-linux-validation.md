@@ -1,7 +1,7 @@
 # Linux 实机验证报告（v0.2.0）
 
 - 日期：2026-12-18
-- 测试机：PVE LXC 容器（Debian GNU/Linux 13 trixie），IPv4 `192.168.1.109`
+- 测试机：PVE LXC 容器（Debian GNU/Linux 13 trixie），内网测试环境
 - 内核：`7.0.14-30-pve` x86_64（宿主机 AMD Ryzen 7 255）
 - 资源：4 vCPU、4 GiB 内存、cgroup 无 CPU 配额限制
 - 工具链：Rust/Cargo `1.100.0`、Node（Vite+ 环境）
