@@ -146,6 +146,80 @@ describe("System page", () => {
     unmount();
   });
 
+  it("renders client multi-server and failover status", async () => {
+    useAppStore.setState({
+      role: "client",
+      meta: { role: "client", version: "0.7.0", protocol_version: "1.3" },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        build: {
+          version: "0.7.0",
+          protocol_version: "1.3",
+          target: "aarch64-apple-darwin",
+          os: "macos",
+          arch: "aarch64",
+          profile: "release",
+          features: [],
+        },
+        config: {
+          client_id: "office-nas",
+          server_addr: "primary.example.com",
+          server_port: 7000,
+          transport: "tcp",
+          dashboard_bind: "127.0.0.1",
+          dashboard_port: 7600,
+          tunnels: 1,
+          data_mux: "auto",
+          data_mux_connections: 4,
+          data_mux_streams: 512,
+          linux: { ktls: "off", zero_copy: "off" },
+        },
+        mux: { enabled: true, connections: 1, streams_opened: 5, fallback_total: 0 },
+        servers: [
+          {
+            name: "primary",
+            addr: "primary.example.com",
+            port: 7000,
+            priority: 1,
+            transport: "tcp",
+            active: false,
+            status: "failed",
+            last_error: "connection refused",
+            last_success: null,
+          },
+          {
+            name: "backup",
+            addr: "backup.example.com",
+            port: 7000,
+            priority: 2,
+            transport: "tcp",
+            active: true,
+            status: "connected",
+            last_error: null,
+            last_success: 1900000000,
+          },
+        ],
+        failover: {
+          total: 1,
+          last: {
+            from: "primary",
+            to: "backup",
+            reason: "connect_failed",
+            at: 1900000000,
+          },
+        },
+      }),
+    );
+    const { unmount } = render(<System />);
+    expect(await screen.findByText("多服务端与故障转移")).toBeInTheDocument();
+    expect(await screen.findByText("connection refused")).toBeInTheDocument();
+    expect(await screen.findByText("backup")).toBeInTheDocument();
+    expect(await screen.findByText(/primary → backup/)).toBeInTheDocument();
+    expect(await screen.findByText("data_mux=auto")).toBeInTheDocument();
+    unmount();
+  });
+
   it("shows unsupported empty state for old backend 404", async () => {
     useAppStore.setState({ role: "server", meta: null });
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 404 }));

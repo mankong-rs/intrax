@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
+use intrax_core::config::ServerEndpoint;
 use intrax_core::{Message, TunnelKey, TunnelType};
 
 use crate::error::IoError;
@@ -93,6 +94,15 @@ pub trait DataStream: Send {
 #[async_trait]
 pub trait Dialer: Send + Sync {
   async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError>;
+
+  /// 多服务端：连接指定 server 条目；默认回退单服务端 connect_control（兼容现有实现/测试）。
+  async fn connect_server(
+    &self,
+    server: &ServerEndpoint,
+  ) -> Result<Box<dyn ControlChannel>, IoError> {
+    let _ = server;
+    self.connect_control().await
+  }
 }
 
 /// 服务端入口：接受控制连接。

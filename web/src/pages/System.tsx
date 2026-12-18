@@ -9,6 +9,7 @@ import {
   HostProcessCard,
   MuxCard,
   PeerCard,
+  ServersCard,
   StorageCard,
 } from "@/components/system-panels";
 import { Empty } from "@/components/Empty";
@@ -85,6 +86,7 @@ export function System() {
         />
         <PeerCard peers={data.peers} peer={data.peer} />
       </div>
+      <ServersCard servers={data.servers} failover={data.failover} />
       <MuxCard
         config={{
           mode: data.config?.data_mux,

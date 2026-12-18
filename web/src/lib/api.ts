@@ -251,6 +251,30 @@ export interface MuxInfo {
   fallback_total: number;
 }
 
+export interface ServerStatus {
+  name: string;
+  addr: string;
+  port: number;
+  priority: number;
+  transport: string;
+  active: boolean;
+  status: string;
+  last_error?: string | null;
+  last_success?: number | null;
+}
+
+export interface FailoverEvent {
+  from: string;
+  to: string;
+  reason: string;
+  at: number;
+}
+
+export interface FailoverStatus {
+  total: number;
+  last?: FailoverEvent | null;
+}
+
 export interface CertificateInfo {
   kind: string;
   subject?: string | null;
@@ -288,6 +312,8 @@ export interface SystemInfo {
   } | null;
   runtime?: SystemRuntime | null;
   mux?: MuxInfo | null;
+  servers?: ServerStatus[] | null;
+  failover?: FailoverStatus | null;
   peers?: SystemPeers | null;
   peer?: SystemPeer | null;
   certificates?: CertificateInfo[] | null;
@@ -374,6 +400,9 @@ export interface ClientStatus {
   uptime_secs?: number;
   last_pong_at?: number | null;
   mux?: MuxInfo;
+  servers?: ServerStatus[];
+  failover?: FailoverStatus;
+  failover_history?: FailoverEvent[];
   tunnels: ClientTunnel[];
   events: LogEntry[];
 }

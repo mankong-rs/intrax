@@ -212,7 +212,34 @@ public_port = 2222
 
 - `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。
 - 同一服务端上相同 `client_id` 的新连接会**接管**旧会话：旧会话被踢并完成账本落账/资源清理后新会话才注册；接管超时返回错误码 `9`（客户端按退避重试）。请勿在多台设备复用同一 `client_id`。
-- 可选 `data_mux` / `data_mux_connections` / `data_mux_streams`（TCP 数据面多路复用，默认 `off`，需服务端同时 `auto`）与 `[linux]` 表（`ktls`、`zero_copy` 取 `off`/`auto`，默认 `off`）需重启生效；说明见第 2.1 节与第 5 节。
+- 可选 `data_mux` / `data_mux_connections` / `data_mux_streams`（TCP 数据面多路复用，默认 `off`，需服务端同时 `auto`）、多服务端 `[[servers]]` 与 `failover_*`/`failback`（见下文）以及 `[linux]` 表（`ktls`、`zero_copy` 取 `off`/`auto`，默认 `off`）需重启生效；说明见第 2.1 节与第 5 节。
+
+#### 多服务端故障转移（v0.7）
+
+客户端可用 `[[servers]]` 替代 `server_addr`/`server_port`（互斥，至少配置一项）：
+
+```toml
+[[servers]]
+name = "primary"
+addr = "primary.example.com"
+port = 7000
+priority = 1                 # 越小越优先；同优先级按配置顺序
+# transport = "tcp"          # 可选，缺省使用顶层 transport
+# token = "..."              # 可选，缺省使用顶层 token
+[[servers]]
+name = "backup"
+addr = "backup.example.com"
+port = 7000
+priority = 2
+
+failover_after_failures = 3  # 连续连接失败阈值 1..=10，默认 3
+failover_backoff_max_secs = 30
+failback = "auto"            # auto（稳定后探测更高优先级）| manual
+```
+
+- 连接/握手失败按指数退避重试当前 server；连续失败达到阈值后切换到下一 priority 条目并记录切换历史/事件；握手成功后重置失败计数与退避。
+- 当前会话稳定 `60s` 后若 `failback="auto"` 且有更高优先级 server，客户端在后台做一次 TLS/Hello 轻量探测；探测成功才在下一轮切换到高优先级 server，失败不影响当前会话并延后重试（`manual` 不自动回切）。
+- 状态与观测：`/api/v1/status` 返回 `servers`（name/addr/port/priority/transport/active/status/last_error/last_success）、`failover`（total/last）与 `failover_history`；`/api/v1/system` 返回 `servers`/`failover`；客户端面板显示多服务端表格与最近切换；`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`。`[[servers]]`/`failover_*` 变更当前需重启生效。
 
 ### 3.2 启动
 

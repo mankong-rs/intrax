@@ -10,6 +10,23 @@ server_addr = "your-server.example.com"
 server_port = 7000
 token = "change-me"          # 与服务端一致
 
+# v0.7：多服务端故障转移（与上面的 server_addr/server_port 互斥；使用 [[servers]] 时删除这两行）。
+# [[servers]]
+# name = "primary"
+# addr = "primary.example.com"
+# port = 7000
+# priority = 1               # 越小越优先
+# transport = "tcp"          # 可选，缺省使用顶层 transport
+# # token = "..."            # 可选，缺省使用顶层 token/每客户端凭据
+# [[servers]]
+# name = "backup"
+# addr = "backup.example.com"
+# port = 7000
+# priority = 2
+# failover_after_failures = 3  # 连续失败阈值 1..=10，默认 3
+# failover_backoff_max_secs = 30
+# failback = "auto"            # auto（稳定后探测更高优先级）| manual
+
 ca_cert_path = "/etc/intrax/certs/ca.crt"
 client_cert_path = "/etc/intrax/certs/client.crt"
 client_key_path = "/etc/intrax/certs/client.key"

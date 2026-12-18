@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use intrax_core::TunnelSpec;
-use intrax_core::config::LinuxConfig;
+use intrax_core::config::{LinuxConfig, ServerEndpoint};
 use intrax_io::cert::CertificateInfo;
 use intrax_metrics::MetricsRegistry;
 use serde::Serialize;
@@ -128,6 +128,34 @@ pub struct MuxStatus {
   pub fallback_total: u64,
 }
 
+/// 多服务端条目运行态快照。
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerStatus {
+  pub name: String,
+  pub addr: String,
+  pub port: u16,
+  pub priority: u32,
+  pub transport: String,
+  pub active: bool,
+  pub status: String,
+  pub last_error: Option<String>,
+  pub last_success: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FailoverEvent {
+  pub from: String,
+  pub to: String,
+  pub reason: String,
+  pub at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct FailoverStatus {
+  pub total: u64,
+  pub last: Option<FailoverEvent>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
   pub ts: u64,
@@ -169,6 +197,9 @@ pub struct ClientStatus {
   pub uptime_secs: u64,
   pub last_pong_at: Option<u64>,
   pub mux: MuxStatus,
+  pub servers: Vec<ServerStatus>,
+  pub failover: FailoverStatus,
+  pub failover_history: Vec<FailoverEvent>,
   pub tunnels: Vec<TunnelStatus>,
   pub events: Vec<LogEntry>,
 }
@@ -212,6 +243,11 @@ pub struct ClientState {
   mux_mode: RwLock<String>,
   mux_connections_limit: AtomicU64,
   mux_streams_limit: AtomicU64,
+  servers: RwLock<Vec<ServerStatus>>,
+  failover_total: AtomicU64,
+  failover_last: RwLock<Option<FailoverEvent>>,
+  failover_history: Mutex<VecDeque<FailoverEvent>>,
+  failover_counts: Mutex<BTreeMap<(String, String, String), u64>>,
   specs: RwLock<BTreeMap<String, TunnelSpec>>,
   events: Mutex<VecDeque<LogEntry>>,
   metrics: Arc<MetricsRegistry>,
@@ -251,6 +287,11 @@ impl ClientState {
       mux_mode: RwLock::new("off".into()),
       mux_connections_limit: AtomicU64::new(4),
       mux_streams_limit: AtomicU64::new(512),
+      servers: RwLock::new(Vec::new()),
+      failover_total: AtomicU64::new(0),
+      failover_last: RwLock::new(None),
+      failover_history: Mutex::new(VecDeque::new()),
+      failover_counts: Mutex::new(BTreeMap::new()),
       specs: RwLock::new(BTreeMap::new()),
       events: Mutex::new(VecDeque::new()),
       metrics: Arc::new(MetricsRegistry::new()),
@@ -357,6 +398,120 @@ impl ClientState {
     self
       .mux_fallback_total
       .store(fallback_total, Ordering::Relaxed);
+  }
+
+  /// 初始化多服务端状态列表（按 priority 顺序传入）。
+  pub fn init_servers(&self, endpoints: &[ServerEndpoint]) {
+    let list = endpoints
+      .iter()
+      .map(|e| ServerStatus {
+        name: e.name.clone(),
+        addr: e.addr.clone(),
+        port: e.port,
+        priority: e.priority,
+        transport: match e.transport.unwrap_or(intrax_core::Transport::Tcp) {
+          intrax_core::Transport::Tcp => "tcp",
+          intrax_core::Transport::Quic => "quic",
+        }
+        .to_string(),
+        active: false,
+        status: "idle".into(),
+        last_error: None,
+        last_success: None,
+      })
+      .collect();
+    *self.servers.write().unwrap_or_else(|e| e.into_inner()) = list;
+  }
+
+  pub fn set_server_connecting(&self, name: &str) {
+    let mut list = self.servers.write().unwrap_or_else(|e| e.into_inner());
+    for s in list.iter_mut() {
+      if s.name == name {
+        s.active = true;
+        s.status = "connecting".into();
+      } else {
+        s.active = false;
+      }
+    }
+  }
+
+  pub fn mark_server_connected(&self, name: &str) {
+    let now = now_unix();
+    let mut list = self.servers.write().unwrap_or_else(|e| e.into_inner());
+    for s in list.iter_mut() {
+      if s.name == name {
+        s.active = true;
+        s.status = "connected".into();
+        s.last_error = None;
+        s.last_success = Some(now);
+      } else {
+        s.active = false;
+      }
+    }
+  }
+
+  pub fn mark_server_error(&self, name: &str, error: &str) {
+    let mut list = self.servers.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = list.iter_mut().find(|s| s.name == name) {
+      s.status = "failed".into();
+      s.last_error = Some(error.to_string());
+    }
+  }
+
+  pub fn mark_server_disconnected(&self, name: &str) {
+    let mut list = self.servers.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = list.iter_mut().find(|s| s.name == name) {
+      s.status = "disconnected".into();
+    }
+  }
+
+  pub fn record_failover(&self, from: &str, to: &str, reason: &str) {
+    let ev = FailoverEvent {
+      from: from.to_string(),
+      to: to.to_string(),
+      reason: reason.to_string(),
+      at: now_unix(),
+    };
+    self.failover_total.fetch_add(1, Ordering::Relaxed);
+    *self
+      .failover_last
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = Some(ev.clone());
+    {
+      let mut hist = self
+        .failover_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      hist.push_back(ev.clone());
+      while hist.len() > 20 {
+        hist.pop_front();
+      }
+    }
+    {
+      let mut counts = self
+        .failover_counts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      *counts
+        .entry((ev.from.clone(), ev.to.clone(), ev.reason.clone()))
+        .or_default() += 1;
+    }
+    self.push_event(
+      "warn",
+      "failover",
+      format!("server failover {} -> {} ({})", ev.from, ev.to, ev.reason),
+    );
+  }
+
+  pub fn failover_metrics(&self) -> Vec<(String, String, String, u64)> {
+    let counts = self
+      .failover_counts
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    counts
+      .iter()
+      .map(|((from, to, reason), n)| (from.clone(), to.clone(), reason.clone(), *n))
+      .collect()
   }
 
   pub fn set_mux_config(&self, mode: &str, connections: u32, streams: u32) {
@@ -603,6 +758,26 @@ impl ClientState {
         Some(last_pong_at)
       },
       mux: self.mux_status(),
+      servers: self
+        .servers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      failover: FailoverStatus {
+        total: self.failover_total.load(Ordering::Relaxed),
+        last: self
+          .failover_last
+          .read()
+          .unwrap_or_else(|e| e.into_inner())
+          .clone(),
+      },
+      failover_history: self
+        .failover_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect(),
       tunnels,
       events: self.events(None, 100),
     }

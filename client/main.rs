@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use intrax_control::state::ClientState;
+use intrax_core::config::ServerEndpoint;
 use intrax_core::{ClientConfig, Transport};
 use intrax_io::transport::Dialer;
 
@@ -14,11 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let state = Arc::new(ClientState::new());
   state.set_client_id(config.client_id.clone());
-  state.set_endpoint(
-    &config.server_addr,
-    config.server_port,
-    transport_str(&config.transport),
-  );
+  if let Some(first) = config.effective_servers().first() {
+    let transport = config.transport_for(first);
+    state.set_endpoint(&first.addr, first.port, transport_str(&transport));
+  }
 
   use tracing_subscriber::prelude::*;
   let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -126,8 +126,17 @@ async fn run(
   let shared_config = Arc::new(std::sync::RwLock::new(config.clone()));
   let token_handle = Arc::new(std::sync::RwLock::new(config.token.clone()));
   let client_auth = intrax_client_dashboard::auth_state_from_config(&config);
-  // 启动时先验证证书/私钥可加载。
-  let _initial_dialer = build_client_dialer(&config, data_ktls_active)?;
+  // 启动时先验证证书/私钥可加载，并校验所有 server 端点配置。
+  for server in config.effective_servers() {
+    let transport = config.transport_for(&server);
+    let _ = build_client_dialer_for(
+      &config,
+      &server.addr,
+      server.port,
+      transport,
+      data_ktls_active,
+    )?;
+  }
 
   if let Some(port) = config.dashboard_port {
     let bind = config
@@ -226,7 +235,29 @@ fn build_client_dialer(
   config: &ClientConfig,
   data_ktls_active: bool,
 ) -> Result<Box<dyn Dialer>, intrax_io::error::IoError> {
-  let dialer: Box<dyn Dialer> = match config.transport {
+  let server = config
+    .effective_servers()
+    .into_iter()
+    .next()
+    .ok_or_else(|| intrax_core::IntraxError::InvalidData("client has no server".into()))?;
+  let transport = config.transport_for(&server);
+  build_client_dialer_for(
+    config,
+    &server.addr,
+    server.port,
+    transport,
+    data_ktls_active,
+  )
+}
+
+fn build_client_dialer_for(
+  config: &ClientConfig,
+  server_addr: &str,
+  server_port: u16,
+  transport: Transport,
+  data_ktls_active: bool,
+) -> Result<Box<dyn Dialer>, intrax_io::error::IoError> {
+  let dialer: Box<dyn Dialer> = match transport {
     Transport::Tcp => {
       let control_cfg = intrax_io::cert::client_tls_config_from_pem(
         Path::new(&config.ca_cert_path),
@@ -259,7 +290,7 @@ fn build_client_dialer(
           intrax_io::cert::ALPN_DATA,
         )?
       };
-      let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port)
+      let addr: SocketAddr = format!("{server_addr}:{server_port}")
         .parse()
         .map_err(|e| intrax_core::IntraxError::InvalidData(format!("server endpoint: {e}")))?;
       Box::new(intrax_io::tcp::TcpDialer {
@@ -274,7 +305,7 @@ fn build_client_dialer(
         Path::new(&config.client_cert_path),
         Path::new(&config.client_key_path),
       )?;
-      let addr: SocketAddr = format!("{}:{}", config.server_addr, config.server_port)
+      let addr: SocketAddr = format!("{server_addr}:{server_port}")
         .parse()
         .map_err(|e| intrax_core::IntraxError::InvalidData(format!("server endpoint: {e}")))?;
       Box::new(intrax_io::quic::QuicDialer {
@@ -300,6 +331,19 @@ fn reload_client_config(
   if new.linux != current.linux {
     return Err("client [linux] changes require restart".into());
   }
+  if new.data_mux != current.data_mux
+    || new.data_mux_connections != current.data_mux_connections
+    || new.data_mux_streams != current.data_mux_streams
+  {
+    return Err("client data_mux changes require restart".into());
+  }
+  if new.servers != current.servers
+    || new.failover_after_failures != current.failover_after_failures
+    || new.failover_backoff_max_secs != current.failover_backoff_max_secs
+    || new.failback != current.failback
+  {
+    return Err("client [[servers]]/failover changes require restart".into());
+  }
   let mut next = current.clone();
   next.server_addr = new.server_addr;
   next.server_port = new.server_port;
@@ -324,7 +368,17 @@ fn reload_client_config(
       c.error.clone().unwrap_or_else(|| "expired".into())
     ));
   }
-  let _ = build_client_dialer(&next, data_ktls_active).map_err(|e| e.to_string())?;
+  for server in next.effective_servers() {
+    let transport = next.transport_for(&server);
+    let _ = build_client_dialer_for(
+      &next,
+      &server.addr,
+      server.port,
+      transport,
+      data_ktls_active,
+    )
+    .map_err(|e| e.to_string())?;
+  }
   Ok(next)
 }
 
@@ -344,6 +398,26 @@ impl Dialer for ReloadableDialer {
       .unwrap_or_else(|e| e.into_inner())
       .clone();
     let inner = build_client_dialer(&cfg, self.data_ktls_active)?;
+    inner.connect_control().await
+  }
+
+  async fn connect_server(
+    &self,
+    server: &ServerEndpoint,
+  ) -> Result<Box<dyn intrax_io::transport::ControlChannel>, intrax_io::error::IoError> {
+    let cfg = self
+      .config
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+    let transport = cfg.transport_for(server);
+    let inner = build_client_dialer_for(
+      &cfg,
+      &server.addr,
+      server.port,
+      transport,
+      self.data_ktls_active,
+    )?;
     inner.connect_control().await
   }
 }

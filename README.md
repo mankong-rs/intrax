@@ -200,9 +200,13 @@ intrax-server server.toml
 | 字段               | 类型    | 说明                                   |
 | ------------------ | ------- | -------------------------------------- |
 | `client_id`        | string? | 稳定客户端身份（1..64，`[A-Za-z0-9._-]`）；建议配置 |
-| `server_addr`      | string  | 服务端地址/IP                          |
-| `server_port`      | u16     | 服务端 `control_port`                  |
-| `token`            | string  | 与服务端一致                           |
+| `server_addr`      | string? | 服务端地址/IP（与 `[[servers]]` 互斥）  |
+| `server_port`      | u16?    | 服务端 `control_port`（与 `[[servers]]` 互斥） |
+| `[[servers]]`      | list?   | 多服务端列表：`name`/`addr`/`port`/`priority`/可选 `transport`/`token` |
+| `failover_after_failures` | u32? | 连续失败阈值 1..=10，默认 3 |
+| `failover_backoff_max_secs` | u64? | 重连退避封顶秒数 1..=600，默认 30 |
+| `failback`         | string? | 回切策略 `auto`（默认，稳定后后台探测高优先级）或 `manual` |
+| `token`            | string  | 与服务端一致；多服务端时可用每个 server 的 `token` 覆盖 |
 | `client_cert_path` | string  | 客户端证书                             |
 | `client_key_path`  | string  | 客户端私钥                             |
 | `ca_cert_path`     | string  | 根 CA                                  |
@@ -218,6 +222,8 @@ intrax-server server.toml
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
 
+> **多服务端故障转移（v0.7）**：客户端可用 `[[servers]]` 替代 `server_addr`/`server_port`（二者互斥）。连接失败按 `failover_after_failures` 阈值切换到下一个 priority 服务端（同优先级按配置顺序），退避封顶 `failover_backoff_max_secs`；`failback="auto"` 在当前会话稳定后后台探测更高优先级 server，探测成功才回切；`failback="manual"` 不自动回切。面板 `/api/v1/status` 与 `/api/v1/system` 返回 `servers`/`failover` 状态与历史，`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`。当前 `[[servers]]`/`failover` 变更需重启客户端。
+>
 > **客户端身份**：配置 `client_id` 后，重连保持同一计量/配额/审计身份；同一服务端上相同 `client_id` 的新连接会接管旧会话（旧会话被踢并先完成账本落账清理）。未配置时按 `session-N` 计量（重连会分段，且不套用客户端配额）。
 
 启动：
@@ -241,6 +247,19 @@ ca_cert_path     = "certs/ca.crt"
 transport = "tcp"
 # 可选：与服务端同时配置 data_mux = "auto" 启用 TCP 数据面多路复用
 # data_mux = "auto"
+# 可选：多服务端（与上面 server_addr/server_port 互斥；删除旧字段后启用）
+# [[servers]]
+# name = "primary"
+# addr = "primary.example.com"
+# port = 7000
+# priority = 1
+# [[servers]]
+# name = "backup"
+# addr = "backup.example.com"
+# port = 7000
+# priority = 2
+# failover_after_failures = 3
+# failback = "auto"
 
 [[tunnels]]
 type = "tcp"

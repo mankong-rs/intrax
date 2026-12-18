@@ -1,7 +1,8 @@
 use intrax_core::config::{
   AlertsConfig, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
-  DEFAULT_DATA_MUX_STREAMS, DashboardRole, DashboardTokenConfig, DataMuxMode, IdentityBind,
-  IdentityConfig, LimitsConfig, LinuxConfig, LinuxToggle,
+  DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
+  DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig,
+  LimitsConfig, LinuxConfig, LinuxToggle, ServerEndpoint,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -248,8 +249,19 @@ impl From<LimitToml> for intrax_core::config::LimitSpec {
 pub struct ClientToml {
   #[serde(default)]
   pub client_id: Option<String>,
-  pub server_addr: String,
-  pub server_port: u16,
+  #[serde(default)]
+  pub server_addr: Option<String>,
+  #[serde(default)]
+  pub server_port: Option<u16>,
+  #[serde(default)]
+  pub servers: Vec<ServerEntryToml>,
+  #[serde(default)]
+  pub failover_after_failures: Option<u32>,
+  #[serde(default)]
+  pub failover_backoff_max_secs: Option<u64>,
+  #[serde(default)]
+  pub failback: Option<String>,
+  #[serde(default)]
   pub token: String,
   pub client_cert_path: String,
   pub client_key_path: String,
@@ -275,6 +287,20 @@ pub struct ClientToml {
   pub data_mux_streams: Option<u32>,
   #[serde(default)]
   pub linux: LinuxToml,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerEntryToml {
+  pub name: String,
+  pub addr: String,
+  pub port: u16,
+  #[serde(default)]
+  pub priority: Option<u32>,
+  #[serde(default)]
+  pub transport: Option<String>,
+  #[serde(default)]
+  pub token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +407,49 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
   Ok((config, transport))
 }
 
+fn parse_failback(value: Option<String>) -> Result<FailbackMode, String> {
+  match value {
+    None => Ok(FailbackMode::default()),
+    Some(v) => {
+      FailbackMode::parse(&v).ok_or_else(|| format!("unknown failback {v} (expected auto|manual)"))
+    }
+  }
+}
+
+fn parse_client_servers(t: &ClientToml) -> Result<(String, u16, Vec<ServerEndpoint>), String> {
+  let mut servers = Vec::with_capacity(t.servers.len());
+  for (idx, entry) in t.servers.iter().enumerate() {
+    let transport = match &entry.transport {
+      Some(v) => Some(parse_transport(v)?),
+      None => None,
+    };
+    let token = match &entry.token {
+      Some(v) if v.is_empty() => {
+        return Err(format!("client: servers[{idx}] token must not be empty"));
+      }
+      other => other.clone(),
+    };
+    servers.push(ServerEndpoint {
+      name: entry.name.clone(),
+      addr: entry.addr.clone(),
+      port: entry.port,
+      priority: entry.priority.unwrap_or(1),
+      transport,
+      token,
+    });
+  }
+  let legacy_addr = t.server_addr.clone();
+  let legacy_port = t.server_port;
+  let (server_addr, server_port) = match (legacy_addr, legacy_port) {
+    (Some(addr), Some(port)) => (addr, port),
+    (None, None) => (String::new(), 0),
+    _ => {
+      return Err("client: server_addr and server_port must be set together".into());
+    }
+  };
+  Ok((server_addr, server_port, servers))
+}
+
 pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), String> {
   let t: ClientToml = toml::from_str(input).map_err(|e| e.to_string())?;
   let transport = parse_transport(&t.transport)?;
@@ -390,10 +459,22 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     .map(|tt| tt.to_spec())
     .collect::<Result<Vec<_>, _>>()
     .map_err(|e| e.to_string())?;
+  let (server_addr, server_port, servers) = parse_client_servers(&t)?;
+  let failover_after_failures = t
+    .failover_after_failures
+    .unwrap_or(DEFAULT_FAILOVER_AFTER_FAILURES);
+  let failover_backoff_max_secs = t
+    .failover_backoff_max_secs
+    .unwrap_or(DEFAULT_FAILOVER_BACKOFF_MAX_SECS);
+  let failback = parse_failback(t.failback)?;
   let config = ClientConfig {
     client_id: t.client_id,
-    server_addr: t.server_addr,
-    server_port: t.server_port,
+    server_addr,
+    server_port,
+    servers,
+    failover_after_failures,
+    failover_backoff_max_secs,
+    failback,
     token: t.token,
     client_cert_path: t.client_cert_path,
     client_key_path: t.client_key_path,
@@ -962,5 +1043,75 @@ dashboard_token = "panel-secret"
     assert_eq!(cfg.client_id.as_deref(), Some("office-nas"));
     let bad = format!("client_id = \"bad id\"\n{CLIENT_TOML}");
     assert!(parse_client_toml(&bad).is_err());
+  }
+
+  const CLIENT_TOML_WITH_SERVERS: &str = r#"
+token = "default-token"
+client_cert_path = "certs/client.crt"
+client_key_path = "certs/client.key"
+ca_cert_path = "certs/ca.crt"
+transport = "tcp"
+failover_after_failures = 2
+failover_backoff_max_secs = 15
+failback = "manual"
+
+[[servers]]
+name = "primary"
+addr = "p.example.com"
+port = 7000
+priority = 1
+
+[[servers]]
+name = "backup"
+addr = "b.example.com"
+port = 7000
+priority = 2
+transport = "quic"
+token = "backup-token"
+
+[[tunnels]]
+type = "tcp"
+local_host = "127.0.0.1"
+local_port = 22
+public_port = 2222
+"#;
+
+  #[test]
+  fn parse_client_multi_server_and_failover_fields() {
+    let (cfg, transport) = parse_client_toml(CLIENT_TOML_WITH_SERVERS).unwrap();
+    assert_eq!(transport, Transport::Tcp);
+    assert!(cfg.server_addr.is_empty());
+    assert_eq!(cfg.server_port, 0);
+    assert_eq!(cfg.servers.len(), 2);
+    assert_eq!(cfg.failover_after_failures, 2);
+    assert_eq!(cfg.failover_backoff_max_secs, 15);
+    assert_eq!(cfg.failback, FailbackMode::Manual);
+    assert_eq!(cfg.servers[0].name, "primary");
+    assert_eq!(cfg.servers[0].priority, 1);
+    assert!(cfg.servers[0].transport.is_none());
+    assert_eq!(cfg.servers[1].transport, Some(Transport::Quic));
+    assert_eq!(cfg.servers[1].token.as_deref(), Some("backup-token"));
+    let sorted = cfg.effective_servers();
+    assert_eq!(sorted[0].name, "primary");
+  }
+
+  #[test]
+  fn parse_client_rejects_bad_multi_server_configs() {
+    let mixed = format!("server_addr = \"legacy\"\nserver_port = 7000\n{CLIENT_TOML_WITH_SERVERS}");
+    assert!(parse_client_toml(&mixed).is_err());
+    let legacy_only = CLIENT_TOML_WITH_SERVERS.replace("[[servers]]", "[[xservers]]");
+    assert!(parse_client_toml(&legacy_only).is_err());
+    let dup = CLIENT_TOML_WITH_SERVERS.replace("name = \"backup\"", "name = \"primary\"");
+    assert!(parse_client_toml(&dup).is_err());
+    let zero_priority = CLIENT_TOML_WITH_SERVERS.replace("priority = 2", "priority = 0");
+    assert!(parse_client_toml(&zero_priority).is_err());
+    let bad_failback =
+      CLIENT_TOML_WITH_SERVERS.replace("failback = \"manual\"", "failback = \"always\"");
+    assert!(parse_client_toml(&bad_failback).is_err());
+    let bad_threshold = CLIENT_TOML_WITH_SERVERS
+      .replace("failover_after_failures = 2", "failover_after_failures = 0");
+    assert!(parse_client_toml(&bad_threshold).is_err());
+    let missing_port = CLIENT_TOML.replace("server_port = 7000\n", "");
+    assert!(parse_client_toml(&missing_port).is_err());
   }
 }

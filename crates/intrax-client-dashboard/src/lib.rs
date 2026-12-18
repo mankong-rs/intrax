@@ -337,6 +337,8 @@ struct SystemView {
   config: ClientConfigView,
   fastpath: FastpathView,
   mux: MuxView,
+  servers: Vec<intrax_control::state::ServerStatus>,
+  failover: intrax_control::state::FailoverStatus,
   peer: PeerView,
   certificates: Vec<intrax_io::cert::CertificateInfo>,
 }
@@ -400,6 +402,8 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
       streams_opened: mux.streams_opened,
       fallback_total: mux.fallback_total,
     },
+    servers: snap.servers,
+    failover: snap.failover,
     peer: PeerView {
       server_version: snap.server_version,
       server_platform: snap.server_platform,
@@ -497,6 +501,12 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
     "intrax_client_uptime_seconds {}\n",
     snap.uptime_secs
   ));
+  text.push_str("# TYPE intrax_client_failover_total counter\n");
+  for (from, to, reason, count) in s.client.failover_metrics() {
+    text.push_str(&format!(
+      "intrax_client_failover_total{{from=\"{from}\",to=\"{to}\",reason=\"{reason}\"}} {count}\n"
+    ));
+  }
   text.push_str("# TYPE intrax_mux_enabled gauge\n");
   text.push_str(&format!(
     "intrax_mux_enabled {}\n",

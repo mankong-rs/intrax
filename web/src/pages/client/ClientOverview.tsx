@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChartAreaInteractive } from "@/components/chart-area-interactive";
 import { Empty } from "@/components/Empty";
 import { SectionCards } from "@/components/section-cards";
+import { ServersCard } from "@/components/system-panels";
 import { VersionSkewBadge } from "@/components/version-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -153,6 +154,17 @@ export function ClientOverview() {
           <div className="text-muted-foreground">
             session <span className="font-mono text-foreground">{sessionId ?? "—"}</span>
           </div>
+          {status.failover && status.failover.total > 0 ? (
+            <div className="text-muted-foreground">
+              failover <span className="text-foreground">{status.failover.total}</span>
+              {status.failover.last ? (
+                <span className="ml-1">
+                  ({status.failover.last.from} → {status.failover.last.to},{" "}
+                  {status.failover.last.reason})
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           {status.mux ? (
             <div className="flex items-center gap-2 text-muted-foreground">
               数据面 mux{" "}
@@ -211,6 +223,8 @@ export function ClientOverview() {
       </Card>
 
       <SectionCards items={cards} />
+
+      <ServersCard servers={status.servers} failover={status.failover} />
 
       {probe ? (
         <Card>

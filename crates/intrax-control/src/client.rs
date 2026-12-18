@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use intrax_core::capability::EXT_DATA_MUX;
-use intrax_core::config::DataMuxMode;
+use intrax_core::config::{DataMuxMode, FailbackMode, ServerEndpoint};
 use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
 use intrax_core::{
   ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelSpec,
@@ -84,11 +84,26 @@ impl ClientHandle {
   }
 }
 
+/// 单次会话结束原因。
+enum SessionExit {
+  Failback(String),
+}
+
+fn transport_name(t: intrax_core::Transport) -> &'static str {
+  match t {
+    intrax_core::Transport::Tcp => "tcp",
+    intrax_core::Transport::Quic => "quic",
+  }
+}
+
+const DEFAULT_FAILBACK_STABLE: Duration = Duration::from_secs(60);
+
 pub struct Client {
   config: ClientConfig,
   token: Arc<std::sync::RwLock<String>>,
   heartbeat_interval: Duration,
   heartbeat_timeout: Duration,
+  failback_after: Duration,
   state: Option<Arc<ClientState>>,
   cmd_rx: Option<mpsc::UnboundedReceiver<ClientCommand>>,
   /// 当前期望配置；面板修改和删除在重连后仍然有效。
@@ -104,6 +119,7 @@ impl Client {
       token,
       heartbeat_interval: Duration::from_secs(30),
       heartbeat_timeout: Duration::from_secs(90),
+      failback_after: DEFAULT_FAILBACK_STABLE,
       state: None,
       cmd_rx: None,
       desired_specs: std::sync::Mutex::new(desired_specs),
@@ -135,31 +151,158 @@ impl Client {
     self
   }
 
-  /// 永不放弃的运行循环：会话失败后指数退避重连（1s→2s→…→30s 封顶），握手成功即重置。
+  /// 回切稳定探测间隔（默认 60s；测试可缩短）。
+  pub fn with_failback_after(mut self, delay: Duration) -> Self {
+    self.failback_after = delay;
+    self
+  }
+
+  fn token_for_server(&self, server: &ServerEndpoint) -> String {
+    server
+      .token
+      .clone()
+      .filter(|t| !t.is_empty())
+      .unwrap_or_else(|| self.token.read().unwrap_or_else(|e| e.into_inner()).clone())
+  }
+
+  fn hello_message(&self, transport: intrax_core::Transport, token: String) -> Message {
+    let build = intrax_core::build_info::build_info();
+    let mut capabilities = client_capabilities();
+    if self.config.data_mux == DataMuxMode::Auto && matches!(transport, intrax_core::Transport::Tcp)
+    {
+      capabilities.extensions.insert(EXT_DATA_MUX);
+    }
+    Message::Hello(Hello {
+      version: ProtocolVersion::CURRENT,
+      token,
+      capabilities,
+      client_id: self.config.client_id.clone(),
+      client_version: Some(build.version.to_string()),
+      client_platform: Some(build.platform()),
+      client_transport: Some(transport_name(transport).to_string()),
+    })
+  }
+
+  /// 轻量探测更高优先级 server：仅完成 TLS/Hello 握手后关闭，不影响当前会话。
+  async fn probe_server(
+    &self,
+    dialer: &dyn Dialer,
+    server: &ServerEndpoint,
+  ) -> Result<(), IoError> {
+    let transport = self.config.transport_for(server);
+    let token = self.token_for_server(server);
+    let mut control = dialer.connect_server(server).await?;
+    control.send(&self.hello_message(transport, token)).await?;
+    match control.recv().await? {
+      Message::HelloResponse(r) => {
+        if let Some(e) = r.error {
+          return Err(IoError::Protocol(IntraxError::InvalidData(format!(
+            "probe rejected: code={} msg={}",
+            e.code, e.message
+          ))));
+        }
+        Ok(())
+      }
+      _ => Err(IoError::Protocol(IntraxError::InvalidData(
+        "probe expected HelloResponse".into(),
+      ))),
+    }
+  }
+
+  /// 永不放弃的运行循环：多服务端按 priority 顺序尝试，连续失败达到阈值后故障转移，
+  /// 会话失败后指数退避重连（封顶 failover_backoff_max_secs），握手成功即重置。
   pub async fn run(mut self, dialer: Box<dyn Dialer>) -> Result<(), IoError> {
     if self.config.client_id.is_none() {
       tracing::warn!(
         "client_id 未配置：重连后计量将按 session 分段，建议在 client.toml 设置稳定 client_id"
       );
     }
+    let servers = self.config.effective_servers();
+    if let Some(s) = &self.state {
+      s.init_servers(&servers);
+    }
+    let max_backoff = Duration::from_secs(self.config.failover_backoff_max_secs.max(1));
+    let failover_after = self.config.failover_after_failures.max(1);
+    let mut current_idx = 0usize;
     let mut backoff = Duration::from_secs(1);
     let mut cmd_rx = self.cmd_rx.take();
     let connected = Arc::new(AtomicBool::new(false));
     let mut attempt: u32 = 0;
+    let mut fail_streak: u32 = 0;
     loop {
+      let server = servers[current_idx].clone();
+      let better_servers: Vec<ServerEndpoint> = servers[..current_idx]
+        .iter()
+        .filter(|s| s.priority < server.priority)
+        .cloned()
+        .collect();
       if let Some(s) = &self.state {
+        s.set_server_connecting(&server.name);
         s.set_connection(ConnectionState::Connecting);
       }
-      match self.session(dialer.as_ref(), &mut cmd_rx, &connected).await {
-        Ok(()) => backoff = Duration::from_secs(1),
-        Err(e) => tracing::warn!("session ended: {e}; reconnecting in {backoff:?}"),
+      let token = self.token_for_server(&server);
+      let result = self
+        .session(
+          dialer.as_ref(),
+          &server,
+          &token,
+          &mut cmd_rx,
+          &connected,
+          &better_servers,
+        )
+        .await;
+      let handshake_ok = connected.swap(false, Ordering::Relaxed);
+      if let Ok(SessionExit::Failback(name)) = &result {
+        if let Some(idx) = servers.iter().position(|s| &s.name == name) {
+          current_idx = idx;
+        }
+        attempt = 0;
+        fail_streak = 0;
+        backoff = Duration::from_secs(1);
+        if let Some(s) = &self.state {
+          s.clear_tunnels();
+          s.inc_reconnect();
+          s.set_connection(ConnectionState::Connecting);
+        }
+        tokio::task::yield_now().await;
+        continue;
       }
-      // 握手成功过则重置退避与尝试计数（退避只反映“连不上”）。
-      if connected.swap(false, Ordering::Relaxed) {
+      if handshake_ok {
+        if let Some(s) = &self.state {
+          s.mark_server_disconnected(&server.name);
+        }
         backoff = Duration::from_secs(1);
         attempt = 0;
+        fail_streak = 0;
+        if let Err(e) = &result {
+          tracing::warn!("session ended: {e}; reconnecting in {backoff:?}");
+        }
       } else {
+        let err_msg = match &result {
+          Ok(SessionExit::Failback(_)) => "failback".to_string(),
+          Err(e) => e.to_string(),
+        };
+        tracing::warn!("connect/session failed: {err_msg}; retry in {backoff:?}");
         attempt = attempt.saturating_add(1);
+        fail_streak = fail_streak.saturating_add(1);
+        if let Some(s) = &self.state {
+          s.mark_server_error(&server.name, &err_msg);
+        }
+        if servers.len() > 1 && fail_streak >= failover_after {
+          let next = (current_idx + 1) % servers.len();
+          if let Some(s) = &self.state {
+            s.record_failover(&server.name, &servers[next].name, "connect_failed");
+          }
+          tracing::warn!(
+            "failover server {} -> {} after {fail_streak} consecutive failures",
+            server.name,
+            servers[next].name
+          );
+          current_idx = next;
+          attempt = 0;
+          fail_streak = 0;
+          backoff = Duration::from_secs(1);
+        }
       }
       if let Some(s) = &self.state {
         s.clear_tunnels();
@@ -170,41 +313,24 @@ impl Client {
         });
       }
       tokio::time::sleep(backoff).await;
-      backoff = (backoff * 2).min(Duration::from_secs(30));
+      backoff = (backoff * 2).min(max_backoff);
     }
   }
 
   async fn session(
     &self,
     dialer: &dyn Dialer,
+    server: &ServerEndpoint,
+    token: &str,
     cmd_rx: &mut Option<mpsc::UnboundedReceiver<ClientCommand>>,
     connected: &AtomicBool,
-  ) -> Result<(), IoError> {
-    let mut control = dialer.connect_control().await?;
-    let build = intrax_core::build_info::build_info();
-    let token = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut capabilities = client_capabilities();
-    if self.config.data_mux == DataMuxMode::Auto
-      && matches!(self.config.transport, intrax_core::Transport::Tcp)
-    {
-      capabilities.extensions.insert(EXT_DATA_MUX);
-    }
-    let hello = Message::Hello(Hello {
-      version: ProtocolVersion::CURRENT,
-      token,
-      capabilities,
-      client_id: self.config.client_id.clone(),
-      client_version: Some(build.version.to_string()),
-      client_platform: Some(build.platform()),
-      client_transport: Some(
-        match self.config.transport {
-          intrax_core::Transport::Tcp => "tcp",
-          intrax_core::Transport::Quic => "quic",
-        }
-        .to_string(),
-      ),
-    });
-    control.send(&hello).await?;
+    better_servers: &[ServerEndpoint],
+  ) -> Result<SessionExit, IoError> {
+    let transport = self.config.transport_for(server);
+    let mut control = dialer.connect_server(server).await?;
+    control
+      .send(&self.hello_message(transport, token.to_string()))
+      .await?;
     let resp = match control.recv().await? {
       Message::HelloResponse(r) => r,
       _ => {
@@ -225,7 +351,7 @@ impl Client {
     }
     if let Some(token) = resp.mux_token
       && self.config.data_mux == DataMuxMode::Auto
-      && matches!(self.config.transport, intrax_core::Transport::Tcp)
+      && matches!(transport, intrax_core::Transport::Tcp)
     {
       match control
         .enable_data_mux(
@@ -256,6 +382,7 @@ impl Client {
     connected.store(true, Ordering::Relaxed);
     if let Some(s) = &self.state {
       s.clear_tunnels();
+      s.set_endpoint(&server.addr, server.port, transport_name(transport));
       s.set_peer_info(
         resp.server_version,
         resp.server_platform,
@@ -264,6 +391,7 @@ impl Client {
           resp.negotiated_version.major, resp.negotiated_version.minor
         )),
       );
+      s.mark_server_connected(&server.name);
       s.set_connection(ConnectionState::Connected {
         session_id,
         since: now_unix(),
@@ -323,6 +451,7 @@ impl Client {
     let mut seq = 0u64;
     let mut ping_at: Option<tokio::time::Instant> = None;
     let mut pending_specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
+    let mut next_failback_at = tokio::time::Instant::now() + self.failback_after;
 
     loop {
       let cmd_fut = async {
@@ -340,6 +469,32 @@ impl Client {
           seq += 1;
           ping_at = Some(tokio::time::Instant::now());
           control.send(&Message::Ping(Ping { seq })).await?;
+        }
+        _ = tokio::time::sleep_until(next_failback_at), if !better_servers.is_empty() && self.config.failback == FailbackMode::Auto => {
+          let mut target_ok = None;
+          for target in better_servers {
+            match tokio::time::timeout(
+              Duration::from_secs(10),
+              self.probe_server(dialer, target),
+            )
+            .await
+            {
+              Ok(Ok(())) => {
+                target_ok = Some(target.clone());
+                break;
+              }
+              Ok(Err(e)) => tracing::debug!("failback probe {} failed: {e}", target.name),
+              Err(_) => tracing::debug!("failback probe {} timed out", target.name),
+            }
+          }
+          if let Some(target) = target_ok {
+            if let Some(st) = &self.state {
+              st.record_failover(&server.name, &target.name, "failback");
+            }
+            tracing::info!("failback to higher priority server {}", target.name);
+            return Ok(SessionExit::Failback(target.name));
+          }
+          next_failback_at = tokio::time::Instant::now() + self.failback_after;
         }
         incoming = control.recv() => {
           let msg = match incoming { Ok(m) => m, Err(_) => return Err(IoError::Closed) };

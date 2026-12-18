@@ -541,12 +541,59 @@ impl ServerConfig {
   }
 }
 
+pub const DEFAULT_FAILOVER_AFTER_FAILURES: u32 = 3;
+pub const DEFAULT_FAILOVER_BACKOFF_MAX_SECS: u64 = 30;
+
+/// 回切策略：auto 稳定后后台探测更高优先级 server；manual 仅由用户/故障切换驱动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FailbackMode {
+  #[default]
+  Auto,
+  Manual,
+}
+
+impl FailbackMode {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "auto" => Some(Self::Auto),
+      "manual" => Some(Self::Manual),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Auto => "auto",
+      Self::Manual => "manual",
+    }
+  }
+}
+
+/// 客户端多服务端条目（`[[servers]]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEndpoint {
+  pub name: String,
+  pub addr: String,
+  pub port: u16,
+  pub priority: u32,
+  /// 覆盖顶层 transport；None 表示使用顶层配置。
+  pub transport: Option<Transport>,
+  /// 覆盖顶层 token；None 表示使用顶层 token / 凭据。
+  pub token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
   /// 稳定客户端身份（可选）；未配置则服务端按 `session-N` 计量。
   pub client_id: Option<String>,
+  /// 旧版单服务端地址；配置 `[[servers]]` 时为空（两者互斥）。
   pub server_addr: String,
   pub server_port: u16,
+  /// 多服务端列表；为空时使用 legacy server_addr/server_port。
+  pub servers: Vec<ServerEndpoint>,
+  pub failover_after_failures: u32,
+  pub failover_backoff_max_secs: u64,
+  pub failback: FailbackMode,
   pub token: String,
   pub client_cert_path: String,
   pub client_key_path: String,
@@ -577,6 +624,10 @@ impl Default for ClientConfig {
       client_id: None,
       server_addr: String::new(),
       server_port: 0,
+      servers: Vec::new(),
+      failover_after_failures: DEFAULT_FAILOVER_AFTER_FAILURES,
+      failover_backoff_max_secs: DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
+      failback: FailbackMode::default(),
       token: String::new(),
       client_cert_path: String::new(),
       client_key_path: String::new(),
@@ -597,6 +648,28 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+  /// 有效的服务端列表（按 priority 升序，同优先级保持配置顺序）；legacy 单服务端返回单项。
+  pub fn effective_servers(&self) -> Vec<ServerEndpoint> {
+    if !self.servers.is_empty() {
+      let mut list = self.servers.clone();
+      list.sort_by_key(|s| s.priority);
+      list
+    } else {
+      vec![ServerEndpoint {
+        name: "default".into(),
+        addr: self.server_addr.clone(),
+        port: self.server_port,
+        priority: 1,
+        transport: Some(self.transport),
+        token: None,
+      }]
+    }
+  }
+
+  pub fn transport_for(&self, server: &ServerEndpoint) -> Transport {
+    server.transport.unwrap_or(self.transport)
+  }
+
   pub fn validate(&self) -> Result<(), IntraxError> {
     validate_dashboard_tokens(&self.dashboard_tokens)?;
     self.alerts.validate()?;
@@ -608,18 +681,73 @@ impl ClientConfig {
     if let Some(id) = &self.client_id {
       validate_client_id(id)?;
     }
-    if self.server_addr.is_empty() {
+    if !(1..=10).contains(&self.failover_after_failures) {
       return Err(IntraxError::InvalidData(
-        "client: server_addr required".into(),
+        "client: failover_after_failures must be 1..=10".into(),
       ));
     }
-    if self.server_port == 0 {
-      return Err(IntraxError::InvalidPort {
-        port: self.server_port,
-      });
+    if !(1..=600).contains(&self.failover_backoff_max_secs) {
+      return Err(IntraxError::InvalidData(
+        "client: failover_backoff_max_secs must be 1..=600".into(),
+      ));
     }
-    if self.token.is_empty() {
-      return Err(IntraxError::InvalidData("client: token required".into()));
+    if self.servers.is_empty() {
+      if self.server_addr.is_empty() {
+        return Err(IntraxError::InvalidData(
+          "client: server_addr required".into(),
+        ));
+      }
+      if self.server_port == 0 {
+        return Err(IntraxError::InvalidPort {
+          port: self.server_port,
+        });
+      }
+      if self.token.is_empty() {
+        return Err(IntraxError::InvalidData("client: token required".into()));
+      }
+    } else {
+      if !self.server_addr.is_empty() || self.server_port != 0 {
+        return Err(IntraxError::InvalidData(
+          "client: [[servers]] cannot be combined with server_addr/server_port".into(),
+        ));
+      }
+      let mut names = std::collections::BTreeSet::new();
+      for s in &self.servers {
+        if s.name.is_empty() || s.name.len() > 64 {
+          return Err(IntraxError::InvalidData(
+            "client: server name must be 1..=64 chars".into(),
+          ));
+        }
+        if !names.insert(s.name.as_str()) {
+          return Err(IntraxError::InvalidData(format!(
+            "client: duplicate server name {}",
+            s.name
+          )));
+        }
+        if s.addr.is_empty() {
+          return Err(IntraxError::InvalidData(
+            "client: server addr required".into(),
+          ));
+        }
+        if s.port == 0 {
+          return Err(IntraxError::InvalidPort { port: s.port });
+        }
+        if s.priority == 0 {
+          return Err(IntraxError::InvalidData(
+            "client: server priority must be > 0".into(),
+          ));
+        }
+      }
+      if self.token.is_empty()
+        && self
+          .servers
+          .iter()
+          .any(|s| s.token.as_deref().is_none_or(str::is_empty))
+      {
+        return Err(IntraxError::InvalidData(
+          "client: token required (set top-level token or per-server token)".into(),
+        ));
+      }
     }
     if self.client_cert_path.is_empty() {
       return Err(IntraxError::InvalidData(
@@ -774,6 +902,81 @@ mod tests {
       ..Default::default()
     };
     assert!(c.validate().is_err());
+  }
+
+  fn multi_client() -> ClientConfig {
+    ClientConfig {
+      token: "secret".into(),
+      client_cert_path: "c.pem".into(),
+      client_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      transport: Transport::Tcp,
+      servers: vec![
+        ServerEndpoint {
+          name: "backup".into(),
+          addr: "b.example.com".into(),
+          port: 7000,
+          priority: 2,
+          transport: None,
+          token: None,
+        },
+        ServerEndpoint {
+          name: "primary".into(),
+          addr: "p.example.com".into(),
+          port: 7001,
+          priority: 1,
+          transport: Some(Transport::Quic),
+          token: Some("per-server".into()),
+        },
+      ],
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn multi_server_config_validates_and_sorts_by_priority() {
+    let c = multi_client();
+    assert!(c.validate().is_ok());
+    let servers = c.effective_servers();
+    assert_eq!(servers[0].name, "primary");
+    assert_eq!(servers[1].name, "backup");
+    assert_eq!(c.transport_for(&servers[0]), Transport::Quic);
+    assert_eq!(c.transport_for(&servers[1]), Transport::Tcp);
+  }
+
+  #[test]
+  fn multi_server_rejects_legacy_mix_duplicates_and_bad_policy() {
+    let mut c = multi_client();
+    c.server_addr = "legacy.example.com".into();
+    assert!(c.validate().is_err());
+    let mut c = multi_client();
+    c.servers[1].name = "backup".into();
+    assert!(c.validate().is_err());
+    let mut c = multi_client();
+    c.servers[0].priority = 0;
+    assert!(c.validate().is_err());
+    let mut c = multi_client();
+    c.servers[0].port = 0;
+    assert!(c.validate().is_err());
+    let mut c = multi_client();
+    c.failover_after_failures = 0;
+    assert!(c.validate().is_err());
+    let mut c = multi_client();
+    c.failover_after_failures = 11;
+    assert!(c.validate().is_err());
+    let mut c = multi_client();
+    c.failover_backoff_max_secs = 0;
+    assert!(c.validate().is_err());
+  }
+
+  #[test]
+  fn multi_server_requires_effective_token() {
+    let mut c = multi_client();
+    c.token.clear();
+    // backup 没有 per-server token，应校验失败
+    assert!(c.validate().is_err());
+    c.servers[0].token = Some("backup-token".into());
+    assert!(c.validate().is_ok());
   }
 
   #[test]

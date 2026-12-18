@@ -15,6 +15,8 @@ import type {
   CertificateInfo,
   ClientSystemConfig,
   LinuxProbeDetail,
+  ServerStatus,
+  FailoverStatus,
   ServerSystemConfig,
   StorageSnapshot,
   SystemHost,
@@ -553,6 +555,90 @@ export function MuxCard({
             <Field label="auth failures" value={String(status.auth_failures)} />
           ) : null}
         </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function ServersCard({
+  servers,
+  failover,
+}: {
+  servers?: ServerStatus[] | null;
+  failover?: FailoverStatus | null;
+}) {
+  if (!servers || servers.length === 0) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>多服务端与故障转移</CardTitle>
+        <CardDescription>
+          按 priority 升序尝试，连续失败达到阈值自动切换；active 表示当前选中服务端。
+          {failover ? ` 累计切换 ${failover.total} 次。` : ""}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>name</TableHead>
+              <TableHead>endpoint</TableHead>
+              <TableHead>priority</TableHead>
+              <TableHead>transport</TableHead>
+              <TableHead>status</TableHead>
+              <TableHead>last success</TableHead>
+              <TableHead>last error</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {servers.map((sv) => (
+              <TableRow key={sv.name}>
+                <TableCell className="font-mono">
+                  {sv.name}
+                  {sv.active ? (
+                    <Badge variant="outline" className="ml-2">
+                      active
+                    </Badge>
+                  ) : null}
+                </TableCell>
+                <TableCell className="font-mono text-xs">
+                  {sv.addr}:{sv.port}
+                </TableCell>
+                <TableCell>{sv.priority}</TableCell>
+                <TableCell className="font-mono">{sv.transport}</TableCell>
+                <TableCell>
+                  <Badge
+                    variant="outline"
+                    className={
+                      sv.status === "connected"
+                        ? OK
+                        : sv.status === "failed"
+                          ? "border-destructive/40 text-destructive"
+                          : undefined
+                    }
+                  >
+                    {sv.status}
+                  </Badge>
+                </TableCell>
+                <TableCell className="font-mono text-xs">
+                  {sv.last_success ? new Date(sv.last_success * 1000).toLocaleTimeString() : "—"}
+                </TableCell>
+                <TableCell
+                  className="max-w-64 truncate font-mono text-xs"
+                  title={sv.last_error ?? ""}
+                >
+                  {sv.last_error ?? "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {failover?.last ? (
+          <div className="text-xs text-muted-foreground">
+            最近切换：{failover.last.from} → {failover.last.to}（{failover.last.reason}，
+            {new Date(failover.last.at * 1000).toLocaleString()}）
+          </div>
+        ) : null}
       </CardContent>
     </Card>
   );
