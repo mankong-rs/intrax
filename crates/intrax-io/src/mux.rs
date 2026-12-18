@@ -1556,4 +1556,106 @@ mod tests {
     }
     assert_eq!(shared.load(Ordering::Acquire), 1024);
   }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn concurrent_streams_stress_with_small_windows() {
+    let opts = MuxOptions {
+      max_streams: 16,
+      initial_stream_window: 16 * 1024,
+      initial_connection_window: 64 * 1024,
+      auto_ack_open: true,
+    };
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let client = MuxConnection::start(a, false, opts);
+    let mut server = MuxConnection::start(b, true, opts);
+    let mut client_streams = Vec::new();
+    for sid in 1..=8u32 {
+      client_streams.push(
+        client
+          .open_stream(sid, key(2200 + sid as u16))
+          .await
+          .unwrap(),
+      );
+    }
+    let mut server_streams = Vec::new();
+    for _ in 0..8 {
+      server_streams.push(
+        tokio::time::timeout(Duration::from_secs(5), server.accept())
+          .await
+          .expect("accept timeout")
+          .expect("connection closed")
+          .stream,
+      );
+    }
+    let mut server_tasks = Vec::new();
+    for mut s in server_streams {
+      server_tasks.push(tokio::spawn(async move {
+        let mut buf = vec![0u8; 1024];
+        loop {
+          let n = s.read(&mut buf).await?;
+          if n == 0 {
+            break;
+          }
+          s.write(&buf[..n]).await?;
+        }
+        s.shutdown().await?;
+        Ok::<(), IoError>(())
+      }));
+    }
+    let mut client_tasks = Vec::new();
+    for (idx, cs) in client_streams.into_iter().enumerate() {
+      let payload: Vec<u8> = (0..(48 * 1024 + idx * 137))
+        .map(|j| ((j * 13 + idx * 7) % 251) as u8)
+        .collect();
+      let expected = payload.clone();
+      client_tasks.push(tokio::spawn(async move {
+        let (mut r, mut w) = Box::new(cs).split();
+        let (wr, rr) = tokio::join!(
+          async {
+            w.write(&payload).await.unwrap();
+            w.shutdown().await.unwrap();
+          },
+          async {
+            let mut got = vec![0u8; expected.len()];
+            let mut off = 0usize;
+            while off < got.len() {
+              let n = r.read(&mut got[off..]).await.unwrap();
+              assert!(n > 0);
+              off += n;
+            }
+            assert_eq!(got, expected);
+            assert_eq!(r.read(&mut [0u8; 8]).await.unwrap(), 0);
+          }
+        );
+        let _ = (wr, rr);
+      }));
+    }
+    for t in client_tasks {
+      tokio::time::timeout(Duration::from_secs(10), t)
+        .await
+        .expect("client stress timeout")
+        .unwrap();
+    }
+    for t in server_tasks {
+      tokio::time::timeout(Duration::from_secs(10), t)
+        .await
+        .expect("server stress timeout")
+        .unwrap()
+        .unwrap();
+    }
+    let mut released = false;
+    for _ in 0..100 {
+      if client.active_streams() == 0 && server.active_streams() == 0 {
+        released = true;
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+      released,
+      "streams not released: client={} server={}",
+      client.active_streams(),
+      server.active_streams()
+    );
+  }
 }

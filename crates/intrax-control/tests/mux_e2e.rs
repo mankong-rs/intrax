@@ -2,15 +2,22 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use intrax_control::state::ClientState;
+use intrax_core::capability::{Capabilities, EXT_DATA_MUX};
 use intrax_core::config::DataMuxMode;
+use intrax_core::msg::{Hello, Message};
 use intrax_core::mux::{
-  MUX_ERR_AUTH, MUX_INITIAL_CONNECTION_WINDOW, MuxBind, MuxFrame, MuxFrameType, MuxStreamDecoder,
+  MUX_ERR_AUTH, MUX_ERR_UNKNOWN_STREAM, MUX_INITIAL_CONNECTION_WINDOW, MuxBind, MuxFrame,
+  MuxFrameType, MuxStreamDecoder, decode_u32, encode_open_payload,
 };
-use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
+use intrax_core::version::ProtocolVersion;
+use intrax_core::{
+  ClientConfig, ServerConfig, Transport, TunnelKey, TunnelSelector, TunnelSpec, TunnelType,
+};
 use intrax_io::cert::{
   ALPN_CONTROL, ALPN_DATA, ALPN_MUX, client_tls_config, generate_test_certs, server_tls_config,
 };
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
+use intrax_io::transport::Dialer;
 use intrax_metrics::RuntimeMetrics;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -159,6 +166,24 @@ async fn setup_and_echo(
   for t in tasks {
     t.await.unwrap();
   }
+  let mut flows_ok = false;
+  for _ in 0..200 {
+    let cstatus = state.snapshot();
+    if cstatus
+      .tunnels
+      .iter()
+      .any(|t| t.total_flows >= concurrent as u64 && t.active_flows == 0)
+    {
+      flows_ok = true;
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+  }
+  assert!(
+    flows_ok,
+    "client tunnel flow counters did not converge: {:?}",
+    state.snapshot().tunnels
+  );
   E2eHandles {
     runtime,
     state,
@@ -274,4 +299,116 @@ async fn tcp_mux_rejects_invalid_bind_token() {
   assert_eq!(snap.mux_auth_failures_total, 1);
   assert_eq!(snap.mux_connections_total, 0);
   assert_eq!(snap.mux_connections_active, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_mux_rejects_unknown_pending_stream_before_open_ack() {
+  let certs = generate_test_certs();
+  let server_tls = server_tls_config(&certs).unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+  let runtime = Arc::new(RuntimeMetrics::new());
+  let server_cfg = ServerConfig {
+    token: "mux-pending".into(),
+    data_mux: DataMuxMode::Auto,
+    data_mux_connections: 4,
+    data_mux_streams: 64,
+    ..ServerConfig::default()
+  };
+  tokio::spawn(
+    Server::new(server_cfg)
+      .with_runtime_metrics(runtime.clone())
+      .run(Box::new(c_acc), Box::new(d_acc)),
+  );
+
+  let dialer = TcpDialer {
+    server_addr: ctrl_addr,
+    control_config: client_tls_config(&certs, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
+  };
+  let mut control = dialer.connect_control().await.unwrap();
+  let mut caps = Capabilities::default();
+  caps.transports.insert(Transport::Tcp);
+  caps.tunnel_types.insert(TunnelType::Tcp);
+  caps.extensions.insert(EXT_DATA_MUX);
+  control
+    .send(&Message::Hello(Hello {
+      version: ProtocolVersion::CURRENT,
+      token: "mux-pending".into(),
+      capabilities: caps,
+      client_id: None,
+      client_version: None,
+      client_platform: None,
+      client_transport: Some("tcp".into()),
+    }))
+    .await
+    .unwrap();
+  let resp = match control.recv().await.unwrap() {
+    Message::HelloResponse(r) => r,
+    other => panic!("expected HelloResponse, got {other:?}"),
+  };
+  assert!(resp.error.is_none());
+  let mux_token = resp.mux_token.expect("server should advertise mux token");
+  let session_id = resp.session_id;
+
+  let mux_tls = client_tls_config(&certs, ALPN_MUX).unwrap();
+  let connector = TlsConnector::from(mux_tls);
+  let name = ServerName::try_from("localhost").unwrap();
+  let mut tls = connector
+    .connect(name, TcpStream::connect(ctrl_addr).await.unwrap())
+    .await
+    .unwrap();
+  let bind = MuxBind {
+    session_id,
+    token: mux_token,
+    max_streams: 64,
+    initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+  };
+  let bind_frame = MuxFrame::new(0, MuxFrameType::Bind, 0, bind.encode());
+  tls.write_all(&bind_frame.encode().unwrap()).await.unwrap();
+  let forged_stream_id = 4242u32;
+  let forged_key = TunnelKey {
+    tunnel_type: TunnelType::Tcp,
+    selector: TunnelSelector::Port(65000),
+  };
+  let open = MuxFrame::new(
+    forged_stream_id,
+    MuxFrameType::Open,
+    0,
+    encode_open_payload(&forged_key),
+  );
+  tls.write_all(&open.encode().unwrap()).await.unwrap();
+  tls.flush().await.unwrap();
+
+  let mut dec = MuxStreamDecoder::new();
+  let mut buf = [0u8; 512];
+  let mut saw_bind_ack = false;
+  let reset_code = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    loop {
+      if let Some(frame) = dec.try_next().unwrap() {
+        match frame.kind {
+          MuxFrameType::BindAck => saw_bind_ack = true,
+          MuxFrameType::OpenAck => panic!("server must not OpenAck unknown pending stream"),
+          MuxFrameType::Reset => {
+            assert_eq!(frame.stream_id, forged_stream_id);
+            break Some(decode_u32(&frame.payload).unwrap());
+          }
+          MuxFrameType::Goaway => panic!("unexpected Goaway during test"),
+          _ => {}
+        }
+      }
+      let n = tls.read(&mut buf).await.unwrap();
+      assert!(n > 0, "server closed without Reset");
+      dec.push(&buf[..n]);
+    }
+  })
+  .await
+  .expect("waiting for Reset timed out");
+  assert!(saw_bind_ack, "server should BindAck valid session/token");
+  assert_eq!(reset_code, Some(MUX_ERR_UNKNOWN_STREAM));
+  let snap = runtime.snapshot();
+  assert_eq!(snap.mux_auth_failures_total, 0);
+  assert_eq!(snap.mux_streams_total, 0);
+  assert_eq!(snap.mux_connections_active, 1);
 }

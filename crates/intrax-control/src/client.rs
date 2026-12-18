@@ -88,6 +88,36 @@ impl ClientHandle {
   }
 }
 
+/// 客户端流级计数守卫：进入 OpenFlow 时开始，任务结束时写回成功/失败并释放 active_flows。
+struct ClientFlowGuard {
+  counters: Option<Arc<intrax_metrics::Counters>>,
+  failed: bool,
+}
+
+impl ClientFlowGuard {
+  fn start(counters: Option<Arc<intrax_metrics::Counters>>) -> Self {
+    if let Some(c) = &counters {
+      c.flow_started();
+    }
+    Self {
+      counters,
+      failed: true,
+    }
+  }
+
+  fn succeed(&mut self) {
+    self.failed = false;
+  }
+}
+
+impl Drop for ClientFlowGuard {
+  fn drop(&mut self) {
+    if let Some(c) = &self.counters {
+      c.flow_ended(self.failed);
+    }
+  }
+}
+
 /// 单次会话结束原因。
 enum SessionExit {
   Failback(String),
@@ -550,6 +580,7 @@ impl Client {
                   .state
                   .as_ref()
                   .and_then(|s| s.metrics().tunnel(&metrics_id(&tunnel_key)));
+                let flow_guard = ClientFlowGuard::start(counters.clone());
                 let open_result = control
                   .open_data(stream_id, &tunnel_key, spec.tunnel_type)
                   .await;
@@ -613,7 +644,13 @@ impl Client {
                         None => (dr, dw),
                       };
                       tokio::spawn(async move {
-                        let _ = udp_client_bridge(dr, dw, (host.as_str(), port)).await;
+                        let mut flow_guard = flow_guard;
+                        if udp_client_bridge(dr, dw, (host.as_str(), port))
+                          .await
+                          .is_ok()
+                        {
+                          flow_guard.succeed();
+                        }
                       });
                     } else {
                       #[cfg(target_os = "linux")]
@@ -621,6 +658,7 @@ impl Client {
                       #[cfg(target_os = "linux")]
                       let task_state = fastpath_state;
                       tokio::spawn(async move {
+                        let mut flow_guard = flow_guard;
                         match TcpStream::connect((host.as_str(), port)).await {
                           Ok(socket) => {
                             #[allow(unused_mut)]
@@ -640,19 +678,25 @@ impl Client {
                                   .unwrap_or_default(),
                                 egress_handles: Vec::new(),
                               };
-                              if let Ok(outcome) = intrax_io::linux::splice_relay::relay_splice(
+                              match intrax_io::linux::splice_relay::relay_splice(
                                 ktls,
                                 socket,
                                 Vec::new(),
                                 meters,
                               )
                               .await
-                                && outcome.fell_back
-                                && let Some(st) = &task_state
                               {
-                                st.record_fastpath_fallback(
-                                  crate::state::ClientFastpathFallback::SpliceUnsupported,
-                                );
+                                Ok(outcome) => {
+                                  if outcome.fell_back
+                                    && let Some(st) = &task_state
+                                  {
+                                    st.record_fastpath_fallback(
+                                      crate::state::ClientFastpathFallback::SpliceUnsupported,
+                                    );
+                                  }
+                                  flow_guard.succeed();
+                                }
+                                Err(e) => tracing::warn!("splice relay failed: {e}"),
                               }
                               return;
                             }
@@ -666,7 +710,10 @@ impl Client {
                               ),
                               None => (dr, dw),
                             };
-                            let _ = relay_halves(dr, dw, socket, Vec::new()).await;
+                            match relay_halves(dr, dw, socket, Vec::new()).await {
+                              Ok(()) => flow_guard.succeed(),
+                              Err(e) => tracing::warn!("relay failed: {e}"),
+                            }
                           }
                           Err(e) => tracing::warn!("connect local {host}:{port} failed: {e}"),
                         }
