@@ -995,6 +995,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "intrax-bench"
+version = "0.11.2"
+dependencies = [
+ "pem",
+ "rcgen",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "intrax-client"
 version = "0.11.2"
 dependencies = [

@@ -1,0 +1,27 @@
+[package]
+name = "intrax-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "intrax 性能门禁负载生成器与本地服务模拟（仅用于基准测试，不随发布产物分发）"
+
+# 仅基准工具：不进入 cargo-dist 发布产物。
+[package.metadata.dist]
+dist = false
+
+[dependencies]
+tokio = { workspace = true, features = [
+  "rt",
+  "rt-multi-thread",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "macros",
+] }
+rcgen = { workspace = true }
+pem = { workspace = true }
+serde_json = { workspace = true }
