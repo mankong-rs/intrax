@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use intrax_core::TunnelKey;
 use intrax_core::config::TunnelAccessRule;
 use intrax_io::error::IoError;
@@ -50,6 +51,10 @@ pub(crate) struct ParsedRequest {
   pub upgrade: bool,
   pub expect_continue: bool,
   pub body: RequestBody,
+  /// v0.12：Inspector 记录的方法（如 h2 Extended CONNECT 按 GET 评估但记录 CONNECT）。
+  pub record_method: Option<String>,
+  /// v0.12：Inspector 记录的升级类型（如 websocket）。
+  pub upgrade_name: Option<String>,
 }
 
 impl ParsedRequest {
@@ -142,7 +147,8 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, (u16, &'s
   if method.len() > 32 || !method.bytes().all(header_token_char) {
     return Err((400, "Bad Request"));
   }
-  if target.is_empty() || target.len() > 8192 || !target.starts_with('/') {
+  let is_connect = method.eq_ignore_ascii_case("CONNECT");
+  if target.is_empty() || target.len() > 8192 || (!is_connect && !target.starts_with('/')) {
     return Err((400, "Bad Request"));
   }
   if target
@@ -151,11 +157,18 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, (u16, &'s
   {
     return Err((400, "Bad Request"));
   }
-  let (path, query) = match target.split_once('?') {
-    Some((p, q)) => (p.to_string(), Some(q.to_string())),
-    None => (target.to_string(), None),
+  let (path, query) = if is_connect {
+    if target.contains('?') {
+      return Err((400, "Bad Request"));
+    }
+    ("/".to_string(), None)
+  } else {
+    match target.split_once('?') {
+      Some((p, q)) => (p.to_string(), Some(q.to_string())),
+      None => (target.to_string(), None),
+    }
   };
-  if path.is_empty() || !path.starts_with('/') {
+  if !is_connect && (path.is_empty() || !path.starts_with('/')) {
     return Err((400, "Bad Request"));
   }
   let version = match version_str {
@@ -213,6 +226,15 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, (u16, &'s
     && headers
       .iter()
       .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && !v.is_empty());
+  let upgrade_name = if upgrade
+    && headers
+      .iter()
+      .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket"))
+  {
+    Some("websocket".to_string())
+  } else {
+    None
+  };
 
   let mut expect_continue = false;
   for (k, v) in &headers {
@@ -288,6 +310,8 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, (u16, &'s
     upgrade,
     expect_continue,
     body,
+    record_method: None,
+    upgrade_name,
   })
 }
 
@@ -1126,6 +1150,182 @@ fn acquire_event_message(e: &crate::upstream_pool::AcquireError) -> String {
   }
 }
 
+/// v0.12 M4.3：HTTP/1.1 访客 WebSocket Upgrade 翻译到 h2 上游 Extended CONNECT。
+async fn handle_h1_websocket_to_h2<S>(
+  conn: &mut ConnBuf<S>,
+  core: &ServerCore,
+  key: &TunnelKey,
+  plan: &ForwardPlan,
+  req: &ParsedRequest,
+) -> bool
+where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
+  let inspector = plan.inspector.clone();
+  let event_id = plan.event_id;
+  let tunnel = plan.tunnel.clone();
+  let started = plan.started;
+  let visitor_key = match crate::websocket::validate_h1_ws_upgrade(req) {
+    Ok(k) => k,
+    Err((status, msg)) => {
+      let extra: Vec<(&str, &str)> = if status == 426 {
+        vec![("Sec-WebSocket-Version", "13")]
+      } else {
+        Vec::new()
+      };
+      let reason = if status == 426 {
+        "Upgrade Required"
+      } else {
+        "Bad Request"
+      };
+      let _ = conn
+        .write_all(&access::error_response(
+          status,
+          reason,
+          &extra,
+          plan.request_id.as_deref(),
+        ))
+        .await;
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        None,
+        0,
+        0,
+        Some(msg.to_string()),
+      );
+      return false;
+    }
+  };
+  let authority = req
+    .host_header
+    .clone()
+    .or_else(|| req.host.clone())
+    .unwrap_or_default();
+  let up = match crate::websocket::open_h2_ws_upstream(
+    core,
+    key,
+    &plan.rule,
+    plan,
+    &authority,
+    &req.target,
+    req.host.as_deref(),
+    plan.request_id.as_deref(),
+    plan.trace.trace_id.as_deref(),
+  )
+  .await
+  {
+    Ok(u) => u,
+    Err(e) => {
+      let status = e.status();
+      let reason = match status {
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Bad Gateway",
+      };
+      let extra: Vec<(&str, &str)> = if status == 503 {
+        vec![("Retry-After", "1")]
+      } else {
+        Vec::new()
+      };
+      let _ = conn
+        .write_all(&access::error_response(
+          status,
+          reason,
+          &extra,
+          plan.request_id.as_deref(),
+        ))
+        .await;
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        None,
+        0,
+        0,
+        Some(e.message()),
+      );
+      return false;
+    }
+  };
+  let resp101 = crate::websocket::h1_ws_upgrade_response(
+    plan.request_id.as_deref(),
+    &plan.rule,
+    &visitor_key,
+    &up.headers,
+  );
+  if let Err(e) = conn.write_all(&resp101).await {
+    up.lease.mark_failed();
+    up.lease.discard();
+    finish_http_event(
+      &inspector,
+      event_id,
+      &tunnel,
+      started,
+      None,
+      0,
+      0,
+      Some(format!("visitor 101 write failed after h2 upgrade: {e}")),
+    );
+    return false;
+  }
+  let mut req_bytes = plan.upstream_head.len() as u64;
+  let resp_bytes = resp101.len() as u64;
+  let crate::websocket::H2WsUpstream {
+    lease,
+    mut send,
+    recv,
+    ..
+  } = up;
+  let leftover = conn.take_buffered();
+  if !leftover.is_empty() {
+    let len = leftover.len() as u64;
+    if let Err(e) = crate::websocket::h2_send_all(&mut send, Bytes::from(leftover)).await {
+      lease.mark_failed();
+      lease.discard();
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        Some(101),
+        req_bytes,
+        resp_bytes,
+        Some(e),
+      );
+      return false;
+    }
+    req_bytes += len;
+  }
+  let cfg = core.http2_config();
+  let idle = Duration::from_secs(cfg.websocket_idle_timeout_secs.max(10));
+  let metrics = core.websocket_metrics().clone();
+  metrics.record(&plan.tunnel, "http1.1", true, "ok");
+  let _active = metrics.active_guard();
+  let mut up_io = crate::websocket::H2StreamIo::new(recv, send);
+  let (v2u, u2v, err) = crate::websocket::relay_bidirectional(&mut conn.io, &mut up_io, idle).await;
+  if err.is_some() {
+    lease.mark_failed();
+    lease.discard();
+  } else {
+    lease.release();
+  }
+  finish_http_event(
+    &inspector,
+    event_id,
+    &tunnel,
+    started,
+    Some(101),
+    req_bytes + v2u,
+    resp_bytes + u2v,
+    err,
+  );
+  false
+}
+
 async fn handle_forward<S>(
   conn: &mut ConnBuf<S>,
   core: &ServerCore,
@@ -1143,19 +1343,37 @@ where
   let mut req_bytes = 0u64;
   let mut resp_bytes = 0u64;
 
+  if plan.upgrade_requested
+    && plan.rule.upstream_http2
+    && crate::websocket::is_websocket_upgrade(req)
+  {
+    return handle_h1_websocket_to_h2(conn, core, key, &plan, req).await;
+  }
   let idempotent = method_idempotent(&req.method);
   let request_host = req.host.as_deref();
-  let mut lease = match crate::upstream_pool::acquire_h1_upstream(
-    core,
-    key,
-    &plan.rule,
-    request_host,
-    plan.request_id.as_deref(),
-    plan.trace.trace_id.as_deref(),
-    true,
-  )
-  .await
-  {
+  let acquire_res = if plan.upgrade_requested {
+    crate::upstream_pool::open_unpooled_h1(
+      core,
+      key,
+      &plan.rule,
+      request_host,
+      plan.request_id.as_deref(),
+      plan.trace.trace_id.as_deref(),
+    )
+    .await
+  } else {
+    crate::upstream_pool::acquire_h1_upstream(
+      core,
+      key,
+      &plan.rule,
+      request_host,
+      plan.request_id.as_deref(),
+      plan.trace.trace_id.as_deref(),
+      true,
+    )
+    .await
+  };
+  let mut lease = match acquire_res {
     Ok(l) => l,
     Err(e) => {
       if e.is_alpn_mismatch() {
@@ -1195,7 +1413,7 @@ where
       Err(e) => {
         let reused = lease.reused();
         lease.mark_failed();
-        if reused && !retried && idempotent {
+        if reused && !retried && idempotent && !plan.upgrade_requested {
           retried = true;
           lease.release(false);
           lease = match crate::upstream_pool::acquire_h1_upstream(
@@ -1588,6 +1806,81 @@ where
   keep_alive_out
 }
 
+async fn write_connect_deny<S>(conn: &mut ConnBuf<S>, deny: &crate::connect::ConnectDeny)
+where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
+  tracing::debug!(
+    "http1 CONNECT denied status={}: {}",
+    deny.status,
+    deny.message
+  );
+  let extra: Vec<(&str, &str)> = deny
+    .headers
+    .iter()
+    .map(|(k, v)| (k.as_str(), v.as_str()))
+    .collect();
+  let _ = conn
+    .write_all(&access::error_response(
+      deny.status,
+      deny.reason,
+      &extra,
+      None,
+    ))
+    .await;
+}
+
+/// v0.12 M4.4：HTTP/1.1 CONNECT 隧道（200 Connection Established 后独占连接）。
+async fn handle_h1_connect<S>(
+  conn: &mut ConnBuf<S>,
+  core: &ServerCore,
+  peer_ip: IpAddr,
+  req: &ParsedRequest,
+  head: &[u8],
+) where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
+  if !matches!(req.body, RequestBody::None) {
+    let _ = conn
+      .write_all(&access::error_response(400, "Bad Request", &[], None))
+      .await;
+    return;
+  }
+  let grant = match crate::connect::authorize_connect(core, &req.target, peer_ip, head).await {
+    Ok(g) => g,
+    Err(d) => {
+      write_connect_deny(conn, &d).await;
+      return;
+    }
+  };
+  let mut upstream = match crate::connect::open_connect_flow(core, &grant).await {
+    Ok(f) => f,
+    Err(d) => {
+      write_connect_deny(conn, &d).await;
+      return;
+    }
+  };
+  if conn
+    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    .await
+    .is_err()
+  {
+    upstream.mark_failed();
+    return;
+  }
+  let leftover = conn.take_buffered();
+  if !leftover.is_empty()
+    && let Err(_) = upstream.write_chunk(&leftover).await
+  {
+    upstream.mark_failed();
+    return;
+  }
+  let (_, _, err) = crate::connect::relay_h1_flow(&mut conn.io, &mut upstream).await;
+  if err.is_some() {
+    upstream.mark_failed();
+  }
+}
+
 /// 处理一条访客 HTTP/HTTPS 终结连接（HTTP/1.0 与 HTTP/1.1，支持 keep-alive 与 Upgrade）。
 pub(crate) async fn serve_http_connection<S>(
   core: ServerCore,
@@ -1625,6 +1918,10 @@ pub(crate) async fn serve_http_connection<S>(
         break;
       }
     };
+    if parsed.method.eq_ignore_ascii_case("CONNECT") {
+      handle_h1_connect(&mut conn, &core, peer_ip, &parsed, &head).await;
+      break;
+    }
     let Some(host) = parsed.host.clone() else {
       let _ = conn
         .write_all(&access::error_response(400, "Bad Request", &[], None))

@@ -246,6 +246,7 @@ fn request_meta(
   query_stripped: bool,
   protocol: Option<&str>,
   trace_id: Option<&str>,
+  upgrade: Option<&str>,
 ) -> RequestMeta {
   RequestMeta {
     tunnel: tunnel.to_string(),
@@ -257,6 +258,7 @@ fn request_meta(
     client_ip: peer.to_string(),
     protocol: protocol.map(str::to_string),
     trace_id: trace_id.map(str::to_string),
+    upgrade: upgrade.map(str::to_string),
   }
 }
 
@@ -304,7 +306,7 @@ pub(crate) fn record_route_not_found(
     None => ("-".to_string(), "-".to_string(), true),
   };
   let meta = request_meta(
-    "unknown", scheme, host, visitor_ip, &method, path, stripped, protocol, None,
+    "unknown", scheme, host, visitor_ip, &method, path, stripped, protocol, None, None,
   );
   inspector.http.record_request("unknown", Some(404));
   if enabled {
@@ -488,11 +490,12 @@ pub(crate) async fn evaluate_terminated_request(
     scheme,
     &host.to_ascii_lowercase(),
     visitor_ip,
-    &parsed.method,
+    parsed.record_method.as_deref().unwrap_or(&parsed.method),
     recorded_path,
     query_stripped,
     protocol,
     trace_plan.trace_id.as_deref(),
+    parsed.upgrade_name.as_deref(),
   );
   let ctx = EvalContext {
     core,
@@ -804,6 +807,8 @@ mod tests {
       upgrade: false,
       expect_continue: false,
       body: RequestBody::None,
+      record_method: None,
+      upgrade_name: None,
     }
   }
 

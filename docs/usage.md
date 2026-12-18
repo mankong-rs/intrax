@@ -311,7 +311,37 @@ max_lifetime_secs = 600      # 1..=86400
 drain_timeout_secs = 5       # 0..=60
 ```
 
-- 已知限制：不支持 HTTP/3、h2 WebSocket（RFC 8441）、CONNECT 隧道；HTTP/1.1 访客访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游。
+- 已知限制：不支持 HTTP/3；HTTP/1.1 访客普通请求访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游（WebSocket Upgrade 例外，见下）。
+
+### h2 WebSocket（RFC 8441，v0.12 M4.3）
+
+```toml
+[http2]
+enable_connect_protocol = true      # 广告 SETTINGS_ENABLE_CONNECT_PROTOCOL（默认 false）
+websocket_idle_timeout_secs = 3600   # 10..=86400：升级后的流空闲超时
+```
+
+- 入口：h2 流 `:method = CONNECT` 且 `:protocol = websocket`；其他 `:protocol` 返回 501；未开启 `enable_connect_protocol` 返回 405。握手按 GET 评估路径/访问策略（`allow_methods` 按 GET 比对），必须包含合法 `:authority`、`:path`、`sec-websocket-key`（base64 16 字节）与 `sec-websocket-version: 13`，禁止 `content-length` 与连接相关头；`sec-websocket-protocol`/`sec-websocket-extensions` 透传上游。
+- 转换矩阵：
+  - 访客 h2 → HTTP/1.1 上游：合成 `Upgrade: websocket` 请求并转发访客 `Sec-WebSocket-Key`；上游返回 101 后向访客返回 `:status=200` 与上游选定的 `sec-websocket-protocol`/`sec-websocket-extensions`。RFC 8441 不处理 `Sec-WebSocket-Key`/`Sec-WebSocket-Accept`，因此 h2 的 200 响应不包含 `Sec-WebSocket-Accept`。
+  - 访客 h2 → h2 上游（`upstream_http2=true`）：上游必须广告 `SETTINGS_ENABLE_CONNECT_PROTOCOL`，否则返回 502 并给出明确原因（prior-knowledge h2c 上游无法降级到 HTTP/1.1）。
+  - 访客 HTTP/1.1 → h2 上游（`upstream_http2=true`）：把 `Upgrade: websocket` 翻译为 Extended CONNECT；成功后向访客返回 `101 Switching Protocols`，`Sec-WebSocket-Accept` 按访客 key 计算并透传上游选定子协议/扩展。
+- 升级后双向字节流（h2 DATA / 原始字节）；WebSocket 连接不进入上游连接池；空闲超时后关闭；RST_STREAM/断开时释放上游流与 flow。指标 `intrax_websocket_streams_active`、`intrax_websocket_streams_total{tunnel,visitor,h2_upstream,result}`；Inspector 记录 `method=CONNECT`（h2）、`protocol=h2|h2c`、`upgrade=websocket`。
+
+### CONNECT 隧道（固定目标，v0.12 M4.4）
+
+```toml
+[http2]
+enable_connect_tunnel = true        # 默认 false；未开启时 CONNECT 返回 405
+
+[access.tunnels."tcp:2222"]
+connect_hosts = ["ssh.example.com", "*.svc.example.com"] # 精确或 *. 通配（小写）；空表示拒绝
+```
+
+- 语义：无 `:protocol` 的 CONNECT，`:authority = host[:port]`（缺省 443）映射到已注册的 `tcp:<port>` 隧道；`host` 必须命中该隧道访问规则的 `connect_hosts`（精确或 `*.` 通配，通配不匹配裸域）。不是正向代理：只进入已注册隧道客户端的本地服务，服务端不解析/拨号任意地址。
+- 访问控制：按该隧道 `TunnelAccessRule` 评估 CIDR（允许/拒绝）、每访客限速（429 + `Retry-After`）与 Basic Auth（校验 `Proxy-Authorization` 或 `Authorization`，401 + `Proxy-Authenticate`）；配置了 `require_share`/`require_oidc` 时拒绝 403。错误码：400 非法 authority、401 认证、403 策略/host、404 无匹配隧道、405 未开启、429 限速、503 无健康成员、502 其他上游错误。
+- 响应：h2 返回 `:status=200`；HTTP/1.1 返回 `HTTP/1.1 200 Connection Established` 后独占连接。半关闭映射为各方向一次写侧关闭/END_STREAM；同一 h2 连接可并发多个 CONNECT 流。按 TCP 隧道 flow 计量（占用客户端 flow 配额、账本/限流口径一致）；成功写审计 `connect.open`（tunnel/authority/host/port/visitor_ip）。
+
 
 - v0.12 LB 观测与探测补强：`[lb] health_success_threshold`（默认 1，1..=10，连续成功达标才恢复）；`[lb.tunnels."<key>"]` 可配 `health_http_version`（`auto`/`http1`/`h2`）、`health_scheme`（`http`/`https`，复用访问规则 `upstream_ca_cert_path`/`upstream_sni`）、`health_host`、`health_method`（`GET`/`HEAD`）、`health_grpc_service`（gRPC Health/Check，需 h2，期望 `grpc-status: 0`）。OTLP 增加 `intrax.lb.*` 指标（members/members_healthy/health_checks_total/selections_total/health_transitions_total），Prometheus 增加 `intrax_lb_health_transitions_total`、`intrax_lb_probe_duration_seconds` 直方图；成员视图含 `last_probe_latency_ms`。`[alerts] lb_transitions`（默认 true）与 `lb_min_interval_secs`（默认 60）控制 `lb.member_unhealthy`/`lb.member_recovered`/`lb.no_healthy_member` 告警；`GET /api/v1/lb/events?limit=` 返回最近 200 条健康转换事件。
 

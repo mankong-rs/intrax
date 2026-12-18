@@ -1062,6 +1062,12 @@ pub struct Http2Config {
   pub max_concurrent_streams: u32,
   pub max_header_list_size: u32,
   pub upstream_handshake_timeout_secs: u64,
+  /// v0.12：广告 SETTINGS_ENABLE_CONNECT_PROTOCOL（RFC 8441 h2 WebSocket；默认关闭）。
+  pub enable_connect_protocol: bool,
+  /// v0.12：升级后的 WebSocket 流空闲超时秒数（10..=86400）。
+  pub websocket_idle_timeout_secs: u64,
+  /// v0.12：允许无 :protocol 的 CONNECT 进入已注册 TCP 隧道（默认关闭）。
+  pub enable_connect_tunnel: bool,
 }
 
 impl Default for Http2Config {
@@ -1072,6 +1078,9 @@ impl Default for Http2Config {
       max_concurrent_streams: DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
       max_header_list_size: DEFAULT_HTTP2_MAX_HEADER_LIST_SIZE,
       upstream_handshake_timeout_secs: DEFAULT_HTTP2_UPSTREAM_HANDSHAKE_TIMEOUT_SECS,
+      enable_connect_protocol: false,
+      websocket_idle_timeout_secs: 3600,
+      enable_connect_tunnel: false,
     }
   }
 }
@@ -1091,6 +1100,16 @@ impl Http2Config {
     if !(1..=30).contains(&self.upstream_handshake_timeout_secs) {
       return Err(IntraxError::InvalidData(
         "http2.upstream_handshake_timeout_secs must be 1..=30".into(),
+      ));
+    }
+    if !(10..=86400).contains(&self.websocket_idle_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "http2.websocket_idle_timeout_secs must be 10..=86400".into(),
+      ));
+    }
+    if !self.enabled && (self.enable_connect_protocol || self.enable_connect_tunnel) {
+      return Err(IntraxError::InvalidData(
+        "http2.enable_connect_protocol/enable_connect_tunnel require http2.enabled=true".into(),
       ));
     }
     Ok(())
@@ -1793,6 +1812,8 @@ pub struct TunnelAccessRule {
   pub upstream_ca_cert_path: Option<String>,
   /// v0.12：上游连接复用池（默认 off；仅 HTTP/HTTPS 上游）。
   pub upstream_pool: UpstreamPoolToggle,
+  /// v0.12：允许 h2/h1 CONNECT 进入该 TCP 隧道的目标主机列表（精确或 `*.` 通配）。
+  pub connect_hosts: Vec<String>,
 }
 
 fn valid_http_method(method: &str) -> bool {
@@ -1811,6 +1832,26 @@ fn valid_upstream_sni(s: &str) -> bool {
     return false;
   }
   s.split('.').all(|label| {
+    !label.is_empty()
+      && label.len() <= 63
+      && !label.starts_with('-')
+      && !label.ends_with('-')
+      && label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+  })
+}
+
+fn valid_connect_host(s: &str) -> bool {
+  let s = s.trim();
+  if s.is_empty() || s.len() > 253 || s != s.to_ascii_lowercase() {
+    return false;
+  }
+  let host = s.strip_prefix("*.").unwrap_or(s);
+  if host.is_empty() {
+    return false;
+  }
+  host.split('.').all(|label| {
     !label.is_empty()
       && label.len() <= 63
       && !label.starts_with('-')
@@ -2014,8 +2055,20 @@ impl TunnelAccessRule {
     }
     if self.has_http_policy() && !(id.starts_with("http:") || id.starts_with("https:")) {
       return Err(IntraxError::InvalidData(format!(
-        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies/upstream_http2/upstream_scheme/upstream_sni/upstream_ca_cert_path are only valid for http/https tunnels"
+        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies/upstream_* are only valid for http/https tunnels"
       )));
+    }
+    if !id.starts_with("tcp:") && !self.connect_hosts.is_empty() {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: connect_hosts is only valid for tcp tunnels"
+      )));
+    }
+    for host in &self.connect_hosts {
+      if !valid_connect_host(host) {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: invalid connect_hosts entry {host:?} (hostname or *.hostname)"
+        )));
+      }
     }
     if self.upstream_scheme != UpstreamScheme::Https
       && (self.upstream_sni.is_some() || self.upstream_ca_cert_path.is_some())
@@ -2146,6 +2199,7 @@ impl TunnelAccessRule {
       || self.upstream_scheme != UpstreamScheme::Http
       || self.upstream_sni.is_some()
       || self.upstream_ca_cert_path.is_some()
+      || self.upstream_pool != UpstreamPoolToggle::Off
   }
 
   pub fn effective_rate_burst(&self) -> u32 {
@@ -3112,6 +3166,65 @@ mod tests {
       );
       assert!(lb.validate().is_err());
     }
+  }
+
+  #[test]
+  fn v012_connect_protocol_and_connect_hosts_config_validation() {
+    let h = Http2Config::default();
+    assert!(!h.enable_connect_protocol);
+    assert!(!h.enable_connect_tunnel);
+    assert_eq!(h.websocket_idle_timeout_secs, 3600);
+    assert!(h.validate().is_ok());
+    for bad in [
+      Http2Config {
+        websocket_idle_timeout_secs: 9,
+        ..h.clone()
+      },
+      Http2Config {
+        websocket_idle_timeout_secs: 86_401,
+        ..h.clone()
+      },
+      Http2Config {
+        enabled: false,
+        enable_connect_protocol: true,
+        ..h.clone()
+      },
+      Http2Config {
+        enabled: false,
+        enable_connect_tunnel: true,
+        ..h.clone()
+      },
+    ] {
+      assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let tcp_rule = |hosts: Vec<&str>| TunnelAccessRule {
+      connect_hosts: hosts.into_iter().map(str::to_string).collect(),
+      ..Default::default()
+    };
+    assert!(
+      tcp_rule(vec!["ssh.example.com", "*.svc.example.com"])
+        .validate("tcp:2222")
+        .is_ok()
+    );
+    assert!(
+      tcp_rule(vec!["ssh.example.com"])
+        .validate("http:a.example.com")
+        .is_err()
+    );
+    assert!(tcp_rule(vec![]).validate("tcp:2222").is_ok());
+    for bad in ["", "a b", "ssh.example.com:22", "*.", "Upper.example.com"] {
+      assert!(
+        tcp_rule(vec![bad]).validate("tcp:2222").is_err(),
+        "host={bad:?}"
+      );
+    }
+    // upstream_pool 仅 HTTP/HTTPS 隧道
+    let pool_rule = TunnelAccessRule {
+      upstream_pool: UpstreamPoolToggle::On,
+      ..Default::default()
+    };
+    assert!(pool_rule.validate("http:a.example.com").is_ok());
+    assert!(pool_rule.validate("tcp:2222").is_err());
   }
 
   #[test]

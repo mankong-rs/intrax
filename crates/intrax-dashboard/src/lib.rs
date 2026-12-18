@@ -2721,6 +2721,7 @@ mod tests {
         client_ip: "203.0.113.1".into(),
         protocol: None,
         trace_id: None,
+        upgrade: None,
       },
       "rid123".into(),
       "allow",
@@ -2803,6 +2804,7 @@ mod tests {
       client_ip: "127.0.0.1".into(),
       protocol: protocol.map(str::to_string),
       trace_id: trace_id.map(str::to_string),
+      upgrade: None,
     }
   }
 

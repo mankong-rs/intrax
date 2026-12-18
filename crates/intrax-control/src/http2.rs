@@ -160,6 +160,9 @@ pub(crate) async fn serve_h2_connection<S>(
   builder
     .max_concurrent_streams(cfg.max_concurrent_streams)
     .max_header_list_size(cfg.max_header_list_size);
+  if cfg.enable_connect_protocol {
+    builder.enable_connect_protocol();
+  }
   let mut conn = match builder.handshake(io).await {
     Ok(c) => c,
     Err(e) => {
@@ -324,7 +327,7 @@ async fn send_h2_http1_bytes(
   send_h2_data(&mut stream, body, true).await
 }
 
-async fn send_h2_error(
+pub(crate) async fn send_h2_error(
   respond: &mut SendResponse<Bytes>,
   status: u16,
   extra: &[(&str, &str)],
@@ -503,6 +506,8 @@ fn parse_h2_request(
     upgrade: false,
     expect_continue: false,
     body: crate::http_proxy::RequestBody::Chunked,
+    record_method: None,
+    upgrade_name: None,
   };
   Ok((
     ParsedH2Request {
@@ -522,6 +527,70 @@ async fn handle_h2_request(
   peer_ip: IpAddr,
   protocol: &'static str,
 ) {
+  if request.method() == http::Method::CONNECT {
+    let proto = request
+      .extensions()
+      .get::<h2::ext::Protocol>()
+      .map(|p| p.as_str().to_string());
+    match proto.as_deref() {
+      Some("websocket") => {
+        if !core.http2_config().enable_connect_protocol {
+          send_h2_error(&mut respond, 405, &[], None).await;
+          return;
+        }
+        let ws = match crate::websocket::parse_h2_ws_request(&request) {
+          Ok(w) => w,
+          Err((status, msg)) => {
+            tracing::debug!("http2 websocket bad request: {msg}");
+            send_h2_error(&mut respond, status, &[], None).await;
+            return;
+          }
+        };
+        let key_and_terminate = core
+          .route_for_request(scheme, &ws.host, &ws.parsed.path)
+          .await;
+        let Some((key, terminate)) = key_and_terminate else {
+          let resp =
+            record_route_not_found(&core, scheme, &ws.host, peer_ip, &ws.head, Some(protocol));
+          let _ = send_h2_http1_bytes(&mut respond, &resp).await;
+          return;
+        };
+        if scheme == "https" && !terminate {
+          send_h2_error(&mut respond, 421, &[], None).await;
+          return;
+        }
+        let receiver = request.into_body();
+        let outcome = evaluate_terminated_request(
+          &core,
+          &key,
+          scheme,
+          &ws.host,
+          peer_ip,
+          &ws.parsed,
+          &ws.head,
+          Some(protocol),
+        )
+        .await;
+        match outcome {
+          HttpEvalOutcome::Respond(bytes) => {
+            let _ = send_h2_http1_bytes(&mut respond, &bytes).await;
+          }
+          HttpEvalOutcome::Forward(plan) => {
+            crate::websocket::serve_h2_ws(core, key, *plan, ws, receiver, respond, protocol).await;
+          }
+        }
+        return;
+      }
+      Some(_) => {
+        send_h2_error(&mut respond, 501, &[], None).await;
+        return;
+      }
+      None => {
+        crate::connect::handle_h2_connect(core, request, respond, peer_ip, protocol).await;
+        return;
+      }
+    }
+  }
   let (parsed_h2, host, _authority) = match parse_h2_request(&request) {
     Ok(v) => v,
     Err((status, msg)) => {

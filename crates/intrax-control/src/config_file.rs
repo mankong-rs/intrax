@@ -308,6 +308,12 @@ pub struct Http2Toml {
   pub max_header_list_size: Option<u32>,
   #[serde(default)]
   pub upstream_handshake_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub enable_connect_protocol: Option<bool>,
+  #[serde(default)]
+  pub websocket_idle_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub enable_connect_tunnel: Option<bool>,
 }
 
 fn parse_http2(t: Http2Toml) -> Result<Http2Config, String> {
@@ -320,6 +326,13 @@ fn parse_http2(t: Http2Toml) -> Result<Http2Config, String> {
     upstream_handshake_timeout_secs: t
       .upstream_handshake_timeout_secs
       .unwrap_or(d.upstream_handshake_timeout_secs),
+    enable_connect_protocol: t
+      .enable_connect_protocol
+      .unwrap_or(d.enable_connect_protocol),
+    websocket_idle_timeout_secs: t
+      .websocket_idle_timeout_secs
+      .unwrap_or(d.websocket_idle_timeout_secs),
+    enable_connect_tunnel: t.enable_connect_tunnel.unwrap_or(d.enable_connect_tunnel),
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -631,6 +644,8 @@ pub struct TunnelAccessToml {
   pub upstream_ca_cert_path: Option<String>,
   #[serde(default)]
   pub upstream_pool: Option<String>,
+  #[serde(default)]
+  pub connect_hosts: Vec<String>,
 }
 
 fn parse_upstream_pool_toggle(value: Option<String>) -> Result<UpstreamPoolToggle, String> {
@@ -684,6 +699,7 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
           upstream_sni: r.upstream_sni,
           upstream_ca_cert_path: r.upstream_ca_cert_path,
           upstream_pool,
+          connect_hosts: r.connect_hosts,
         },
       ))
     })
@@ -2293,6 +2309,32 @@ public_port = 2222
     for extra in invalid {
       let bad = format!("{SERVER_TOML}\n{extra}");
       assert!(parse_server_toml(&bad).is_err(), "extra={extra}");
+    }
+  }
+
+  #[test]
+  fn parse_v012_connect_protocol_and_connect_hosts() {
+    let toml = format!(
+      "{SERVER_TOML}\n[http2]\nenable_h2c = true\nenable_connect_protocol = true\nwebsocket_idle_timeout_secs = 120\nenable_connect_tunnel = true\n[access.tunnels.\"tcp:2222\"]\nconnect_hosts = [\"ssh.example.com\", \"*.svc.example.com\"]\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert!(cfg.http2.enable_connect_protocol);
+    assert!(cfg.http2.enable_connect_tunnel);
+    assert_eq!(cfg.http2.websocket_idle_timeout_secs, 120);
+    assert_eq!(
+      cfg.access.tunnels["tcp:2222"].connect_hosts,
+      vec!["ssh.example.com", "*.svc.example.com"]
+    );
+    for bad in [
+      "[http2]\nwebsocket_idle_timeout_secs = 9\n",
+      "[http2]\nwebsocket_idle_timeout_secs = 86401\n",
+      "[http2]\nenabled = false\nenable_connect_protocol = true\n",
+      "[http2]\nenabled = false\nenable_connect_tunnel = true\n",
+      "[access.tunnels.\"http:a\"]\nconnect_hosts = [\"ssh.example.com\"]\n",
+      "[access.tunnels.\"tcp:1\"]\nconnect_hosts = [\"bad host\"]\n",
+    ] {
+      let input = format!("{SERVER_TOML}\n{bad}");
+      assert!(parse_server_toml(&input).is_err(), "accepted: {bad}");
     }
   }
 

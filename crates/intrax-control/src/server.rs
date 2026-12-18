@@ -437,6 +437,8 @@ pub struct ServerCore {
   upstream_alpn_mismatch: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
   /// v0.12：上游连接复用池（`[upstream_pool]` + 规则 `upstream_pool = "on"`）。
   upstream_pool: Arc<crate::upstream_pool::UpstreamPool>,
+  /// v0.12：WebSocket 流指标（h2 Extended CONNECT / HTTP1.1 转换）。
+  websocket_metrics: Arc<crate::websocket::WebsocketMetrics>,
   /// v0.12：LB 健康转换告警分发器（未启用告警时 None）。
   alerts: Option<crate::alerts::AlertDispatcher>,
 }
@@ -2008,6 +2010,15 @@ impl ServerCore {
     &self.upstream_pool
   }
 
+  pub(crate) fn websocket_metrics(&self) -> &Arc<crate::websocket::WebsocketMetrics> {
+    &self.websocket_metrics
+  }
+
+  /// v0.12：该隧道键是否仍有已注册成员（CONNECT 404 判定）。
+  pub(crate) async fn tunnel_registered(&self, key: &TunnelKey) -> bool {
+    !self.registry.read().await.members(key).is_empty()
+  }
+
   /// v0.12：池化连接复用前确认成员仍注册且当前可被选择（不修改 half-open 名额）。
   pub(crate) async fn pool_owner_available(&self, key: &TunnelKey, owner: &str, now: u64) -> bool {
     if self.registry.read().await.member(key, owner).is_none() {
@@ -2060,6 +2071,7 @@ impl ServerCore {
       ));
     }
     out.push_str(&self.upstream_pool.render_prometheus());
+    out.push_str(&self.websocket_metrics.render_prometheus());
     out
   }
 
@@ -3291,6 +3303,7 @@ impl Server {
         upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
         upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         upstream_pool: crate::upstream_pool::UpstreamPool::new(config.upstream_pool.clone()),
+        websocket_metrics: Arc::new(crate::websocket::WebsocketMetrics::default()),
         alerts: None,
         trace_context: config.telemetry.trace_context,
       },
@@ -3614,6 +3627,7 @@ mod session_tests {
       upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
       upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
       upstream_pool: crate::upstream_pool::UpstreamPool::new(Default::default()),
+      websocket_metrics: Arc::new(crate::websocket::WebsocketMetrics::default()),
       alerts: None,
       trace_context: TraceContextMode::Off,
     }

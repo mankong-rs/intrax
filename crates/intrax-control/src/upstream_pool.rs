@@ -959,6 +959,35 @@ async fn open_h1_conn(
   Ok((conn, owner))
 }
 
+/// v0.12：直接打开一条不进入池的 HTTP/1.1 上游连接（WebSocket/升级类请求使用）。
+pub(crate) async fn open_unpooled_h1(
+  core: &ServerCore,
+  key: &TunnelKey,
+  rule: &TunnelAccessRule,
+  host: Option<&str>,
+  request_id: Option<&str>,
+  trace_id: Option<&str>,
+) -> Result<H1Lease, AcquireError> {
+  let pool = core.upstream_pool().clone();
+  let (conn, _owner) = open_h1_conn(core, key, rule, host, request_id, trace_id).await?;
+  Ok(H1Lease::unpooled(pool, conn))
+}
+
+/// v0.12：直接打开一条不进入池的 h2 上游连接（WebSocket Extended CONNECT 使用）。
+pub(crate) async fn open_unpooled_h2(
+  core: &ServerCore,
+  key: &TunnelKey,
+  rule: &TunnelAccessRule,
+  host: Option<&str>,
+  request_id: Option<&str>,
+  trace_id: Option<&str>,
+) -> Result<H2Lease, AcquireError> {
+  let pool = core.upstream_pool().clone();
+  let (slot, _owner) = create_h2_slot(core, key, rule, host, request_id, trace_id).await?;
+  slot.active.store(1, Ordering::Release);
+  Ok(H2Lease::unpooled(pool, slot))
+}
+
 pub(crate) async fn acquire_h1_upstream(
   core: &ServerCore,
   key: &TunnelKey,

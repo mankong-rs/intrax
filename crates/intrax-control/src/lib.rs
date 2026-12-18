@@ -7,6 +7,7 @@ pub mod audit;
 pub mod client;
 pub mod client_auth;
 pub mod config_file;
+mod connect;
 pub mod dns_provider;
 pub mod handshake;
 pub mod http;
@@ -30,3 +31,4 @@ pub mod udp;
 
 mod upstream;
 mod upstream_pool;
+mod websocket;

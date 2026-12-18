@@ -181,6 +181,9 @@ pub struct RequestMeta {
   /// v0.11：W3C trace-id（可选）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub trace_id: Option<String>,
+  /// v0.12：WebSocket 等升级类型（可选，例如 `websocket`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub upgrade: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -214,6 +217,9 @@ pub struct RequestEvent {
   /// v0.12：本请求是否复用了上游连接池中的连接。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub upstream_reused: bool,
+  /// v0.12：WebSocket 等升级类型（可选，例如 `websocket`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub upgrade: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -543,6 +549,7 @@ impl Inspector {
         protocol: meta.protocol,
         trace_id: meta.trace_id,
         upstream_reused: false,
+        upgrade: meta.upgrade,
       },
       true,
     )
@@ -585,6 +592,7 @@ impl Inspector {
         protocol: meta.protocol,
         trace_id: meta.trace_id,
         upstream_reused: false,
+        upgrade: meta.upgrade,
       },
       false,
     )
@@ -958,6 +966,7 @@ mod tests {
       client_ip: "203.0.113.7".into(),
       protocol: None,
       trace_id: None,
+      upgrade: None,
     }
   }
 

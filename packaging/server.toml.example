@@ -53,6 +53,9 @@ dashboard_bind = "127.0.0.1"
 # [access.tunnels."tcp:2222"]
 # allow_cidrs = ["10.0.0.0/8", "192.168.0.0/16"]
 # deny_cidrs = ["10.1.0.0/16"]   # deny 优先；v4/v6 CIDR
+# v0.12：allow h2/HTTP1.1 CONNECT 进入该 TCP 隧道（需 [http2] enabled=true 且 enable_connect_tunnel=true；
+# 精确主机名或 *.example.com 通配，小写；非空才允许 CONNECT；Basic 取 Proxy-Authorization/Authorization）
+# connect_hosts = ["ssh.example.com", "*.svc.example.com"]
 # [access.tunnels."http:app.example.com"]
 # basic_auth_user = "guest"
 # basic_auth_password_hash = "$2b$..."  # argon2id/bcrypt 哈希，禁止明文；仅 HTTP/HTTPS 终结模式生效
@@ -87,6 +90,11 @@ dashboard_bind = "127.0.0.1"
 # max_concurrent_streams = 128       # 1..=1024
 # max_header_list_size = 32768       # 4096..=131072
 # upstream_handshake_timeout_secs = 5 # 1..=30
+# v0.12：RFC 8441 h2 WebSocket（Extended CONNECT）
+# enable_connect_protocol = false    # 广告 SETTINGS_ENABLE_CONNECT_PROTOCOL；默认关闭
+# websocket_idle_timeout_secs = 3600 # 10..=86400：升级后的 WebSocket 流空闲超时
+# v0.12：允许无 :protocol 的 CONNECT 进入已注册 TCP 隧道（目标主机由 [access.tunnels] connect_hosts 白名单限制）
+# enable_connect_tunnel = false      # 默认关闭
 
 # v0.12：上游连接复用池（需按隧道 [access.tunnels."..."] upstream_pool = "on" 启用；默认关闭）
 # [upstream_pool]

@@ -74,6 +74,17 @@ fn verify_password(password: &str, hash: &str) -> bool {
 
 /// 检查 HTTP(S) 终结模式 Basic Auth；未配置时返回 true。
 pub fn basic_auth_ok(rule: &TunnelAccessRule, head: &[u8]) -> bool {
+  basic_auth_value_ok(rule, header_value(head, "authorization"))
+}
+
+/// v0.12：CONNECT 隧道 Basic Auth：接受 `Proxy-Authorization` 或 `Authorization`。
+pub fn basic_auth_ok_proxy(rule: &TunnelAccessRule, head: &[u8]) -> bool {
+  let value =
+    header_value(head, "authorization").or_else(|| header_value(head, "proxy-authorization"));
+  basic_auth_value_ok(rule, value)
+}
+
+fn basic_auth_value_ok(rule: &TunnelAccessRule, auth: Option<String>) -> bool {
   if !basic_auth_enabled(rule) {
     return true;
   }
@@ -83,7 +94,7 @@ pub fn basic_auth_ok(rule: &TunnelAccessRule, head: &[u8]) -> bool {
   let Some(hash) = rule.basic_auth_password_hash.as_deref() else {
     return true;
   };
-  let Some(auth) = header_value(head, "authorization") else {
+  let Some(auth) = auth else {
     return false;
   };
   let Some(encoded) = auth
