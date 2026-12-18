@@ -106,6 +106,19 @@ struct StreamShared {
   max_chunk: usize,
 }
 
+fn try_consume_window(counter: &AtomicU32, amount: u32) -> bool {
+  let mut cur = counter.load(Ordering::Acquire);
+  loop {
+    if amount > cur {
+      return false;
+    }
+    match counter.compare_exchange_weak(cur, cur - amount, Ordering::AcqRel, Ordering::Acquire) {
+      Ok(_) => return true,
+      Err(actual) => cur = actual,
+    }
+  }
+}
+
 impl StreamShared {
   fn notify_event(&self) {
     let next = self.events.borrow().wrapping_add(1);
@@ -123,16 +136,34 @@ impl StreamShared {
     if self.reset.swap(true, Ordering::AcqRel) {
       return;
     }
-    {
+    let discarded = {
       let mut q = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
       q.eof = true;
       q.reset = Some(code);
+      let discarded = q.queued as u32;
       q.chunks.clear();
       q.front_off = 0;
       q.queued = 0;
-    }
+      discarded
+    };
     self.remote_fin.store(true, Ordering::Release);
     self.local_fin.store(true, Ordering::Release);
+    if discarded > 0
+      && let Some(shared) = self.shared.upgrade()
+    {
+      // 未读数据已被丢弃，归还连接级接收窗口，避免共享连接窗口随 RESET 泄漏。
+      shared
+        .conn_recv_available
+        .fetch_add(discarded, Ordering::AcqRel);
+      if !shared.closed.load(Ordering::Acquire) {
+        shared.send_frame_nonblocking(MuxFrame::new(
+          0,
+          MuxFrameType::WindowUpdate,
+          0,
+          encode_u32(discarded),
+        ));
+      }
+    }
     self.notify_event();
     self.maybe_cleanup();
   }
@@ -176,6 +207,21 @@ impl MuxShared {
       return Err(IoError::Closed);
     }
     self.frame_tx.send(frame).await.map_err(|_| IoError::Closed)
+  }
+
+  /// 从同步上下文/ Drop 中非阻塞补发控制帧（队列满时异步等待）。
+  fn send_frame_nonblocking(self: &Arc<Self>, frame: MuxFrame) {
+    if self.closed.load(Ordering::Acquire) {
+      return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+      let shared = self.clone();
+      handle.spawn(async move {
+        let _ = shared.send_frame(frame).await;
+      });
+    } else {
+      let _ = self.frame_tx.try_send(frame);
+    }
   }
 
   fn close_all(&self) {
@@ -761,26 +807,18 @@ async fn handle_frame(
           .await;
         return true;
       };
-      // 流级 + 连接级接收窗口校验
-      let ok = {
-        let conn = shared.conn_recv_available.load(Ordering::Acquire);
-        if len > conn {
-          false
+      // 流级 + 连接级接收窗口校验：CAS 扣减，避免与读任务 fetch_add 归还窗口竞态丢额度。
+      let ok = if try_consume_window(&stream.recv_available, len) {
+        if try_consume_window(&shared.conn_recv_available, len) {
+          let mut q = stream.inbound.lock().unwrap_or_else(|e| e.into_inner());
+          q.push_chunk(payload);
+          true
         } else {
-          let mut remaining = stream.recv_available.load(Ordering::Acquire);
-          if len > remaining {
-            false
-          } else {
-            remaining -= len;
-            stream.recv_available.store(remaining, Ordering::Release);
-            shared
-              .conn_recv_available
-              .store(conn - len, Ordering::Release);
-            let mut q = stream.inbound.lock().unwrap_or_else(|e| e.into_inner());
-            q.push_chunk(payload);
-            true
-          }
+          stream.recv_available.fetch_add(len, Ordering::AcqRel);
+          false
         }
+      } else {
+        false
       };
       if !ok {
         stream.mark_reset(MUX_ERR_FLOW_CONTROL);
@@ -982,6 +1020,14 @@ impl StreamShared {
         Ok(p) => p,
         Err(_) => return Err(IoError::Closed),
       };
+      if self.reset.load(Ordering::Acquire)
+        || shared.closed.load(Ordering::Acquire)
+        || self.local_fin.load(Ordering::Acquire)
+      {
+        drop(stream_perm);
+        drop(conn_perm);
+        return Err(IoError::Closed);
+      }
       let frame = MuxFrame::new(
         self.id,
         MuxFrameType::Data,
@@ -1020,16 +1066,12 @@ impl StreamShared {
   fn reset_stream(&self, code: u32) {
     self.mark_reset(code);
     if let Some(shared) = self.shared.upgrade() {
-      let frame = MuxFrame::new(self.id, MuxFrameType::Reset, 0, encode_u32(code));
-      // 队列满时异步补发，避免 RESET 丢失导致对端持续占用连接窗口。
-      if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let shared = shared.clone();
-        handle.spawn(async move {
-          let _ = shared.send_frame(frame).await;
-        });
-      } else {
-        let _ = shared.frame_tx.try_send(frame);
-      }
+      shared.send_frame_nonblocking(MuxFrame::new(
+        self.id,
+        MuxFrameType::Reset,
+        0,
+        encode_u32(code),
+      ));
     }
   }
 }
@@ -1454,5 +1496,63 @@ mod tests {
     reader.await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), large_echo).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), small_echo).await;
+  }
+
+  #[tokio::test]
+  async fn reset_stream_restores_connection_window_for_discarded_inbound_bytes() {
+    let (a, b) = tokio::io::duplex(4096);
+    let client = MuxConnection::start(a, false, small_opts());
+    let mut server = MuxConnection::start(b, true, small_opts());
+    // 连接窗口 16 KiB：若 RESET 丢弃未读数据不归还连接窗口，第 5 个流写入会卡死。
+    for sid in 1..=6u32 {
+      let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.open_stream(sid, key(2222 + sid as u16)),
+      )
+      .await
+      .expect("open timeout")
+      .unwrap();
+      stream.write(&vec![1u8; 4096]).await.unwrap();
+      let inc = tokio::time::timeout(Duration::from_secs(2), server.accept())
+        .await
+        .expect("accept timeout")
+        .unwrap();
+      let inc_ready = tokio::time::timeout(Duration::from_secs(2), async {
+        while inc.stream.inbound_queued() < 4096 {
+          tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+      })
+      .await;
+      assert!(inc_ready.is_ok(), "server inbound data timeout");
+      let (r, w) = Box::new(inc.stream).split();
+      drop(r);
+      drop(w);
+      drop(stream);
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  }
+
+  #[test]
+  fn try_consume_window_preserves_concurrent_credits() {
+    let shared = Arc::new(AtomicU32::new(1024));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+      let shared = shared.clone();
+      let stop = stop.clone();
+      handles.push(std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+          if try_consume_window(&shared, 16) {
+            shared.fetch_add(16, Ordering::AcqRel);
+          }
+        }
+      }));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+      h.join().unwrap();
+    }
+    assert_eq!(shared.load(Ordering::Acquire), 1024);
   }
 }

@@ -45,6 +45,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk", type=int, default=65536, help="传输块大小（字节）")
     p.add_argument("--port-base", type=int, default=8100, help="端口基址（占用 base..base+4）")
     p.add_argument("--mux", choices=["off", "auto"], default="off", help="TCP 数据面多路复用配置（双方同一值）")
+    p.add_argument("--sample-interval", type=float, default=0.0, help="资源时间线采样周期（秒；0=关闭，soak 建议 5）")
     p.add_argument("--strict-fastpath", action="store_true", help="请求的 fastpath/mux 未实际生效时返回非 0（JSON 仍输出）")
     p.add_argument("--out", default="", help="可选：JSON 结果输出路径")
     return p.parse_args()
@@ -468,9 +469,32 @@ public_port = {public_port}
             target.reset_received()
             hz = os.sysconf("SC_CLK_TCK")
             cpu0 = {"server": proc_cpu_ticks(server.pid), "client": proc_cpu_ticks(client.pid)}
+            timeline: list[dict] = []
+            timeline_stop = threading.Event()
+            if args.sample_interval > 0:
+                t_start = time.perf_counter()
+
+                def sampler():
+                    while not timeline_stop.is_set():
+                        timeline.append(
+                            {
+                                "t": round(time.perf_counter() - t_start, 2),
+                                "server": proc_resources(server.pid),
+                                "client": proc_resources(client.pid),
+                            }
+                        )
+                        timeline_stop.wait(args.sample_interval)
+
+                sampler_thread = threading.Thread(target=sampler, daemon=True)
+                sampler_thread.start()
+            else:
+                sampler_thread = None
             results, elapsed = run_workers(
                 args.workload, public_port, args.connections, args.seconds, args.chunk
             )
+            if sampler_thread is not None:
+                timeline_stop.set()
+                sampler_thread.join(timeout=2)
             cpu1 = {"server": proc_cpu_ticks(server.pid), "client": proc_cpu_ticks(client.pid)}
             time.sleep(0.5)  # 等 upload 目标排空最后缓冲
             target_bytes = target.get_received()
@@ -549,6 +573,7 @@ public_port = {public_port}
                     "server": proc_resources(server.pid),
                     "client": proc_resources(client.pid),
                 },
+                "resources_timeline": timeline,
                 "fastpath": fastpath,
                 "mux": mux_info,
                 "effective": {

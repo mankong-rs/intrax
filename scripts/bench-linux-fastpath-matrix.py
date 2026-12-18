@@ -96,15 +96,19 @@ def main() -> int:
         requests = [x.get("requests", 0) for x in runs]
         rate = [x.get("requests", 0) / max(1e-9, x["elapsed_sec"]) for x in runs]
         lat = [x.get("latency_ms") for x in runs if x.get("latency_ms")]
-        fds = [
-            v
-            for x in runs
-            for v in (
-                (x.get("resources", {}).get("server", {}) or {}).get("fds"),
-                (x.get("resources", {}).get("client", {}) or {}).get("fds"),
-            )
-            if v is not None
-        ]
+        fds = []
+        rss = []
+        for x in runs:
+            samples = x.get("resources_timeline") or [
+                {"server": x.get("resources", {}).get("server", {}), "client": x.get("resources", {}).get("client", {})}
+            ]
+            for item in samples:
+                for side in ("server", "client"):
+                    res = item.get(side) or {}
+                    if res.get("fds") is not None:
+                        fds.append(res["fds"])
+                    if res.get("rss_kb") is not None:
+                        rss.append(res["rss_kb"])
         reasons = []
         for x in runs:
             eff = x.get("effective") or {}
@@ -144,6 +148,7 @@ def main() -> int:
             "latency_p50_ms": (round(statistics.median([x["p50"] for x in lat]), 4) if lat else None),
             "latency_p99_ms": (round(statistics.median([x["p99"] for x in lat]), 4) if lat else None),
             "max_fds": max(fds) if fds else None,
+            "peak_rss_kb": max(rss) if rss else None,
             "fastpath_last": runs[-1].get("fastpath"),
             "mux_last": runs[-1].get("mux"),
             "effective_last": runs[-1].get("effective"),
