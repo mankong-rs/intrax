@@ -95,10 +95,17 @@ dashboard_bind = "127.0.0.1"
 # cooldown_secs = 30                # 不健康冷却 1..=600，冷却后 half-open 单试探
 # health_interval_secs = 0          # 0=关闭主动探测；>0 周期探测 1..=3600
 # health_timeout_secs = 2           # 单次探测超时 1..=30
+# health_success_threshold = 1      # v0.12：连续成功达阈值才恢复 healthy（1..=10，默认 1）
 # [lb.tunnels."http:app.example.com"]
 # health_path = "/healthz"          # HTTP/HTTPS 主动探测路径（仅 http/https；未配置则仅被动健康）
 # health_expected_status_min = 200  # 100..=599
 # health_expected_status_max = 299
+# v0.12 探测协议扩展（仅 http/https 且配置 health_path）：
+# health_http_version = "auto"      # auto(跟随 upstream_http2) | http1 | h2（h2c prior knowledge）
+# health_scheme = "http"            # http | https（https 复用访问规则的上游 TLS 与 upstream_ca_cert_path）
+# health_host = ""                  # 可选：Host/SNI 覆盖，默认隧道 domain
+# health_method = "GET"             # GET | HEAD
+# health_grpc_service = ""          # 可选非空：改用 gRPC grpc.health.v1.Health/Check（需 h2，期望 grpc-status: 0）
 
 # v0.6：主动告警（默认关闭；webhook 与/或 SMTP 至少配置一个通道；密码仅通过 env/file 提供）
 # [alerts]
@@ -106,6 +113,8 @@ dashboard_bind = "127.0.0.1"
 # webhook_url = "https://hooks.example.com/intrax"
 # webhook_timeout_secs = 5
 # min_interval_secs = 300
+# lb_transitions = true             # v0.12：LB 成员健康转换告警（lb.member_unhealthy/recovered、lb.no_healthy_member）
+# lb_min_interval_secs = 60         # v0.12：同一 tunnel+owner+方向 LB 健康告警最小间隔（1..=3600）
 # cert_warn_days = 30
 # smtp_host = "smtp.example.com"
 # smtp_port = 587

@@ -741,9 +741,12 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   });
   let oidc_service = intrax_control::oidc::OidcService::new(config.oidc.clone())
     .with_observability(audit.clone(), alerts.clone());
+  let lb_telemetry_core: Arc<std::sync::OnceLock<intrax_control::server::ServerCore>> =
+    Arc::new(std::sync::OnceLock::new());
   let telemetry = {
     let rt_metrics = runtime_metrics.clone();
     let registry = metrics.clone();
+    let lb_tel_core = lb_telemetry_core.clone();
     let acme_for_tel = acme_status.clone();
     let inspector_for_tel = inspector.clone();
     let shares_for_tel = share_service.clone();
@@ -767,6 +770,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         &shares_for_tel.status_snapshot(now_unix()),
       ));
       out.extend(intrax_control::telemetry::oidc_metrics(&oidc_for_tel));
+      if let Some(core) = lb_tel_core.get() {
+        out.extend(core.lb_otlp_metrics(now_unix()));
+      }
       out
     });
     intrax_control::telemetry::spawn_telemetry_exporter(
@@ -947,7 +953,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_telemetry(telemetry.clone())
     .with_share_service(share_service.clone())
     .with_inspector(inspector.clone())
-    .with_oidc_service(oidc_service.clone());
+    .with_oidc_service(oidc_service.clone())
+    .with_alerts_opt(alerts.clone());
+  let _ = lb_telemetry_core.set(server.core_handle());
   if let Some(ledger) = &ledger {
     server = server.with_ledger(ledger.clone());
   }

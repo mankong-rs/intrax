@@ -184,6 +184,7 @@ pub async fn serve(
       .route("/api/v1/history", get(history_handler))
       .route("/api/v1/ledger/report", get(report_handler))
       .route("/api/v1/limits", get(limits_handler))
+      .route("/api/v1/lb/events", get(lb_events_handler))
       .route(
         "/api/v1/limits/config",
         get(get_limits_config).put(put_limits_config),
@@ -619,6 +620,23 @@ async fn report_handler(State(state): State<AppState>, Query(q): Query<ReportQue
     Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
   }
+}
+
+#[derive(Deserialize)]
+struct LbEventsQuery {
+  limit: Option<usize>,
+}
+
+/// v0.12：最近 LB 成员健康转换事件（有界环形缓冲，最新在末尾）。
+async fn lb_events_handler(
+  State(state): State<AppState>,
+  Query(q): Query<LbEventsQuery>,
+) -> Response {
+  let Some(core) = &state.core else {
+    return (StatusCode::NOT_IMPLEMENTED, "lb events not available").into_response();
+  };
+  let limit = q.limit.unwrap_or(50).clamp(1, 200);
+  Json(core.lb_events(limit)).into_response()
 }
 
 async fn limits_handler(State(state): State<AppState>) -> Response {

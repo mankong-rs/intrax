@@ -352,6 +352,33 @@ fn random_mux_token() -> Option<[u8; MUX_TOKEN_LEN]> {
   Some(token)
 }
 
+fn health_status_result(
+  head: &[u8],
+  cfg: &intrax_core::config::LbTunnelHealthConfig,
+) -> (bool, Option<String>) {
+  let text = String::from_utf8_lossy(head);
+  let status = text
+    .lines()
+    .next()
+    .and_then(|l| l.split_whitespace().nth(1))
+    .and_then(|s| s.parse::<u16>().ok());
+  match status {
+    Some(code)
+      if code >= cfg.health_expected_status_min && code <= cfg.health_expected_status_max =>
+    {
+      (true, None)
+    }
+    Some(code) => (
+      false,
+      Some(format!(
+        "unexpected status {code} (expected {}..={})",
+        cfg.health_expected_status_min, cfg.health_expected_status_max
+      )),
+    ),
+    None => (false, Some("invalid HTTP status line".into())),
+  }
+}
+
 #[derive(Clone)]
 pub struct ServerCore {
   control: ControlReload,
@@ -408,6 +435,8 @@ pub struct ServerCore {
   upstream_tls_cache: Arc<crate::upstream::UpstreamTlsCache>,
   /// v0.12：`intrax_http_upstream_alpn_mismatch_total{tunnel}` 计数。
   upstream_alpn_mismatch: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
+  /// v0.12：LB 健康转换告警分发器（未启用告警时 None）。
+  alerts: Option<crate::alerts::AlertDispatcher>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -440,6 +469,8 @@ pub(crate) struct FlowCleanup {
   lb_key: TunnelKey,
   lb_owner: String,
   audit: Option<AuditLog>,
+  /// v0.12：健康转换通知回调（由 ServerCore 构造：记录事件环形与告警）。
+  on_transition: Option<Arc<dyn Fn(HealthTransition) + Send + Sync>>,
 }
 
 impl FlowCleanup {
@@ -480,6 +511,9 @@ impl Drop for FlowCleanup {
     };
     if let Some(t) = transition {
       audit_lb_transition(self.audit.as_ref(), &self.lb_key, &t);
+      if let Some(cb) = &self.on_transition {
+        cb(t);
+      }
     }
   }
 }
@@ -885,21 +919,82 @@ impl ServerCore {
         let Some(path) = cfg.health_path.as_deref() else {
           return (true, None);
         };
-        let host = match &key.selector {
-          TunnelSelector::Domain(d) => d.clone(),
-          _ => "localhost".to_string(),
+        let host = cfg
+          .health_host
+          .clone()
+          .unwrap_or_else(|| match &key.selector {
+            TunnelSelector::Domain(d) => d.clone(),
+            _ => "localhost".to_string(),
+          });
+        let rule = self.access_rule(key);
+        let grpc = cfg.health_grpc_service.is_some();
+        let want_h2 = match cfg.health_http_version {
+          intrax_core::config::HealthHttpVersion::Auto => rule.upstream_http2 || grpc,
+          intrax_core::config::HealthHttpVersion::Http1 => false,
+          intrax_core::config::HealthHttpVersion::H2 => true,
         };
-        let req = format!(
-          "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: intrax-health\r\nConnection: close\r\n\r\n"
-        );
-        let mut stream = match self
+        let mut raw = match self
           .open_raw_member_flow(key, &member.owner, self.lb.health_timeout_secs)
           .await
         {
           Ok(s) => s,
           Err(e) => return (false, Some(format!("http open: {e}"))),
         };
-        if let Err(e) = stream.write(req.as_bytes()).await {
+        let tls = if cfg.health_scheme == intrax_core::config::HealthScheme::Https {
+          match crate::upstream::resolve_probe_tls(
+            &self.upstream_tls_cache,
+            &rule,
+            key,
+            cfg.health_host.as_deref(),
+            want_h2,
+          ) {
+            Ok(t) => Some(t),
+            Err(e) => return (false, Some(format!("probe tls config: {}", e.message()))),
+          }
+        } else {
+          None
+        };
+        if !want_h2 && tls.is_none() {
+          // v0.11 明文 HTTP/1.1 探测路径（GET/HEAD）。
+          let req = format!(
+            "{} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: intrax-health\r\nConnection: close\r\n\r\n",
+            cfg.health_method.as_str()
+          );
+          if let Err(e) = raw.write(req.as_bytes()).await {
+            return (false, Some(format!("http write: {e}")));
+          }
+          let mut head = Vec::new();
+          let mut tmp = [0u8; 512];
+          loop {
+            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+              break;
+            }
+            if head.len() >= 8192 {
+              return (false, Some("response header too large".into()));
+            }
+            match raw.read(&mut tmp).await {
+              Ok(0) => return (false, Some("response closed early".into())),
+              Ok(n) => head.extend_from_slice(&tmp[..n]),
+              Err(e) => return (false, Some(format!("http read: {e}"))),
+            }
+          }
+          return health_status_result(&head, cfg);
+        }
+        if want_h2 {
+          return self.probe_h2_request(raw, tls, cfg, &host, path).await;
+        }
+        // HTTPS + HTTP/1.1 探测：经上游 TLS 连接执行与明文相同的请求/状态检查。
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut io =
+          match crate::upstream::open_probe_io(raw, tls, self.upstream_handshake_timeout()).await {
+            Ok(io) => io,
+            Err(e) => return (false, Some(format!("probe tls: {}", e.message()))),
+          };
+        let req = format!(
+          "{} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: intrax-health\r\nConnection: close\r\n\r\n",
+          cfg.health_method.as_str()
+        );
+        if let Err(e) = io.write_all(req.as_bytes()).await {
           return (false, Some(format!("http write: {e}")));
         }
         let mut head = Vec::new();
@@ -911,35 +1006,156 @@ impl ServerCore {
           if head.len() >= 8192 {
             return (false, Some("response header too large".into()));
           }
-          match stream.read(&mut tmp).await {
+          match io.read(&mut tmp).await {
             Ok(0) => return (false, Some("response closed early".into())),
             Ok(n) => head.extend_from_slice(&tmp[..n]),
             Err(e) => return (false, Some(format!("http read: {e}"))),
           }
         }
-        let text = String::from_utf8_lossy(&head);
-        let status = text
-          .lines()
-          .next()
-          .and_then(|l| l.split_whitespace().nth(1))
-          .and_then(|s| s.parse::<u16>().ok());
-        match status {
-          Some(code)
-            if code >= cfg.health_expected_status_min && code <= cfg.health_expected_status_max =>
-          {
-            (true, None)
-          }
-          Some(code) => (
-            false,
-            Some(format!(
-              "unexpected status {code} (expected {}..={})",
-              cfg.health_expected_status_min, cfg.health_expected_status_max
-            )),
-          ),
-          None => (false, Some("invalid HTTP status line".into())),
-        }
+        health_status_result(&head, cfg)
       }
       _ => (true, None),
+    }
+  }
+
+  /// v0.12：h2/h2c（含 gRPC Health/Check）主动探测。
+  async fn probe_h2_request(
+    &self,
+    raw: Box<dyn intrax_io::transport::DataStream>,
+    tls: Option<crate::upstream::UpstreamTls>,
+    cfg: &intrax_core::config::LbTunnelHealthConfig,
+    host: &str,
+    path: &str,
+  ) -> (bool, Option<String>) {
+    let io = match crate::upstream::open_probe_io(raw, tls, self.upstream_handshake_timeout()).await
+    {
+      Ok(io) => io,
+      Err(e) => return (false, Some(format!("probe tls: {}", e.message()))),
+    };
+    let timeout = Duration::from_secs(self.lb.health_timeout_secs.max(1));
+    let (send, conn) = match tokio::time::timeout(timeout, h2::client::handshake(io)).await {
+      Ok(Ok(v)) => v,
+      Ok(Err(e)) => return (false, Some(format!("h2 handshake: {e}"))),
+      Err(_) => return (false, Some("h2 handshake timeout".into())),
+    };
+    let conn_task = tokio::spawn(async move {
+      let _ = conn.await;
+    });
+    let grpc = cfg.health_grpc_service.is_some();
+    let scheme = if cfg.health_scheme == intrax_core::config::HealthScheme::Https {
+      "https"
+    } else {
+      "http"
+    };
+    let uri = format!("{scheme}://{host}{path}");
+    let mut builder = http::Request::builder()
+      .method(if grpc {
+        "POST"
+      } else {
+        cfg.health_method.as_str()
+      })
+      .uri(uri)
+      .version(http::Version::HTTP_2);
+    if grpc {
+      builder = builder
+        .header("content-type", "application/grpc")
+        .header("te", "trailers");
+    }
+    let req = match builder.body(()) {
+      Ok(r) => r,
+      Err(e) => {
+        conn_task.abort();
+        return (false, Some(format!("probe request: {e}")));
+      }
+    };
+    let mut ready = match tokio::time::timeout(timeout, send.ready()).await {
+      Ok(Ok(r)) => r,
+      Ok(Err(e)) => {
+        conn_task.abort();
+        return (false, Some(format!("h2 ready: {e}")));
+      }
+      Err(_) => {
+        conn_task.abort();
+        return (false, Some("h2 ready timeout".into()));
+      }
+    };
+    let (resp_fut, mut body_stream) = match ready.send_request(req, !grpc) {
+      Ok(v) => v,
+      Err(e) => {
+        conn_task.abort();
+        return (false, Some(format!("h2 send: {e}")));
+      }
+    };
+    if grpc {
+      // gRPC HealthCheckRequest{service}: protobuf 字段 1（wire type 2）。
+      let svc = cfg.health_grpc_service.as_deref().unwrap_or("");
+      let mut payload = Vec::new();
+      if !svc.is_empty() {
+        payload.push(0x0a);
+        payload.push(svc.len() as u8);
+        payload.extend_from_slice(svc.as_bytes());
+      }
+      let mut frame = Vec::with_capacity(5 + payload.len());
+      frame.push(0);
+      frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+      frame.extend_from_slice(&payload);
+      if let Err(e) = body_stream.send_data(bytes::Bytes::from(frame), true) {
+        conn_task.abort();
+        return (false, Some(format!("h2 grpc send: {e}")));
+      }
+    }
+    let resp = match tokio::time::timeout(timeout, resp_fut).await {
+      Ok(Ok(r)) => r,
+      Ok(Err(e)) => {
+        conn_task.abort();
+        return (false, Some(format!("h2 response: {e}")));
+      }
+      Err(_) => {
+        conn_task.abort();
+        return (false, Some("h2 response timeout".into()));
+      }
+    };
+    let status = resp.status().as_u16();
+    let mut recv = resp.into_body();
+    while let Some(chunk) = recv.data().await {
+      match chunk {
+        Ok(c) => {
+          let _ = recv.flow_control().release_capacity(c.len());
+        }
+        Err(e) => {
+          conn_task.abort();
+          return (false, Some(format!("h2 body: {e}")));
+        }
+      }
+    }
+    let trailers = recv.trailers().await.ok().flatten();
+    conn_task.abort();
+    if status >= cfg.health_expected_status_min && status <= cfg.health_expected_status_max {
+      if grpc {
+        let ok = trailers
+          .as_ref()
+          .and_then(|t| t.get("grpc-status"))
+          .and_then(|v| v.to_str().ok())
+          == Some("0");
+        if ok {
+          (true, None)
+        } else {
+          (
+            false,
+            Some("grpc health check failed (grpc-status != 0)".into()),
+          )
+        }
+      } else {
+        (true, None)
+      }
+    } else {
+      (
+        false,
+        Some(format!(
+          "unexpected status {status} (expected {}..={})",
+          cfg.health_expected_status_min, cfg.health_expected_status_max
+        )),
+      )
     }
   }
 
@@ -983,6 +1199,7 @@ impl ServerCore {
     }
     if let Some(t) = transition {
       audit_lb_transition(self.audit.as_ref(), &key, &t);
+      self.notify_lb_transition(&key, "probe", t).await;
     }
   }
 
@@ -1189,6 +1406,16 @@ impl ServerCore {
     };
     let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cb_core = self.clone();
+    let cb_key = key.clone();
+    let on_transition: Arc<dyn Fn(HealthTransition) + Send + Sync> =
+      Arc::new(move |t: HealthTransition| {
+        let core = cb_core.clone();
+        let key = cb_key.clone();
+        tokio::spawn(async move {
+          core.notify_lb_transition(&key, "passive", t).await;
+        });
+      });
     let cleanup = FlowCleanup {
       _guard: guard,
       outbound,
@@ -1202,6 +1429,7 @@ impl ServerCore {
       lb_key: key.clone(),
       lb_owner: owner.clone(),
       audit: self.audit.clone(),
+      on_transition: Some(on_transition),
     };
     Ok(FlowExchange {
       reader: dr,
@@ -1540,6 +1768,11 @@ impl ServerCore {
     };
     if let Some(t) = transition {
       audit_lb_transition(self.audit.as_ref(), key, &t);
+      let core = self.clone();
+      let key = key.clone();
+      tokio::spawn(async move {
+        core.notify_lb_transition(&key, "passive", t).await;
+      });
     }
   }
 
@@ -1551,7 +1784,124 @@ impl ServerCore {
     };
     if let Some(t) = transition {
       audit_lb_transition(self.audit.as_ref(), key, &t);
+      let core = self.clone();
+      let key = key.clone();
+      tokio::spawn(async move {
+        core.notify_lb_transition(&key, "passive", t).await;
+      });
     }
+  }
+
+  /// v0.12：记录健康转换事件（`/api/v1/lb/events`）并在启用时发送告警。
+  async fn notify_lb_transition(&self, key: &TunnelKey, source: &str, t: HealthTransition) {
+    let id = metrics_id(key);
+    let members = self.registry.read().await.members(key);
+    let members_total = members.len();
+    let group = members
+      .iter()
+      .find(|m| m.owner == t.owner)
+      .and_then(|m| m.spec.group.clone())
+      .or_else(|| members.first().and_then(|m| m.spec.group.clone()));
+    let client_id = members
+      .iter()
+      .find(|m| m.owner == t.owner)
+      .and_then(|m| m.client_id.clone());
+    let (members_healthy, consecutive_failures) = {
+      let rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      let mut healthy = 0usize;
+      for m in &members {
+        if rt.view(key, &m.owner, t.at).status == "healthy" {
+          healthy += 1;
+        }
+      }
+      (healthy, rt.view(key, &t.owner, t.at).consecutive_failures)
+    };
+    let ev = crate::lb::LbEvent {
+      at: t.at,
+      tunnel: id.clone(),
+      group: group.clone(),
+      owner: t.owner.clone(),
+      client_id: client_id.clone(),
+      from: t.from.to_string(),
+      to: t.to.to_string(),
+      reason: t.reason.clone(),
+      source: source.to_string(),
+      consecutive_failures,
+      members_total,
+      members_healthy,
+    };
+    {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      rt.push_event(ev);
+    }
+    let Some(alerts) = &self.alerts else {
+      return;
+    };
+    if !alerts.config_snapshot().lb_transitions {
+      return;
+    }
+    let (event, severity, message) = if t.to == "healthy" {
+      (
+        "lb.member_recovered",
+        "info",
+        format!("LB member recovered on {id}: {}", t.owner),
+      )
+    } else {
+      (
+        "lb.member_unhealthy",
+        "error",
+        format!(
+          "LB member unhealthy on {id}: {} ({})",
+          t.owner,
+          t.reason.clone().unwrap_or_default()
+        ),
+      )
+    };
+    let direction = if t.to == "healthy" {
+      "healthy"
+    } else {
+      "unhealthy"
+    };
+    let details = serde_json::json!({
+      "tunnel": id,
+      "group": group,
+      "owner": t.owner,
+      "client_id": client_id,
+      "from": t.from,
+      "to": t.to,
+      "reason": t.reason,
+      "source": source,
+      "consecutive_failures": consecutive_failures,
+      "members_total": members_total,
+      "members_healthy": members_healthy,
+      "dedupe": format!("{id}/{}/{direction}", t.owner),
+    });
+    alerts.dispatch(crate::alerts::Alert::new(event, severity, message).with_details(details));
+  }
+
+  async fn alert_no_healthy(&self, key: &TunnelKey) {
+    let Some(alerts) = &self.alerts else {
+      return;
+    };
+    if !alerts.config_snapshot().lb_transitions {
+      return;
+    }
+    let members = self.registry.read().await.members(key);
+    let id = metrics_id(key);
+    let details = serde_json::json!({
+      "tunnel": id,
+      "members_total": members.len(),
+      "members_healthy": 0,
+      "dedupe": format!("{id}//no_healthy"),
+    });
+    alerts.dispatch(
+      crate::alerts::Alert::new(
+        "lb.no_healthy_member",
+        "error",
+        format!("no healthy LB member available for tunnel {id}"),
+      )
+      .with_details(details),
+    );
   }
 
   fn audit_no_healthy(&self, key: &TunnelKey) {
@@ -1569,7 +1919,26 @@ impl ServerCore {
         "denied",
         Some(serde_json::json!({"tunnel": id})),
       );
+      if self.alerts.is_some() {
+        let core = self.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+          core.alert_no_healthy(&key).await;
+        });
+      }
     }
+  }
+
+  /// v0.12：最近健康转换事件（`GET /api/v1/lb/events`）。
+  pub fn lb_events(&self, limit: usize) -> Vec<crate::lb::LbEvent> {
+    let rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+    rt.events_snapshot(limit)
+  }
+
+  /// v0.12：LB OTLP 指标（intrax.lb.*），供遥测导出器使用。
+  pub fn lb_otlp_metrics(&self, now: u64) -> Vec<crate::telemetry::TelemetryMetric> {
+    let rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+    crate::lb::otlp_metrics(&rt, now)
   }
 
   /// v0.11：某隧道当前各成员健康快照（含未注册但保留状态的 owner，按 owner 排序）。
@@ -2888,6 +3257,7 @@ impl Server {
         lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
         upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
         upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        alerts: None,
         trace_context: config.telemetry.trace_context,
       },
     })
@@ -2987,6 +3357,12 @@ impl Server {
   }
 
   /// 挂载 HTTPS 终结模式的 TLS 接受器（面向公网访客，不要求客户端证书）。
+  /// v0.12：挂载告警分发器（LB 健康转换告警；未启用告警时传 None）。
+  pub fn with_alerts_opt(mut self, alerts: Option<crate::alerts::AlertDispatcher>) -> Self {
+    self.core.alerts = alerts;
+    self
+  }
+
   pub fn with_tls_terminator(mut self, acceptor: TlsAcceptor) -> Self {
     self.core.terminator = Some(ReloadableTerminator::new(acceptor));
     self
@@ -3203,6 +3579,7 @@ mod session_tests {
       lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
       upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
       upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+      alerts: None,
       trace_context: TraceContextMode::Off,
     }
   }

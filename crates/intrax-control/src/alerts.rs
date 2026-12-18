@@ -116,8 +116,14 @@ impl AlertDispatcher {
             .unwrap_or("")
         );
         let now = Instant::now();
+        // v0.12：LB 健康转换告警使用独立的 lb_min_interval_secs 限频窗口。
+        let window_secs = if alert.event.starts_with("lb.") {
+          c.lb_min_interval_secs
+        } else {
+          c.min_interval_secs
+        };
         if let Some(prev) = last_sent.get(&key)
-          && now.duration_since(*prev) < Duration::from_secs(c.min_interval_secs)
+          && now.duration_since(*prev) < Duration::from_secs(window_secs)
         {
           worker_stats.record(&alert.event, "skipped");
           continue;
@@ -156,6 +162,15 @@ impl AlertDispatcher {
 
   pub fn update_config(&self, config: AlertsConfig) {
     *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+  }
+
+  /// v0.12：当前告警配置快照（LB 转换告警读 lb_transitions 等开关）。
+  pub fn config_snapshot(&self) -> AlertsConfig {
+    self
+      .config
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
   }
 
   pub fn dispatch(&self, alert: Alert) {

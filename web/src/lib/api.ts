@@ -393,7 +393,29 @@ export interface ServerMemberInfo {
     last_success_at?: number | null;
     last_error?: string | null;
     unhealthy_until?: number | null;
+    /** v0.12：最近一次主动探测耗时（毫秒）。 */
+    last_probe_latency_ms?: number | null;
   };
+}
+
+/** v0.12：LB 成员健康转换事件（GET /api/v1/lb/events）。 */
+export interface LbHealthEvent {
+  at: number;
+  tunnel: string;
+  group?: string | null;
+  owner: string;
+  client_id?: string | null;
+  from: string;
+  to: string;
+  reason?: string | null;
+  source: string;
+  consecutive_failures: number;
+  members_total: number;
+  members_healthy: number;
+}
+
+export function fetchLbEvents(limit = 50): Promise<LbHealthEvent[]> {
+  return getJson(`/api/v1/lb/events?limit=${limit}`);
 }
 
 export interface ServerTunnelInfo {

@@ -46,6 +46,36 @@ describe("v0.11 ACME card", () => {
 describe("v0.11 Tunnels group and members", () => {
   it("shows group badge, health summary and member sheet", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).startsWith("/api/v1/lb/events")) {
+        return jsonResponse([
+          {
+            at: 1001,
+            tunnel: "http:app.example.com",
+            group: "web",
+            owner: "session-2",
+            client_id: "edge-b",
+            from: "unhealthy",
+            to: "healthy",
+            reason: null,
+            source: "probe",
+            consecutive_failures: 0,
+            members_total: 2,
+            members_healthy: 2,
+          },
+          {
+            at: 1002,
+            tunnel: "http:other.example.com",
+            owner: "session-9",
+            from: "healthy",
+            to: "unhealthy",
+            reason: "other tunnel event",
+            source: "passive",
+            consecutive_failures: 1,
+            members_total: 1,
+            members_healthy: 0,
+          },
+        ]);
+      }
       if (String(input) === "/api/v1/tunnels") {
         return jsonResponse([
           {
@@ -107,6 +137,10 @@ describe("v0.11 Tunnels group and members", () => {
     expect(screen.getAllByText(/edge-b/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/health probe failed/)).toBeInTheDocument();
     expect(screen.getByText("unhealthy")).toBeInTheDocument();
+    // v0.12：成员 Sheet 显示最近健康转换（按当前隧道过滤）
+    expect(await screen.findByText("最近健康转换")).toBeInTheDocument();
+    expect(await screen.findByText("unhealthy → healthy")).toBeInTheDocument();
+    expect(screen.queryByText("other tunnel event")).not.toBeInTheDocument();
     unmount();
   });
 });

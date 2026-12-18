@@ -297,6 +297,8 @@ upstream_ca_cert_path = "/etc/intrax/upstream-ca.pem" # 可选；自签/私有 C
 
 - 已知限制：不支持 HTTP/3、h2 WebSocket（RFC 8441）、CONNECT 隧道；HTTP/1.1 访客访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游。
 
+- v0.12 LB 观测与探测补强：`[lb] health_success_threshold`（默认 1，1..=10，连续成功达标才恢复）；`[lb.tunnels."<key>"]` 可配 `health_http_version`（`auto`/`http1`/`h2`）、`health_scheme`（`http`/`https`，复用访问规则 `upstream_ca_cert_path`/`upstream_sni`）、`health_host`、`health_method`（`GET`/`HEAD`）、`health_grpc_service`（gRPC Health/Check，需 h2，期望 `grpc-status: 0`）。OTLP 增加 `intrax.lb.*` 指标（members/members_healthy/health_checks_total/selections_total/health_transitions_total），Prometheus 增加 `intrax_lb_health_transitions_total`、`intrax_lb_probe_duration_seconds` 直方图；成员视图含 `last_probe_latency_ms`。`[alerts] lb_transitions`（默认 true）与 `lb_min_interval_secs`（默认 60）控制 `lb.member_unhealthy`/`lb.member_recovered`/`lb.no_healthy_member` 告警；`GET /api/v1/lb/events?limit=` 返回最近 200 条健康转换事件。
+
 ### 隧道分组与健康检查（v0.11，协议 v1.4）
 
 ```toml

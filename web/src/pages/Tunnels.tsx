@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { type Column, DataTable, compare } from "@/components/DataTable";
 import { QuotaBar } from "@/components/QuotaBar";
 import { VersionSkewBadge } from "@/components/version-badge";
@@ -12,7 +12,13 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Input } from "@/components/ui/input";
-import { fetchServerTunnels, type ServerTunnelInfo, type TunnelView } from "@/lib/api";
+import {
+  fetchLbEvents,
+  fetchServerTunnels,
+  type LbHealthEvent,
+  type ServerTunnelInfo,
+  type TunnelView,
+} from "@/lib/api";
 import { formatBps, formatBytes } from "@/lib/format";
 import { usePolling } from "@/lib/hooks";
 import { useAppStore } from "@/store/app";
@@ -26,10 +32,30 @@ export function Tunnels() {
   const { data: metaRows } = usePolling(fetchServerTunnels, 5000, true);
   const [filter, setFilter] = useState("");
   const [membersOf, setMembersOf] = useState<TunnelRow | null>(null);
+  const [lbEvents, setLbEvents] = useState<LbHealthEvent[]>([]);
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" }>({
     key: "bytes_egress",
     dir: "desc",
   });
+
+  useEffect(() => {
+    if (!membersOf) {
+      setLbEvents([]);
+      return;
+    }
+    let cancelled = false;
+    const id = membersOf.id;
+    fetchLbEvents(200)
+      .then((evs) => {
+        if (!cancelled) setLbEvents(evs.filter((e) => e.tunnel === id).slice(-20));
+      })
+      .catch(() => {
+        if (!cancelled) setLbEvents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [membersOf]);
 
   const rowsData: TunnelRow[] = useMemo(() => {
     const live = new Map(tunnels.map((t) => [t.id, t]));
@@ -252,6 +278,12 @@ export function Tunnels() {
                         ? new Date(m.health.unhealthy_until * 1000).toLocaleTimeString()
                         : "—"}
                     </span>
+                    <span>
+                      probe:{" "}
+                      {m.health.last_probe_latency_ms != null
+                        ? `${m.health.last_probe_latency_ms} ms`
+                        : "—"}
+                    </span>
                   </div>
                   {m.health.last_error ? (
                     <span className="break-all text-destructive">{m.health.last_error}</span>
@@ -259,6 +291,36 @@ export function Tunnels() {
                 </div>
               ))
             )}
+            <div className="mt-2 flex flex-col gap-2 border-t pt-3">
+              <span className="text-sm font-medium">最近健康转换</span>
+              {lbEvents.length === 0 ? (
+                <span className="text-xs text-muted-foreground">暂无健康转换记录</span>
+              ) : (
+                lbEvents.map((e, i) => (
+                  <div
+                    key={`${e.at}-${e.owner}-${e.to}-${i}`}
+                    className="flex flex-col gap-1 rounded-md border px-3 py-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-medium">{e.client_id ?? e.owner}</span>
+                      <Badge variant="outline">
+                        {e.from} → {e.to}
+                      </Badge>
+                      <span className="text-muted-foreground">
+                        {e.source} · failures {e.consecutive_failures} · members {e.members_healthy}
+                        /{e.members_total}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {new Date(e.at * 1000).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    {e.reason ? (
+                      <span className="break-all text-muted-foreground">{e.reason}</span>
+                    ) : null}
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </SheetContent>
       </Sheet>

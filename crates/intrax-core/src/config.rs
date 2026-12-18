@@ -2851,6 +2851,93 @@ mod tests {
   }
 
   #[test]
+  fn v012_lb_probe_and_alert_config_validation() {
+    let lb = LbConfig::default();
+    assert_eq!(lb.health_success_threshold, 1);
+    let alerts = AlertsConfig::default();
+    assert!(alerts.lb_transitions);
+    assert_eq!(alerts.lb_min_interval_secs, 60);
+    assert!(alerts.validate().is_ok());
+    let bad_alerts = AlertsConfig {
+      lb_min_interval_secs: 0,
+      ..Default::default()
+    };
+    assert!(bad_alerts.validate().is_err());
+    let bad_alerts = AlertsConfig {
+      lb_min_interval_secs: 3601,
+      ..Default::default()
+    };
+    assert!(bad_alerts.validate().is_err());
+
+    for bad in [0u32, 11] {
+      let lb = LbConfig {
+        health_success_threshold: bad,
+        ..Default::default()
+      };
+      assert!(lb.validate().is_err());
+    }
+
+    let mut lb = LbConfig::default();
+    lb.tunnels.insert(
+      "https:grpc.example.com".into(),
+      LbTunnelHealthConfig {
+        health_path: Some("/healthz".into()),
+        health_http_version: HealthHttpVersion::H2,
+        health_scheme: HealthScheme::Https,
+        health_host: Some("grpc.internal".into()),
+        health_method: HealthMethod::Head,
+        health_grpc_service: Some("svc".into()),
+        ..Default::default()
+      },
+    );
+    assert!(lb.validate().is_ok());
+
+    // 非 HTTP 隧道不允许探测扩展
+    let mut tcp = LbConfig::default();
+    tcp.tunnels.insert(
+      "tcp:2222".into(),
+      LbTunnelHealthConfig {
+        health_http_version: HealthHttpVersion::H2,
+        ..Default::default()
+      },
+    );
+    assert!(tcp.validate().is_err());
+    let mut tcp = LbConfig::default();
+    tcp.tunnels.insert(
+      "tcp:2222".into(),
+      LbTunnelHealthConfig {
+        health_scheme: HealthScheme::Https,
+        ..Default::default()
+      },
+    );
+    assert!(tcp.validate().is_err());
+
+    // 非法 health_host / 空 grpc 服务名 / grpc + http1
+    let base = LbTunnelHealthConfig {
+      health_path: Some("/healthz".into()),
+      ..Default::default()
+    };
+    for (host, svc, ver) in [
+      (Some("bad host".to_string()), None, HealthHttpVersion::Auto),
+      (None, Some(String::new()), HealthHttpVersion::Auto),
+      (None, Some("a b".to_string()), HealthHttpVersion::Auto),
+      (None, Some("svc".to_string()), HealthHttpVersion::Http1),
+    ] {
+      let mut lb = LbConfig::default();
+      lb.tunnels.insert(
+        "http:app.example.com".into(),
+        LbTunnelHealthConfig {
+          health_host: host,
+          health_grpc_service: svc,
+          health_http_version: ver,
+          ..base.clone()
+        },
+      );
+      assert!(lb.validate().is_err());
+    }
+  }
+
+  #[test]
   fn v011_group_and_trace_config_rules() {
     let spec = TunnelSpec {
       tunnel_type: TunnelType::Tcp,

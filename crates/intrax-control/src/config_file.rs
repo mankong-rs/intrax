@@ -2184,4 +2184,44 @@ public_port = 2222
     assert!(parse_client_toml(&with_timeout(0)).is_err());
     assert!(parse_client_toml(&with_timeout(61)).is_err());
   }
+
+  #[test]
+  fn parse_v012_lb_probe_and_alert_config() {
+    let toml = format!(
+      "{SERVER_TOML}\n[lb]\nhealth_success_threshold = 3\n[lb.tunnels.\"https:grpc.example.com\"]\nhealth_path = \"/healthz\"\nhealth_http_version = \"h2\"\nhealth_scheme = \"https\"\nhealth_host = \"grpc.internal\"\nhealth_method = \"HEAD\"\nhealth_grpc_service = \"svc\"\n[alerts]\nlb_transitions = false\nlb_min_interval_secs = 15\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert_eq!(cfg.lb.health_success_threshold, 3);
+    let h = &cfg.lb.tunnels["https:grpc.example.com"];
+    assert_eq!(h.health_http_version, HealthHttpVersion::H2);
+    assert_eq!(h.health_scheme, HealthScheme::Https);
+    assert_eq!(h.health_host.as_deref(), Some("grpc.internal"));
+    assert_eq!(h.health_method, HealthMethod::Head);
+    assert_eq!(h.health_grpc_service.as_deref(), Some("svc"));
+    assert!(!cfg.alerts.lb_transitions);
+    assert_eq!(cfg.alerts.lb_min_interval_secs, 15);
+    // 空 health_grpc_service 视为未配置
+    let empty_svc = format!(
+      "{SERVER_TOML}\n[lb.tunnels.\"http:app.example.com\"]\nhealth_path = \"/healthz\"\nhealth_grpc_service = \"\"\n"
+    );
+    let (c2, _) = parse_server_toml(&empty_svc).unwrap();
+    assert!(
+      c2.lb.tunnels["http:app.example.com"]
+        .health_grpc_service
+        .is_none()
+    );
+
+    let invalid = [
+      "[lb]\nhealth_success_threshold = 11\n",
+      "[lb.tunnels.\"http:a\"]\nhealth_path = \"/h\"\nhealth_http_version = \"h3\"\n",
+      "[lb.tunnels.\"http:a\"]\nhealth_path = \"/h\"\nhealth_scheme = \"ftp\"\n",
+      "[lb.tunnels.\"http:a\"]\nhealth_path = \"/h\"\nhealth_method = \"POST\"\n",
+      "[lb.tunnels.\"tcp:1\"]\nhealth_scheme = \"https\"\n",
+      "[lb.tunnels.\"http:a\"]\nhealth_path = \"/h\"\nhealth_http_version = \"http1\"\nhealth_grpc_service = \"svc\"\n",
+    ];
+    for extra in invalid {
+      let bad = format!("{SERVER_TOML}\n{extra}");
+      assert!(parse_server_toml(&bad).is_err(), "extra={extra}");
+    }
+  }
 }

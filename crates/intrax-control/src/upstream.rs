@@ -18,6 +18,7 @@ use std::time::Duration;
 use intrax_core::TunnelKey;
 use intrax_core::config::{TunnelAccessRule, UpstreamScheme};
 use intrax_core::tunnel::TunnelSelector;
+use intrax_io::transport::DataStream;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio_rustls::TlsConnector;
@@ -121,6 +122,28 @@ pub(crate) fn resolve_tls(
       alpn_h2: rule.upstream_http2,
     })
     .map(Some)
+}
+
+/// v0.12：主动探测的上游 TLS 解析。SNI 优先 `health_host`（显式探测主机），
+/// 否则按上游规则解析；CA 复用访问规则的 `upstream_ca_cert_path`。
+pub(crate) fn resolve_probe_tls(
+  cache: &UpstreamTlsCache,
+  rule: &TunnelAccessRule,
+  key: &TunnelKey,
+  host_override: Option<&str>,
+  alpn_h2: bool,
+) -> Result<UpstreamTls, UpstreamError> {
+  let sni = match host_override {
+    Some(h) if valid_sni_name(&h.trim().trim_end_matches('.').to_ascii_lowercase()) => {
+      h.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+    _ => resolve_upstream_sni(rule, key, host_override),
+  };
+  cache.get_or_build(&TlsCacheKey {
+    sni,
+    ca_cert_path: rule.upstream_ca_cert_path.clone(),
+    alpn_h2,
+  })
 }
 
 /// 上游 SNI：显式 `upstream_sni` > 具体隧道 domain > 访客 Host > 通配符基域 > `localhost`。
@@ -407,6 +430,116 @@ pub(crate) async fn open_upstream(
     io,
     _bridge: bridge,
     cleanup,
+  })
+}
+
+enum ProbeIoInner {
+  Plain(DuplexStream),
+  Tls(Box<TlsStream<DuplexStream>>),
+}
+
+/// 探测用上游 IO：把原始成员数据流（`Box<dyn DataStream>`）桥接到 duplex，可按需叠加 TLS。
+pub(crate) struct ProbeIo {
+  io: ProbeIoInner,
+  _bridge: BridgeTasks,
+}
+
+impl AsyncRead for ProbeIo {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    match &mut self.io {
+      ProbeIoInner::Plain(s) => Pin::new(s).poll_read(cx, buf),
+      ProbeIoInner::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+    }
+  }
+}
+
+impl AsyncWrite for ProbeIo {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match &mut self.io {
+      ProbeIoInner::Plain(s) => Pin::new(s).poll_write(cx, buf),
+      ProbeIoInner::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+    }
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    match &mut self.io {
+      ProbeIoInner::Plain(s) => Pin::new(s).poll_flush(cx),
+      ProbeIoInner::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+    }
+  }
+
+  fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    match &mut self.io {
+      ProbeIoInner::Plain(s) => Pin::new(s).poll_shutdown(cx),
+      ProbeIoInner::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+    }
+  }
+}
+
+/// v0.12：探测用上游连接：原始成员数据流 ↔ duplex，按 `tls` 叠加 TLS。
+pub(crate) async fn open_probe_io(
+  stream: Box<dyn DataStream>,
+  tls: Option<UpstreamTls>,
+  handshake_timeout: Duration,
+) -> Result<ProbeIo, UpstreamError> {
+  let (dr, dw) = stream.split();
+  let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+  let (mut sr, mut sw) = tokio::io::split(server_io);
+  let reader_task = tokio::spawn(async move {
+    let mut dr = dr;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+      match dr.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => {
+          if sw.write_all(&buf[..n]).await.is_err() {
+            break;
+          }
+        }
+      }
+    }
+    let _ = sw.shutdown().await;
+  });
+  let writer_task = tokio::spawn(async move {
+    let mut dw = dw;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+      match sr.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => {
+          if dw.write(&buf[..n]).await.is_err() {
+            break;
+          }
+        }
+      }
+    }
+    let _ = dw.shutdown().await;
+  });
+  let bridge = BridgeTasks {
+    reader_task,
+    writer_task,
+  };
+  let io = match tls {
+    None => ProbeIoInner::Plain(client_io),
+    Some(t) => match tls_wrap(client_io, t, handshake_timeout).await {
+      Ok(stream) => ProbeIoInner::Tls(Box::new(stream)),
+      Err(e) => {
+        drop(bridge);
+        return Err(e);
+      }
+    },
+  };
+  Ok(ProbeIo {
+    io,
+    _bridge: bridge,
   })
 }
 
