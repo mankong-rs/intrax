@@ -10,6 +10,7 @@ pub mod ktls;
 pub mod limiter;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod mux;
 pub mod quic;
 pub mod splice;
 pub mod tcp;
