@@ -2,7 +2,8 @@
 
 - 日期：2026-09-11
 - 定位回顾：**把内网服务安全地暴露给外部访客**的反向隧道（ngrok/frp 类），**不做 P2P**（对端是任意公网访客，无法打洞）。
-- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6.0 安全边界、热轮换与性能门禁设计](superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7.0 高速多路复用与零信任多租户设计](superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8.0 生产收口、ACME 与可观测设计](superpowers/specs/2026-12-18-v0.8-production-acme-design.md)
+- 最近更新：2026-12-18（v0.9 竞品调研与访问/观测设计）
+- 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6.0 安全边界、热轮换与性能门禁设计](superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7.0 高速多路复用与零信任多租户设计](superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8.0 生产收口、ACME 与可观测设计](superpowers/specs/2026-12-18-v0.8-production-acme-design.md) · [v0.9.0 访客分享、访问策略与请求观测设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md)
 
 ---
 
@@ -127,11 +128,16 @@
 
 ---
 
-## 4. 近期三个迭代（建议优先级）
+## 4. 近期迭代（v0.9 方向）
 
-1. **P0 验证**：Linux 实机跑通 kTLS/io_uring + 压测，锁定性能与回落行为。
-2. **P1 身份与审计**：引入稳定客户端身份，改造计量/配额/面板；补管理审计。
-3. **P2 首刀**：多边缘节点骨架（边缘注册 + 就近路由），为成本/规模铺路。
+竞品（frp/ngrok/Cloudflare Tunnel/Access/Pangolin/sish 等）调研结论：intrax 的核心优势是自托管单二进制、强制 mTLS、零信任注册表与完整运维治理；下一阶段优先补齐“访客安全分享 + 请求级可观测”，暂不追逐云控制面/overlay/P2P/插件生态。
+
+- **v0.9.0（设计已定稿）**：访客安全分享、访问策略升级与 HTTP 请求观测，详见 [v0.9.0 设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md)
+  1. HTTP 访问策略 v2：方法白名单、按访客 IP 请求限速、与 Basic/IP/分享策略统一检查顺序；必要时 HTTP 终结走单请求语义（`Connection: close`）；
+  2. 临时分享链接与会话：`shares.json`（0600/mtime 热加载）、一次性 token、TTL/次数/撤销、HttpOnly 会话 cookie、CLI/API/面板管理；
+  3. HTTP 请求观测 Inspector：有界内存环形缓冲、元数据 + 可选脱敏 Header（默认无 Header/无 query/无正文）、过滤 API、面板页与指标，HTTPS 透传不采集；
+  4. 协议保持 v1.3 不变，默认关闭，Observe/Share 启用时记录快路径回退与性能折衷。
+- **v0.10+ 候选**：OIDC/SSO 访客身份、HTTP 路径/通配符路由与隧道分组/健康检查、客户端一键接入/配置向导、Inspector 正文捕获/重放（显式 opt-in）、多边缘与远程客户管理。
 
 ## 5. 明确不做 / 暂缓
 
