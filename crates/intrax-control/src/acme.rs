@@ -922,7 +922,7 @@ fn validate_dns_hook_runtime(cfg: &AcmeConfig) -> Result<(), String> {
 }
 
 /// 保留 v0.11 测试接口：经 `dns_provider::run_hook_command` 执行 hook（生产路径统一走 DnsProvider）。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn run_dns_hook(
   cfg: &AcmeConfig,
   action: &str,
