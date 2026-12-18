@@ -2,6 +2,13 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.6.2（2026-12-18）
+
+v0.6.1 的 CI 修复补丁（发布资产与功能与 v0.6.1 一致）：
+
+- 修复 Windows 测试环境 TOML 路径反斜杠转义转义导致的 `reload_updates_...tls_configs` 失败；
+- 修复 CI `compat` job：将上一版本 server/client 二进制合并到同一目录后执行跨版本 smoke。
+
 ## v0.6.1（2026-12-18）
 
 v0.6 系列首个正式发布补丁（包含 v0.6.0 全部功能，并修复 v0.6.0 release 执行问题）：

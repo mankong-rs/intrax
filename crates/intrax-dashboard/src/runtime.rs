@@ -508,9 +508,9 @@ mod tests {
     let certs = dir.0.join("certs");
     intrax_io::cert::gencert_files(&certs).unwrap();
     let path = dir.0.join("server.toml");
+    let cert_dir = certs.display().to_string().replace('\\', "/");
     let initial_text = format!(
-      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"{0}/server.crt\"\ntls_key_path = \"{0}/server.key\"\nca_cert_path = \"{0}/ca.crt\"\ntoken = \"secret\"\ndashboard_token = \"legacy\"\n",
-      certs.display()
+      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"{cert_dir}/server.crt\"\ntls_key_path = \"{cert_dir}/server.key\"\nca_cert_path = \"{cert_dir}/ca.crt\"\ntoken = \"secret\"\ndashboard_token = \"legacy\"\n"
     );
     std::fs::write(&path, &initial_text).unwrap();
     let (initial, _) = parse_server_toml(&initial_text).unwrap();

@@ -157,8 +157,11 @@ jobs:
           done
       - name: Cross-version smoke
         run: |
-          OLD_DIR=$(dirname "$(find compat-old -name intrax-server -type f | head -n1)")
-          scripts/cross-version-smoke.sh "$OLD_DIR" "$PWD/target/debug" 44100
+          mkdir -p compat-old/bin
+          cp "$(find compat-old -name intrax-server -type f | head -n1)" compat-old/bin/intrax-server
+          cp "$(find compat-old -name intrax-client -type f | head -n1)" compat-old/bin/intrax-client
+          chmod +x compat-old/bin/intrax-server compat-old/bin/intrax-client
+          scripts/cross-version-smoke.sh compat-old/bin "$PWD/target/debug" 44100
 
   web-e2e:
     name: web e2e
