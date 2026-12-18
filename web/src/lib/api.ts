@@ -835,6 +835,7 @@ export interface InspectorEvent {
   error?: string | null;
   protocol?: string | null;
   trace_id?: string | null;
+  upstream_reused?: boolean;
 }
 
 export interface InspectorEventsResult {

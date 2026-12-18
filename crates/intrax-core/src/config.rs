@@ -1430,6 +1430,8 @@ pub struct ServerConfig {
   pub http2: Http2Config,
   /// v0.11：隧道分组负载均衡与健康检查。
   pub lb: LbConfig,
+  /// v0.12：上游连接复用池（默认关闭；按隧道 `upstream_pool = "on"` 启用）。
+  pub upstream_pool: UpstreamPoolConfig,
 }
 
 impl Default for ServerConfig {
@@ -1473,6 +1475,7 @@ impl Default for ServerConfig {
       oidc: OidcConfig::default(),
       http2: Http2Config::default(),
       lb: LbConfig::default(),
+      upstream_pool: UpstreamPoolConfig::default(),
     }
   }
 }
@@ -1509,6 +1512,7 @@ impl ServerConfig {
     self.oidc.validate()?;
     self.http2.validate()?;
     self.lb.validate()?;
+    self.upstream_pool.validate()?;
     if !self.http2.enabled && self.access.tunnels.values().any(|r| r.upstream_http2) {
       return Err(IntraxError::InvalidData(
         "server: access.upstream_http2 requires http2.enabled=true".into(),
@@ -1659,6 +1663,98 @@ impl UpstreamScheme {
   }
 }
 
+/// v0.12：单隧道上游连接复用池开关（默认 off）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpstreamPoolToggle {
+  #[default]
+  Off,
+  On,
+}
+
+impl UpstreamPoolToggle {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "off" => Some(Self::Off),
+      "on" => Some(Self::On),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Off => "off",
+      Self::On => "on",
+    }
+  }
+}
+
+pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_TUNNEL: usize = 8;
+pub const DEFAULT_UPSTREAM_POOL_MAX_CONNS_PER_TUNNEL: usize = 64;
+pub const DEFAULT_UPSTREAM_POOL_MAX_STREAMS_PER_CONN: usize = 100;
+pub const DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_UPSTREAM_POOL_MAX_LIFETIME_SECS: u64 = 600;
+pub const DEFAULT_UPSTREAM_POOL_DRAIN_TIMEOUT_SECS: u64 = 5;
+
+/// v0.12：上游连接复用池全局配置（`[upstream_pool]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamPoolConfig {
+  pub max_idle_per_tunnel: usize,
+  pub max_conns_per_tunnel: usize,
+  pub max_streams_per_conn: usize,
+  pub idle_timeout_secs: u64,
+  pub max_lifetime_secs: u64,
+  pub drain_timeout_secs: u64,
+}
+
+impl Default for UpstreamPoolConfig {
+  fn default() -> Self {
+    Self {
+      max_idle_per_tunnel: DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_TUNNEL,
+      max_conns_per_tunnel: DEFAULT_UPSTREAM_POOL_MAX_CONNS_PER_TUNNEL,
+      max_streams_per_conn: DEFAULT_UPSTREAM_POOL_MAX_STREAMS_PER_CONN,
+      idle_timeout_secs: DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+      max_lifetime_secs: DEFAULT_UPSTREAM_POOL_MAX_LIFETIME_SECS,
+      drain_timeout_secs: DEFAULT_UPSTREAM_POOL_DRAIN_TIMEOUT_SECS,
+    }
+  }
+}
+
+impl UpstreamPoolConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !(1..=64).contains(&self.max_idle_per_tunnel) {
+      return Err(IntraxError::InvalidData(
+        "upstream_pool.max_idle_per_tunnel must be 1..=64".into(),
+      ));
+    }
+    if !(1..=1024).contains(&self.max_conns_per_tunnel) {
+      return Err(IntraxError::InvalidData(
+        "upstream_pool.max_conns_per_tunnel must be 1..=1024".into(),
+      ));
+    }
+    if !(1..=1000).contains(&self.max_streams_per_conn) {
+      return Err(IntraxError::InvalidData(
+        "upstream_pool.max_streams_per_conn must be 1..=1000".into(),
+      ));
+    }
+    if !(1..=3600).contains(&self.idle_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "upstream_pool.idle_timeout_secs must be 1..=3600".into(),
+      ));
+    }
+    if !(1..=86400).contains(&self.max_lifetime_secs) {
+      return Err(IntraxError::InvalidData(
+        "upstream_pool.max_lifetime_secs must be 1..=86400".into(),
+      ));
+    }
+    if self.drain_timeout_secs > 60 {
+      return Err(IntraxError::InvalidData(
+        "upstream_pool.drain_timeout_secs must be 0..=60".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
 /// 客户端本地拨号超时默认值（秒）；v0.12 可经 `local_dial_timeout_secs` 配置。
 pub const DEFAULT_LOCAL_DIAL_TIMEOUT_SECS: u64 = 10;
 
@@ -1695,6 +1791,8 @@ pub struct TunnelAccessRule {
   pub upstream_sni: Option<String>,
   /// v0.12：上游 TLS 的 CA 证书路径（PEM）；缺省使用内置根证书。
   pub upstream_ca_cert_path: Option<String>,
+  /// v0.12：上游连接复用池（默认 off；仅 HTTP/HTTPS 上游）。
+  pub upstream_pool: UpstreamPoolToggle,
 }
 
 fn valid_http_method(method: &str) -> bool {
@@ -3014,6 +3112,82 @@ mod tests {
       );
       assert!(lb.validate().is_err());
     }
+  }
+
+  #[test]
+  fn v012_upstream_pool_config_validation() {
+    let d = UpstreamPoolConfig::default();
+    assert_eq!(d.max_idle_per_tunnel, 8);
+    assert_eq!(d.max_conns_per_tunnel, 64);
+    assert_eq!(d.max_streams_per_conn, 100);
+    assert_eq!(d.idle_timeout_secs, 60);
+    assert_eq!(d.max_lifetime_secs, 600);
+    assert_eq!(d.drain_timeout_secs, 5);
+    assert!(d.validate().is_ok());
+    assert_eq!(UpstreamPoolToggle::default(), UpstreamPoolToggle::Off);
+    assert_eq!(
+      UpstreamPoolToggle::parse("on"),
+      Some(UpstreamPoolToggle::On)
+    );
+    assert_eq!(
+      UpstreamPoolToggle::parse("off"),
+      Some(UpstreamPoolToggle::Off)
+    );
+    assert_eq!(UpstreamPoolToggle::parse("ON"), None);
+    for (field, bad) in [
+      (
+        "max_idle_per_tunnel",
+        UpstreamPoolConfig {
+          max_idle_per_tunnel: 0,
+          ..d.clone()
+        },
+      ),
+      (
+        "max_conns_per_tunnel",
+        UpstreamPoolConfig {
+          max_conns_per_tunnel: 0,
+          ..d.clone()
+        },
+      ),
+      (
+        "max_streams_per_conn",
+        UpstreamPoolConfig {
+          max_streams_per_conn: 1001,
+          ..d.clone()
+        },
+      ),
+      (
+        "idle_timeout_secs",
+        UpstreamPoolConfig {
+          idle_timeout_secs: 0,
+          ..d.clone()
+        },
+      ),
+      (
+        "max_lifetime_secs",
+        UpstreamPoolConfig {
+          max_lifetime_secs: 0,
+          ..d.clone()
+        },
+      ),
+      (
+        "drain_timeout_secs",
+        UpstreamPoolConfig {
+          drain_timeout_secs: 61,
+          ..d.clone()
+        },
+      ),
+    ] {
+      assert!(bad.validate().is_err(), "{field} accepted {bad:?}");
+    }
+    assert!(
+      UpstreamPoolConfig {
+        drain_timeout_secs: 0,
+        ..d
+      }
+      .validate()
+      .is_ok()
+    );
   }
 
   #[test]

@@ -29,3 +29,4 @@ pub mod trace_context;
 pub mod udp;
 
 mod upstream;
+mod upstream_pool;

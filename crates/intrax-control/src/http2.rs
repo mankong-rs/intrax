@@ -11,7 +11,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use h2::client::SendRequest;
 use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
@@ -25,11 +24,11 @@ use crate::http::{
 };
 use crate::http_proxy::{
   FlowBuf, MAX_LINE_SIZE, ResponseFraming, ResponseHead, finish_http_event, parse_host_header,
-  parse_response_head, transform_response_headers,
+  parse_response_head, transform_response_headers, upstream_response_keep_alive,
 };
 use crate::inspector::parse_headers_from_head;
-use crate::server::{FlowCleanup, FlowExchange, ServerCore};
-use crate::upstream::{UpstreamIo, open_upstream, tls_wrap};
+use crate::server::ServerCore;
+use crate::upstream::UpstreamIo;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -637,96 +636,50 @@ async fn forward_h2_request(
     );
     return;
   }
-  let flow = match core
-    .open_http_flow(
-      key,
-      plan.request_id.as_deref(),
-      plan.trace.trace_id.as_deref(),
-    )
-    .await
-  {
-    Ok(f) => f,
-    Err(e) => {
-      let (status, extra): (u16, &[(&str, &str)]) = if e == "no healthy member" {
-        (503, &[("retry-after", "1")])
-      } else if e == "client quota exceeded" {
-        (429, &[])
-      } else {
-        (502, &[])
-      };
-      let _ = send_h2_error(&mut respond, status, extra, plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(status),
-        0,
-        0,
-        Some(format!("flow open failed: {e}")),
-      );
-      return;
-    }
-  };
-  // v0.12：上游 TLS（upstream_scheme = https）参数解析；配置错误直接 502。
-  let tls = match core.upstream_tls(&plan.rule, key, parsed.host.as_deref()) {
-    Ok(t) => t,
-    Err(e) => {
-      flow.mark_failed();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        part_request_bytes(&plan, 0),
-        0,
-        Some(format!("upstream tls config failed: {}", e.message())),
-      );
-      return;
-    }
-  };
   if plan.rule.upstream_http2 {
-    forward_h2_to_h2(core, plan, parsed, receiver, respond, flow, tls, protocol).await;
+    forward_h2_to_h2(core, key, plan, parsed, receiver, respond, protocol).await;
   } else {
-    forward_h2_to_h1(
-      core,
-      plan,
-      parsed,
-      &mut receiver,
-      respond,
-      flow,
-      tls,
-      protocol,
-    )
-    .await;
+    forward_h2_to_h1(core, key, plan, parsed, &mut receiver, respond, protocol).await;
+  }
+}
+
+fn h2_acquire_error(
+  e: &crate::upstream_pool::AcquireError,
+) -> (u16, Vec<(&'static str, &'static str)>, String) {
+  match e.flow_error() {
+    Some("no healthy member") => (
+      503,
+      vec![("retry-after", "1")],
+      format!("flow open failed: {}", e.message()),
+    ),
+    Some("client quota exceeded") => (
+      429,
+      Vec::new(),
+      format!("flow open failed: {}", e.message()),
+    ),
+    Some(_) => (
+      502,
+      Vec::new(),
+      format!("flow open failed: {}", e.message()),
+    ),
+    None => (
+      502,
+      Vec::new(),
+      format!("upstream connect failed: {}", e.message()),
+    ),
   }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_h2_to_h1(
   core: &ServerCore,
+  key: &TunnelKey,
   plan: ForwardPlan,
   parsed: crate::http_proxy::ParsedRequest,
   receiver: &mut RecvStream,
   mut respond: SendResponse<Bytes>,
-  flow: FlowExchange,
-  tls: Option<crate::upstream::UpstreamTls>,
   _protocol: &'static str,
 ) {
-  let mut upstream = match open_upstream(flow, tls, core.upstream_handshake_timeout()).await {
-    Ok(u) => u,
-    Err(e) => {
-      if e.is_alpn_mismatch() {
-        core.record_upstream_alpn_mismatch(&plan.tunnel);
-      }
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        part_request_bytes(&plan, 0),
-        0,
-        Some(format!("upstream connect failed: {}", e.message())),
-      );
-      return;
-    }
-  };
-  let flow = &mut upstream;
   let content_length: Option<u64> = parsed
     .headers
     .iter()
@@ -746,19 +699,100 @@ async fn forward_h2_to_h1(
       upstream_head = next;
     }
   }
-  let mut req_bytes = upstream_head.len() as u64;
-  if let Err(e) = flow.write_all(&upstream_head).await {
-    flow.mark_failed();
-    let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-    finish_h2_event(
-      &plan,
-      Some(502),
-      req_bytes,
-      0,
-      Some(format!("upstream write failed: {e}")),
-    );
-    return;
+  let idempotent =
+    matches!(parsed.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") && request_ended;
+  let request_host = parsed.host.as_deref();
+  let mut lease = match crate::upstream_pool::acquire_h1_upstream(
+    core,
+    key,
+    &plan.rule,
+    request_host,
+    plan.request_id.as_deref(),
+    plan.trace.trace_id.as_deref(),
+    true,
+  )
+  .await
+  {
+    Ok(l) => l,
+    Err(e) => {
+      if e.is_alpn_mismatch() {
+        core.record_upstream_alpn_mismatch(&plan.tunnel);
+      }
+      let (status, extra, msg) = h2_acquire_error(&e);
+      let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
+      finish_h2_event(
+        &plan,
+        Some(status),
+        part_request_bytes(&plan, 0),
+        0,
+        Some(msg),
+      );
+      return;
+    }
+  };
+  let mut req_bytes = 0u64;
+  let mut retried = false;
+  loop {
+    match lease.write_all(&upstream_head).await {
+      Ok(()) => {
+        req_bytes += upstream_head.len() as u64;
+        break;
+      }
+      Err(e) => {
+        let reused = lease.reused();
+        lease.mark_failed();
+        if reused && !retried && idempotent {
+          retried = true;
+          lease.release(false);
+          lease = match crate::upstream_pool::acquire_h1_upstream(
+            core,
+            key,
+            &plan.rule,
+            request_host,
+            plan.request_id.as_deref(),
+            plan.trace.trace_id.as_deref(),
+            false,
+          )
+          .await
+          {
+            Ok(l) => l,
+            Err(e2) => {
+              if e2.is_alpn_mismatch() {
+                core.record_upstream_alpn_mismatch(&plan.tunnel);
+              }
+              let (status, extra, msg) = h2_acquire_error(&e2);
+              let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
+              finish_h2_event(
+                &plan,
+                Some(status),
+                part_request_bytes(&plan, 0),
+                0,
+                Some(msg),
+              );
+              return;
+            }
+          };
+          continue;
+        }
+        lease.release(false);
+        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+        finish_h2_event(
+          &plan,
+          Some(502),
+          req_bytes,
+          0,
+          Some(format!("upstream write failed: {e}")),
+        );
+        return;
+      }
+    }
   }
+  if lease.reused()
+    && let Some(id) = plan.event_id
+  {
+    plan.inspector.set_upstream_reused(id, true);
+  }
+  let flow = &mut lease;
 
   // 转发请求体到 HTTP/1.1 上游（chunked 或固定 CL）。
   let mut body_total = 0u64;
@@ -860,10 +894,11 @@ async fn forward_h2_to_h1(
 
   // 读取上游 HTTP/1.1 响应头。
   let mut rbuf = FlowBuf::new();
-  let (head, framing) = loop {
+  let (head, framing, upstream_http10) = loop {
     let raw = match rbuf.read_head(flow).await {
       Ok(Some(raw)) => raw,
       Ok(None) => {
+        flow.mark_failed();
         let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
         finish_h2_event(
           &plan,
@@ -875,6 +910,7 @@ async fn forward_h2_to_h1(
         return;
       }
       Err(e) => {
+        flow.mark_failed();
         let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
         finish_h2_event(
           &plan,
@@ -886,6 +922,7 @@ async fn forward_h2_to_h1(
         return;
       }
     };
+    let upstream_http10 = raw.starts_with(b"HTTP/1.0");
     let (head, framing) = match parse_response_head(&raw, parsed.is_head()) {
       Ok(v) => v,
       Err(e) => {
@@ -904,7 +941,7 @@ async fn forward_h2_to_h1(
     if (100..200).contains(&head.status) && head.status != 101 {
       continue;
     }
-    break (head, framing);
+    break (head, framing, upstream_http10);
   };
   if head.status == 101 {
     flow.mark_failed();
@@ -938,6 +975,7 @@ async fn forward_h2_to_h1(
     }
   };
 
+  let response_reusable = !matches!(framing, ResponseFraming::UntilEof);
   let no_body = matches!(framing, ResponseFraming::NoBody | ResponseFraming::Fixed(0));
   if no_body {
     if let Err(e) = respond.send_response(resp, true) {
@@ -948,9 +986,16 @@ async fn forward_h2_to_h1(
         header_bytes,
         Some(format!("visitor response failed: {e}")),
       );
+      lease.release(false);
       return;
     }
     finish_h2_event(&plan, Some(status), req_bytes, header_bytes, None);
+    let leftover = rbuf.take_remaining();
+    let reusable = lease.is_pooled()
+      && !lease.failed_flag()
+      && upstream_response_keep_alive(upstream_http10, &head.headers)
+      && leftover.is_empty();
+    lease.release(reusable);
     return;
   }
   let mut stream = match respond.send_response(resp, false) {
@@ -963,6 +1008,7 @@ async fn forward_h2_to_h1(
         header_bytes,
         Some(format!("visitor response failed: {e}")),
       );
+      lease.release(false);
       return;
     }
   };
@@ -1126,122 +1172,14 @@ async fn forward_h2_to_h1(
     flow.mark_failed();
   }
   finish_h2_event(&plan, Some(status), req_bytes, resp_bytes, error);
+  let leftover = rbuf.take_remaining();
+  let reusable = lease.is_pooled()
+    && !lease.failed_flag()
+    && response_reusable
+    && upstream_response_keep_alive(upstream_http10, &head.headers)
+    && leftover.is_empty();
+  lease.release(reusable);
   let _ = _protocol;
-}
-
-// ---------- h2c 上游（gRPC/HTTP2 本地服务） ----------
-
-struct H2FlowBridge {
-  reader_task: tokio::task::JoinHandle<()>,
-  writer_task: tokio::task::JoinHandle<()>,
-  driver_task: tokio::task::JoinHandle<()>,
-  cleanup: Arc<FlowCleanup>,
-}
-
-impl H2FlowBridge {
-  fn abort(self) {
-    self.reader_task.abort();
-    self.writer_task.abort();
-    self.driver_task.abort();
-    drop(self.cleanup);
-  }
-}
-
-/// 在任意上游 IO 上完成 h2 客户端握手并启动连接驱动任务。
-async fn h2_client_over<IO>(
-  io: IO,
-  handshake_timeout: Duration,
-  cleanup: Arc<FlowCleanup>,
-) -> Result<(SendRequest<Bytes>, tokio::task::JoinHandle<()>), crate::upstream::UpstreamError>
-where
-  IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-  let (send_req, conn) = tokio::time::timeout(handshake_timeout, h2::client::handshake(io))
-    .await
-    .map_err(|_| crate::upstream::UpstreamError::Other("upstream h2 handshake timed out".into()))?
-    .map_err(|e| {
-      crate::upstream::UpstreamError::Other(format!("upstream h2 handshake failed: {e}"))
-    })?;
-  let driver_task = tokio::spawn(async move {
-    if let Err(e) = conn.await {
-      tracing::debug!("upstream h2 connection error: {e}");
-      cleanup.mark_failed();
-    }
-  });
-  Ok((send_req, driver_task))
-}
-
-async fn open_h2_upstream(
-  flow: FlowExchange,
-  tls: Option<crate::upstream::UpstreamTls>,
-  handshake_timeout: Duration,
-) -> Result<(SendRequest<Bytes>, H2FlowBridge), crate::upstream::UpstreamError> {
-  let (dr, dw, cleanup) = flow.into_halves();
-  let cleanup = Arc::new(cleanup);
-  let (h2_io, bridge) = tokio::io::duplex(64 * 1024);
-  let (mut br, mut bw) = tokio::io::split(bridge);
-  let cleanup_up = cleanup.clone();
-  let reader_task = tokio::spawn(async move {
-    let mut dr = dr;
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-      match dr.read(&mut buf).await {
-        Ok(0) => break,
-        Ok(n) => {
-          if bw.write_all(&buf[..n]).await.is_err() {
-            break;
-          }
-        }
-        Err(_) => {
-          cleanup_up.mark_failed();
-          break;
-        }
-      }
-    }
-    let _ = bw.shutdown().await;
-  });
-  let cleanup_down = cleanup.clone();
-  let writer_task = tokio::spawn(async move {
-    let mut dw = dw;
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-      match br.read(&mut buf).await {
-        Ok(0) => break,
-        Ok(n) => {
-          if dw.write(&buf[..n]).await.is_err() {
-            cleanup_down.mark_failed();
-            break;
-          }
-        }
-        Err(_) => break,
-      }
-    }
-    let _ = dw.shutdown().await;
-  });
-  let result = match tls {
-    None => h2_client_over(h2_io, handshake_timeout, cleanup.clone()).await,
-    Some(t) => match tls_wrap(h2_io, t, handshake_timeout).await {
-      Ok(io) => h2_client_over(io, handshake_timeout, cleanup.clone()).await,
-      Err(e) => Err(e),
-    },
-  };
-  match result {
-    Ok((send_req, driver_task)) => Ok((
-      send_req,
-      H2FlowBridge {
-        reader_task,
-        writer_task,
-        driver_task,
-        cleanup,
-      },
-    )),
-    Err(e) => {
-      cleanup.mark_failed();
-      reader_task.abort();
-      writer_task.abort();
-      Err(e)
-    }
-  }
 }
 
 fn strip_trailers_map(mut map: HeaderMap) -> HeaderMap {
@@ -1379,86 +1317,154 @@ fn h2_header_pairs(map: &HeaderMap) -> Result<Vec<(String, String)>, String> {
 #[allow(clippy::too_many_arguments)]
 async fn forward_h2_to_h2(
   core: &ServerCore,
+  key: &TunnelKey,
   plan: ForwardPlan,
   parsed: crate::http_proxy::ParsedRequest,
   mut receiver: RecvStream,
   mut respond: SendResponse<Bytes>,
-  flow: FlowExchange,
-  tls: Option<crate::upstream::UpstreamTls>,
   _protocol: &'static str,
 ) {
-  let cfg = core.http2_config();
-  let (send_req, bridge) = match open_h2_upstream(
-    flow,
-    tls,
-    Duration::from_secs(cfg.upstream_handshake_timeout_secs.max(1)),
+  if let Err(e) = build_h2_upstream_request(&plan, &parsed) {
+    let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+    finish_h2_event(&plan, Some(502), 0, 0, Some(e));
+    return;
+  }
+  let request_end = receiver.is_end_stream();
+  let request_host = parsed.host.as_deref();
+  let idempotent = matches!(parsed.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+  let mut lease = match crate::upstream_pool::acquire_h2_upstream(
+    core,
+    key,
+    &plan.rule,
+    request_host,
+    plan.request_id.as_deref(),
+    plan.trace.trace_id.as_deref(),
+    true,
   )
   .await
   {
-    Ok(v) => v,
+    Ok(l) => l,
     Err(e) => {
       if e.is_alpn_mismatch() {
         core.record_upstream_alpn_mismatch(&plan.tunnel);
       }
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        0,
-        0,
-        Some(format!("upstream connect failed: {}", e.message())),
-      );
+      let (status, extra, msg) = h2_acquire_error(&e);
+      let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
+      finish_h2_event(&plan, Some(status), 0, 0, Some(msg));
       return;
     }
   };
-
-  let request_end = receiver.is_end_stream();
-  let req = match build_h2_upstream_request(&plan, &parsed) {
-    Ok(r) => r,
-    Err(e) => {
-      bridge.cleanup.mark_failed();
-      bridge.abort();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(&plan, Some(502), 0, 0, Some(e));
-      return;
-    }
-  };
-  let mut send_req_ready = match send_req.ready().await {
-    Ok(s) => s,
-    Err(e) => {
-      bridge.cleanup.mark_failed();
-      bridge.abort();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        0,
-        0,
-        Some(format!("upstream h2 not ready: {e}")),
-      );
-      return;
-    }
-  };
-  let (response_fut, mut up_send) = match send_req_ready.send_request(req, request_end) {
-    Ok(v) => v,
-    Err(e) => {
-      bridge.cleanup.mark_failed();
-      bridge.abort();
-      let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
-      finish_h2_event(
-        &plan,
-        Some(502),
-        0,
-        0,
-        Some(format!("upstream h2 request failed: {e}")),
-      );
-      return;
+  let mut retried = false;
+  let (response_fut, mut up_send) = loop {
+    let send_req = match lease.send_handle() {
+      Some(s) => s,
+      None => {
+        lease.mark_failed();
+        if lease.reused() && !retried && idempotent && request_end {
+          retried = true;
+          lease.discard();
+          lease = match crate::upstream_pool::acquire_h2_upstream(
+            core,
+            key,
+            &plan.rule,
+            request_host,
+            plan.request_id.as_deref(),
+            plan.trace.trace_id.as_deref(),
+            false,
+          )
+          .await
+          {
+            Ok(l) => l,
+            Err(e) => {
+              if e.is_alpn_mismatch() {
+                core.record_upstream_alpn_mismatch(&plan.tunnel);
+              }
+              let (status, extra, msg) = h2_acquire_error(&e);
+              let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
+              finish_h2_event(&plan, Some(status), 0, 0, Some(msg));
+              return;
+            }
+          };
+          continue;
+        }
+        lease.discard();
+        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+        finish_h2_event(
+          &plan,
+          Some(502),
+          0,
+          0,
+          Some("upstream h2 connection unavailable".into()),
+        );
+        return;
+      }
+    };
+    let req = match build_h2_upstream_request(&plan, &parsed) {
+      Ok(r) => r,
+      Err(e) => {
+        lease.discard();
+        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+        finish_h2_event(&plan, Some(502), 0, 0, Some(e));
+        return;
+      }
+    };
+    let send_res = match send_req.ready().await {
+      Ok(mut ready) => match ready.send_request(req, request_end) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("upstream h2 request failed: {e}")),
+      },
+      Err(e) => Err(format!("upstream h2 not ready: {e}")),
+    };
+    match send_res {
+      Ok((response_fut, up_send)) => {
+        if lease.reused()
+          && let Some(id) = plan.event_id
+        {
+          plan.inspector.set_upstream_reused(id, true);
+        }
+        break (response_fut, up_send);
+      }
+      Err(msg) => {
+        let reused = lease.reused();
+        lease.mark_failed();
+        if reused && !retried && idempotent && request_end {
+          retried = true;
+          lease.discard();
+          lease = match crate::upstream_pool::acquire_h2_upstream(
+            core,
+            key,
+            &plan.rule,
+            request_host,
+            plan.request_id.as_deref(),
+            plan.trace.trace_id.as_deref(),
+            false,
+          )
+          .await
+          {
+            Ok(l) => l,
+            Err(e) => {
+              if e.is_alpn_mismatch() {
+                core.record_upstream_alpn_mismatch(&plan.tunnel);
+              }
+              let (status, extra, emsg) = h2_acquire_error(&e);
+              let _ = send_h2_error(&mut respond, status, &extra, plan.request_id.as_deref()).await;
+              finish_h2_event(&plan, Some(status), 0, 0, Some(emsg));
+              return;
+            }
+          };
+          continue;
+        }
+        lease.discard();
+        let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
+        finish_h2_event(&plan, Some(502), 0, 0, Some(msg));
+        return;
+      }
     }
   };
 
   let req_body_bytes = Arc::new(AtomicU64::new(0));
   let req_body_bytes_task = req_body_bytes.clone();
-  let cleanup_body = bridge.cleanup.clone();
+  let cleanup_body = lease.cleanup_arc();
   let body_task = if request_end {
     None
   } else {
@@ -1496,11 +1502,11 @@ async fn forward_h2_to_h2(
   let response = match tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, response_fut).await {
     Ok(Ok(r)) => r,
     Ok(Err(e)) => {
-      bridge.cleanup.mark_failed();
+      lease.mark_failed();
       if let Some(t) = &body_task {
         t.abort();
       }
-      bridge.abort();
+      lease.discard();
       let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
       finish_h2_event(
         &plan,
@@ -1512,11 +1518,11 @@ async fn forward_h2_to_h2(
       return;
     }
     Err(_) => {
-      bridge.cleanup.mark_failed();
+      lease.mark_failed();
       if let Some(t) = &body_task {
         t.abort();
       }
-      bridge.abort();
+      lease.discard();
       let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
       finish_h2_event(
         &plan,
@@ -1532,11 +1538,11 @@ async fn forward_h2_to_h2(
   let upstream_headers = match h2_header_pairs(response.headers()) {
     Ok(h) => h,
     Err(e) => {
-      bridge.cleanup.mark_failed();
+      lease.mark_failed();
       if let Some(t) = &body_task {
         t.abort();
       }
-      bridge.abort();
+      lease.discard();
       let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
       finish_h2_event(
         &plan,
@@ -1560,11 +1566,11 @@ async fn forward_h2_to_h2(
   let out_resp = match build_h2_response(status, &out_headers) {
     Ok(r) => r,
     Err(e) => {
-      bridge.cleanup.mark_failed();
+      lease.mark_failed();
       if let Some(t) = &body_task {
         t.abort();
       }
-      bridge.abort();
+      lease.discard();
       let _ = send_h2_error(&mut respond, 502, &[], plan.request_id.as_deref()).await;
       finish_h2_event(
         &plan,
@@ -1582,7 +1588,7 @@ async fn forward_h2_to_h2(
       if let Some(t) = &body_task {
         t.abort();
       }
-      bridge.abort();
+      lease.discard();
       finish_h2_event(
         &plan,
         Some(status),
@@ -1611,7 +1617,7 @@ async fn forward_h2_to_h2(
         resp_bytes += len as u64;
       }
       Some(Err(e)) => {
-        bridge.cleanup.mark_failed();
+        lease.mark_failed();
         error = Some(format!("upstream h2 response body error: {e}"));
         break;
       }
@@ -1631,7 +1637,7 @@ async fn forward_h2_to_h2(
         }
       }
       Err(e) => {
-        bridge.cleanup.mark_failed();
+        lease.mark_failed();
         error = Some(format!("upstream h2 trailers error: {e}"));
       }
     }
@@ -1651,9 +1657,10 @@ async fn forward_h2_to_h2(
       t.abort();
     }
   }
-  if error.is_some() {
+  let failed = error.is_some();
+  if failed {
     // 已经发送响应头后出错，尽力重置 visitor stream。
-    bridge.cleanup.mark_failed();
+    lease.mark_failed();
   }
   finish_h2_event(
     &plan,
@@ -1662,5 +1669,9 @@ async fn forward_h2_to_h2(
     resp_bytes,
     error,
   );
-  bridge.abort();
+  if failed {
+    lease.discard();
+  } else {
+    lease.release();
+  }
 }

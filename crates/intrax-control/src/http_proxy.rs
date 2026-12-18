@@ -15,7 +15,7 @@ use crate::http::{
 };
 use crate::inspector::{Inspector, parse_headers_from_head};
 use crate::server::ServerCore;
-use crate::upstream::{UpstreamIo, open_upstream};
+use crate::upstream::UpstreamIo;
 
 pub(crate) const MAX_HEAD_SIZE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
@@ -508,7 +508,7 @@ impl FlowBuf {
     }
   }
 
-  fn take_remaining(&mut self) -> Vec<u8> {
+  pub(crate) fn take_remaining(&mut self) -> Vec<u8> {
     let out = self.data[self.pos..].to_vec();
     self.data.clear();
     self.pos = 0;
@@ -1084,6 +1084,48 @@ where
   }
 }
 
+fn method_idempotent(method: &str) -> bool {
+  matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
+}
+
+/// v0.12：上游 HTTP/1.1 响应是否允许保持连接（HTTP/1.1 默认保持；`Connection: close` 或 HTTP/1.0 未声明 keep-alive 关闭）。
+pub(crate) fn upstream_response_keep_alive(http10: bool, headers: &[(String, String)]) -> bool {
+  let mut keep = !http10;
+  for (k, v) in headers {
+    if !k.eq_ignore_ascii_case("connection") {
+      continue;
+    }
+    for token in v.split(',') {
+      let t = token.trim();
+      if t.eq_ignore_ascii_case("close") {
+        return false;
+      }
+      if t.eq_ignore_ascii_case("keep-alive") {
+        keep = true;
+      }
+    }
+  }
+  keep
+}
+
+fn acquire_status(
+  e: &crate::upstream_pool::AcquireError,
+) -> (u16, &'static str, Vec<(&'static str, &'static str)>) {
+  match e.flow_error() {
+    Some("no healthy member") => (503, "Service Unavailable", vec![("Retry-After", "1")]),
+    Some("client quota exceeded") => (429, "Too Many Requests", vec![]),
+    _ => (502, "Bad Gateway", vec![]),
+  }
+}
+
+fn acquire_event_message(e: &crate::upstream_pool::AcquireError) -> String {
+  if e.flow_error().is_some() {
+    format!("flow open failed: {}", e.message())
+  } else {
+    format!("upstream connect failed: {}", e.message())
+  }
+}
+
 async fn handle_forward<S>(
   conn: &mut ConnBuf<S>,
   core: &ServerCore,
@@ -1101,23 +1143,25 @@ where
   let mut req_bytes = 0u64;
   let mut resp_bytes = 0u64;
 
-  let flow = match core
-    .open_http_flow(
-      key,
-      plan.request_id.as_deref(),
-      plan.trace.trace_id.as_deref(),
-    )
-    .await
+  let idempotent = method_idempotent(&req.method);
+  let request_host = req.host.as_deref();
+  let mut lease = match crate::upstream_pool::acquire_h1_upstream(
+    core,
+    key,
+    &plan.rule,
+    request_host,
+    plan.request_id.as_deref(),
+    plan.trace.trace_id.as_deref(),
+    true,
+  )
+  .await
   {
-    Ok(f) => f,
+    Ok(l) => l,
     Err(e) => {
-      let (status, reason, extra): (u16, &str, Vec<(&str, &str)>) = if e == "no healthy member" {
-        (503, "Service Unavailable", vec![("Retry-After", "1")])
-      } else if e == "client quota exceeded" {
-        (429, "Too Many Requests", vec![])
-      } else {
-        (502, "Bad Gateway", vec![])
-      };
+      if e.is_alpn_mismatch() {
+        core.record_upstream_alpn_mismatch(&plan.tunnel);
+      }
+      let (status, reason, extra) = acquire_status(&e);
       let _ = conn
         .write_all(&access::error_response(
           status,
@@ -1132,90 +1176,97 @@ where
         &tunnel,
         started,
         None,
-        status as u64,
-        0,
-        Some(format!("flow open failed: {e}")),
-      );
-      return false;
-    }
-  };
-  // v0.12：上游 TLS（upstream_scheme = https）在服务端经流握手；配置错误直接 502。
-  let tls = match core.upstream_tls(&plan.rule, key, req.host.as_deref()) {
-    Ok(t) => t,
-    Err(e) => {
-      flow.mark_failed();
-      let _ = conn
-        .write_all(&access::error_response(
-          502,
-          "Bad Gateway",
-          &[],
-          plan.request_id.as_deref(),
-        ))
-        .await;
-      finish_http_event(
-        &inspector,
-        event_id,
-        &tunnel,
-        started,
-        None,
         0,
         0,
-        Some(format!("upstream tls config failed: {}", e.message())),
-      );
-      return false;
-    }
-  };
-  let mut flow = match open_upstream(flow, tls, core.upstream_handshake_timeout()).await {
-    Ok(f) => f,
-    Err(e) => {
-      if e.is_alpn_mismatch() {
-        core.record_upstream_alpn_mismatch(&plan.tunnel);
-      }
-      let _ = conn
-        .write_all(&access::error_response(
-          502,
-          "Bad Gateway",
-          &[],
-          plan.request_id.as_deref(),
-        ))
-        .await;
-      finish_http_event(
-        &inspector,
-        event_id,
-        &tunnel,
-        started,
-        None,
-        0,
-        0,
-        Some(format!("upstream connect failed: {}", e.message())),
+        Some(acquire_event_message(&e)),
       );
       return false;
     }
   };
 
-  if let Err(e) = flow.write_all(&plan.upstream_head).await {
-    flow.mark_failed();
-    let _ = conn
-      .write_all(&access::error_response(
-        502,
-        "Bad Gateway",
-        &[],
-        plan.request_id.as_deref(),
-      ))
-      .await;
-    finish_http_event(
-      &inspector,
-      event_id,
-      &tunnel,
-      started,
-      None,
-      plan.upstream_head.len() as u64,
-      0,
-      Some(format!("upstream write failed: {e}")),
-    );
-    return false;
+  // 请求头必须在任何请求字节写入前完成；复用连接上幂等方法写头失败时在新连接重试一次。
+  let mut retried = false;
+  loop {
+    match lease.write_all(&plan.upstream_head).await {
+      Ok(()) => {
+        req_bytes += plan.upstream_head.len() as u64;
+        break;
+      }
+      Err(e) => {
+        let reused = lease.reused();
+        lease.mark_failed();
+        if reused && !retried && idempotent {
+          retried = true;
+          lease.release(false);
+          lease = match crate::upstream_pool::acquire_h1_upstream(
+            core,
+            key,
+            &plan.rule,
+            request_host,
+            plan.request_id.as_deref(),
+            plan.trace.trace_id.as_deref(),
+            false,
+          )
+          .await
+          {
+            Ok(l) => l,
+            Err(e2) => {
+              if e2.is_alpn_mismatch() {
+                core.record_upstream_alpn_mismatch(&plan.tunnel);
+              }
+              let (status, reason, extra) = acquire_status(&e2);
+              let _ = conn
+                .write_all(&access::error_response(
+                  status,
+                  reason,
+                  &extra,
+                  plan.request_id.as_deref(),
+                ))
+                .await;
+              finish_http_event(
+                &inspector,
+                event_id,
+                &tunnel,
+                started,
+                None,
+                0,
+                0,
+                Some(acquire_event_message(&e2)),
+              );
+              return false;
+            }
+          };
+          continue;
+        }
+        lease.release(false);
+        let _ = conn
+          .write_all(&access::error_response(
+            502,
+            "Bad Gateway",
+            &[],
+            plan.request_id.as_deref(),
+          ))
+          .await;
+        finish_http_event(
+          &inspector,
+          event_id,
+          &tunnel,
+          started,
+          None,
+          plan.upstream_head.len() as u64,
+          0,
+          Some(format!("upstream write failed: {e}")),
+        );
+        return false;
+      }
+    }
   }
-  req_bytes += plan.upstream_head.len() as u64;
+  if lease.reused()
+    && let Some(id) = event_id
+  {
+    inspector.set_upstream_reused(id, true);
+  }
+  let mut flow = &mut lease;
 
   if plan.expect_continue
     && conn
@@ -1270,7 +1321,7 @@ where
   }
 
   let mut rbuf = FlowBuf::new();
-  let (head, framing) = loop {
+  let (head, framing, upstream_http10) = loop {
     let raw = match rbuf.read_head(&mut flow).await {
       Ok(Some(raw)) => raw,
       Ok(None) => {
@@ -1296,6 +1347,7 @@ where
         return false;
       }
       Err(e) => {
+        flow.mark_failed();
         let _ = conn
           .write_all(&access::error_response(
             502,
@@ -1317,6 +1369,7 @@ where
         return false;
       }
     };
+    let upstream_http10 = raw.starts_with(b"HTTP/1.0");
     let (resp, framing) = match parse_response_head(&raw, plan.method_is_head) {
       Ok(v) => v,
       Err(e) => {
@@ -1345,7 +1398,7 @@ where
     if (100..200).contains(&resp.status) && resp.status != 101 {
       continue;
     }
-    break (resp, framing);
+    break (resp, framing, upstream_http10);
   };
 
   let status = head.status;
@@ -1524,7 +1577,14 @@ where
     resp_bytes,
     None,
   );
-  drop(flow);
+  let leftover = rbuf.take_remaining();
+  let reusable = lease.is_pooled()
+    && !plan.upgrade_requested
+    && response_reusable
+    && upstream_response_keep_alive(upstream_http10, &head.headers)
+    && leftover.is_empty()
+    && !lease.failed_flag();
+  lease.release(reusable);
   keep_alive_out
 }
 

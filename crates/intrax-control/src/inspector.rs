@@ -211,6 +211,9 @@ pub struct RequestEvent {
   /// v0.11：W3C trace-id（可选）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub trace_id: Option<String>,
+  /// v0.12：本请求是否复用了上游连接池中的连接。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub upstream_reused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -539,6 +542,7 @@ impl Inspector {
         error,
         protocol: meta.protocol,
         trace_id: meta.trace_id,
+        upstream_reused: false,
       },
       true,
     )
@@ -580,6 +584,7 @@ impl Inspector {
         error: None,
         protocol: meta.protocol,
         trace_id: meta.trace_id,
+        upstream_reused: false,
       },
       false,
     )
@@ -598,6 +603,14 @@ impl Inspector {
       if response_headers.is_some() {
         ev.response_headers = response_headers;
       }
+    }
+  }
+
+  /// v0.12：记录该请求是否复用上游连接池连接（Inspector `upstream_reused`）。
+  pub fn set_upstream_reused(&self, id: u64, reused: bool) {
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ev) = st.events.iter_mut().rev().find(|e| e.id == id) {
+      ev.upstream_reused = reused;
     }
   }
 

@@ -73,6 +73,8 @@ dashboard_bind = "127.0.0.1"
 # upstream_scheme = "https"           # http（默认）| https
 # upstream_sni = "api.internal"       # 可选；上游证书 SNI/校验名，缺省取隧道 domain（通配符隧道用访客 Host）
 # upstream_ca_cert_path = "/etc/intrax/upstream-ca.pem" # 可选；自签/私有 CA（PEM）；缺省使用内置根证书；无跳过校验开关
+# v0.12：该隧道上游连接复用池（默认 off；h2c/TLS h2 连接多路复用，HTTP/1.1 keep-alive 连接独占复用）
+# upstream_pool = "on"               # off（默认）| on
 # 禁止逐跳/帧界定/转发敏感头（Host/Connection/Content-Length/Transfer-Encoding/Upgrade/X-Forwarded-*/X-Request-Id 等）。
 
 
@@ -85,6 +87,15 @@ dashboard_bind = "127.0.0.1"
 # max_concurrent_streams = 128       # 1..=1024
 # max_header_list_size = 32768       # 4096..=131072
 # upstream_handshake_timeout_secs = 5 # 1..=30
+
+# v0.12：上游连接复用池（需按隧道 [access.tunnels."..."] upstream_pool = "on" 启用；默认关闭）
+# [upstream_pool]
+# max_idle_per_tunnel = 8           # 1..=64：每隧道空闲连接上限（刻意较小，避免挤占 max_flows）
+# max_conns_per_tunnel = 64         # 1..=1024：每隧道 pooled 连接上限（含在用）；达到后最多等待 drain_timeout_secs 再开溢出连接
+# max_streams_per_conn = 100        # 1..=1000：每 h2 pooled 连接并发流上限（与上游 SETTINGS 取小）
+# idle_timeout_secs = 60            # 1..=3600：空闲连接回收
+# max_lifetime_secs = 600           # 1..=86400：连接最长生命周期
+# drain_timeout_secs = 5            # 0..=60：成员移除/会话断开/h2 排空等待上限
 
 # v0.11：隧道分组负载均衡与健康检查（协议 v1.4；仅配置 group 的隧道启用多成员，旧服务端/客户端 fail-closed）
 # 同键成员需同 group/同 tls_terminate；UDP 不支持分组；TCP 分组必须显式 public_port。

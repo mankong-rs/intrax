@@ -435,6 +435,8 @@ pub struct ServerCore {
   upstream_tls_cache: Arc<crate::upstream::UpstreamTlsCache>,
   /// v0.12：`intrax_http_upstream_alpn_mismatch_total{tunnel}` 计数。
   upstream_alpn_mismatch: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
+  /// v0.12：上游连接复用池（`[upstream_pool]` + 规则 `upstream_pool = "on"`）。
+  upstream_pool: Arc<crate::upstream_pool::UpstreamPool>,
   /// v0.12：LB 健康转换告警分发器（未启用告警时 None）。
   alerts: Option<crate::alerts::AlertDispatcher>,
 }
@@ -476,6 +478,14 @@ pub(crate) struct FlowCleanup {
 impl FlowCleanup {
   pub(crate) fn mark_failed(&self) {
     self.failed.store(true, Ordering::Relaxed);
+  }
+
+  pub(crate) fn is_failed(&self) -> bool {
+    self.failed.load(Ordering::Relaxed)
+  }
+
+  pub(crate) fn owner(&self) -> &str {
+    &self.lb_owner
   }
 }
 
@@ -1990,6 +2000,24 @@ impl ServerCore {
     *self.access.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     // 上游 TLS 配置（CA/SNI/ALPN）随访问规则变化，清空缓存以便重新读取 CA 文件。
     self.upstream_tls_cache.clear();
+    // 池化连接绑定旧规则（scheme/SNI/CA/pool 开关），规则热更新后全部排空。
+    self.upstream_pool.drain(None, None);
+  }
+
+  pub(crate) fn upstream_pool(&self) -> &Arc<crate::upstream_pool::UpstreamPool> {
+    &self.upstream_pool
+  }
+
+  /// v0.12：池化连接复用前确认成员仍注册且当前可被选择（不修改 half-open 名额）。
+  pub(crate) async fn pool_owner_available(&self, key: &TunnelKey, owner: &str, now: u64) -> bool {
+    if self.registry.read().await.member(key, owner).is_none() {
+      return false;
+    }
+    self
+      .lb_runtime
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .selectable(key, owner, now)
   }
 
   /// v0.12：按访问规则解析上游 TLS 参数（`upstream_scheme = https` 时返回 Some）。
@@ -2031,6 +2059,7 @@ impl ServerCore {
         n
       ));
     }
+    out.push_str(&self.upstream_pool.render_prometheus());
     out
   }
 
@@ -2752,6 +2781,7 @@ impl ServerCore {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove_member(&key, &owner);
+                          self.upstream_pool.drain(Some(&key), Some(&owner));
                           self.audit(
                             "tunnel.reject",
                             actor.clone(),
@@ -2815,6 +2845,7 @@ impl ServerCore {
                           .lock()
                           .unwrap_or_else(|e| e.into_inner())
                           .remove_member(&key, &owner);
+                        self.upstream_pool.drain(Some(&key), Some(&owner));
                         self.audit(
                           "tunnel.reject",
                           actor.clone(),
@@ -2869,6 +2900,7 @@ impl ServerCore {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove_member(&tunnel_key, &owner);
+                  self.upstream_pool.drain(Some(&tunnel_key), Some(&owner));
                   match removed {
                     Some((_member, false)) => {
                       let remaining = self.registry.read().await.members(&tunnel_key).len();
@@ -2963,6 +2995,7 @@ impl ServerCore {
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .remove_owner(&owner);
+    self.upstream_pool.drain(None, Some(&owner));
     for (key, _member, empty) in removed_members {
       if empty {
         self.routes.write().await.remove(&key);
@@ -3257,6 +3290,7 @@ impl Server {
         lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
         upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
         upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        upstream_pool: crate::upstream_pool::UpstreamPool::new(config.upstream_pool.clone()),
         alerts: None,
         trace_context: config.telemetry.trace_context,
       },
@@ -3579,6 +3613,7 @@ mod session_tests {
       lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
       upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
       upstream_alpn_mismatch: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+      upstream_pool: crate::upstream_pool::UpstreamPool::new(Default::default()),
       alerts: None,
       trace_context: TraceContextMode::Off,
     }

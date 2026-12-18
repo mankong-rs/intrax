@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use intrax_core::TunnelKey;
-use intrax_core::config::{CookieSecureMode, TunnelAccessRule};
+use intrax_core::config::{CookieSecureMode, TunnelAccessRule, UpstreamPoolToggle};
 use tokio::net::TcpListener;
 
 use crate::access::{self, basic_auth_enabled, basic_auth_ok, method_allowed, parse_request_line};
@@ -435,6 +435,9 @@ fn build_upstream_head_with_trace(
   }
   if parsed.upgrade {
     out.push_str("Connection: Upgrade\r\n");
+  } else if rule.upstream_pool == UpstreamPoolToggle::On {
+    // v0.12：池化 HTTP/1.1 上游保持长连接（响应完整且上游未要求关闭时归还池）。
+    out.push_str("Connection: keep-alive\r\n");
   } else {
     out.push_str("Connection: close\r\n");
   }

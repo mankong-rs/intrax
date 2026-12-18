@@ -675,6 +675,10 @@ export function Inspector() {
                 <DetailField label="user_agent" value={selected.user_agent ?? "—"} />
                 <DetailField label="protocol" value={selected.protocol ?? "—"} />
                 <DetailField label="trace_id" value={selected.trace_id ?? "—"} />
+                <DetailField
+                  label="upstream_reused"
+                  value={selected.upstream_reused ? "true" : "false"}
+                />
               </div>
               {selected.error ? (
                 <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 font-mono text-xs text-destructive">

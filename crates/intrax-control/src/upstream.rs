@@ -50,6 +50,12 @@ pub(crate) trait UpstreamIo: AsyncRead + AsyncWrite + Unpin + Send {
   fn mark_failed(&self);
 }
 
+impl<T: UpstreamIo + ?Sized> UpstreamIo for &mut T {
+  fn mark_failed(&self) {
+    (**self).mark_failed();
+  }
+}
+
 /// 已解析并缓存的上游 TLS 参数。
 #[derive(Clone)]
 pub(crate) struct UpstreamTls {
@@ -315,6 +321,12 @@ pub(crate) struct UpstreamConn {
   io: UpstreamIoInner,
   _bridge: BridgeTasks,
   cleanup: Arc<FlowCleanup>,
+}
+
+impl UpstreamConn {
+  pub(crate) fn cleanup_arc(&self) -> Arc<FlowCleanup> {
+    self.cleanup.clone()
+  }
 }
 
 impl UpstreamIo for UpstreamConn {

@@ -295,6 +295,22 @@ upstream_ca_cert_path = "/etc/intrax/upstream-ca.pem" # 可选；自签/私有 C
 
   ALPN 随 `upstream_http2`：`true` 仅 `h2`，`false` 仅 `http/1.1`；`upstream_http2=true` 但对端未协商到 `h2` 返回 502 并计入 `intrax_http_upstream_alpn_mismatch_total{tunnel}`（不静默降级）。`config validate --check-files` 校验 `upstream_ca_cert_path` 可解析。
 
+- 上游连接复用池（v0.12 M4.2，默认关闭）：在目标隧道上配置 `[access.tunnels."https:api.example.com"] upstream_pool = "on"` 后，同一 `(隧道键, 成员 owner, 上游地址, 协议)` 复用服务端经隧道 flow 建立的上游连接，减少每请求新建 flow 与上游握手的额外 RTT：
+  - h2 上游（`upstream_http2=true`）：单连接多路复用，多个访客请求只开新流；每连接并发流上限取 `[upstream_pool] max_streams_per_conn` 与上游 SETTINGS 较小值。
+  - HTTP/1.1 上游：请求头改为 `Connection: keep-alive`，连接独占借出；仅响应完整、上游未要求关闭且无额外缓冲字节时归还，否则淘汰。达到 `max_conns_per_tunnel` 且无空闲连接时最多等待 `drain_timeout_secs`，超时后打开一条不归还的溢出连接。
+  - 池化连接本身占用该客户端的一个 flow 名额（经同一 `open_http_flow` 配额/计量路径），隧道级字节计量不变；每请求字节数仍由 HTTP 层记录给 Inspector。连接级错误（GOAWAY/IO/握手失败）立即淘汰且只计一次成员被动失败；仅方法幂等（GET/HEAD/OPTIONS/TRACE）且尚未写入请求字节的复用过连接失败会在新连接重试一次。101/Upgrade 连接离开池转为独占。成员移除、隧道注销、会话断开与访问规则热更新会排空对应连接（h2 先停止新流，在途请求最多等待 `drain_timeout_secs`）。
+  - 观测：Inspector 事件 `upstream_reused`；Prometheus `intrax_http_upstream_pool_connections{tunnel,state="idle|active"}`、`intrax_http_upstream_reuse_total{tunnel,reused="true|false"}`。
+
+```toml
+[upstream_pool]
+max_idle_per_tunnel = 8      # 1..=64：每隧道空闲连接上限
+max_conns_per_tunnel = 64    # 1..=1024：每隧道 pooled 连接上限（含在用）
+max_streams_per_conn = 100   # 1..=1000：每 h2 pooled 连接并发流上限（与上游 SETTINGS 取小）
+idle_timeout_secs = 60       # 1..=3600
+max_lifetime_secs = 600      # 1..=86400
+drain_timeout_secs = 5       # 0..=60
+```
+
 - 已知限制：不支持 HTTP/3、h2 WebSocket（RFC 8441）、CONNECT 隧道；HTTP/1.1 访客访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游。
 
 - v0.12 LB 观测与探测补强：`[lb] health_success_threshold`（默认 1，1..=10，连续成功达标才恢复）；`[lb.tunnels."<key>"]` 可配 `health_http_version`（`auto`/`http1`/`h2`）、`health_scheme`（`http`/`https`，复用访问规则 `upstream_ca_cert_path`/`upstream_sni`）、`health_host`、`health_method`（`GET`/`HEAD`）、`health_grpc_service`（gRPC Health/Check，需 h2，期望 `grpc-status: 0`）。OTLP 增加 `intrax.lb.*` 指标（members/members_healthy/health_checks_total/selections_total/health_transitions_total），Prometheus 增加 `intrax_lb_health_transitions_total`、`intrax_lb_probe_duration_seconds` 直方图；成员视图含 `last_probe_latency_ms`。`[alerts] lb_transitions`（默认 true）与 `lb_min_interval_secs`（默认 60）控制 `lb.member_unhealthy`/`lb.member_recovered`/`lb.no_healthy_member` 告警；`GET /api/v1/lb/events?limit=` 返回最近 200 条健康转换事件。

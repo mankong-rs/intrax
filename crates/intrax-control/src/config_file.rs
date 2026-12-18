@@ -6,7 +6,7 @@ use intrax_core::config::{
   DnsProviderKind, FailbackMode, HealthHttpVersion, HealthMethod, HealthScheme, Http2Config,
   IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig,
   LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
-  TraceContextMode, TunnelAccessRule, UpstreamScheme,
+  TraceContextMode, TunnelAccessRule, UpstreamPoolConfig, UpstreamPoolToggle, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -629,6 +629,18 @@ pub struct TunnelAccessToml {
   pub upstream_sni: Option<String>,
   #[serde(default)]
   pub upstream_ca_cert_path: Option<String>,
+  #[serde(default)]
+  pub upstream_pool: Option<String>,
+}
+
+fn parse_upstream_pool_toggle(value: Option<String>) -> Result<UpstreamPoolToggle, String> {
+  match value.as_deref() {
+    None | Some("off") => Ok(UpstreamPoolToggle::Off),
+    Some("on") => Ok(UpstreamPoolToggle::On),
+    Some(other) => Err(format!(
+      "upstream_pool must be \"off\" or \"on\" (got {other:?})"
+    )),
+  }
 }
 
 /// `upstream_scheme` 取值：`http`（默认）/ `https`。
@@ -648,6 +660,8 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
     .into_iter()
     .map(|(id, r)| {
       let upstream_scheme = parse_upstream_scheme(r.upstream_scheme)
+        .map_err(|e| format!("access.tunnels.{id}: {e}"))?;
+      let upstream_pool = parse_upstream_pool_toggle(r.upstream_pool)
         .map_err(|e| format!("access.tunnels.{id}: {e}"))?;
       Ok((
         id,
@@ -669,6 +683,7 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
           upstream_scheme,
           upstream_sni: r.upstream_sni,
           upstream_ca_cert_path: r.upstream_ca_cert_path,
+          upstream_pool,
         },
       ))
     })
@@ -753,6 +768,39 @@ pub struct ServerToml {
   pub http2: Http2Toml,
   #[serde(default)]
   pub lb: LbToml,
+  #[serde(default)]
+  pub upstream_pool: UpstreamPoolToml,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamPoolToml {
+  #[serde(default)]
+  pub max_idle_per_tunnel: Option<usize>,
+  #[serde(default)]
+  pub max_conns_per_tunnel: Option<usize>,
+  #[serde(default)]
+  pub max_streams_per_conn: Option<usize>,
+  #[serde(default)]
+  pub idle_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub max_lifetime_secs: Option<u64>,
+  #[serde(default)]
+  pub drain_timeout_secs: Option<u64>,
+}
+
+fn parse_upstream_pool(t: UpstreamPoolToml) -> Result<UpstreamPoolConfig, String> {
+  let d = UpstreamPoolConfig::default();
+  let cfg = UpstreamPoolConfig {
+    max_idle_per_tunnel: t.max_idle_per_tunnel.unwrap_or(d.max_idle_per_tunnel),
+    max_conns_per_tunnel: t.max_conns_per_tunnel.unwrap_or(d.max_conns_per_tunnel),
+    max_streams_per_conn: t.max_streams_per_conn.unwrap_or(d.max_streams_per_conn),
+    idle_timeout_secs: t.idle_timeout_secs.unwrap_or(d.idle_timeout_secs),
+    max_lifetime_secs: t.max_lifetime_secs.unwrap_or(d.max_lifetime_secs),
+    drain_timeout_secs: t.drain_timeout_secs.unwrap_or(d.drain_timeout_secs),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
 }
 
 #[derive(Deserialize, Default)]
@@ -976,6 +1024,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     oidc: parse_oidc(t.oidc)?,
     http2: parse_http2(t.http2)?,
     lb: parse_lb(t.lb)?,
+    upstream_pool: parse_upstream_pool(t.upstream_pool)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -2244,6 +2293,45 @@ public_port = 2222
     for extra in invalid {
       let bad = format!("{SERVER_TOML}\n{extra}");
       assert!(parse_server_toml(&bad).is_err(), "extra={extra}");
+    }
+  }
+
+  #[test]
+  fn parse_v012_upstream_pool_config() {
+    let toml = format!(
+      "{SERVER_TOML}\n[upstream_pool]\nmax_idle_per_tunnel = 2\nmax_conns_per_tunnel = 16\nmax_streams_per_conn = 32\nidle_timeout_secs = 5\nmax_lifetime_secs = 30\ndrain_timeout_secs = 0\n[access.tunnels.\"https:api.example.com\"]\nupstream_pool = \"on\"\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert_eq!(cfg.upstream_pool.max_idle_per_tunnel, 2);
+    assert_eq!(cfg.upstream_pool.max_conns_per_tunnel, 16);
+    assert_eq!(cfg.upstream_pool.max_streams_per_conn, 32);
+    assert_eq!(cfg.upstream_pool.idle_timeout_secs, 5);
+    assert_eq!(cfg.upstream_pool.max_lifetime_secs, 30);
+    assert_eq!(cfg.upstream_pool.drain_timeout_secs, 0);
+    assert_eq!(
+      cfg.access.tunnels["https:api.example.com"].upstream_pool,
+      UpstreamPoolToggle::On
+    );
+    let (dflt, _) = parse_server_toml(&format!(
+      "{SERVER_TOML}\n[access.tunnels.\"http:app.example.com\"]\nallow_methods = [\"GET\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(dflt.upstream_pool, UpstreamPoolConfig::default());
+    assert_eq!(
+      dflt.access.tunnels["http:app.example.com"].upstream_pool,
+      UpstreamPoolToggle::Off
+    );
+    for bad in [
+      "[access.tunnels.\"http:a\"]\nupstream_pool = \"yes\"\n",
+      "[upstream_pool]\nmax_idle_per_tunnel = 0\n",
+      "[upstream_pool]\nmax_conns_per_tunnel = 0\n",
+      "[upstream_pool]\nmax_streams_per_conn = 0\n",
+      "[upstream_pool]\nidle_timeout_secs = 0\n",
+      "[upstream_pool]\nmax_lifetime_secs = 0\n",
+      "[upstream_pool]\ndrain_timeout_secs = 61\n",
+    ] {
+      let input = format!("{SERVER_TOML}\n{bad}");
+      assert!(parse_server_toml(&input).is_err(), "accepted: {bad}");
     }
   }
 
