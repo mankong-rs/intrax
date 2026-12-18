@@ -712,9 +712,9 @@ mod tests {
     )
     .unwrap();
     assert!(!token.is_empty());
+    let registry_toml = registry.display().to_string().replace('\\', "/");
     let initial_text = format!(
-      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"secret\"\nledger_flush_secs = 60\n[auth]\nmode = \"registry\"\nregistry_file = \"{}\"\n",
-      registry.display()
+      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"secret\"\nledger_flush_secs = 60\n[auth]\nmode = \"registry\"\nregistry_file = \"{registry_toml}\"\n"
     );
     std::fs::write(&path, &initial_text).unwrap();
     let (initial, _) = parse_server_toml(&initial_text).unwrap();
