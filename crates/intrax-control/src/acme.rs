@@ -1654,7 +1654,13 @@ mod tests {
   fn status_snapshot_reports_challenge_and_hook_configuration() {
     let mut cfg = test_cfg();
     cfg.challenge = AcmeChallengeType::Dns01;
-    cfg.dns_hook = Some("/usr/local/bin/dns-hook".into());
+    // 仅检查“已配置”：用各平台都是绝对路径的临时目录，避免硬编码 Unix 路径。
+    cfg.dns_hook = Some(
+      std::env::temp_dir()
+        .join("dns-hook")
+        .to_string_lossy()
+        .into_owned(),
+    );
     let snap = AcmeStatus::new(&cfg).snapshot();
     assert_eq!(snap.challenge, "dns-01");
     assert!(snap.dns_hook_configured);

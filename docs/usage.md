@@ -304,7 +304,7 @@ health_expected_status_max = 299
 - 客户端在 `[[tunnels]]` 增加 `group = "web"`；多个客户端以相同隧道键（同域名/端口）与同组名注册即加入同一组（同组 `tls_terminate` 必须一致；UDP 不支持分组；TCP 分组必须显式 `public_port`）。未配置 `group` 的隧道保持原有单成员冲突语义。
 - 协议 v1.4 新增能力位 `EXT_TUNNEL_GROUP`；带 `group` 的隧道在协商版本 <1.4 或服务端不支持时拒绝（`ERR_TUNNEL_GROUP=15`），非分组隧道仍兼容 v1.3。
 - 选中成员后按该成员客户端配额检查并归属流量/流计数/Inspector；全不健康 HTTP/2 返回 503（Retry-After: 1）、HTTP/1 返回 503、TCP 关闭连接。被动失败来源含建流错误、流等待超时、上游连接/响应头失败、h2c 握手失败、relay 错误（正常 4xx/5xx 与访客策略拒绝不计）。
-- `health_interval_secs>0` 时后台主动探测：TCP 建流探测、HTTP/HTTPS `health_path` 探测（GET HTTP/1.1，校验状态区间，不读取正文；本地服务仅支持 h2c 时请用 TCP 建流/仅被动），探测 flow 绕过策略/配额/限速/账本/Inspector/连接指标。状态转换写审计 `lb.member_unhealthy`/`lb.member_recovered`；成员加入/离开写 `lb.member_join`/`lb.member_leave`；指标 `intrax_lb_members{key}`、`intrax_lb_members_healthy{key}`、`intrax_lb_health_checks_total{key,result}`、`intrax_lb_selections_total{key,member_result}`。
+- `health_interval_secs>0` 时后台主动探测：TCP 建流探测（v0.11.3 起客户端在本地拨号成功后才打开数据流，后端拒绝连接或不可达均判失败；v0.11.2 及更早客户端先开流后拨号，探测可能把不可达后端判为健康）、HTTP/HTTPS `health_path` 探测（GET HTTP/1.1，校验状态区间，不读取正文；本地服务仅支持 h2c 时请用 TCP 建流/仅被动），探测 flow 绕过策略/配额/限速/账本/Inspector/连接指标。状态转换写审计 `lb.member_unhealthy`/`lb.member_recovered`；成员加入/离开写 `lb.member_join`/`lb.member_leave`；指标 `intrax_lb_members{key}`、`intrax_lb_members_healthy{key}`、`intrax_lb_health_checks_total{key,result}`、`intrax_lb_selections_total{key,member_result}`。
 - 面板 `/api/v1/tunnels` 返回 `group`/`member_count`/`healthy_members`/`members`（含 owner/client_id/active_flows/health）；Tunnels 页显示 group 徽标与健康摘要，点击成员摘要打开 Sheet 查看健康/最近错误/活跃流。
 
 ### ACME DNS-01 与通配符证书（v0.11）

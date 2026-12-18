@@ -73,8 +73,13 @@ scripts/release-preflight.sh vX.Y.Z
 - 需要平台绝对路径的测试（尤其用 `Path::is_absolute()` 校验的 `dns_hook`）必须按平台
   构造（Windows 盘符路径、Unix `/tmp/...`）；Unix 专属权限/执行位断言必须使用
   `#[cfg(unix)]`。
+- 测试与实现不得依赖“连接被拒绝立即返回”这类平台相关的网络时序（Windows 上回环连接被拒
+  约 2 秒才返回）；判断本地目标是否可达必须以显式结果为准（v0.11.3 起客户端在本地拨号成功后
+  才打开数据流）。CI 的 `cargo test` 使用 `--no-fail-fast`，本地排查 Windows 失败时同样加上，
+  避免一个失败掩盖后续失败。
 - `crates/intrax-control/tests/toml_path_guard.rs` 会随 `cargo test --workspace` 扫描仓库并
-  拦截上述危险插值；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
+  拦截上述危险插值，并拦截 `dns_hook` 硬编码 `"/...` 的 Unix 绝对路径字面量（它是唯一用
+  `Path::is_absolute()` 校验的字段）；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
   Ubuntu/macOS/Windows CI 全绿后才能合并。
 
 ### 发布顺序（强制）

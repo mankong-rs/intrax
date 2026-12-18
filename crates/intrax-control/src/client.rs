@@ -27,6 +27,162 @@ const REGISTER_RETRIES: u32 = 10;
 const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// 与 IntraxError::PortConflict 对应的控制面错误码。
 const PORT_CONFLICT_CODE: u16 = 4;
+/// v0.11.3：本地目标拨号超时；超时按拨号失败处理，避免挂起的拨号长期占用任务。
+const LOCAL_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// v0.11.3：本地拨号任务的结果。拨号在独立任务中完成，由控制循环在拨号结束后再打开数据流，
+/// 因此服务端“数据流已打开”即表示本地目标已接受连接（TCP 主动健康探测依赖这一点）。
+/// 拨号成功时交给转发任务的三元组：(本地 socket, 隧道计数, 流守卫)。
+type DialConnected = (
+  TcpStream,
+  Option<Arc<intrax_metrics::Counters>>,
+  ClientFlowGuard,
+);
+
+struct LocalDial {
+  stream_id: u32,
+  tunnel_key: TunnelKey,
+  tunnel_type: TunnelType,
+  /// 成功：见 `DialConnected`；失败：(原因, 流守卫)。
+  result: Result<DialConnected, (String, ClientFlowGuard)>,
+}
+
+/// v0.11.3：在独立任务中拨号本地目标，结果经通道交回控制循环（不阻塞控制循环）。
+fn spawn_local_dial(
+  tx: mpsc::UnboundedSender<LocalDial>,
+  stream_id: u32,
+  tunnel_key: TunnelKey,
+  tunnel_type: TunnelType,
+  spec: &TunnelSpec,
+  counters: Option<Arc<intrax_metrics::Counters>>,
+  guard: ClientFlowGuard,
+) {
+  let host = spec.local_host.clone();
+  let port = spec.local_port;
+  tokio::spawn(async move {
+    let outcome = tokio::time::timeout(
+      LOCAL_DIAL_TIMEOUT,
+      TcpStream::connect((host.as_str(), port)),
+    )
+    .await;
+    let (socket, reason) = match outcome {
+      Ok(Ok(socket)) => (Some(socket), None),
+      Ok(Err(e)) => (
+        None,
+        Some(format!("connect local {host}:{port} failed: {e}")),
+      ),
+      Err(_) => (
+        None,
+        Some(format!(
+          "connect local {host}:{port} timed out after {}s",
+          LOCAL_DIAL_TIMEOUT.as_secs()
+        )),
+      ),
+    };
+    let result = match socket {
+      Some(socket) => Ok((socket, counters, guard)),
+      None => Err((reason.unwrap_or_default(), guard)),
+    };
+    let _ = tx.send(LocalDial {
+      stream_id,
+      tunnel_key,
+      tunnel_type,
+      result,
+    });
+  });
+}
+
+/// 为数据流读写半部挂上隧道字节计数。
+fn counted_halves(
+  dr: Box<dyn DataRead>,
+  dw: Box<dyn DataWrite>,
+  counters: &Option<Arc<intrax_metrics::Counters>>,
+) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+  match counters {
+    Some(c) => (
+      Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()])) as Box<dyn DataRead>,
+      Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()])) as Box<dyn DataWrite>,
+    ),
+    None => (dr, dw),
+  }
+}
+
+/// v0.11.3：本地 socket 已连接，启动 tunnel ↔ socket 转发（Linux 上优先 splice 快路径）。
+fn spawn_connected_relay(
+  stream: Box<dyn intrax_io::transport::DataStream>,
+  socket: TcpStream,
+  counters: Option<Arc<intrax_metrics::Counters>>,
+  flow_guard: ClientFlowGuard,
+  fastpath_state: Option<Arc<ClientState>>,
+  zero_copy_auto: bool,
+  ktls_auto: bool,
+) {
+  #[allow(unused_mut)]
+  let mut stream = stream;
+  #[cfg(target_os = "linux")]
+  let is_ktls = stream.ktls_stream().is_some();
+  #[cfg(not(target_os = "linux"))]
+  let is_ktls = false;
+  #[cfg(not(target_os = "linux"))]
+  let _ = (zero_copy_auto, ktls_auto);
+  if let Some(st) = &fastpath_state {
+    if is_ktls {
+      #[cfg(target_os = "linux")]
+      if zero_copy_auto {
+        st.record_fastpath_mode(crate::state::ClientFastpathMode::Splice);
+      } else {
+        #[cfg(target_os = "linux")]
+        {
+          st.record_fastpath_mode(crate::state::ClientFastpathMode::KtlsCopy);
+          st.record_fastpath_fallback(crate::state::ClientFastpathFallback::ZeroCopyOff);
+        }
+      }
+    } else {
+      st.record_fastpath_mode(crate::state::ClientFastpathMode::Userspace);
+      #[cfg(target_os = "linux")]
+      if ktls_auto && st.linux_probe().enabled_ktls {
+        st.record_fastpath_fallback(crate::state::ClientFastpathFallback::KtlsUnavailable);
+      }
+    }
+  }
+  #[cfg(target_os = "linux")]
+  let task_state = fastpath_state;
+  tokio::spawn(async move {
+    let mut flow_guard = flow_guard;
+    #[cfg(target_os = "linux")]
+    if zero_copy_auto && let Some(ktls) = stream.ktls_stream() {
+      let meters = intrax_io::linux::splice_relay::SpliceMeters {
+        tunnel_to_socket: counters
+          .as_ref()
+          .map(|c| vec![c.bytes_ingress.clone()])
+          .unwrap_or_default(),
+        socket_to_tunnel: counters
+          .as_ref()
+          .map(|c| vec![c.bytes_egress.clone()])
+          .unwrap_or_default(),
+        egress_handles: Vec::new(),
+      };
+      match intrax_io::linux::splice_relay::relay_splice(ktls, socket, Vec::new(), meters).await {
+        Ok(outcome) => {
+          if outcome.fell_back
+            && let Some(st) = &task_state
+          {
+            st.record_fastpath_fallback(crate::state::ClientFastpathFallback::SpliceUnsupported);
+          }
+          flow_guard.succeed();
+        }
+        Err(e) => tracing::warn!("splice relay failed: {e}"),
+      }
+      return;
+    }
+    let (dr, dw) = stream.split();
+    let (dr, dw) = counted_halves(dr, dw, &counters);
+    match relay_halves(dr, dw, socket, Vec::new()).await {
+      Ok(()) => flow_guard.succeed(),
+      Err(e) => tracing::warn!("relay failed: {e}"),
+    }
+  });
+}
 
 /// 由 spec 预计算隧道键（与 server 的 metrics_id 对齐）。
 pub fn spec_id(spec: &TunnelSpec) -> Option<TunnelKey> {
@@ -581,6 +737,8 @@ impl Client {
     let mut ping_at: Option<tokio::time::Instant> = None;
     let mut pending_specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     let mut next_failback_at = tokio::time::Instant::now() + self.failback_after;
+    // v0.11.3：本地拨号结果通道；发送端随会话存活，任务句柄克隆给每个拨号任务。
+    let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<LocalDial>();
 
     loop {
       let cmd_fut = async {
@@ -641,68 +799,27 @@ impl Client {
                   span.add_attr("stream_id", stream_id.to_string());
                 }
                 let flow_guard = ClientFlowGuard::start(counters.clone(), flow_span);
-                let open_result = control
-                  .open_data(stream_id, &tunnel_key, spec.tunnel_type)
-                  .await;
-                if let Some(st) = &self.state
-                  && let Some(m) = control.mux_snapshot()
-                {
-                  st.set_mux_status(
-                    m.enabled,
-                    m.connections as u64,
-                    m.streams_opened,
-                    m.fallback_total,
-                  );
-                }
-                match open_result {
-                  Ok(stream) => {
-                    #[allow(unused_mut)]
-                    let mut stream = stream;
-                    let host = spec.local_host.clone();
-                    let port = spec.local_port;
-                    let fastpath_state = self.state.clone();
-                    #[cfg(target_os = "linux")]
-                    let is_ktls = stream.ktls_stream().is_some();
-                    #[cfg(not(target_os = "linux"))]
-                    let is_ktls = false;
-                    #[cfg(target_os = "linux")]
-                    let zero_copy_auto =
-                      linux_cfg.zero_copy == intrax_core::config::LinuxToggle::Auto;
-                    #[cfg(target_os = "linux")]
-                    let ktls_auto =
-                      linux_cfg.ktls == intrax_core::config::LinuxToggle::Auto;
-                    if let Some(st) = &fastpath_state {
-                      if is_ktls {
-                        #[cfg(target_os = "linux")]
-                        if zero_copy_auto {
-                          st.record_fastpath_mode(crate::state::ClientFastpathMode::Splice);
-                        } else {
-                          st.record_fastpath_mode(crate::state::ClientFastpathMode::KtlsCopy);
-                          st.record_fastpath_fallback(
-                            crate::state::ClientFastpathFallback::ZeroCopyOff,
-                          );
-                        }
-                      } else {
-                        st.record_fastpath_mode(crate::state::ClientFastpathMode::Userspace);
-                        #[cfg(target_os = "linux")]
-                        if ktls_auto && st.linux_probe().enabled_ktls {
-                          st.record_fastpath_fallback(
-                            crate::state::ClientFastpathFallback::KtlsUnavailable,
-                          );
-                        }
+                if spec.tunnel_type == TunnelType::Udp {
+                  // UDP 本地无 TCP 拨号：保持先开流、再桥接。
+                  match control
+                    .open_data(stream_id, &tunnel_key, spec.tunnel_type)
+                    .await
+                  {
+                    Ok(stream) => {
+                      if let Some(st) = &self.state
+                        && let Some(m) = control.mux_snapshot()
+                      {
+                        st.set_mux_status(
+                          m.enabled,
+                          m.connections as u64,
+                          m.streams_opened,
+                          m.fallback_total,
+                        );
                       }
-                    }
-                    if spec.tunnel_type == TunnelType::Udp {
                       let (dr, dw) = stream.split();
-                      let (dr, dw) = match &counters {
-                        Some(c) => (
-                          Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()]))
-                            as Box<dyn DataRead>,
-                          Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()]))
-                            as Box<dyn DataWrite>,
-                        ),
-                        None => (dr, dw),
-                      };
+                      let (dr, dw) = counted_halves(dr, dw, &counters);
+                      let host = spec.local_host.clone();
+                      let port = spec.local_port;
                       tokio::spawn(async move {
                         let mut flow_guard = flow_guard;
                         if udp_client_bridge(dr, dw, (host.as_str(), port))
@@ -712,75 +829,20 @@ impl Client {
                           flow_guard.succeed();
                         }
                       });
-                    } else {
-                      #[cfg(target_os = "linux")]
-                      let zero_copy = linux_cfg.zero_copy;
-                      #[cfg(target_os = "linux")]
-                      let task_state = fastpath_state;
-                      tokio::spawn(async move {
-                        let mut flow_guard = flow_guard;
-                        match TcpStream::connect((host.as_str(), port)).await {
-                          Ok(socket) => {
-                            #[allow(unused_mut)]
-                            let mut stream = stream;
-                            #[cfg(target_os = "linux")]
-                            if zero_copy == intrax_core::config::LinuxToggle::Auto
-                              && let Some(ktls) = stream.ktls_stream()
-                            {
-                              let meters = intrax_io::linux::splice_relay::SpliceMeters {
-                                tunnel_to_socket: counters
-                                  .as_ref()
-                                  .map(|c| vec![c.bytes_ingress.clone()])
-                                  .unwrap_or_default(),
-                                socket_to_tunnel: counters
-                                  .as_ref()
-                                  .map(|c| vec![c.bytes_egress.clone()])
-                                  .unwrap_or_default(),
-                                egress_handles: Vec::new(),
-                              };
-                              match intrax_io::linux::splice_relay::relay_splice(
-                                ktls,
-                                socket,
-                                Vec::new(),
-                                meters,
-                              )
-                              .await
-                              {
-                                Ok(outcome) => {
-                                  if outcome.fell_back
-                                    && let Some(st) = &task_state
-                                  {
-                                    st.record_fastpath_fallback(
-                                      crate::state::ClientFastpathFallback::SpliceUnsupported,
-                                    );
-                                  }
-                                  flow_guard.succeed();
-                                }
-                                Err(e) => tracing::warn!("splice relay failed: {e}"),
-                              }
-                              return;
-                            }
-                            let (dr, dw) = stream.split();
-                            let (dr, dw) = match &counters {
-                              Some(c) => (
-                                Box::new(CountingRead::new(dr, vec![c.bytes_ingress.clone()]))
-                                  as Box<dyn DataRead>,
-                                Box::new(CountingWrite::new(dw, vec![c.bytes_egress.clone()]))
-                                  as Box<dyn DataWrite>,
-                              ),
-                              None => (dr, dw),
-                            };
-                            match relay_halves(dr, dw, socket, Vec::new()).await {
-                              Ok(()) => flow_guard.succeed(),
-                              Err(e) => tracing::warn!("relay failed: {e}"),
-                            }
-                          }
-                          Err(e) => tracing::warn!("connect local {host}:{port} failed: {e}"),
-                        }
-                      });
                     }
+                    Err(e) => tracing::warn!("open data stream failed: {e}"),
                   }
-                  Err(e) => tracing::warn!("open data stream failed: {e}"),
+                } else {
+                  // v0.11.3：先完成本地拨号，拨号结束后由控制循环打开数据流（见 LocalDial）。
+                  spawn_local_dial(
+                    dial_tx.clone(),
+                    stream_id,
+                    tunnel_key.clone(),
+                    spec.tunnel_type,
+                    spec,
+                    counters,
+                    flow_guard,
+                  );
                 }
               } else {
                 tracing::warn!("OpenFlow for unknown tunnel: {tunnel_key:?}");
@@ -817,6 +879,46 @@ impl Client {
               control.send(&Message::Pong(Pong { seq: ping.seq })).await?;
             }
             _ => {}
+          }
+        }
+        Some(dial) = dial_rx.recv() => {
+          // v0.11.3：本地拨号结束后才打开数据流。拨号失败时仍然打开并立即关闭，
+          // 用旧版服务端也能识别的 EOF 传递“本地目标不可达”，线协议保持 v1.4 不变。
+          let LocalDial {
+            stream_id,
+            ref tunnel_key,
+            tunnel_type,
+            result,
+          } = dial;
+          match control.open_data(stream_id, tunnel_key, tunnel_type).await {
+            Ok(stream) => {
+              if let Some(st) = &self.state
+                && let Some(m) = control.mux_snapshot()
+              {
+                st.set_mux_status(
+                  m.enabled,
+                  m.connections as u64,
+                  m.streams_opened,
+                  m.fallback_total,
+                );
+              }
+              match result {
+                Ok((socket, counters, guard)) => {
+                  spawn_connected_relay(
+                    stream,
+                    socket,
+                    counters,
+                    guard,
+                    self.state.clone(),
+                    linux_cfg.zero_copy == intrax_core::config::LinuxToggle::Auto,
+                    linux_cfg.ktls == intrax_core::config::LinuxToggle::Auto,
+                  );
+                }
+                // 数据流随作用域结束被关闭（对端读到 EOF），流守卫按失败结算。
+                Err((reason, _guard)) => tracing::warn!("{reason}"),
+              }
+            }
+            Err(e) => tracing::warn!("open data stream failed: {e}"),
           }
         }
         maybe = cmd_fut => {

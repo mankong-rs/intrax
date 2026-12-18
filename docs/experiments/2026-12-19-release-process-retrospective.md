@@ -31,3 +31,17 @@
 - 发布门禁：新增 `scripts/release-preflight.sh vX.Y.Z`，校验 tag 不存在、版本一致、
   当前 main CI（含 Windows）全部成功、本地 fmt/clippy/test/deny/前端/dist/配置归档
   确定性，并在文档中固定“分支 CI 全绿 → 合并 main → main CI 全绿 → preflight → tag”的顺序。
+
+## 后续补充：v0.11.2 仍未通过（2026-12-19）
+
+- v0.11.2 的 CI 与 Release、以及 main `0e5c47c` 的 CI 都在 Windows 的
+  `v011_lb_e2e::tcp_group_round_robin_member_leave_and_active_health` 失败；TOML 路径类用例已全部通过。
+- 这次不是夹具问题而是产品缺陷：客户端先打开数据流再拨号本地目标，TCP 主动探测把“打开后
+  150ms 内无数据”判为健康。Linux/macOS 上连接被拒会立即返回 EOF 所以碰巧正确；Windows 上
+  连接被拒约 2 秒才返回，探测恒判健康。后端“不可达/拨号挂起”在所有平台都会误判。
+- 为什么前两个补丁没发现：`cargo test` 在第一个失败的测试二进制处停止，Windows 作业每次只
+  暴露“下一个”失败；前两次补丁修的都是排在它前面的用例。
+- 改进：
+  - 修复根因（v0.11.3：客户端先拨号成功再开数据流），并新增在旧代码上会失败的回归测试；
+  - CI 的 `cargo test` 改为 `--no-fail-fast`，一次运行暴露全部失败的测试二进制；
+  - 补丁也先走 `fix/**` 分支的三平台 CI，全绿后才合并 main；打 tag 前停下等确认，不再连续补发。

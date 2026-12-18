@@ -2197,6 +2197,15 @@ impl ClientConfig {
 
 #[cfg(test)]
 mod tests {
+  /// 平台绝对路径的 dns_hook：Windows 的 `Path::is_absolute()` 不接受 Unix 路径。
+  fn abs_dns_hook() -> String {
+    if cfg!(windows) {
+      r"C:\Program Files\intrax\hook.exe".to_string()
+    } else {
+      "/usr/local/bin/hook".to_string()
+    }
+  }
+
   use super::*;
   use crate::capability::TunnelType;
 
@@ -2527,7 +2536,7 @@ mod tests {
       enabled: true,
       domains: vec!["example.com".into(), "*.example.com".into()],
       challenge: AcmeChallengeType::Dns01,
-      dns_hook: Some("/usr/local/bin/hook".into()),
+      dns_hook: Some(abs_dns_hook()),
       dns_propagation_secs: 10,
       dns_hook_timeout_secs: 30,
       ..Default::default()
@@ -2550,7 +2559,7 @@ mod tests {
     let mut http_hook = AcmeConfig {
       enabled: true,
       domains: vec!["example.com".into()],
-      dns_hook: Some("/usr/local/bin/hook".into()),
+      dns_hook: Some(abs_dns_hook()),
       ..Default::default()
     };
     assert!(http_hook.validate().is_err());

@@ -52,7 +52,7 @@ jobs:
         run: sudo modprobe tls || true
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: cargo-deny
         if: runner.os == 'Linux'
@@ -127,7 +127,7 @@ jobs:
         run: sudo modprobe tls || true
 
       - name: Test arm64
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   compat:
     name: cross-version compat
