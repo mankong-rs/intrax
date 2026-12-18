@@ -552,6 +552,51 @@ impl AcmeChallengeType {
   }
 }
 
+/// v0.12：ACME DNS-01 记录提供方：本地 hook（默认，v0.11 行为）或内置云厂商 API。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsProviderKind {
+  #[default]
+  Hook,
+  Cloudflare,
+  Alidns,
+  Dnspod,
+}
+
+impl DnsProviderKind {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "hook" => Some(Self::Hook),
+      "cloudflare" => Some(Self::Cloudflare),
+      "alidns" => Some(Self::Alidns),
+      "dnspod" => Some(Self::Dnspod),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Hook => "hook",
+      Self::Cloudflare => "cloudflare",
+      Self::Alidns => "alidns",
+      Self::Dnspod => "dnspod",
+    }
+  }
+}
+
+fn valid_dns_zone(zone: &str) -> bool {
+  !zone.is_empty()
+    && zone.len() <= 253
+    && !zone.starts_with('.')
+    && !zone.ends_with('.')
+    && zone.split('.').all(|label| {
+      !label.is_empty()
+        && label.len() <= 63
+        && label
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 /// 默认 ACME directory（Let's Encrypt production）。
 pub const DEFAULT_ACME_DIRECTORY_URL: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const DEFAULT_ACME_STORAGE_DIR: &str = "acme";
@@ -560,6 +605,7 @@ pub const DEFAULT_ACME_CHECK_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_ACME_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_ACME_DNS_PROPAGATION_SECS: u64 = 15;
 pub const DEFAULT_ACME_DNS_HOOK_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_ACME_DNS_TIMEOUT_SECS: u64 = 30;
 
 fn validate_acme_domain_with(
   domain: &str,
@@ -628,6 +674,12 @@ pub struct AcmeConfig {
   pub dns_propagation_secs: u64,
   /// 单次 dns hook 调用超时秒数。
   pub dns_hook_timeout_secs: u64,
+  /// v0.12：DNS-01 记录提供方（默认 hook；cloudflare/alidns/dnspod 使用环境变量凭据）。
+  pub dns_provider: DnsProviderKind,
+  /// v0.12：内置 provider 单次 API 调用超时秒数（hook 仍用 dns_hook_timeout_secs）。
+  pub dns_timeout_secs: u64,
+  /// v0.12：`[acme.dns] zone` 托管域（可选，缺省由 provider 逐级向上推断）。
+  pub dns_zone: Option<String>,
 }
 
 impl Default for AcmeConfig {
@@ -647,6 +699,9 @@ impl Default for AcmeConfig {
       dns_hook: None,
       dns_propagation_secs: DEFAULT_ACME_DNS_PROPAGATION_SECS,
       dns_hook_timeout_secs: DEFAULT_ACME_DNS_HOOK_TIMEOUT_SECS,
+      dns_provider: DnsProviderKind::Hook,
+      dns_timeout_secs: DEFAULT_ACME_DNS_TIMEOUT_SECS,
+      dns_zone: None,
     }
   }
 }
@@ -749,6 +804,28 @@ impl AcmeConfig {
         "acme.dns_hook_timeout_secs must be 1..=120".into(),
       ));
     }
+    if !(1..=300).contains(&self.dns_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "acme.dns_timeout_secs must be 1..=300".into(),
+      ));
+    }
+    if self.dns_provider != DnsProviderKind::Hook && self.challenge != AcmeChallengeType::Dns01 {
+      return Err(IntraxError::InvalidData(
+        "acme.dns_provider is only valid when challenge=dns-01".into(),
+      ));
+    }
+    if let Some(zone) = &self.dns_zone {
+      if self.challenge != AcmeChallengeType::Dns01 || self.dns_provider == DnsProviderKind::Hook {
+        return Err(IntraxError::InvalidData(
+          "acme.dns.zone is only valid with challenge=dns-01 and a built-in dns_provider".into(),
+        ));
+      }
+      if !valid_dns_zone(zone) {
+        return Err(IntraxError::InvalidData(
+          "acme.dns.zone must be a valid DNS zone name".into(),
+        ));
+      }
+    }
     match self.challenge {
       AcmeChallengeType::Http01 => {
         if let Some(hook) = &self.dns_hook {
@@ -763,19 +840,21 @@ impl AcmeConfig {
         }
       }
       AcmeChallengeType::Dns01 => {
-        let Some(hook) = &self.dns_hook else {
-          return Err(IntraxError::InvalidData(
-            "acme.dns_hook is required when challenge=dns-01".into(),
-          ));
-        };
-        if hook.is_empty()
-          || hook.len() > 4096
-          || hook.chars().any(|c| c.is_control())
-          || !std::path::Path::new(hook).is_absolute()
-        {
-          return Err(IntraxError::InvalidData(
-            "acme.dns_hook must be an absolute path without control characters".into(),
-          ));
+        if self.dns_provider == DnsProviderKind::Hook {
+          let Some(hook) = &self.dns_hook else {
+            return Err(IntraxError::InvalidData(
+              "acme.dns_hook is required when challenge=dns-01 and dns_provider=hook".into(),
+            ));
+          };
+          if hook.is_empty()
+            || hook.len() > 4096
+            || hook.chars().any(|c| c.is_control())
+            || !std::path::Path::new(hook).is_absolute()
+          {
+            return Err(IntraxError::InvalidData(
+              "acme.dns_hook must be an absolute path without control characters".into(),
+            ));
+          }
         }
       }
     }
@@ -2934,6 +3013,62 @@ mod tests {
         },
       );
       assert!(lb.validate().is_err());
+    }
+  }
+
+  #[test]
+  fn v012_acme_dns_provider_config_validation() {
+    let d = AcmeConfig::default();
+    assert_eq!(d.dns_provider, DnsProviderKind::Hook);
+    assert_eq!(d.dns_timeout_secs, 30);
+    assert!(d.dns_zone.is_none());
+
+    let base = AcmeConfig {
+      enabled: true,
+      domains: vec!["example.com".into()],
+      challenge: AcmeChallengeType::Dns01,
+      ..Default::default()
+    };
+    // hook 需要 dns_hook
+    assert!(base.validate().is_err());
+    let mut hook_cfg = base.clone();
+    hook_cfg.dns_hook = Some(abs_dns_hook());
+    assert!(hook_cfg.validate().is_ok());
+
+    // 内置 provider 忽略 dns_hook，不需要它
+    let cf = AcmeConfig {
+      dns_provider: DnsProviderKind::Cloudflare,
+      dns_zone: Some("example.com".into()),
+      ..base.clone()
+    };
+    assert!(cf.validate().is_ok());
+    // 内置 provider 仅限 dns-01
+    let bad_http = AcmeConfig {
+      challenge: AcmeChallengeType::Http01,
+      dns_provider: DnsProviderKind::Alidns,
+      ..base.clone()
+    };
+    assert!(bad_http.validate().is_err());
+    // zone 仅在 dns-01 + 内置 provider 下有效
+    let bad_zone_hook = AcmeConfig {
+      dns_zone: Some("example.com".into()),
+      ..hook_cfg.clone()
+    };
+    assert!(bad_zone_hook.validate().is_err());
+    let bad_zone = AcmeConfig {
+      dns_provider: DnsProviderKind::Dnspod,
+      dns_zone: Some("bad zone".into()),
+      ..base.clone()
+    };
+    assert!(bad_zone.validate().is_err());
+    // dns_timeout_secs 范围 1..=300
+    for bad in [0u64, 301] {
+      let c = AcmeConfig {
+        dns_provider: DnsProviderKind::Cloudflare,
+        dns_timeout_secs: bad,
+        ..base.clone()
+      };
+      assert!(c.validate().is_err());
     }
   }
 

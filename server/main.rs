@@ -199,13 +199,22 @@ fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<Stri
       ));
     }
     if cfg.acme.challenge == intrax_core::config::AcmeChallengeType::Dns01 {
-      let hook = cfg
-        .acme
-        .dns_hook
-        .as_deref()
-        .ok_or("acme.dns_hook is required for dns-01")?;
-      if let Err(e) = intrax_control::acme::validate_dns_hook_file(hook) {
-        errors.push(e);
+      if cfg.acme.dns_provider == intrax_core::config::DnsProviderKind::Hook {
+        let hook = cfg
+          .acme
+          .dns_hook
+          .as_deref()
+          .ok_or("acme.dns_hook is required for dns-01")?;
+        if let Err(e) = intrax_control::acme::validate_dns_hook_file(hook) {
+          errors.push(e);
+        }
+      } else {
+        for var in intrax_control::dns_provider::missing_env_vars(&cfg.acme) {
+          warnings.push(format!(
+            "acme.dns_provider {}: environment variable {var} is not set",
+            cfg.acme.dns_provider.as_str()
+          ));
+        }
       }
     }
   }

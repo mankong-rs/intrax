@@ -7,6 +7,7 @@ pub mod audit;
 pub mod client;
 pub mod client_auth;
 pub mod config_file;
+pub mod dns_provider;
 pub mod handshake;
 pub mod http;
 pub mod http2;

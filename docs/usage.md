@@ -321,7 +321,7 @@ health_expected_status_max = 299
 - `health_interval_secs>0` 时后台主动探测：TCP 建流探测（v0.11.3 起客户端在本地拨号成功后才打开数据流，后端拒绝连接或不可达均判失败；v0.11.2 及更早客户端先开流后拨号，探测可能把不可达后端判为健康）、HTTP/HTTPS `health_path` 探测（GET HTTP/1.1，校验状态区间，不读取正文；本地服务仅支持 h2c 时请用 TCP 建流/仅被动），探测 flow 绕过策略/配额/限速/账本/Inspector/连接指标。状态转换写审计 `lb.member_unhealthy`/`lb.member_recovered`；成员加入/离开写 `lb.member_join`/`lb.member_leave`；指标 `intrax_lb_members{key}`、`intrax_lb_members_healthy{key}`、`intrax_lb_health_checks_total{key,result}`、`intrax_lb_selections_total{key,member_result}`。
 - 面板 `/api/v1/tunnels` 返回 `group`/`member_count`/`healthy_members`/`members`（含 owner/client_id/active_flows/health）；Tunnels 页显示 group 徽标与健康摘要，点击成员摘要打开 Sheet 查看健康/最近错误/活跃流。
 
-### ACME DNS-01 与通配符证书（v0.11）
+### ACME DNS-01 与通配符证书（v0.11/v0.12）
 
 ```toml
 [acme]
@@ -330,12 +330,23 @@ domains = ["example.com", "*.example.com"]   # 通配符仅 dns-01；根域与�
 email = "ops@example.com"
 https_port = 8443                            # 仍需要（或服务端顶层 https_port）
 challenge = "dns-01"                         # http-01（默认）| dns-01
-dns_hook = "/usr/local/libexec/intrax-acme-dns-hook" # dns-01 必填：可执行绝对路径
+dns_provider = "cloudflare"                  # hook（默认）| cloudflare | alidns | dnspod
+# dns_hook = "/usr/local/libexec/intrax-acme-dns-hook" # provider=hook 时 dns-01 必填：可执行绝对路径
+dns_timeout_secs = 30                        # 1..=300：内置 provider 单次 API 超时
 dns_propagation_secs = 15                    # 0..=600：present 后等待传播
 dns_hook_timeout_secs = 30                   # 1..=120：单次 hook 超时
+[acme.dns]                                   # 可选（仅内置 provider）：托管区，缺省按域名逐级推断
+zone = "example.com"
 ```
 
-- dns-01 不需要 `http_port`；每个待验证授权计算 TXT 值 `base64url(SHA256(key_authorization))`，调用 `dns_hook present <dns_name> <txt_value>`（例如 `_acme-challenge.example.com`；通配符 `*.example.com` 去掉 `*.` 前缀），环境变量提供 `INTRAX_ACME_ACTION`/`INTRAX_ACME_DOMAIN`/`INTRAX_ACME_TOKEN`/`INTRAX_ACME_TXT_VALUE`/`INTRAX_ACME_DNS_NAME`；不使用 shell。present 成功后等待 `dns_propagation_secs` 再触发验证；无论成功/失败/超时都会对所有已 present 挑战尽力执行 `dns_hook cleanup <dns_name> <txt_value>`（失败只记日志/告警）。hook 非零退出/超时/不可执行在签发前/失败审计中明确报告，不影响现有证书；续期/热替换/账本/指标沿用 v0.8。`/api/v1/system.acme` 新增 `challenge` 与 `dns_hook_configured`。
+- dns-01 不需要 `http_port`；每个待验证授权计算 TXT 值 `base64url(SHA256(key_authorization))`，按 `dns_provider` 对 `_acme-challenge.<domain>`（通配符 `*.example.com` 去掉 `*.` 前缀）执行 present/cleanup：
+  - `hook`（默认，v0.11）：调用 `dns_hook present|cleanup <dns_name> <txt_value>`，环境变量提供 `INTRAX_ACME_ACTION`/`INTRAX_ACME_DOMAIN`/`INTRAX_ACME_TOKEN`/`INTRAX_ACME_TXT_VALUE`/`INTRAX_ACME_DNS_NAME`；不使用 shell，单次 `dns_hook_timeout_secs` 超时 kill。
+  - `cloudflare`（v0.12）：Cloudflare API v4（`CLOUDFLARE_API_TOKEN`，Zone:Read + DNS:Edit 权限），按 `[acme.dns] zone` 或域名后缀推断 zone。
+  - `alidns`（v0.12）：阿里云 DNSPod/Alidns RPC（`ALICLOUD_ACCESS_KEY_ID`/`ALICLOUD_ACCESS_KEY_SECRET`，HMAC-SHA1 签名，`AddDomainRecord`/`DeleteDomainRecord`）。
+  - `dnspod`（v0.12）：腾讯云 DNSPod API（`TENCENTCLOUD_SECRET_ID`/`TENCENTCLOUD_SECRET_KEY`，TC3-HMAC-SHA256 签名，`CreateRecord`/`DeleteRecord`）。
+  - 内置 provider 仅支持 `challenge="dns-01"`，不读取 `dns_hook`；凭据只从环境变量读取（不写入配置/日志/审计），缺变量时启动/检查失败并列出变量名。API 请求走统一出站客户端（超时 `dns_timeout_secs` 1..=300、有限重试含 `Retry-After`）；所有已创建记录在成功/失败/超时后都会尽力 cleanup（失败记录告警 `acme.dns_cleanup_failed`）。
+- 所有 provider 在 present 成功后等待 `dns_propagation_secs` 再触发验证；hook 非零退出/超时/不可执行、内置 provider 鉴权/API 错误/超时在签发前/失败审计中明确报告，不影响现有证书；续期/热替换/账本/指标沿用 v0.8。
+- 观测：`/api/v1/system.acme` 新增 `challenge`/`dns_hook_configured`/`dns_provider`；Prometheus `intrax_acme_dns_operations_total{provider,result}`；审计 `acme.dns_present`/`acme.dns_cleanup`（记录 provider/domain/dns_name/结果，不含凭据与 TXT 值）。`--check-files` 对内置 provider 在缺少环境变量时输出警告。
 
 ### Inspector 实时流、服务端导出与 Trace Context（v0.11）
 
@@ -355,7 +366,7 @@ intrax-client config validate --config client.toml [--check-files]
 ```
 
 - 严格解析 + `ServerConfig/ClientConfig::validate`，成功输出 `ok`，失败输出原因并以非 0 退出；不启动监听、不联网、不写配置、不输出 token/secret。
-- `--check-files` 检查证书/私钥/CA 可读与可解析、过期/临期警告、私钥权限非 0600 警告；`[acme]` 启用时检查 `storage_dir` 与（dns-01）`dns_hook` 可执行性；不创建文件或目录。
+- `--check-files` 检查证书/私钥/CA 可读与可解析、过期/临期警告、私钥权限非 0600 警告；`[acme]` 启用时检查 `storage_dir` 与（dns-01）`dns_hook` 可执行性（内置 dns_provider 检查所需环境变量是否设置）；不创建文件或目录。
 
 ### 数据面多路复用（v0.7，可选，默认关闭）
 

@@ -186,6 +186,8 @@ pub struct AcmeStatusSnapshot {
   pub eab_enabled: bool,
   pub challenge: String,
   pub dns_hook_configured: bool,
+  /// v0.12：DNS-01 记录提供方（hook/cloudflare/alidns/dnspod）。
+  pub dns_provider: String,
   pub last_attempt_at: Option<u64>,
   pub last_success_at: Option<u64>,
   pub last_error_at: Option<u64>,
@@ -207,6 +209,8 @@ pub struct AcmeStatus {
   force_renew: AtomicBool,
   wake: tokio::sync::Notify,
   last_error: Mutex<Option<String>>,
+  /// v0.12：(provider, result) -> DNS 记录操作次数。
+  dns_ops: Mutex<std::collections::BTreeMap<(String, String), u64>>,
 }
 
 impl AcmeStatus {
@@ -222,7 +226,15 @@ impl AcmeStatus {
       force_renew: AtomicBool::new(false),
       wake: tokio::sync::Notify::new(),
       last_error: Mutex::new(None),
+      dns_ops: Mutex::new(std::collections::BTreeMap::new()),
     }
+  }
+
+  /// v0.12：记录一次 DNS provider 操作结果（`intrax_acme_dns_operations_total`）。
+  pub fn record_dns_op(&self, provider: &str, result: &str) {
+    let mut m = self.dns_ops.lock().unwrap_or_else(|e| e.into_inner());
+    *m.entry((provider.to_string(), result.to_string()))
+      .or_insert(0) += 1;
   }
 
   /// 请求后台续期任务立即执行一次签发（即使证书尚未到期）；未启用 ACME 返回 false。
@@ -283,6 +295,7 @@ impl AcmeStatus {
         .dns_hook
         .as_ref()
         .is_some_and(|h| !h.trim().is_empty()),
+      dns_provider: self.cfg.dns_provider.as_str().to_string(),
       last_attempt_at: Self::opt(self.last_attempt_at.load(Ordering::Relaxed)),
       last_success_at: Self::opt(self.last_success_at.load(Ordering::Relaxed)),
       last_error_at: Self::opt(self.last_error_at.load(Ordering::Relaxed)),
@@ -329,6 +342,16 @@ impl AcmeStatus {
       "intrax_acme_last_error_timestamp_seconds {}\n",
       snap.last_error_at.unwrap_or(0)
     ));
+    out.push_str("# TYPE intrax_acme_dns_operations_total counter\n");
+    {
+      let ops = self.dns_ops.lock().unwrap_or_else(|e| e.into_inner());
+      for ((provider, result), n) in ops.iter() {
+        out.push_str(&format!(
+          "intrax_acme_dns_operations_total{{provider=\"{}\",result=\"{}\"}} {}\n",
+          provider, result, n
+        ));
+      }
+    }
     out
   }
 }
@@ -558,7 +581,21 @@ fn install_certificate(
 async fn issue_certificate_with_builder<F>(
   cfg: &AcmeConfig,
   store: &AcmeChallengeStore,
+  factory: F,
+) -> Result<AcmeIssueResult, String>
+where
+  F: FnMut() -> Result<AccountBuilder, String>,
+{
+  issue_certificate_observed(cfg, store, factory, None, None).await
+}
+
+/// v0.12：签发流程（可携带状态与观测句柄，用于 DNS provider 指标/审计/告警）。
+async fn issue_certificate_observed<F>(
+  cfg: &AcmeConfig,
+  store: &AcmeChallengeStore,
   mut factory: F,
+  acme_status: Option<&AcmeStatus>,
+  obs: Option<&AcmeObservability>,
 ) -> Result<AcmeIssueResult, String>
 where
   F: FnMut() -> Result<AccountBuilder, String>,
@@ -567,6 +604,12 @@ where
   let mut inserted = Vec::new();
   let mut dns_presented: Vec<DnsPresented> = Vec::new();
   validate_dns_hook_runtime(cfg)?;
+  let dns_provider: Option<Box<dyn crate::dns_provider::DnsProvider>> =
+    if cfg.challenge == AcmeChallengeType::Dns01 {
+      Some(crate::dns_provider::create_provider(cfg)?)
+    } else {
+      None
+    };
   let work = async {
     let account = load_or_create_account(cfg, &mut factory).await?;
     let identifiers: Vec<Identifier> = cfg.domains.iter().cloned().map(Identifier::Dns).collect();
@@ -611,12 +654,23 @@ where
                 let txt = dns01_txt_value(&key_auth);
                 let identifier = challenge.identifier().to_string();
                 let dns_name = dns01_record_name(&identifier);
-                run_dns_hook(cfg, "present", &dns_name, &identifier, &token, &txt).await?;
-                dns_presented.push(DnsPresented {
-                  dns_name: dns_name.clone(),
+                let rec = crate::dns_provider::DnsRecord {
+                  record: dns_name.clone(),
+                  value: txt.clone(),
                   identifier: identifier.clone(),
                   token: token.clone(),
-                  txt: txt.clone(),
+                };
+                dns_apply(
+                  dns_provider.as_deref().expect("dns provider for dns-01"),
+                  "present",
+                  &rec,
+                  acme_status,
+                  obs,
+                )
+                .await?;
+                dns_presented.push(DnsPresented {
+                  rec,
+                  dns_name: dns_name.clone(),
                 });
                 let prop = cfg.dns_propagation_secs;
                 if prop > 0 {
@@ -663,32 +717,76 @@ where
     store.remove(&token);
   }
   for dns in dns_presented {
-    if let Err(e) = run_dns_hook(
-      cfg,
-      "cleanup",
-      &dns.dns_name,
-      &dns.identifier,
-      &dns.token,
-      &dns.txt,
-    )
-    .await
-    {
+    let Some(provider) = dns_provider.as_deref() else {
+      continue;
+    };
+    if let Err(e) = dns_apply(provider, "cleanup", &dns.rec, acme_status, obs).await {
       tracing::warn!(
-        "ACME dns-01 cleanup failed domain={} dns_name={}: {e}",
-        dns.identifier,
+        "ACME dns-01 cleanup failed provider={} domain={} dns_name={}: {e}",
+        provider.name(),
+        dns.rec.identifier,
         dns.dns_name
       );
+      if let Some(o) = obs {
+        dispatch_alert(
+          o.alerts.as_ref(),
+          "acme.dns_cleanup_failed",
+          "warning",
+          format!("ACME dns-01 cleanup failed for {}: {e}", dns.rec.identifier),
+          serde_json::json!({
+            "provider": provider.name(),
+            "domain": dns.rec.identifier,
+            "dns_name": dns.dns_name,
+          }),
+        );
+      }
     }
   }
   result
 }
 
+/// v0.12：执行一次 DNS provider present/cleanup 并记录指标、审计与告警。
+async fn dns_apply(
+  provider: &dyn crate::dns_provider::DnsProvider,
+  action: &str,
+  rec: &crate::dns_provider::DnsRecord,
+  status: Option<&AcmeStatus>,
+  obs: Option<&AcmeObservability>,
+) -> Result<(), String> {
+  let outcome = if action == "present" {
+    provider.present(rec).await
+  } else {
+    provider.cleanup(rec).await
+  };
+  let result = if outcome.is_ok() { "ok" } else { "error" };
+  if let Some(st) = status {
+    st.record_dns_op(provider.name(), result);
+  }
+  if let Some(o) = obs {
+    let audit_action = if action == "present" {
+      "acme.dns_present"
+    } else {
+      "acme.dns_cleanup"
+    };
+    record_audit(
+      o.audit.as_ref(),
+      audit_action,
+      if outcome.is_ok() { "ok" } else { "error" },
+      serde_json::json!({
+        "provider": provider.name(),
+        "domain": rec.identifier,
+        "dns_name": rec.record,
+        "error": outcome.as_ref().err(),
+      }),
+    );
+  }
+  outcome
+}
+
 #[derive(Debug, Clone)]
 struct DnsPresented {
+  rec: crate::dns_provider::DnsRecord,
   dns_name: String,
-  identifier: String,
-  token: String,
-  txt: String,
 }
 
 /// RFC 8555 DNS-01 TXT 值：base64url(SHA-256(key authorization))，无填充。
@@ -724,6 +822,17 @@ fn validate_dns_hook_runtime(cfg: &AcmeConfig) -> Result<(), String> {
   if cfg.challenge != AcmeChallengeType::Dns01 {
     return Ok(());
   }
+  if cfg.dns_provider != intrax_core::config::DnsProviderKind::Hook {
+    let missing = crate::dns_provider::missing_env_vars(cfg);
+    if !missing.is_empty() {
+      return Err(format!(
+        "acme dns_provider {} requires environment variable(s): {}",
+        cfg.dns_provider.as_str(),
+        missing.join(", ")
+      ));
+    }
+    return Ok(());
+  }
   let hook = cfg
     .dns_hook
     .as_deref()
@@ -731,7 +840,8 @@ fn validate_dns_hook_runtime(cfg: &AcmeConfig) -> Result<(), String> {
   validate_dns_hook_file(hook)
 }
 
-/// 以固定 argv/环境变量直接执行本地 hook（不经 shell），带单次超时；超时 kill 子进程。
+/// 保留 v0.11 测试接口：经 `dns_provider::run_hook_command` 执行 hook（生产路径统一走 DnsProvider）。
+#[cfg(test)]
 async fn run_dns_hook(
   cfg: &AcmeConfig,
   action: &str,
@@ -744,49 +854,13 @@ async fn run_dns_hook(
     .dns_hook
     .as_deref()
     .ok_or_else(|| "ACME dns_hook not configured".to_string())?;
-  let mut cmd = tokio::process::Command::new(hook);
-  cmd
-    .arg(action)
-    .arg(dns_name)
-    .arg(txt)
-    .env("INTRAX_ACME_ACTION", action)
-    .env("INTRAX_ACME_DOMAIN", identifier)
-    .env("INTRAX_ACME_TOKEN", token)
-    .env("INTRAX_ACME_TXT_VALUE", txt)
-    .env("INTRAX_ACME_DNS_NAME", dns_name)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
-  let child = cmd
-    .spawn()
-    .map_err(|e| format!("spawn dns hook failed: {e}"))?;
-  let timeout = Duration::from_secs(cfg.dns_hook_timeout_secs.max(1));
-  match tokio::time::timeout(timeout, child.wait_with_output()).await {
-    Ok(Ok(out)) => {
-      if out.status.success() {
-        Ok(())
-      } else {
-        let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
-        let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        err.truncate(256);
-        stdout.truncate(256);
-        Err(format!(
-          "dns hook {action} exited with {} (stdout={stdout:?} stderr={err:?})",
-          out
-            .status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".into())
-        ))
-      }
-    }
-    Ok(Err(e)) => Err(format!("wait dns hook failed: {e}")),
-    Err(_) => Err(format!(
-      "dns hook {action} timed out after {}s",
-      cfg.dns_hook_timeout_secs.max(1)
-    )),
-  }
+  let rec = crate::dns_provider::DnsRecord {
+    record: dns_name.to_string(),
+    value: txt.to_string(),
+    identifier: identifier.to_string(),
+    token: token.to_string(),
+  };
+  crate::dns_provider::run_hook_command(hook, cfg.dns_hook_timeout_secs.max(1), action, &rec).await
 }
 
 /// 执行一次 ACME 下单/HTTP-01/签发/原子落盘。调用方需保证 HTTP-01 challenge 路径可被访问。
@@ -905,7 +979,14 @@ pub async fn ensure_startup_certificate(
     span.add_attr("operation", "initial");
     span.add_attr("domains", cfg.domains.join(","));
   }
-  let result = issue_certificate(cfg, store).await;
+  let result = issue_certificate_observed(
+    cfg,
+    store,
+    || Account::builder().map_err(|e| format!("ACME client init: {e}")),
+    Some(status),
+    Some(obs),
+  )
+  .await;
   if let Some(stop_tx) = stop_tx {
     let _ = stop_tx.send(true);
   }
@@ -971,7 +1052,15 @@ pub fn spawn_renewal_task(
           span.add_attr("operation", "renewal");
           span.add_attr("domains", cfg.domains.join(","));
         }
-        match issue_certificate(&cfg, &store).await {
+        match issue_certificate_observed(
+          &cfg,
+          &store,
+          || Account::builder().map_err(|e| format!("ACME client init: {e}")),
+          Some(status.as_ref()),
+          Some(&obs),
+        )
+        .await
+        {
           Ok(info) => {
             status.force_renew.store(false, Ordering::Release);
             if let Some(span) = span.as_mut() {

@@ -2,11 +2,11 @@ use intrax_core::config::{
   AccessConfig, AcmeChallengeType, AcmeConfig, AlertsConfig, AuthConfig, AuthMode,
   CookieSecureMode, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
-  DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode,
-  HealthHttpVersion, HealthMethod, HealthScheme, Http2Config, IdentityBind, IdentityConfig,
-  InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig, LimitsConfig, LinuxConfig,
-  LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig, TraceContextMode,
-  TunnelAccessRule, UpstreamScheme,
+  DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode,
+  DnsProviderKind, FailbackMode, HealthHttpVersion, HealthMethod, HealthScheme, Http2Config,
+  IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig,
+  LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
+  TraceContextMode, TunnelAccessRule, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -204,6 +204,19 @@ pub struct AcmeToml {
   pub dns_propagation_secs: Option<u64>,
   #[serde(default)]
   pub dns_hook_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub dns_provider: Option<String>,
+  #[serde(default)]
+  pub dns_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub dns: Option<AcmeDnsToml>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeDnsToml {
+  #[serde(default)]
+  pub zone: Option<String>,
 }
 
 fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
@@ -212,6 +225,12 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
     None => d.challenge,
     Some(v) => AcmeChallengeType::parse(v)
       .ok_or_else(|| format!("unknown acme.challenge {v} (expected http-01|dns-01)"))?,
+  };
+  let dns_provider = match t.dns_provider.as_deref() {
+    None => d.dns_provider,
+    Some(v) => DnsProviderKind::parse(v).ok_or_else(|| {
+      format!("unknown acme.dns_provider {v} (expected hook|cloudflare|alidns|dnspod)")
+    })?,
   };
   let cfg = AcmeConfig {
     enabled: t.enabled.unwrap_or(d.enabled),
@@ -228,6 +247,9 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
     dns_hook: t.dns_hook,
     dns_propagation_secs: t.dns_propagation_secs.unwrap_or(d.dns_propagation_secs),
     dns_hook_timeout_secs: t.dns_hook_timeout_secs.unwrap_or(d.dns_hook_timeout_secs),
+    dns_provider,
+    dns_timeout_secs: t.dns_timeout_secs.unwrap_or(d.dns_timeout_secs),
+    dns_zone: t.dns.and_then(|dn| dn.zone).filter(|z| !z.is_empty()),
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -2223,5 +2245,38 @@ public_port = 2222
       let bad = format!("{SERVER_TOML}\n{extra}");
       assert!(parse_server_toml(&bad).is_err(), "extra={extra}");
     }
+  }
+
+  #[test]
+  fn parse_v012_acme_dns_provider_config() {
+    let good = format!(
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nchallenge = \"dns-01\"\ndns_provider = \"cloudflare\"\ndns_timeout_secs = 20\n[acme.dns]\nzone = \"example.com\"\n"
+    );
+    let (cfg, _) = parse_server_toml(&good).unwrap();
+    assert_eq!(cfg.acme.dns_provider, DnsProviderKind::Cloudflare);
+    assert_eq!(cfg.acme.dns_timeout_secs, 20);
+    assert_eq!(cfg.acme.dns_zone.as_deref(), Some("example.com"));
+
+    let dflt_ok = format!(
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"example.com\"]\nemail = \"ops@example.com\"\nchallenge = \"dns-01\"\ndns_hook = \"{}\"\n",
+      crate::config_file::toml_path_value(&dns_abs_hook())
+    );
+    let (dc, _) = parse_server_toml(&dflt_ok).unwrap();
+    assert_eq!(dc.acme.dns_provider, DnsProviderKind::Hook);
+    assert_eq!(dc.acme.dns_timeout_secs, 30);
+    assert!(dc.acme.dns_zone.is_none());
+
+    let bad_provider = format!(
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"route53\"\n"
+    );
+    assert!(parse_server_toml(&bad_provider).is_err());
+    let bad_zone = format!(
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"example.com\"]\nchallenge = \"dns-01\"\ndns_provider = \"alidns\"\n[acme.dns]\nzone = \"bad zone\"\n"
+    );
+    assert!(parse_server_toml(&bad_zone).is_err());
+  }
+
+  fn dns_abs_hook() -> std::path::PathBuf {
+    std::env::temp_dir().join("intrax-acme-hook")
   }
 }
