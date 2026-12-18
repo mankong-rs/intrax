@@ -1373,7 +1373,14 @@ async fn h3_bind_failure_and_graceful_shutdown_signal() {
   let (c_acc, d_acc, _ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
     .await
     .unwrap();
+  // Windows 上 UDP 端口共享/通配绑定语义与 Unix 不同，改用不可绑定的本机地址触发同样的启动失败路径。
+  let bind_addr = if cfg!(windows) {
+    "192.0.2.1"
+  } else {
+    "127.0.0.1"
+  };
   let cfg = ServerConfig {
+    bind: bind_addr.into(),
     token: "v013".into(),
     https_port: Some(occupied_port),
     https_cert_path: https_cert.clone(),
