@@ -141,6 +141,21 @@ describe("System page", () => {
           stored_events: 12,
           evicted_total: 3,
         },
+        oidc: {
+          enabled: true,
+          issuer_url: "https://idp.example.com",
+          client_id: "intrax-client",
+          client_secret_configured: true,
+          scopes: ["openid", "email", "profile"],
+          allowed_emails: 1,
+          allowed_domains: 2,
+          allowed_groups: 3,
+          groups_claim: "groups",
+          active_sessions: 4,
+          max_sessions: 1000,
+          session_ttl_secs: 28800,
+          cookie_secure: "auto",
+        },
         runtime: {
           sessions_online: 1,
           handshake_failures_total: 0,
@@ -194,6 +209,10 @@ describe("System page", () => {
     expect(await screen.findByText("4 ok / 0 failed")).toBeInTheDocument();
     expect(await screen.findByText("请求观测 Inspector")).toBeInTheDocument();
     expect(await screen.findByText("12 / 500")).toBeInTheDocument();
+    expect(await screen.findByText("访客 OIDC/SSO")).toBeInTheDocument();
+    expect(await screen.findByText("https://idp.example.com")).toBeInTheDocument();
+    expect(await screen.findByText("1 emails / 2 domains / 3 groups")).toBeInTheDocument();
+    expect(await screen.findByText("4 / 1000")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "立即检查/续期" }));
     await waitFor(() =>
       expect(

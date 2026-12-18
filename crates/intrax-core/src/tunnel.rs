@@ -62,6 +62,174 @@ impl TunnelKey {
   }
 }
 
+/// v0.10：HTTP/HTTPS 域名路由（精确 host 或 `*.suffix` 通配符 + 可选路径前缀）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DomainRoute {
+  /// 小写 host；通配符为 `*.suffix`。
+  pub host: String,
+  /// 规范化路径前缀（`/docs`，无尾斜杠）；None 表示匹配所有路径。
+  pub path_prefix: Option<String>,
+}
+
+impl DomainRoute {
+  /// 隧道键中的域名字符串（`host` 或 `host/path`）。
+  pub fn route_domain(&self) -> String {
+    match &self.path_prefix {
+      Some(prefix) => format!("{}{}", self.host, prefix),
+      None => self.host.clone(),
+    }
+  }
+
+  pub fn is_wildcard(&self) -> bool {
+    self.host.starts_with("*.")
+  }
+
+  /// 该路由的 host 是否匹配给定 host（精确或通配符）。
+  pub fn matches_host(&self, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if let Some(suffix) = self.host.strip_prefix("*.") {
+      let dot_suffix = format!(".{suffix}");
+      host.len() > dot_suffix.len() && host.ends_with(&dot_suffix)
+    } else {
+      host == self.host
+    }
+  }
+
+  pub fn matches_path(&self, path: &str) -> bool {
+    match &self.path_prefix {
+      None => true,
+      Some(prefix) => {
+        path == prefix
+          || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+      }
+    }
+  }
+
+  pub fn matches(&self, host: &str, path: &str) -> bool {
+    self.matches_host(host) && self.matches_path(path)
+  }
+}
+
+fn invalid_route(msg: impl Into<String>) -> IntraxError {
+  IntraxError::InvalidData(msg.into())
+}
+
+fn validate_route_host(raw: &str) -> Result<String, IntraxError> {
+  if raw.is_empty() || raw.len() > 253 {
+    return Err(invalid_route("tunnel domain host must be 1..=253 chars"));
+  }
+  if !raw.is_ascii() {
+    return Err(invalid_route("tunnel domain host must be ASCII"));
+  }
+  let lower = raw.to_ascii_lowercase();
+  let (wildcard, base) = if let Some(rest) = lower.strip_prefix("*.") {
+    (true, rest)
+  } else {
+    (false, lower.as_str())
+  };
+  if base.contains('*') {
+    return Err(invalid_route(
+      "wildcard only allowed as leading '*.' label in tunnel domain",
+    ));
+  }
+  if base.is_empty() {
+    return Err(invalid_route("tunnel domain host must not be empty"));
+  }
+  let labels: Vec<&str> = base.split('.').collect();
+  for label in &labels {
+    if label.is_empty() || label.len() > 63 {
+      return Err(invalid_route("tunnel domain has invalid host label"));
+    }
+    let bytes = label.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+      return Err(invalid_route(
+        "tunnel domain labels must not start/end with '-'",
+      ));
+    }
+    if !bytes
+      .iter()
+      .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+      return Err(invalid_route(
+        "tunnel domain host contains invalid characters",
+      ));
+    }
+  }
+  if wildcard && labels.is_empty() {
+    return Err(invalid_route("tunnel wildcard domain requires a suffix"));
+  }
+  Ok(lower)
+}
+
+fn normalize_route_path(raw: &str) -> Result<Option<String>, IntraxError> {
+  if raw.is_empty() {
+    return Ok(None);
+  }
+  if raw.len() > 256 {
+    return Err(invalid_route("tunnel path prefix must be <=256 chars"));
+  }
+  let full = format!("/{raw}");
+  if full
+    .chars()
+    .any(|c| !c.is_ascii_graphic() || c == '?' || c == '#' || c == '\\')
+  {
+    return Err(invalid_route(
+      "tunnel path prefix contains invalid characters (query/fragment/backslash/control disallowed)",
+    ));
+  }
+  let segments: Vec<&str> = full.split('/').collect();
+  // 允许末尾一个或多个 '/' 作为规范化尾斜杠。
+  let mut end = segments.len();
+  while end > 1 && segments[end - 1].is_empty() {
+    end -= 1;
+  }
+  if end == 1 {
+    return Ok(None);
+  }
+  for seg in &segments[1..end] {
+    if seg.is_empty()
+      || *seg == "."
+      || *seg == ".."
+      || seg.eq_ignore_ascii_case("%2e")
+      || seg.eq_ignore_ascii_case("%2e%2e")
+    {
+      return Err(invalid_route(
+        "tunnel path prefix must not contain empty/traversal segments",
+      ));
+    }
+  }
+  Ok(Some(format!("/{}", segments[1..end].join("/"))))
+}
+
+/// 解析并规范化 HTTP/HTTPS 隧道域名语法：`host`、`*.suffix` 或 `host/path`。
+pub fn parse_domain_route(raw: &str) -> Result<DomainRoute, IntraxError> {
+  if raw.is_empty() || raw.len() > 512 {
+    return Err(invalid_route("tunnel domain must be 1..=512 chars"));
+  }
+  if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    return Err(invalid_route(
+      "tunnel domain must not contain whitespace/control chars",
+    ));
+  }
+  let (host_raw, path_raw) = match raw.split_once('/') {
+    Some((h, p)) => (h, Some(p)),
+    None => (raw, None),
+  };
+  let host = validate_route_host(host_raw)?;
+  let path_prefix = match path_raw {
+    Some(p) => normalize_route_path(p)?,
+    None => None,
+  };
+  Ok(DomainRoute { host, path_prefix })
+}
+
+/// 规范化后的隧道键域名字符串（`host[/path]`，host 小写）。
+pub fn normalize_route_domain(raw: &str) -> Result<String, IntraxError> {
+  Ok(parse_domain_route(raw)?.route_domain())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelSpec {
   pub tunnel_type: TunnelType,
@@ -85,8 +253,17 @@ impl TunnelSpec {
     }
     match self.tunnel_type {
       TunnelType::Http | TunnelType::Https => {
-        if self.domain.is_none() {
+        let Some(domain) = &self.domain else {
           return Err(IntraxError::MissingDomain);
+        };
+        let route = parse_domain_route(domain)?;
+        if self.tunnel_type == TunnelType::Https
+          && !self.tls_terminate
+          && route.path_prefix.is_some()
+        {
+          return Err(IntraxError::InvalidData(
+            "https passthrough tunnel cannot use path prefix (enable tls_terminate=true)".into(),
+          ));
         }
         if self.public_port.is_some() {
           return Err(IntraxError::InvalidData(
@@ -233,5 +410,72 @@ mod tests {
       extra: vec![],
     };
     assert!(s.validate().is_ok());
+  }
+
+  #[test]
+  fn domain_route_parses_host_wildcard_and_path() {
+    let r = parse_domain_route("App.Example.com/docs/").unwrap();
+    assert_eq!(r.host, "app.example.com");
+    assert_eq!(r.path_prefix.as_deref(), Some("/docs"));
+    assert_eq!(r.route_domain(), "app.example.com/docs");
+
+    let root = parse_domain_route("app.example.com/").unwrap();
+    assert_eq!(root.path_prefix, None);
+
+    let w = parse_domain_route("*.Example.com").unwrap();
+    assert_eq!(w.host, "*.example.com");
+    assert!(w.matches_host("a.example.com"));
+    assert!(w.matches_host("x.y.example.com"));
+    assert!(!w.matches_host("example.com"));
+    assert!(!w.matches_host("badexample.com"));
+
+    let p = parse_domain_route("app.example.com/docs").unwrap();
+    assert!(p.matches("app.example.com", "/docs"));
+    assert!(p.matches("app.example.com", "/docs/a"));
+    assert!(!p.matches("app.example.com", "/docs2"));
+  }
+
+  #[test]
+  fn domain_route_rejects_bad_syntax() {
+    for bad in [
+      "",
+      " ",
+      "a..b.com",
+      "-a.example.com",
+      "a-.example.com",
+      "*.*.example.com",
+      "a.*.example.com",
+      "*",
+      "app.example.com/../x",
+      "app.example.com/a/./b",
+      "app.example.com//x",
+      "app.example.com/a?x=1",
+      "app.example.com/a#frag",
+      "app.example.com/a\\b",
+      "app.example.com/a b",
+      "app.example.com:8080",
+    ] {
+      assert!(parse_domain_route(bad).is_err(), "bad={bad:?}");
+    }
+  }
+
+  #[test]
+  fn spec_rejects_path_on_https_passthrough() {
+    let s = TunnelSpec {
+      tunnel_type: TunnelType::Https,
+      local_host: "127.0.0.1".into(),
+      local_port: 8443,
+      public_port: None,
+      domain: Some("app.example.com/docs".into()),
+      tls_terminate: false,
+      extra: vec![],
+    };
+    assert!(s.validate().is_err());
+    let term = TunnelSpec {
+      tunnel_type: TunnelType::Https,
+      tls_terminate: true,
+      ..s
+    };
+    assert!(term.validate().is_ok());
   }
 }

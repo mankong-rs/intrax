@@ -3,7 +3,7 @@ use intrax_core::config::{
   DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
   DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig,
-  InspectorConfig, LimitsConfig, LinuxConfig, LinuxToggle, ServerEndpoint, ShareConfig,
+  InspectorConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig,
   TelemetryConfig, TunnelAccessRule,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
@@ -300,6 +300,60 @@ fn parse_inspector(t: InspectorToml) -> Result<InspectorConfig, String> {
   Ok(cfg)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OidcToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub issuer_url: Option<String>,
+  #[serde(default)]
+  pub client_id: Option<String>,
+  #[serde(default)]
+  pub client_secret_env: Option<String>,
+  #[serde(default)]
+  pub scopes: Option<Vec<String>>,
+  #[serde(default)]
+  pub allowed_emails: Option<Vec<String>>,
+  #[serde(default)]
+  pub allowed_domains: Option<Vec<String>>,
+  #[serde(default)]
+  pub allowed_groups: Option<Vec<String>>,
+  #[serde(default)]
+  pub groups_claim: Option<String>,
+  #[serde(default)]
+  pub session_ttl_secs: Option<u64>,
+  #[serde(default)]
+  pub max_sessions: Option<usize>,
+  #[serde(default)]
+  pub cookie_secure: Option<String>,
+}
+
+fn parse_oidc(t: OidcToml) -> Result<OidcConfig, String> {
+  let d = OidcConfig::default();
+  let cookie_secure = match t.cookie_secure.as_deref() {
+    None => d.cookie_secure,
+    Some(v) => CookieSecureMode::parse(v)
+      .ok_or_else(|| format!("unknown oidc.cookie_secure {v} (expected auto|always|never)"))?,
+  };
+  let cfg = OidcConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    issuer_url: t.issuer_url.unwrap_or(d.issuer_url),
+    client_id: t.client_id.unwrap_or(d.client_id),
+    client_secret_env: t.client_secret_env.or(d.client_secret_env),
+    scopes: t.scopes.unwrap_or(d.scopes),
+    allowed_emails: t.allowed_emails.unwrap_or(d.allowed_emails),
+    allowed_domains: t.allowed_domains.unwrap_or(d.allowed_domains),
+    allowed_groups: t.allowed_groups.unwrap_or(d.allowed_groups),
+    groups_claim: t.groups_claim.unwrap_or(d.groups_claim),
+    session_ttl_secs: t.session_ttl_secs.unwrap_or(d.session_ttl_secs),
+    max_sessions: t.max_sessions.unwrap_or(d.max_sessions),
+    cookie_secure,
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
 fn parse_auth(t: AuthToml) -> Result<AuthConfig, String> {
   let mode = match t.mode.as_deref() {
     None => AuthMode::default(),
@@ -342,6 +396,16 @@ pub struct TunnelAccessToml {
   pub rate_limit_burst: u32,
   #[serde(default)]
   pub require_share: bool,
+  #[serde(default)]
+  pub require_oidc: bool,
+  #[serde(default)]
+  pub set_request_headers: std::collections::BTreeMap<String, String>,
+  #[serde(default)]
+  pub remove_request_headers: Vec<String>,
+  #[serde(default)]
+  pub set_response_headers: std::collections::BTreeMap<String, String>,
+  #[serde(default)]
+  pub remove_response_headers: Vec<String>,
 }
 
 fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
@@ -361,6 +425,11 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
             rate_limit_rps: r.rate_limit_rps,
             rate_limit_burst: r.rate_limit_burst,
             require_share: r.require_share,
+            require_oidc: r.require_oidc,
+            set_request_headers: r.set_request_headers,
+            remove_request_headers: r.remove_request_headers,
+            set_response_headers: r.set_response_headers,
+            remove_response_headers: r.remove_response_headers,
           },
         )
       })
@@ -437,6 +506,8 @@ pub struct ServerToml {
   pub share: ShareToml,
   #[serde(default)]
   pub inspector: InspectorToml,
+  #[serde(default)]
+  pub oidc: OidcToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -622,6 +693,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     telemetry: parse_telemetry(t.telemetry)?,
     share: parse_share(t.share)?,
     inspector: parse_inspector(t.inspector)?,
+    oidc: parse_oidc(t.oidc)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -1561,6 +1633,122 @@ public_port = 2222
       "[access]\ntrusted_proxies = [\"10.0.0.0/33\"]\n",
     ];
     for case in cases {
+      let toml = format!("{SERVER_TOML}\n{case}");
+      assert!(
+        parse_server_toml(&toml).is_err(),
+        "expected error for {case}"
+      );
+    }
+  }
+  #[test]
+  fn parse_oidc_config_and_validation() {
+    let oidc_block = "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\nclient_secret_env = \"INTRAX_OIDC_SECRET\"\nscopes = [\"openid\", \"email\", \"profile\"]\nallowed_emails = [\"alice@example.com\"]\nallowed_domains = [\"example.com\"]\nallowed_groups = [\"devs\"]\ngroups_claim = \"groups\"\nsession_ttl_secs = 3600\nmax_sessions = 2000\ncookie_secure = \"always\"\n";
+    let rule_block = "[access.tunnels.\"http:app.example.com\"]\nrequire_oidc = true\n";
+    let toml = format!("{SERVER_TOML}\n{oidc_block}{rule_block}");
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert!(cfg.oidc.enabled);
+    assert_eq!(cfg.oidc.issuer_url, "https://idp.example.com");
+    assert_eq!(cfg.oidc.client_id, "intrax");
+    assert_eq!(
+      cfg.oidc.client_secret_env.as_deref(),
+      Some("INTRAX_OIDC_SECRET")
+    );
+    assert_eq!(cfg.oidc.scopes, vec!["openid", "email", "profile"]);
+    assert_eq!(cfg.oidc.allowed_emails, vec!["alice@example.com"]);
+    assert_eq!(cfg.oidc.allowed_domains, vec!["example.com"]);
+    assert_eq!(cfg.oidc.allowed_groups, vec!["devs"]);
+    assert_eq!(cfg.oidc.session_ttl_secs, 3600);
+    assert_eq!(cfg.oidc.max_sessions, 2000);
+    assert_eq!(
+      cfg.oidc.cookie_secure,
+      intrax_core::config::CookieSecureMode::Always
+    );
+    assert!(cfg.access.tunnels["http:app.example.com"].require_oidc);
+    assert!(cfg.access.tunnels["http:app.example.com"].has_http_policy());
+
+    let (defaults, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(!defaults.oidc.enabled);
+    assert_eq!(defaults.oidc.scopes, vec!["openid", "email", "profile"]);
+    assert_eq!(defaults.oidc.session_ttl_secs, 28_800);
+    assert_eq!(defaults.oidc.max_sessions, 10_000);
+    assert_eq!(
+      defaults.oidc.cookie_secure,
+      intrax_core::config::CookieSecureMode::Auto
+    );
+
+    // loopback http 允许（本地/测试）
+    let loopback = format!("{SERVER_TOML}\n{oidc_block}{rule_block}")
+      .replace("https://idp.example.com", "http://127.0.0.1:9000");
+    assert!(parse_server_toml(&loopback).is_ok());
+
+    let invalid_oidc_cases = [
+      "[oidc]\nenabled = true\n",
+      "[oidc]\nenabled = true\nissuer_url = \"http://idp.example.com\"\nclient_id = \"intrax\"\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com?x=1\"\nclient_id = \"intrax\"\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\nscopes = [\"email\"]\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\nscopes = [\"openid\", \"openid\"]\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\nclient_secret_env = \"BAD-NAME\"\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\nsession_ttl_secs = 59\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\nmax_sessions = 99\n",
+      "[oidc]\nenabled = true\nissuer_url = \"https://idp.example.com\"\nclient_id = \"intrax\"\ncookie_secure = \"bad\"\n",
+      "[access.tunnels.\"http:app.example.com\"]\nrequire_oidc = true\n",
+      "[access.tunnels.\"tcp:1\"]\nrequire_oidc = true\n",
+    ];
+    for case in invalid_oidc_cases {
+      let toml = format!("{SERVER_TOML}\n{case}");
+      assert!(
+        parse_server_toml(&toml).is_err(),
+        "expected error for {case}"
+      );
+    }
+    // require_oidc/require_share 不支持路径前缀隧道；require_share 不支持通配符隧道
+    let path_oidc = format!(
+      "{SERVER_TOML}\n{oidc_block}[access.tunnels.\"http:app.example.com/docs\"]\nrequire_oidc = true\n"
+    );
+    assert!(parse_server_toml(&path_oidc).is_err());
+    let share_prefix = format!(
+      "{SERVER_TOML}\n[share]\nenabled = true\n[access.tunnels.\"http:app.example.com/docs\"]\nrequire_share = true\n"
+    );
+    assert!(parse_server_toml(&share_prefix).is_err());
+    let share_wild = format!(
+      "{SERVER_TOML}\n[share]\nenabled = true\n[access.tunnels.\"http:*.example.com\"]\nrequire_share = true\n"
+    );
+    assert!(parse_server_toml(&share_wild).is_err());
+    let oidc_wild = format!(
+      "{SERVER_TOML}\n{oidc_block}[access.tunnels.\"http:*.example.com\"]\nrequire_oidc = true\n"
+    );
+    assert!(parse_server_toml(&oidc_wild).is_ok());
+  }
+
+  #[test]
+  fn parse_header_policy_and_validation() {
+    let toml = format!(
+      "{SERVER_TOML}\n[access.tunnels.\"http:app.example.com\"]\nset_request_headers = {{ \"X-Env\" = \"prod\" }}\nremove_request_headers = [\"X-Remove\"]\nset_response_headers = {{ \"X-Frame-Options\" = \"DENY\" }}\nremove_response_headers = [\"Server\"]\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    let rule = &cfg.access.tunnels["http:app.example.com"];
+    assert_eq!(rule.set_request_headers["X-Env"], "prod");
+    assert_eq!(rule.remove_request_headers, vec!["X-Remove"]);
+    assert_eq!(rule.set_response_headers["X-Frame-Options"], "DENY");
+    assert_eq!(rule.remove_response_headers, vec!["Server"]);
+    assert!(rule.has_http_policy());
+    let (defaults, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(defaults.access.tunnels.is_empty());
+
+    let invalid = [
+      "[access.tunnels.\"http:a\"]\nset_request_headers = { \"Bad Name\" = \"v\" }\n",
+      "[access.tunnels.\"http:a\"]\nset_request_headers = { \"Host\" = \"evil\" }\n",
+      "[access.tunnels.\"http:a\"]\nset_request_headers = { \"X-Forwarded-For\" = \"1.2.3.4\" }\n",
+      "[access.tunnels.\"http:a\"]\nset_request_headers = { \"Connection\" = \"keep-alive\" }\n",
+      "[access.tunnels.\"http:a\"]\nremove_request_headers = [\"x-request-id\"]\n",
+      "[access.tunnels.\"http:a\"]\nset_response_headers = { \"Content-Length\" = \"0\" }\n",
+      "[access.tunnels.\"http:a\"]\nset_response_headers = { \"X-Test\" = \"a\\nb\" }\n",
+      "[access.tunnels.\"http:a\"]\nset_response_headers = { \"X-Test\" = \"a\" }\nremove_response_headers = [\"x-test\"]\n",
+      "[access.tunnels.\"http:a\"]\nremove_response_headers = [\"Bad Name\"]\n",
+      "[access.tunnels.\"tcp:1\"]\nset_request_headers = { \"X-Env\" = \"prod\" }\n",
+    ];
+    for case in invalid {
       let toml = format!("{SERVER_TOML}\n{case}");
       assert!(
         parse_server_toml(&toml).is_err(),

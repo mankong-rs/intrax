@@ -663,6 +663,177 @@ impl AcmeConfig {
   }
 }
 
+pub const DEFAULT_OIDC_SESSION_TTL_SECS: u64 = 28_800;
+pub const DEFAULT_OIDC_MAX_SESSIONS: usize = 10_000;
+pub const DEFAULT_OIDC_GROUPS_CLAIM: &str = "groups";
+
+/// v0.10：访客 OIDC/SSO 配置（仅 server；默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcConfig {
+  pub enabled: bool,
+  pub issuer_url: String,
+  pub client_id: String,
+  /// 环境变量名：保存 client secret（不写入配置/日志/状态 API）；公共 PKCE 客户端可留空。
+  pub client_secret_env: Option<String>,
+  pub scopes: Vec<String>,
+  pub allowed_emails: Vec<String>,
+  pub allowed_domains: Vec<String>,
+  pub allowed_groups: Vec<String>,
+  pub groups_claim: String,
+  pub session_ttl_secs: u64,
+  pub max_sessions: usize,
+  pub cookie_secure: CookieSecureMode,
+}
+
+impl Default for OidcConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      issuer_url: String::new(),
+      client_id: String::new(),
+      client_secret_env: None,
+      scopes: vec!["openid".into(), "email".into(), "profile".into()],
+      allowed_emails: Vec::new(),
+      allowed_domains: Vec::new(),
+      allowed_groups: Vec::new(),
+      groups_claim: DEFAULT_OIDC_GROUPS_CLAIM.to_string(),
+      session_ttl_secs: DEFAULT_OIDC_SESSION_TTL_SECS,
+      max_sessions: DEFAULT_OIDC_MAX_SESSIONS,
+      cookie_secure: CookieSecureMode::Auto,
+    }
+  }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+  let h = host.trim_matches(|c| c == '[' || c == ']');
+  matches!(h, "localhost" | "127.0.0.1" | "::1")
+}
+
+impl OidcConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !self.enabled {
+      return Ok(());
+    }
+    let issuer = self.issuer_url.trim();
+    if issuer.is_empty()
+      || !(issuer.starts_with("https://") || issuer.starts_with("http://"))
+      || issuer.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+      return Err(IntraxError::InvalidData(
+        "oidc.issuer_url must be a http(s) URL when oidc.enabled=true".into(),
+      ));
+    }
+    let after_scheme = issuer
+      .strip_prefix("https://")
+      .or_else(|| issuer.strip_prefix("http://"))
+      .unwrap_or("");
+    let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+      Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+      None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('@') || rest.contains('?') || rest.contains('#') {
+      return Err(IntraxError::InvalidData(
+        "oidc.issuer_url must be an origin/path URL without query/fragment/userinfo".into(),
+      ));
+    }
+    if issuer.starts_with("http://") {
+      let host = authority.split(':').next().unwrap_or("");
+      if !is_loopback_host(host) {
+        return Err(IntraxError::InvalidData(
+          "oidc.issuer_url must use https:// (http:// allowed only for loopback hosts)".into(),
+        ));
+      }
+    }
+    if self.client_id.is_empty()
+      || self.client_id.len() > 256
+      || self.client_id.chars().any(char::is_control)
+      || self.client_id.chars().any(char::is_whitespace)
+    {
+      return Err(IntraxError::InvalidData(
+        "oidc.client_id must be 1..=256 chars without whitespace/control".into(),
+      ));
+    }
+    if let Some(var) = &self.client_secret_env
+      && !is_valid_env_var_name(var)
+    {
+      return Err(IntraxError::InvalidData(
+        "oidc.client_secret_env must be a valid environment variable name".into(),
+      ));
+    }
+    if self.scopes.is_empty() || self.scopes.len() > 32 {
+      return Err(IntraxError::InvalidData(
+        "oidc.scopes must contain 1..=32 entries".into(),
+      ));
+    }
+    let mut seen_scopes = BTreeMap::<&str, ()>::new();
+    for scope in &self.scopes {
+      if scope.is_empty()
+        || scope.len() > 128
+        || scope.chars().any(char::is_control)
+        || scope.chars().any(char::is_whitespace)
+      {
+        return Err(IntraxError::InvalidData(
+          "oidc.scopes entries must be 1..=128 printable non-space tokens".into(),
+        ));
+      }
+      if seen_scopes.insert(scope.as_str(), ()).is_some() {
+        return Err(IntraxError::InvalidData(format!(
+          "oidc.scopes contains duplicate scope {scope}"
+        )));
+      }
+    }
+    if !seen_scopes.contains_key("openid") {
+      return Err(IntraxError::InvalidData(
+        "oidc.scopes must include openid".into(),
+      ));
+    }
+    for (field, list) in [
+      ("allowed_emails", &self.allowed_emails),
+      ("allowed_domains", &self.allowed_domains),
+      ("allowed_groups", &self.allowed_groups),
+    ] {
+      if list.len() > 256 {
+        return Err(IntraxError::InvalidData(format!(
+          "oidc.{field} allows at most 256 entries"
+        )));
+      }
+      for item in list {
+        if item.is_empty()
+          || item.len() > 256
+          || item.chars().any(char::is_control)
+          || item.chars().any(char::is_whitespace)
+        {
+          return Err(IntraxError::InvalidData(format!(
+            "oidc.{field} entries must be 1..=256 printable non-space values"
+          )));
+        }
+      }
+    }
+    if self.groups_claim.is_empty()
+      || self.groups_claim.len() > 64
+      || !self
+        .groups_claim
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+      return Err(IntraxError::InvalidData(
+        "oidc.groups_claim must be 1..=64 [A-Za-z0-9_.:-]".into(),
+      ));
+    }
+    if !(60..=604_800).contains(&self.session_ttl_secs) {
+      return Err(IntraxError::InvalidData(
+        "oidc.session_ttl_secs must be 60..=604800".into(),
+      ));
+    }
+    if !(100..=100_000).contains(&self.max_sessions) {
+      return Err(IntraxError::InvalidData(
+        "oidc.max_sessions must be 100..=100000".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
@@ -721,6 +892,8 @@ pub struct ServerConfig {
   pub share: ShareConfig,
   /// v0.9：HTTP 请求观测 Inspector（默认关闭）。
   pub inspector: InspectorConfig,
+  /// v0.10：访客 OIDC/SSO 认证（默认关闭）。
+  pub oidc: OidcConfig,
 }
 
 impl Default for ServerConfig {
@@ -761,6 +934,7 @@ impl Default for ServerConfig {
       telemetry: TelemetryConfig::default(),
       share: ShareConfig::default(),
       inspector: InspectorConfig::default(),
+      oidc: OidcConfig::default(),
     }
   }
 }
@@ -794,9 +968,15 @@ impl ServerConfig {
     self.telemetry.validate()?;
     self.share.validate()?;
     self.inspector.validate()?;
+    self.oidc.validate()?;
     if !self.share.enabled && self.access.tunnels.values().any(|rule| rule.require_share) {
       return Err(IntraxError::InvalidData(
         "server: access.require_share requires share.enabled=true".into(),
+      ));
+    }
+    if !self.oidc.enabled && self.access.tunnels.values().any(|rule| rule.require_oidc) {
+      return Err(IntraxError::InvalidData(
+        "server: access.require_oidc requires oidc.enabled=true".into(),
       ));
     }
     if self.acme.enabled {
@@ -930,6 +1110,16 @@ pub struct TunnelAccessRule {
   pub rate_limit_burst: u32,
   /// v0.9：是否要求有效分享链接访客会话（仅 HTTP/HTTPS 终结生效）。
   pub require_share: bool,
+  /// v0.10：是否要求有效 OIDC 访客会话（仅 HTTP/HTTPS 终结生效；需 oidc.enabled=true）。
+  pub require_oidc: bool,
+  /// v0.10：发往上游前设置的请求头（大小写不敏感，禁止逐跳/转发敏感头）。
+  pub set_request_headers: BTreeMap<String, String>,
+  /// v0.10：发往上游前移除的请求头名称。
+  pub remove_request_headers: Vec<String>,
+  /// v0.10：写回访客前设置的响应头。
+  pub set_response_headers: BTreeMap<String, String>,
+  /// v0.10：写回访客前移除的响应头名称。
+  pub remove_response_headers: Vec<String>,
 }
 
 fn valid_http_method(method: &str) -> bool {
@@ -961,6 +1151,137 @@ fn valid_password_hash(hash: &str) -> bool {
     || hash.starts_with("$2a$")
     || hash.starts_with("$2b$")
     || hash.starts_with("$2y$")
+}
+
+fn valid_header_name(name: &str) -> bool {
+  !name.is_empty()
+    && name.len() <= 128
+    && name.bytes().all(|b| {
+      b.is_ascii_alphanumeric()
+        || matches!(
+          b,
+          b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+        )
+    })
+}
+
+fn valid_header_value(value: &str) -> bool {
+  value.len() <= 4096
+    && value
+      .bytes()
+      .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+fn header_forbidden_request(name_lower: &str) -> bool {
+  matches!(
+    name_lower,
+    "host"
+      | "content-length"
+      | "transfer-encoding"
+      | "connection"
+      | "keep-alive"
+      | "proxy-connection"
+      | "upgrade"
+      | "te"
+      | "trailer"
+      | "expect"
+      | "x-forwarded-for"
+      | "x-real-ip"
+      | "x-forwarded-proto"
+      | "x-request-id"
+  )
+}
+
+fn header_forbidden_response(name_lower: &str) -> bool {
+  matches!(
+    name_lower,
+    "content-length"
+      | "transfer-encoding"
+      | "connection"
+      | "keep-alive"
+      | "proxy-connection"
+      | "upgrade"
+      | "te"
+      | "trailer"
+      | "x-request-id"
+  )
+}
+
+fn validate_header_policy(
+  id: &str,
+  field: &str,
+  set: &BTreeMap<String, String>,
+  remove: &[String],
+  forbidden: fn(&str) -> bool,
+) -> Result<(), IntraxError> {
+  if set.len() > 64 || remove.len() > 64 {
+    return Err(IntraxError::InvalidData(format!(
+      "access.tunnels.{id}: {field} allows at most 64 entries"
+    )));
+  }
+  let mut set_seen = BTreeMap::<String, ()>::new();
+  for (name, value) in set {
+    if !valid_header_name(name) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} set contains invalid header name {name:?}"
+      )));
+    }
+    let lower = name.to_ascii_lowercase();
+    if forbidden(&lower) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} must not set forbidden header {name}"
+      )));
+    }
+    if set_seen.insert(lower, ()).is_some() {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} contains duplicate header name {name}"
+      )));
+    }
+    if !valid_header_value(value) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} value for {name} is invalid (max 4096 printable ASCII, no CR/LF)"
+      )));
+    }
+  }
+  let mut remove_seen = BTreeMap::<String, ()>::new();
+  for name in remove {
+    if !valid_header_name(name) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} remove contains invalid header name {name:?}"
+      )));
+    }
+    let lower = name.to_ascii_lowercase();
+    if forbidden(&lower) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} must not remove forbidden header {name}"
+      )));
+    }
+    if remove_seen.insert(lower.clone(), ()).is_some() {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} contains duplicate remove header name {name}"
+      )));
+    }
+    if set_seen.contains_key(&lower) {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: {field} header {name} cannot be both set and removed"
+      )));
+    }
+  }
+  Ok(())
 }
 
 impl TunnelAccessRule {
@@ -1001,8 +1322,77 @@ impl TunnelAccessRule {
     }
     if self.has_http_policy() && !(id.starts_with("http:") || id.starts_with("https:")) {
       return Err(IntraxError::InvalidData(format!(
-        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share are only valid for http/https tunnels"
+        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies are only valid for http/https tunnels"
       )));
+    }
+    if (self.require_share || self.require_oidc)
+      && let Some(rest) = id
+        .strip_prefix("http:")
+        .or_else(|| id.strip_prefix("https:"))
+      && let Ok(route) = crate::tunnel::parse_domain_route(rest)
+    {
+      if route.path_prefix.is_some() {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: require_share/require_oidc are not supported on path-prefix tunnels (use a root exact host tunnel)"
+        )));
+      }
+      if self.require_share && route.is_wildcard() {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: require_share is not supported on wildcard-domain tunnels"
+        )));
+      }
+    }
+    validate_header_policy(
+      id,
+      "set_request_headers",
+      &self.set_request_headers,
+      &[],
+      header_forbidden_request,
+    )?;
+    let empty = BTreeMap::new();
+    validate_header_policy(
+      id,
+      "remove_request_headers",
+      &empty,
+      &self.remove_request_headers,
+      header_forbidden_request,
+    )?;
+    validate_header_policy(
+      id,
+      "set_response_headers",
+      &self.set_response_headers,
+      &[],
+      header_forbidden_response,
+    )?;
+    validate_header_policy(
+      id,
+      "remove_response_headers",
+      &empty,
+      &self.remove_response_headers,
+      header_forbidden_response,
+    )?;
+    // 请求/响应策略各自检查 set 与 remove 同名冲突（分别调用时用空集合跳过）。
+    for name in &self.remove_request_headers {
+      if self
+        .set_request_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(name))
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: set_request_headers/remove_request_headers conflict on {name}"
+        )));
+      }
+    }
+    for name in &self.remove_response_headers {
+      if self
+        .set_response_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(name))
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: set_response_headers/remove_response_headers conflict on {name}"
+        )));
+      }
     }
     let mut seen = BTreeMap::<&str, ()>::new();
     for method in &self.allow_methods {
@@ -1040,6 +1430,11 @@ impl TunnelAccessRule {
       || self.rate_limit_rps > 0
       || self.rate_limit_burst > 0
       || self.require_share
+      || self.require_oidc
+      || !self.set_request_headers.is_empty()
+      || !self.remove_request_headers.is_empty()
+      || !self.set_response_headers.is_empty()
+      || !self.remove_response_headers.is_empty()
   }
 
   pub fn effective_rate_burst(&self) -> u32 {
@@ -1423,7 +1818,7 @@ impl ClientConfig {
     for t in &self.tunnels {
       t.validate()?;
       if let Some(d) = &t.domain {
-        let lower = d.to_ascii_lowercase();
+        let lower = crate::tunnel::normalize_route_domain(d)?;
         if domains.contains(&lower) {
           return Err(IntraxError::DomainConflict { domain: d.clone() });
         }

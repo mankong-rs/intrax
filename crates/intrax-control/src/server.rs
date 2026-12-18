@@ -43,7 +43,9 @@ use crate::audit::{AuditEvent, AuditLog};
 use crate::client_auth::{AuthRegistry, ClientRecord};
 use crate::handshake::{negotiate_hello, negotiate_hello_no_token};
 use crate::inspector::{FlowObservation, Inspector};
+use crate::oidc::OidcService;
 use crate::registry::TunnelRegistry;
+use crate::router::Router;
 use crate::share::ShareService;
 use crate::telemetry::TelemetryHandle;
 use crate::udp::udp_tunnel_server;
@@ -105,7 +107,7 @@ struct MuxSessionInfo {
   token: [u8; MUX_TOKEN_LEN],
   close: tokio::sync::watch::Sender<bool>,
 }
-type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
+type Routes = Arc<RwLock<Router>>;
 
 trait FlowIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> FlowIo for T {}
@@ -389,6 +391,7 @@ pub struct ServerCore {
   shares: Option<Arc<ShareService>>,
   inspector: Arc<Inspector>,
   http_rate: Arc<HttpRequestRateLimiter>,
+  oidc: Option<OidcService>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -404,6 +407,66 @@ impl Drop for FlowGuard {
     {
       *n = n.saturating_sub(1);
     }
+  }
+}
+
+/// v0.10：HTTP 逐请求代理的 flow 回收守卫：Drop 时结算 flow 计数/span 并通知客户端关闭流。
+pub(crate) struct FlowCleanup {
+  _guard: FlowGuard,
+  outbound: mpsc::UnboundedSender<Message>,
+  sid: u32,
+  failed: Arc<std::sync::atomic::AtomicBool>,
+  tcounters: Option<Arc<intrax_metrics::Counters>>,
+  ccounters: Option<Arc<intrax_metrics::Counters>>,
+  span: Option<crate::telemetry::TelemetrySpanGuard>,
+}
+
+impl FlowCleanup {
+  pub(crate) fn mark_failed(&self) {
+    self.failed.store(true, Ordering::Relaxed);
+  }
+}
+
+impl Drop for FlowCleanup {
+  fn drop(&mut self) {
+    let failed = self.failed.load(Ordering::Relaxed);
+    if let Some(span) = self.span.as_mut() {
+      span.set_failed(failed);
+    }
+    if let Some(c) = &self.tcounters {
+      c.flow_ended(failed);
+    }
+    if let Some(c) = &self.ccounters {
+      c.flow_ended(failed);
+    }
+    let _ = self.outbound.send(Message::FlowClosed(FlowClosed {
+      stream_id: self.sid,
+    }));
+  }
+}
+
+/// v0.10：一条 HTTP 请求对应的上游数据流（读写半部 + 回收守卫）。
+pub(crate) struct FlowExchange {
+  pub(crate) reader: Box<dyn DataRead>,
+  pub(crate) writer: Box<dyn DataWrite>,
+  pub(crate) cleanup: FlowCleanup,
+}
+
+impl FlowExchange {
+  pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+    self.reader.read(buf).await
+  }
+
+  pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<(), IoError> {
+    self.writer.write(data).await
+  }
+
+  pub(crate) fn mark_failed(&self) {
+    self.cleanup.mark_failed();
+  }
+
+  pub(crate) fn into_halves(self) -> (Box<dyn DataRead>, Box<dyn DataWrite>, FlowCleanup) {
+    (self.reader, self.writer, self.cleanup)
   }
 }
 
@@ -469,9 +532,49 @@ impl ServerCore {
     self.acme_challenges.response_for_head(head)
   }
 
-  /// 按域名查 7 层路由，返回 (隧道键, 是否 TLS 终结)。
+  /// 按域名查 7 层路由（兼容查询，跨 http/https 取最佳），返回 (隧道键, 是否 TLS 终结)。
   pub async fn route_for(&self, host: &str) -> Option<(TunnelKey, bool)> {
-    self.routes.read().await.get(host).cloned()
+    self
+      .routes
+      .read()
+      .await
+      .route_any(host)
+      .map(|m| (m.key, m.terminate))
+  }
+
+  /// 仅按 scheme + Host 选路（不做路径前缀匹配；用于 SNI/终结判定）。
+  pub async fn route_for_host(&self, scheme: &str, host: &str) -> Option<(TunnelKey, bool)> {
+    let ty = if scheme == "https" {
+      TunnelType::Https
+    } else {
+      TunnelType::Http
+    };
+    self
+      .routes
+      .read()
+      .await
+      .route_host(ty, host)
+      .map(|m| (m.key, m.terminate))
+  }
+
+  /// 按 scheme + Host + path 选择最具体路由（精确 host 优先、通配符最长后缀、最长路径前缀）。
+  pub async fn route_for_request(
+    &self,
+    scheme: &str,
+    host: &str,
+    path: &str,
+  ) -> Option<(TunnelKey, bool)> {
+    let ty = if scheme == "https" {
+      TunnelType::Https
+    } else {
+      TunnelType::Http
+    };
+    self
+      .routes
+      .read()
+      .await
+      .route_request(ty, host, path)
+      .map(|m| (m.key, m.terminate))
   }
 
   /// 该隧道是否因配额被拒（隧道 + 稳定客户端双作用域），并记录拒绝原因指标。
@@ -593,6 +696,119 @@ impl ServerCore {
     self
       .handle_flow_socket(key, FlowSocket::Tcp(socket), prefix, observation)
       .await;
+  }
+
+  /// v0.10：为单次 HTTP 请求打开上游 flow（不做字节 relay，由代理按 HTTP 分帧读写）。
+  pub(crate) async fn open_http_flow(
+    &self,
+    key: &TunnelKey,
+    request_id: Option<&str>,
+  ) -> Result<FlowExchange, String> {
+    let id = metrics_id(key);
+    let (owner, client_key, client_id) = self
+      .registry
+      .read()
+      .await
+      .get(key)
+      .map(|s| (s.owner.clone(), s.client_key.clone(), s.client_id.clone()))
+      .ok_or_else(|| "tunnel not registered".to_string())?;
+    if owner.is_empty() {
+      return Err("tunnel not registered".into());
+    }
+    {
+      let mut a = self.active_flows.lock().unwrap_or_else(|e| e.into_inner());
+      let n = a.entry(owner.clone()).or_insert(0);
+      if *n as usize >= self.max_flows_per_client {
+        self.runtime.admission_denied(AdmissionDenied::FlowCap);
+        return Err("flow cap reached".into());
+      }
+      *n += 1;
+    }
+    let guard = FlowGuard {
+      map: self.active_flows.clone(),
+      owner: owner.clone(),
+    };
+    let mut flow_span = self.telemetry.as_ref().and_then(|t| t.span("flow.relay"));
+    if let Some(span) = flow_span.as_mut() {
+      span.add_attr("tunnel", id.clone());
+      span.add_attr("owner", owner.clone());
+      if let Some(cid) = &client_id {
+        span.add_attr("client_id", cid.clone());
+      }
+      if let Some(rid) = request_id {
+        span.add_attr("request_id", rid.to_string());
+      }
+    }
+    let (sid, outbound, rx) = match self.begin_flow(key).await {
+      Ok(v) => v,
+      Err(e) => {
+        if let Some(span) = flow_span.as_mut() {
+          span.set_failed(true);
+        }
+        return Err(format!("begin flow failed: {e}"));
+      }
+    };
+    let (tcounters, ccounters) = match self.metrics.as_ref() {
+      Some(m) => (m.tunnel(&id), m.client(&client_key)),
+      None => (None, None),
+    };
+    if let Some(c) = &tcounters {
+      c.flow_started();
+    }
+    if let Some(c) = &ccounters {
+      c.flow_started();
+    }
+    let stream = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+      Ok(Ok(s)) => s,
+      _ => {
+        if let Some(c) = &tcounters {
+          c.flow_ended(true);
+        }
+        if let Some(c) = &ccounters {
+          c.flow_ended(true);
+        }
+        if let Some(span) = flow_span.as_mut() {
+          span.set_failed(true);
+        }
+        self.pending.lock().await.remove(&sid);
+        return Err("data stream timeout".into());
+      }
+    };
+    let (egress_targets, ingress_targets) =
+      count_targets(tcounters.as_deref(), ccounters.as_deref());
+    let limit_handles = match &self.limiter {
+      Some(l) => {
+        let now = now_unix();
+        let mut handles = vec![l.handle_tunnel(&id, now)];
+        if let Some(cid) = client_id.as_deref() {
+          handles.push(l.handle_client(cid, now));
+        }
+        handles
+      }
+      None => Vec::new(),
+    };
+    let (dr, dw) = stream.split();
+    let dr: Box<dyn DataRead> = if limit_handles.is_empty() {
+      Box::new(CountingRead::new(dr, egress_targets))
+    } else {
+      Box::new(LimitedRead::new(dr, limit_handles, egress_targets))
+    };
+    let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleanup = FlowCleanup {
+      _guard: guard,
+      outbound,
+      sid,
+      failed,
+      tcounters,
+      ccounters,
+      span: flow_span,
+    };
+    Ok(FlowExchange {
+      reader: dr,
+      writer: dw,
+      cleanup,
+    })
   }
 
   async fn handle_flow_socket(
@@ -880,6 +1096,10 @@ impl ServerCore {
 
   pub fn inspector_handle(&self) -> Arc<Inspector> {
     self.inspector.clone()
+  }
+
+  pub fn oidc_service_handle(&self) -> Option<OidcService> {
+    self.oidc.clone()
   }
 
   pub fn check_http_rate_limit(&self, tunnel: &str, ip: IpAddr, rps: u32, burst: u32) -> bool {
@@ -1542,6 +1762,32 @@ impl ServerCore {
                   client_id.as_deref(),
                 ) {
                   Ok(key) => {
+                    let mut route_inserted = false;
+                    if matches!(key.selector, TunnelSelector::Domain(_)) {
+                      match self.routes.write().await.insert(&key, spec.tls_terminate) {
+                        Ok(()) => route_inserted = true,
+                        Err(msg) => {
+                          self.registry.write().await.unregister(&key);
+                          self.audit(
+                            "tunnel.reject",
+                            actor.clone(),
+                            format!("tunnel:{}", metrics_id(&key)),
+                            "denied",
+                            Some(serde_json::json!({"code": 5, "message": msg})),
+                          );
+                          control
+                            .send(&Message::TunnelOpened(TunnelOpened {
+                              tunnel_key: None,
+                              error: Some(OpError {
+                                code: 5,
+                                message: msg,
+                              }),
+                            }))
+                            .await?;
+                          continue;
+                        }
+                      }
+                    }
                     let spawn: Result<(), IoError> = match &key.selector {
                       TunnelSelector::Port(port) => {
                         if spec.tunnel_type == TunnelType::Udp {
@@ -1550,14 +1796,7 @@ impl ServerCore {
                           self.spawn_tcp_listener(key.clone(), *port).await
                         }
                       }
-                      TunnelSelector::Domain(d) => {
-                        self
-                          .routes
-                          .write()
-                          .await
-                          .insert(d.to_ascii_lowercase(), (key.clone(), spec.tls_terminate));
-                        Ok(())
-                      }
+                      TunnelSelector::Domain(_) => Ok(()),
                     };
                     match spawn {
                       Ok(()) => {
@@ -1579,8 +1818,8 @@ impl ServerCore {
                           .await?;
                       }
                       Err(e) => {
-                        if let TunnelSelector::Domain(d) = &key.selector {
-                          self.routes.write().await.remove(&d.to_ascii_lowercase());
+                        if route_inserted {
+                          self.routes.write().await.remove(&key);
                         }
                         self.registry.write().await.unregister(&key);
                         self.audit(
@@ -1628,9 +1867,7 @@ impl ServerCore {
                 if !owns {
                   tracing::warn!("tunnel close ignored: owner mismatch {tunnel_key:?}");
                 } else {
-                  if let TunnelSelector::Domain(d) = &tunnel_key.selector {
-                    self.routes.write().await.remove(&d.to_ascii_lowercase());
-                  }
+                  self.routes.write().await.remove(&tunnel_key);
                   self.abort_listener(&tunnel_key).await;
                   self.registry.write().await.unregister(&tunnel_key);
                   self.audit(
@@ -1686,15 +1923,7 @@ impl ServerCore {
       .remove(&session_id);
     let removed = self.registry.write().await.unregister_owner(&owner);
     for key in removed {
-      if let TunnelSelector::Domain(d) = &key.selector {
-        let lower = d.to_ascii_lowercase();
-        let mut routes = self.routes.write().await;
-        if let Some((k, _)) = routes.get(&lower)
-          && k == &key
-        {
-          routes.remove(&lower);
-        }
-      }
+      self.routes.write().await.remove(&key);
       self.abort_listener(&key).await;
       self.audit(
         "tunnel.close",
@@ -1934,7 +2163,7 @@ impl Server {
         clients: Arc::new(RwLock::new(HashMap::new())),
         client_index: Arc::new(Mutex::new(HashMap::new())),
         client_attach: Arc::new(Mutex::new(())),
-        routes: Arc::new(RwLock::new(HashMap::new())),
+        routes: Arc::new(RwLock::new(Router::default())),
         http_port: config.http_port,
         https_port: config.https_port,
         https_cert_path,
@@ -1965,6 +2194,7 @@ impl Server {
         shares: None,
         inspector: Arc::new(Inspector::new(config.inspector.clone())),
         http_rate: Arc::new(HttpRequestRateLimiter::new()),
+        oidc: None,
       },
     })
   }
@@ -1984,6 +2214,12 @@ impl Server {
   /// 挂载共享 Inspector 实例（与面板共享同一观测缓冲）。
   pub fn with_inspector(mut self, inspector: Arc<Inspector>) -> Self {
     self.core.inspector = inspector;
+    self
+  }
+
+  /// 挂载访客 OIDC 服务（与面板共享同一会话/状态）。
+  pub fn with_oidc_service(mut self, oidc: OidcService) -> Self {
+    self.core.oidc = Some(oidc);
     self
   }
 
@@ -2219,7 +2455,7 @@ mod session_tests {
       clients: Arc::new(RwLock::new(HashMap::new())),
       client_index: Arc::new(Mutex::new(HashMap::new())),
       client_attach: Arc::new(Mutex::new(())),
-      routes: Arc::new(RwLock::new(HashMap::new())),
+      routes: Arc::new(RwLock::new(Router::default())),
       http_port: None,
       https_port: None,
       https_cert_path: String::new(),
@@ -2250,6 +2486,7 @@ mod session_tests {
       shares: None,
       inspector: Arc::new(Inspector::new(Default::default())),
       http_rate: Arc::new(HttpRequestRateLimiter::new()),
+      oidc: None,
     }
   }
 

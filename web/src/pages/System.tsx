@@ -12,6 +12,7 @@ import {
   HostProcessCard,
   InspectorCard,
   MuxCard,
+  OidcCard,
   PeerCard,
   ServersCard,
   StorageCard,
@@ -143,6 +144,7 @@ export function System() {
         />
         <TelemetryCard telemetry={data.telemetry} />
         <InspectorCard inspector={data.inspector} />
+        <OidcCard oidc={data.oidc} />
       </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CertificateCard certificates={data.certificates} />

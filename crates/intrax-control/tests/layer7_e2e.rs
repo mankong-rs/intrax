@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
 use intrax_io::cert::{
@@ -22,21 +22,38 @@ async fn free_port() -> u16 {
   port
 }
 
-async fn echo_service(addr: SocketAddr) {
-  let listener = TcpListener::bind(addr).await.unwrap();
-  loop {
-    let (mut s, _) = listener.accept().await.unwrap();
-    tokio::spawn(async move {
-      let mut buf = [0u8; 4096];
-      loop {
-        let n = s.read(&mut buf).await.unwrap();
-        if n == 0 {
-          break;
+fn http_service(addr: SocketAddr) -> Arc<Mutex<Vec<String>>> {
+  let requests = Arc::new(Mutex::new(Vec::new()));
+  let reqs = requests.clone();
+  tokio::spawn(async move {
+    let listener = TcpListener::bind(addr).await.unwrap();
+    loop {
+      let (mut s, _) = listener.accept().await.unwrap();
+      let reqs = reqs.clone();
+      tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+          let n = s.read(&mut chunk).await.unwrap();
+          if n == 0 {
+            return;
+          }
+          buf.extend_from_slice(&chunk[..n]);
+          if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+          }
         }
-        s.write_all(&buf[..n]).await.unwrap();
-      }
-    });
-  }
+        reqs
+          .lock()
+          .unwrap()
+          .push(String::from_utf8_lossy(&buf).into_owned());
+        let _ = s
+          .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+          .await;
+      });
+    }
+  });
+  requests
 }
 
 async fn spawn_tunnel(server_cfg: ServerConfig, client_cfg: ClientConfig) {
@@ -59,7 +76,7 @@ async fn spawn_tunnel(server_cfg: ServerConfig, client_cfg: ClientConfig) {
 #[tokio::test]
 async fn http_tunnel_routes_by_host() {
   let local_addr: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
-  tokio::spawn(echo_service(local_addr));
+  let backend_requests = http_service(local_addr);
   let http_port = free_port().await;
 
   let server_cfg = ServerConfig {
@@ -91,24 +108,18 @@ async fn http_tunnel_routes_by_host() {
   let mut ok = false;
   for _ in 0..200 {
     if let Ok(mut s) = TcpStream::connect(("127.0.0.1", http_port)).await {
-      s.write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+      s.write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
       let mut got = Vec::new();
-      let mut buf = [0u8; 512];
-      loop {
-        match s.read(&mut buf).await {
-          Ok(0) | Err(_) => break,
-          Ok(n) => {
-            got.extend_from_slice(&buf[..n]);
-            if got.windows(4).any(|w| w == b"\r\n\r\n") {
-              break;
-            }
-          }
-        }
-      }
+      let _ = s.read_to_end(&mut got).await;
       let text = String::from_utf8_lossy(&got);
-      if text.contains("X-Forwarded-For: 127.0.0.1") && text.contains("Host: a.example.com") {
+      let reqs = backend_requests.lock().unwrap();
+      if text.starts_with("HTTP/1.1 200 OK")
+        && reqs
+          .iter()
+          .any(|r| r.contains("X-Forwarded-For: 127.0.0.1") && r.contains("Host: a.example.com"))
+      {
         ok = true;
         break;
       }
@@ -274,9 +285,9 @@ async fn https_terminate_tunnel() {
     data_config: data_cfg,
   };
 
-  // 本地明文 HTTP echo 服务
+  // 本地明文 HTTP 服务
   let local_addr: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
-  tokio::spawn(echo_service(local_addr));
+  let backend_requests = http_service(local_addr);
 
   let https_port = free_port().await;
   let server_cfg = ServerConfig {
@@ -344,27 +355,20 @@ async fn https_terminate_tunnel() {
         .await
       {
         tls
-          .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
           .await
           .unwrap();
         let mut got = Vec::new();
-        let mut buf = [0u8; 512];
-        loop {
-          match tls.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-              got.extend_from_slice(&buf[..n]);
-              if got.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-              }
-            }
-          }
-        }
+        let _ = tls.read_to_end(&mut got).await;
         let text = String::from_utf8_lossy(&got);
+        let reqs = backend_requests.lock().unwrap();
         // 终结后注入转发头，明文转发到本地服务
-        if text.contains("X-Forwarded-For: 127.0.0.1")
-          && text.contains("X-Forwarded-Proto: https")
-          && text.contains("Host: localhost")
+        if text.starts_with("HTTP/1.1 200 OK")
+          && reqs.iter().any(|r| {
+            r.contains("X-Forwarded-For: 127.0.0.1")
+              && r.contains("X-Forwarded-Proto: https")
+              && r.contains("Host: localhost")
+          })
         {
           done = true;
           break;

@@ -20,6 +20,7 @@ use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
 use intrax_control::inspector::{
   Inspector, InspectorEventsView, InspectorQuery, InspectorStatusSnapshot,
 };
+use intrax_control::oidc::{OidcService, OidcStatusSnapshot};
 use intrax_control::share::{CreateShareInput, ShareService};
 use intrax_control::state::LinuxProbeDetail;
 use intrax_control::telemetry::{TelemetryHandle, TelemetryStatusSnapshot};
@@ -74,6 +75,7 @@ struct AppState {
   telemetry: Option<TelemetryHandle>,
   shares: Option<Arc<ShareService>>,
   inspector: Option<Arc<Inspector>>,
+  oidc: Option<OidcService>,
 }
 
 fn now_ts() -> u64 {
@@ -103,6 +105,7 @@ pub struct DashboardCtx {
   pub telemetry: Option<TelemetryHandle>,
   pub shares: Option<Arc<ShareService>>,
   pub inspector: Option<Arc<Inspector>>,
+  pub oidc: Option<OidcService>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -138,6 +141,7 @@ pub async fn serve(
     telemetry: ctx.telemetry,
     shares: ctx.shares,
     inspector: ctx.inspector,
+    oidc: ctx.oidc,
   };
 
   let hs = state.clone();
@@ -278,6 +282,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(inspector) = &state.inspector {
     text.push_str(&inspector.render_prometheus());
+  }
+  if let Some(oidc) = &state.oidc {
+    text.push_str(&oidc.metrics_prometheus());
   }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
@@ -884,6 +891,7 @@ struct SystemView {
   acme: Option<AcmeStatusSnapshot>,
   telemetry: Option<TelemetryStatusSnapshot>,
   inspector: Option<InspectorStatusSnapshot>,
+  oidc: Option<OidcStatusSnapshot>,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -991,6 +999,7 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     acme: state.acme.as_ref().map(|a| a.snapshot()),
     telemetry: state.telemetry.as_ref().map(|t| t.snapshot()),
     inspector: state.inspector.as_ref().map(|i| i.status_snapshot()),
+    oidc: state.oidc.as_ref().map(|o| o.status_snapshot()),
   })
 }
 
@@ -1786,6 +1795,12 @@ mod tests {
       days_remaining: Some(90),
       ..Default::default()
     }];
+    s.oidc = Some(OidcService::new(intrax_core::config::OidcConfig {
+      enabled: true,
+      issuer_url: "https://idp.example.com".into(),
+      client_id: "intrax-client".into(),
+      ..Default::default()
+    }));
     let meta = meta_payload(s.started_at);
     assert_eq!(meta.role, "server");
     assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
@@ -1804,6 +1819,9 @@ mod tests {
     assert!(text.contains("\"config_path\":\"/tmp/server.toml\""));
     assert!(text.contains("\"certificates\""));
     assert!(text.contains("\"storage\""));
+    assert!(text.contains("\"oidc\""));
+    assert!(text.contains("https://idp.example.com"));
+    assert!(text.contains("intrax-client"));
     assert!(!text.contains("super-secret-token"));
     assert!(!text.contains("/secret/server.key"));
   }
@@ -1913,6 +1931,7 @@ mod tests {
       telemetry: None,
       shares: None,
       inspector: None,
+      oidc: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1974,6 +1993,7 @@ mod tests {
       telemetry: None,
       shares: None,
       inspector: None,
+      oidc: None,
     }
   }
 

@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use intrax_core::TunnelKey;
-use intrax_core::config::CookieSecureMode;
-use intrax_io::error::IoError;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use intrax_core::config::{CookieSecureMode, TunnelAccessRule};
 use tokio::net::TcpListener;
 
-use crate::access::{
-  self, RequestTarget, basic_auth_enabled, basic_auth_ok, method_allowed, parse_request_line,
-};
-use crate::inspector::{
-  FlowObservation, Inspector, RequestMeta, generate_request_id, parse_headers_from_head,
+use crate::access::{self, basic_auth_enabled, basic_auth_ok, method_allowed, parse_request_line};
+use crate::http_proxy::ParsedRequest;
+use crate::inspector::{Inspector, RequestMeta, generate_request_id, parse_headers_from_head};
+use crate::oidc::{
+  self, OIDC_CALLBACK_PATH, OIDC_COOKIE_NAME, OIDC_LOGIN_PATH, OIDC_LOGOUT_PATH, OidcError,
+  is_oidc_reserved_path, redact_oidc_path,
 };
 use crate::server::{ServerCore, metrics_id};
 use crate::share::{
@@ -20,15 +20,22 @@ use crate::share::{
   parse_next_path, redact_share_path, share_token_from_path,
 };
 
-pub const MAX_HEAD_SIZE: usize = 16 * 1024;
-
-pub(crate) struct HttpForwardPlan {
-  pub prefix: Vec<u8>,
-  pub observation: Option<FlowObservation>,
+pub(crate) struct ForwardPlan {
+  pub upstream_head: Vec<u8>,
+  pub request_id: Option<String>,
+  pub event_id: Option<u64>,
+  pub tunnel: String,
+  pub inspector: Arc<Inspector>,
+  pub started: Instant,
+  pub rule: TunnelAccessRule,
+  pub keep_alive_requested: bool,
+  pub upgrade_requested: bool,
+  pub expect_continue: bool,
+  pub method_is_head: bool,
 }
 
 pub(crate) enum HttpEvalOutcome {
-  Forward(HttpForwardPlan),
+  Forward(Box<ForwardPlan>),
   Respond(Vec<u8>),
 }
 
@@ -41,7 +48,7 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
     }
   };
   loop {
-    let (mut socket, peer) = match listener.accept().await {
+    let (socket, peer) = match listener.accept().await {
       Ok(v) => {
         let _ = v.0.set_nodelay(true);
         v
@@ -50,49 +57,39 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
     };
     let core = core.clone();
     tokio::spawn(async move {
-      let (head, rest) = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        read_head(&mut socket),
-      )
-      .await
-      {
-        Ok(Ok(v)) => v,
-        _ => return,
-      };
-      if let Some(resp) = core.acme_challenge_response(&head) {
-        let _ = socket.write_all(&resp).await;
-        return;
-      }
-      let host = match parse_host(&head) {
-        Some(h) => h.to_ascii_lowercase(),
-        None => {
-          let _ = socket
-            .write_all(
-              b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-          return;
-        }
-      };
-      let (key, _terminate) = match core.route_for(&host).await {
-        Some(v) => v,
-        None => {
-          let resp = record_route_not_found(&core, "http", &host, peer.ip(), &head);
-          let _ = socket.write_all(&resp).await;
-          return;
-        }
-      };
-      match evaluate_terminated_request(&core, &key, "http", &host, peer.ip(), &head, &rest).await {
-        HttpEvalOutcome::Respond(resp) => {
-          let _ = socket.write_all(&resp).await;
-        }
-        HttpEvalOutcome::Forward(plan) => {
-          core
-            .handle_flow_tcp_observed(key, socket, plan.prefix, plan.observation)
-            .await;
-        }
-      }
+      crate::http_proxy::serve_http_connection(core, socket, "http", peer.ip()).await;
     });
+  }
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+  buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// 读取请求头直到 `\r\n\r\n`，返回 (头含结尾, over-read 余量)。
+pub(crate) async fn read_head<R>(
+  mut socket: R,
+) -> Result<(Vec<u8>, Vec<u8>), intrax_io::error::IoError>
+where
+  R: tokio::io::AsyncRead + Unpin,
+{
+  use tokio::io::AsyncReadExt;
+  let mut buf: Vec<u8> = Vec::with_capacity(4096);
+  let mut chunk = [0u8; 1024];
+  loop {
+    if let Some(pos) = find_double_crlf(&buf) {
+      let head = buf[..pos + 4].to_vec();
+      let rest = buf[pos + 4..].to_vec();
+      return Ok((head, rest));
+    }
+    if buf.len() >= 16 * 1024 {
+      return Err(intrax_io::error::IoError::Closed);
+    }
+    let n = socket.read(&mut chunk).await?;
+    if n == 0 {
+      return Err(intrax_io::error::IoError::Closed);
+    }
+    buf.extend_from_slice(&chunk[..n]);
   }
 }
 
@@ -109,7 +106,7 @@ struct EvalContext<'a> {
 }
 
 impl EvalContext<'_> {
-  fn deny(
+  fn respond(
     &self,
     decision: &str,
     status: u16,
@@ -122,6 +119,7 @@ impl EvalContext<'_> {
         .core
         .record_access_denied(self.key, self.peer, audit_reason);
     }
+    let resp = access::error_response(status, reason, extra, self.request_id.as_deref());
     self
       .inspector
       .http
@@ -136,26 +134,58 @@ impl EvalContext<'_> {
         None,
         Some(0),
         self.head.len() as u64,
-        0,
+        resp.len() as u64,
         None,
       );
     }
-    HttpEvalOutcome::Respond(access::error_response(
-      status,
-      reason,
-      extra,
-      self.request_id.as_deref(),
-    ))
+    HttpEvalOutcome::Respond(resp)
+  }
+
+  fn deny(
+    &self,
+    decision: &str,
+    status: u16,
+    reason: &str,
+    extra: &[(&str, &str)],
+    audit_reason: Option<&str>,
+  ) -> HttpEvalOutcome {
+    self.respond(decision, status, reason, extra, audit_reason)
+  }
+
+  fn oidc_error(&self, err: OidcError) -> HttpEvalOutcome {
+    let status = err.status_code();
+    let reason = match status {
+      400 => "Bad Request",
+      401 => "Unauthorized",
+      403 => "Forbidden",
+      429 => "Too Many Requests",
+      501 => "Not Implemented",
+      502 => "Bad Gateway",
+      _ => "Service Unavailable",
+    };
+    let retry = match err {
+      OidcError::RateLimited {
+        retry_after_secs, ..
+      } => Some(retry_after_secs.max(1).to_string()),
+      _ => None,
+    };
+    let extra = match &retry {
+      Some(v) => vec![("Retry-After", v.as_str())],
+      None => Vec::new(),
+    };
+    self.respond("deny_oidc", status, reason, &extra, None)
   }
 }
 
-fn recorded_path_and_query<'a>(rt: RequestTarget<'a>, strip_query: bool) -> (String, bool) {
-  if is_share_reserved_path(rt.path) {
-    (redact_share_path(rt.path), true)
+fn recorded_path_and_query(path: &str, target: &str, strip_query: bool) -> (String, bool) {
+  if is_share_reserved_path(path) {
+    (redact_share_path(path), true)
+  } else if is_oidc_reserved_path(path) {
+    (redact_oidc_path(path), true)
   } else if strip_query {
-    (rt.path.to_string(), true)
+    (path.to_string(), true)
   } else {
-    (rt.target.to_string(), false)
+    (target.to_string(), false)
   }
 }
 
@@ -179,6 +209,23 @@ fn request_meta(
   }
 }
 
+fn cookie_from_headers(headers: &[(String, String)], name: &str) -> Option<String> {
+  for (k, v) in headers {
+    if !k.eq_ignore_ascii_case("cookie") {
+      continue;
+    }
+    for part in v.split(';') {
+      let part = part.trim();
+      if let Some((n, val)) = part.split_once('=')
+        && n.trim() == name
+      {
+        return Some(val.trim().to_string());
+      }
+    }
+  }
+  None
+}
+
 /// 路由不存在时的 404 与 Inspector 事件（不进入隧道）。
 pub(crate) fn record_route_not_found(
   core: &ServerCore,
@@ -199,7 +246,7 @@ pub(crate) fn record_route_not_found(
   let rt = parse_request_line(head);
   let (method, path, stripped) = match rt {
     Some(rt) => {
-      let (p, s) = recorded_path_and_query(rt, inspector.config().strip_query);
+      let (p, s) = recorded_path_and_query(rt.path, rt.target, inspector.config().strip_query);
       (rt.method.to_string(), p, s)
     }
     None => ("-".to_string(), "-".to_string(), true),
@@ -223,14 +270,86 @@ pub(crate) fn record_route_not_found(
   access::error_response(404, "Not Found", &[], request_id.as_deref())
 }
 
+fn build_upstream_head(
+  parsed: &ParsedRequest,
+  rule: &TunnelAccessRule,
+  client_ip: &str,
+  proto: &str,
+  request_id: Option<&str>,
+) -> Vec<u8> {
+  let remove_lower: Vec<String> = rule
+    .remove_request_headers
+    .iter()
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+  let set_lower: Vec<String> = rule
+    .set_request_headers
+    .keys()
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+  let mut out = String::new();
+  out.push_str(&format!("{} {} HTTP/1.1\r\n", parsed.method, parsed.target));
+  for (name, value) in &parsed.headers {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+      lower.as_str(),
+      "connection"
+        | "keep-alive"
+        | "proxy-connection"
+        | "x-forwarded-for"
+        | "x-real-ip"
+        | "x-forwarded-proto"
+        | "x-request-id"
+        | "expect"
+    ) {
+      continue;
+    }
+    if lower == "upgrade" {
+      if parsed.upgrade {
+        out.push_str(&format!("Upgrade: {value}\r\n"));
+      }
+      continue;
+    }
+    if remove_lower.contains(&lower) || set_lower.contains(&lower) {
+      continue;
+    }
+    out.push_str(&format!("{name}: {value}\r\n"));
+  }
+  for (name, value) in &rule.set_request_headers {
+    out.push_str(&format!("{name}: {value}\r\n"));
+  }
+  out.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
+  out.push_str(&format!("X-Real-IP: {client_ip}\r\n"));
+  out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
+  if let Some(id) = request_id {
+    out.push_str(&format!("X-Request-Id: {id}\r\n"));
+  }
+  if parsed.upgrade {
+    out.push_str("Connection: Upgrade\r\n");
+  } else {
+    out.push_str("Connection: close\r\n");
+  }
+  out.push_str("\r\n");
+  out.into_bytes()
+}
+
+fn cookie_secure_for(mode: CookieSecureMode, scheme: &str) -> bool {
+  match mode {
+    CookieSecureMode::Always => true,
+    CookieSecureMode::Never => false,
+    CookieSecureMode::Auto => scheme == "https",
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_terminated_request(
   core: &ServerCore,
   key: &TunnelKey,
   scheme: &'static str,
   host: &str,
   peer: IpAddr,
+  parsed: &ParsedRequest,
   head: &[u8],
-  rest: &[u8],
 ) -> HttpEvalOutcome {
   let tunnel = metrics_id(key);
   let visitor_ip = core.resolve_visitor_ip(peer, head);
@@ -243,37 +362,14 @@ pub(crate) async fn evaluate_terminated_request(
     None
   };
   let rule = core.access_rule(key);
-
-  let Some(rt) = parse_request_line(head) else {
-    let meta = request_meta(
-      &tunnel,
-      scheme,
-      &host.to_ascii_lowercase(),
-      visitor_ip,
-      "-",
-      "-".into(),
-      true,
-    );
-    let ctx = EvalContext {
-      core,
-      key,
-      tunnel,
-      peer: visitor_ip,
-      head,
-      request_id,
-      meta,
-      req_headers,
-      inspector,
-    };
-    return ctx.deny("bad_request", 400, "Bad Request", &[], None);
-  };
-  let (recorded_path, query_stripped) = recorded_path_and_query(rt, inspector.config().strip_query);
+  let (recorded_path, query_stripped) =
+    recorded_path_and_query(&parsed.path, &parsed.target, inspector.config().strip_query);
   let meta = request_meta(
     &tunnel,
     scheme,
     &host.to_ascii_lowercase(),
     visitor_ip,
-    rt.method,
+    &parsed.method,
     recorded_path,
     query_stripped,
   );
@@ -292,7 +388,7 @@ pub(crate) async fn evaluate_terminated_request(
   if !access::ip_allowed(&rule, visitor_ip) {
     return ctx.deny("deny_ip", 403, "Forbidden", &[], Some("ip"));
   }
-  if !method_allowed(&rule, rt.method) {
+  if !method_allowed(&rule, &parsed.method) {
     let allow = rule.allow_methods.join(", ");
     return ctx.deny(
       "deny_method",
@@ -329,15 +425,16 @@ pub(crate) async fn evaluate_terminated_request(
     );
   }
 
-  if rule.require_share {
+  let share_exempt = rule.require_oidc && is_oidc_reserved_path(&parsed.path);
+  if rule.require_share && !share_exempt {
     let Some(shares): Option<Arc<ShareService>> =
       core.share_service_handle().filter(|s| s.enabled())
     else {
       return ctx.deny("deny_share", 503, "Service Unavailable", &[], Some("share"));
     };
     let now = crate::state::now_unix();
-    if is_share_reserved_path(rt.path) {
-      if rt.method != "GET" {
+    if is_share_reserved_path(&parsed.path) {
+      if parsed.method != "GET" {
         return ctx.deny(
           "deny_method",
           405,
@@ -346,10 +443,10 @@ pub(crate) async fn evaluate_terminated_request(
           None,
         );
       }
-      let Some(token) = share_token_from_path(rt.path) else {
+      let Some(token) = share_token_from_path(&parsed.path) else {
         return ctx.deny("deny_share", 404, "Not Found", &[], None);
       };
-      let next = match parse_next_path(rt.query) {
+      let next = match parse_next_path(parsed.query.as_deref()) {
         Ok(next) => next,
         Err(_) => return ctx.deny("bad_request", 400, "Bad Request", &[], None),
       };
@@ -377,23 +474,20 @@ pub(crate) async fn evaluate_terminated_request(
               "client_ip": visitor_ip.to_string(),
             })),
           );
-          inspector.http.record_request(&tunnel, Some(302));
-          let secure = match shares.config().cookie_secure {
-            CookieSecureMode::Always => true,
-            CookieSecureMode::Never => false,
-            CookieSecureMode::Auto => scheme == "https",
-          };
+          let secure = cookie_secure_for(shares.config().cookie_secure, scheme);
           let cookie = format!(
             "{SHARE_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
             outcome.session_id,
             outcome.max_age_secs,
             if secure { "; Secure" } else { "" }
           );
-          return HttpEvalOutcome::Respond(share_redirect_response(
-            &outcome.redirect_to,
-            &cookie,
-            request_id.as_deref(),
-          ));
+          let extra = [
+            ("Location", outcome.redirect_to.as_str()),
+            ("Set-Cookie", cookie.as_str()),
+            ("Cache-Control", "no-store"),
+            ("Referrer-Policy", "no-referrer"),
+          ];
+          return ctx.respond("allow", 302, "Found", &extra, None);
         }
         Err(RedeemError::InvalidTarget) => {
           return ctx.deny("bad_request", 400, "Bad Request", &[], None);
@@ -415,10 +509,105 @@ pub(crate) async fn evaluate_terminated_request(
       let cookie = cookie_value(head, SHARE_COOKIE_NAME);
       let ok = cookie
         .as_deref()
-        .is_some_and(|session| shares.validate_session(session, &tunnel, rt.path, now));
+        .is_some_and(|session| shares.validate_session(session, &tunnel, &parsed.path, now));
       if !ok {
         return ctx.deny("deny_share", 401, "Unauthorized", &[], Some("share"));
       }
+    }
+  }
+
+  let oidc_exempt_share = rule.require_share && is_share_reserved_path(&parsed.path);
+  if rule.require_oidc && !oidc_exempt_share {
+    let Some(oidc) = core.oidc_service_handle().filter(|s| s.enabled()) else {
+      return ctx.deny("deny_oidc", 503, "Service Unavailable", &[], Some("oidc"));
+    };
+    let now = crate::state::now_unix();
+    if is_oidc_reserved_path(&parsed.path) {
+      if parsed.method != "GET" {
+        return ctx.deny(
+          "deny_method",
+          405,
+          "Method Not Allowed",
+          &[("Allow", "GET")],
+          None,
+        );
+      }
+      if parsed.path == OIDC_LOGIN_PATH {
+        let params = oidc::parse_query_map(parsed.query.as_deref());
+        let next = params.get("next").map(String::as_str);
+        let host_header = parsed.host_header.as_deref().unwrap_or(host);
+        return match oidc
+          .begin_login(&tunnel, scheme, host_header, next, now)
+          .await
+        {
+          Ok(url) => {
+            let extra = [
+              ("Location", url.as_str()),
+              ("Cache-Control", "no-store"),
+              ("Referrer-Policy", "no-referrer"),
+            ];
+            ctx.respond("oidc_redirect", 302, "Found", &extra, None)
+          }
+          Err(e) => ctx.oidc_error(e),
+        };
+      }
+      if parsed.path == OIDC_CALLBACK_PATH {
+        return match oidc
+          .complete_callback(&tunnel, parsed.query.as_deref(), visitor_ip, now)
+          .await
+        {
+          Ok(outcome) => {
+            let secure = cookie_secure_for(oidc.config().cookie_secure, scheme);
+            let cookie = format!(
+              "{OIDC_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+              outcome.session_id,
+              outcome.max_age_secs,
+              if secure { "; Secure" } else { "" }
+            );
+            let extra = [
+              ("Location", outcome.next.as_str()),
+              ("Set-Cookie", cookie.as_str()),
+              ("Cache-Control", "no-store"),
+              ("Referrer-Policy", "no-referrer"),
+            ];
+            ctx.respond("allow", 302, "Found", &extra, None)
+          }
+          Err(e) => ctx.oidc_error(e),
+        };
+      }
+      if parsed.path == OIDC_LOGOUT_PATH {
+        let cookie = cookie_from_headers(&parsed.headers, OIDC_COOKIE_NAME);
+        let _ = oidc.logout(cookie.as_deref().unwrap_or(""), visitor_ip, now);
+        let secure = cookie_secure_for(oidc.config().cookie_secure, scheme);
+        let clear = format!(
+          "{OIDC_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}",
+          if secure { "; Secure" } else { "" }
+        );
+        let extra = [
+          ("Set-Cookie", clear.as_str()),
+          ("Cache-Control", "no-store"),
+        ];
+        return ctx.respond("allow", 200, "OK", &extra, None);
+      }
+      return ctx.deny("deny_oidc", 404, "Not Found", &[], None);
+    }
+    let cookie = cookie_from_headers(&parsed.headers, OIDC_COOKIE_NAME);
+    let ok = cookie
+      .as_deref()
+      .is_some_and(|sid| oidc.validate_session(sid, now));
+    if !ok {
+      let target = if parsed.target.len() <= 2048 {
+        parsed.target.as_str()
+      } else {
+        parsed.path.as_str()
+      };
+      let loc = format!("{OIDC_LOGIN_PATH}?next={}", oidc::url_encode(target));
+      let extra = [
+        ("Location", loc.as_str()),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+      ];
+      return ctx.respond("oidc_redirect", 302, "Found", &extra, Some("oidc"));
     }
   }
 
@@ -426,214 +615,166 @@ pub(crate) async fn evaluate_terminated_request(
     return ctx.deny("deny_admission", 429, "Too Many Requests", &[], None);
   }
 
-  let force_close = inspector_enabled || rule.has_http_policy();
-  let mut prefix = inject_forwarded_with_options(
-    head,
+  let upstream_head = build_upstream_head(
+    parsed,
+    &rule,
     &visitor_ip.to_string(),
     scheme,
     request_id.as_deref(),
-    force_close,
   );
-  prefix.extend_from_slice(rest);
-  let observation = if inspector_enabled {
-    let event_id = inspector.start_event(
+  let event_id = if inspector_enabled {
+    inspector.start_event(
       ctx.meta.clone(),
       request_id.clone().unwrap_or_default(),
       ctx.req_headers.clone(),
-    );
-    Some(FlowObservation {
-      inspector: inspector.clone(),
-      event_id,
-      request_id: request_id.unwrap_or_default(),
-      tunnel,
-    })
+    )
   } else {
-    inspector.http.record_request(&tunnel, None);
     None
   };
-  HttpEvalOutcome::Forward(HttpForwardPlan {
-    prefix,
-    observation,
-  })
-}
-
-fn share_redirect_response(location: &str, cookie: &str, request_id: Option<&str>) -> Vec<u8> {
-  let mut out = String::new();
-  out.push_str("HTTP/1.1 302 Found\r\n");
-  out.push_str(&format!("Location: {location}\r\n"));
-  out.push_str(&format!("Set-Cookie: {cookie}\r\n"));
-  out.push_str("Cache-Control: no-store\r\n");
-  out.push_str("Referrer-Policy: no-referrer\r\n");
-  if let Some(id) = request_id {
-    out.push_str(&format!("X-Request-Id: {id}\r\n"));
-  }
-  out.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
-  out.into_bytes()
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-  buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// 读取请求头直到 `\r\n\r\n`，返回 (头含结尾, over-read 余量)。
-pub(crate) async fn read_head<R>(mut socket: R) -> Result<(Vec<u8>, Vec<u8>), IoError>
-where
-  R: tokio::io::AsyncRead + Unpin,
-{
-  let mut buf: Vec<u8> = Vec::with_capacity(4096);
-  let mut chunk = [0u8; 1024];
-  loop {
-    if let Some(pos) = find_double_crlf(&buf) {
-      let head = buf[..pos + 4].to_vec();
-      let rest = buf[pos + 4..].to_vec();
-      return Ok((head, rest));
-    }
-    if buf.len() >= MAX_HEAD_SIZE {
-      return Err(IoError::Closed);
-    }
-    let n = socket.read(&mut chunk).await?;
-    if n == 0 {
-      return Err(IoError::Closed);
-    }
-    buf.extend_from_slice(&chunk[..n]);
-  }
-}
-
-fn parse_host(head: &[u8]) -> Option<&str> {
-  let text = std::str::from_utf8(head).ok()?;
-  let mut lines = text.split("\r\n");
-  lines.next()?; // 请求行
-  for line in lines {
-    if line.is_empty() {
-      break;
-    }
-    if let Some((k, v)) = line.split_once(':')
-      && k.trim().eq_ignore_ascii_case("host")
-    {
-      let v = v.trim();
-      // 去掉可选端口：`example.com:8080` → `example.com`（IPv6 字面量不动）。
-      return Some(match v.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => v,
-      });
-    }
-  }
-  None
-}
-
-#[cfg(test)]
-pub(crate) fn inject_forwarded(head: &[u8], client_ip: &str, proto: &str) -> Vec<u8> {
-  inject_forwarded_with_options(head, client_ip, proto, None, false)
-}
-
-pub(crate) fn inject_forwarded_with_options(
-  head: &[u8],
-  client_ip: &str,
-  proto: &str,
-  request_id: Option<&str>,
-  force_close: bool,
-) -> Vec<u8> {
-  let text = std::str::from_utf8(head).unwrap_or("");
-  if let Some(pos) = text.find("\r\n\r\n") {
-    let mut out = String::new();
-    // 剥离访客自带的转发头，避免伪造；按需覆盖单请求语义与请求 ID。
-    for line in text[..pos].split("\r\n") {
-      let lower = line.to_ascii_lowercase();
-      if lower.starts_with("x-forwarded-for:")
-        || lower.starts_with("x-real-ip:")
-        || lower.starts_with("x-forwarded-proto:")
-        || (request_id.is_some() && lower.starts_with("x-request-id:"))
-        || (force_close
-          && (lower.starts_with("connection:")
-            || lower.starts_with("keep-alive:")
-            || lower.starts_with("proxy-connection:")))
-      {
-        continue;
-      }
-      out.push_str(line);
-      out.push_str("\r\n");
-    }
-    out.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
-    out.push_str(&format!("X-Real-IP: {client_ip}\r\n"));
-    out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
-    if let Some(id) = request_id {
-      out.push_str(&format!("X-Request-Id: {id}\r\n"));
-    }
-    if force_close {
-      out.push_str("Connection: close\r\n");
-    }
-    out.push_str("\r\n");
-    out.into_bytes()
-  } else {
-    head.to_vec()
-  }
+  HttpEvalOutcome::Forward(Box::new(ForwardPlan {
+    upstream_head,
+    request_id,
+    event_id,
+    tunnel,
+    inspector,
+    started: Instant::now(),
+    rule,
+    keep_alive_requested: parsed.keep_alive,
+    upgrade_requested: parsed.upgrade,
+    expect_continue: parsed.expect_continue,
+    method_is_head: parsed.is_head(),
+  }))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::http_proxy::RequestBody;
 
-  #[test]
-  fn find_double_crlf_works() {
-    assert_eq!(find_double_crlf(b"GET / HTTP/1.1\r\n\r\n"), Some(14));
-    assert_eq!(find_double_crlf(b"abc"), None);
+  fn parsed(headers: Vec<(&str, &str)>) -> ParsedRequest {
+    ParsedRequest {
+      method: "GET".into(),
+      target: "/x?y=1".into(),
+      path: "/x".into(),
+      query: Some("y=1".into()),
+      headers: headers
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+      host_header: Some("app.example.com".into()),
+      host: Some("app.example.com".into()),
+      keep_alive: true,
+      upgrade: false,
+      expect_continue: false,
+      body: RequestBody::None,
+    }
   }
 
   #[test]
-  fn parse_host_strips_port() {
-    let head = b"GET / HTTP/1.1\r\nHost: a.example.com:8080\r\n\r\n";
-    assert_eq!(parse_host(head), Some("a.example.com"));
+  fn recorded_path_redacts_share_and_oidc_reserved_paths() {
+    assert_eq!(
+      recorded_path_and_query(
+        "/.well-known/intrax/share/tok",
+        "/.well-known/intrax/share/tok?next=/x",
+        false
+      ),
+      ("/.well-known/intrax/share/<redacted>".to_string(), true)
+    );
+    assert_eq!(
+      recorded_path_and_query(
+        OIDC_CALLBACK_PATH,
+        "/.well-known/intrax/oidc/callback?code=x&state=y",
+        false
+      ),
+      ("/.well-known/intrax/oidc/<redacted>".to_string(), true)
+    );
+    assert_eq!(
+      recorded_path_and_query("/x", "/x?y=1", false),
+      ("/x?y=1".to_string(), false)
+    );
+    assert_eq!(
+      recorded_path_and_query("/x", "/x?y=1", true),
+      ("/x".to_string(), true)
+    );
   }
 
   #[test]
-  fn inject_forwarded_strips_inbound() {
-    let head = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 9.9.9.9\r\n\r\n";
-    let out = String::from_utf8(inject_forwarded(head, "1.2.3.4", "http")).unwrap();
-    assert!(!out.contains("9.9.9.9"));
-    assert!(out.contains("X-Forwarded-For: 1.2.3.4"));
-  }
-
-  #[test]
-  fn inject_forwarded_options_override_request_id_and_connection() {
-    let head = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\nX-Request-Id: spoof\r\nKeep-Alive: timeout=5\r\n\r\n";
-    let out = String::from_utf8(inject_forwarded_with_options(
-      head,
+  fn upstream_head_strips_spoofing_applies_policy_and_connection() {
+    let req = parsed(vec![
+      ("Host", "app.example.com"),
+      ("Connection", "keep-alive"),
+      ("Keep-Alive", "timeout=5"),
+      ("X-Forwarded-For", "9.9.9.9"),
+      ("X-Request-Id", "spoof"),
+      ("X-Remove", "me"),
+      ("X-Keep", "yes"),
+      ("Content-Length", "0"),
+    ]);
+    let rule = TunnelAccessRule {
+      set_request_headers: [("X-Env".to_string(), "prod".to_string())]
+        .into_iter()
+        .collect(),
+      remove_request_headers: vec!["x-remove".into()],
+      ..TunnelAccessRule::default()
+    };
+    let out = String::from_utf8(build_upstream_head(
+      &req,
+      &rule,
       "1.2.3.4",
       "https",
       Some("rid123"),
-      true,
     ))
     .unwrap();
+    assert!(out.starts_with("GET /x?y=1 HTTP/1.1\r\n"));
+    assert!(out.contains("Host: app.example.com\r\n"));
+    assert!(out.contains("X-Env: prod\r\n"));
+    assert!(out.contains("X-Keep: yes\r\n"));
+    assert!(out.contains("Content-Length: 0\r\n"));
+    assert!(out.contains("X-Forwarded-For: 1.2.3.4\r\n"));
+    assert!(out.contains("X-Real-IP: 1.2.3.4\r\n"));
+    assert!(out.contains("X-Forwarded-Proto: https\r\n"));
     assert!(out.contains("X-Request-Id: rid123\r\n"));
-    assert!(!out.contains("spoof"));
-    assert!(!out.contains("Keep-Alive"));
-    assert!(!out.contains("keep-alive"));
     assert!(out.contains("Connection: close\r\n"));
+    assert!(!out.contains("9.9.9.9"));
+    assert!(!out.contains("spoof"));
+    assert!(!out.contains("X-Remove"));
+    assert!(!out.contains("Keep-Alive"));
   }
 
   #[test]
-  fn parse_host_extracts() {
-    let head = b"GET / HTTP/1.1\r\nHost: A.example.com\r\nUser-Agent: t\r\n\r\n";
-    assert_eq!(parse_host(head), Some("A.example.com"));
-    assert_eq!(parse_host(b"GET / HTTP/1.1\r\n\r\n"), None);
+  fn upstream_head_upgrade_preserves_upgrade_connection() {
+    let mut req = parsed(vec![
+      ("Host", "app.example.com"),
+      ("Connection", "keep-alive, Upgrade"),
+      ("Upgrade", "websocket"),
+    ]);
+    req.upgrade = true;
+    let out = String::from_utf8(build_upstream_head(
+      &req,
+      &TunnelAccessRule::default(),
+      "1.2.3.4",
+      "http",
+      None,
+    ))
+    .unwrap();
+    assert!(out.contains("Upgrade: websocket\r\n"));
+    assert!(out.contains("Connection: Upgrade\r\n"));
+    assert!(!out.contains("keep-alive"));
   }
 
   #[test]
-  fn inject_forwarded_adds_headers() {
-    let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    let out = inject_forwarded(head, "1.2.3.4", "http");
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("X-Forwarded-For: 1.2.3.4"));
-    assert!(text.contains("X-Real-IP: 1.2.3.4"));
-    assert!(text.ends_with("\r\n\r\n"));
-  }
-
-  #[test]
-  fn recorded_path_redacts_share_tokens() {
-    let head = b"GET /.well-known/intrax/share/secret-token?next=/x HTTP/1.1\r\nHost: a\r\n\r\n";
-    let rt = parse_request_line(head).unwrap();
-    let (path, stripped) = recorded_path_and_query(rt, false);
-    assert_eq!(path, "/.well-known/intrax/share/<redacted>");
-    assert!(stripped);
+  fn cookie_from_headers_parses_multiple_cookies() {
+    let headers = vec![
+      (
+        "Cookie".to_string(),
+        "a=1; intrax_oidc=abc; b=2".to_string(),
+      ),
+      ("X".to_string(), "y".to_string()),
+    ];
+    assert_eq!(
+      cookie_from_headers(&headers, "intrax_oidc").as_deref(),
+      Some("abc")
+    );
+    assert_eq!(cookie_from_headers(&headers, "missing"), None);
   }
 }

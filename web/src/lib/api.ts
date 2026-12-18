@@ -336,6 +336,22 @@ export interface TelemetryStatus {
   last_error?: string | null;
 }
 
+export interface OidcStatus {
+  enabled: boolean;
+  issuer_url: string;
+  client_id: string;
+  client_secret_configured: boolean;
+  scopes: string[];
+  allowed_emails: number;
+  allowed_domains: number;
+  allowed_groups: number;
+  groups_claim: string;
+  active_sessions: number;
+  max_sessions: number;
+  session_ttl_secs: number;
+  cookie_secure: string;
+}
+
 export interface SystemInfo {
   build?: BuildInfo;
   host?: SystemHost | null;
@@ -357,6 +373,7 @@ export interface SystemInfo {
   acme?: AcmeStatus | null;
   telemetry?: TelemetryStatus | null;
   inspector?: InspectorStatus | null;
+  oidc?: OidcStatus | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {

@@ -81,9 +81,9 @@ pub fn validate_share_tunnel(tunnel: &str) -> Result<(), String> {
     || host.len() > 253
     || host
       .chars()
-      .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+      .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '*')
   {
-    return Err("share tunnel has invalid domain".into());
+    return Err("share tunnel must be an exact host root route (no wildcard/path prefix)".into());
   }
   Ok(())
 }
@@ -196,7 +196,7 @@ pub fn parse_next_path(query: Option<&str>) -> Result<Option<String>, String> {
   validate_next_path(&decoded).map(Some)
 }
 
-fn validate_next_path(next: &str) -> Result<String, String> {
+pub(crate) fn validate_next_path(next: &str) -> Result<String, String> {
   if !next.starts_with('/') || next.starts_with("//") || next.starts_with("/\\") {
     return Err("next must be a relative path".into());
   }
@@ -1139,6 +1139,12 @@ mod tests {
     );
     assert!(svc.create(input("tcp:2222"), 100).is_err());
     assert!(svc.create(input("https:"), 100).is_err());
+    assert!(svc.create(input("https:*.example.com"), 100).is_err());
+    assert!(
+      svc
+        .create(input("https:app.example.com/docs"), 100)
+        .is_err()
+    );
     let mut too_long = input("https:app.example.com");
     too_long.ttl_secs = 3601;
     assert!(svc.create(too_long, 100).is_err());

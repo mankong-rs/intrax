@@ -41,11 +41,13 @@ const ALL = "all";
 
 const DECISIONS = [
   "allow",
+  "oidc_redirect",
   "deny_ip",
   "deny_method",
   "deny_rate_limit",
   "deny_basic_auth",
   "deny_share",
+  "deny_oidc",
   "deny_admission",
   "route_not_found",
   "bad_request",
@@ -96,6 +98,60 @@ function DetailField({ label, value }: { label: string; value: React.ReactNode }
   );
 }
 
+function downloadDataUri(filename: string, mime: string, content: string) {
+  const anchor = document.createElement("a");
+  anchor.href = `data:${mime};charset=utf-8,${encodeURIComponent(content)}`;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
+function exportEventsJson(events: InspectorEvent[]) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  downloadDataUri(
+    `intrax-inspector-${stamp}.json`,
+    "application/json",
+    JSON.stringify(events, null, 2),
+  );
+}
+
+function csvCell(value: unknown) {
+  const text = value === null || value === undefined ? "" : String(value);
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function exportEventsCsv(events: InspectorEvent[]) {
+  const columns = [
+    "id",
+    "ts",
+    "request_id",
+    "tunnel",
+    "scheme",
+    "method",
+    "host",
+    "path",
+    "status",
+    "status_class",
+    "decision",
+    "client_ip",
+    "latency_ms",
+    "request_bytes",
+    "response_bytes",
+    "user_agent",
+    "error",
+  ];
+  const lines = [
+    columns.join(","),
+    ...events.map((ev) => {
+      const record = ev as unknown as Record<string, unknown>;
+      return columns.map((col) => csvCell(record[col])).join(",");
+    }),
+  ];
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  downloadDataUri(`intrax-inspector-${stamp}.csv`, "text/csv", lines.join("\n"));
+}
+
 function HeadersView({ headers }: { headers?: Record<string, string> | null }) {
   if (!headers)
     return <span className="text-sm text-muted-foreground">未捕获（capture_headers=false）</span>;
@@ -118,6 +174,7 @@ export function Inspector() {
   const [tunnel, setTunnel] = useState("");
   const [method, setMethod] = useState(ALL);
   const [statusClass, setStatusClass] = useState(ALL);
+  const [statusCode, setStatusCode] = useState("");
   const [decision, setDecision] = useState(ALL);
   const [search, setSearch] = useState("");
   const [paused, setPaused] = useState(false);
@@ -137,6 +194,7 @@ export function Inspector() {
           tunnel: tunnel.trim() || undefined,
           method: method === ALL ? undefined : method,
           status_class: statusClass === ALL ? undefined : statusClass,
+          status: /^\d{3}$/.test(statusCode.trim()) ? Number(statusCode.trim()) : undefined,
           decision: decision === ALL ? undefined : decision,
           search: search.trim() || undefined,
         });
@@ -163,7 +221,7 @@ export function Inspector() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [tunnel, method, statusClass, decision, search, paused, refreshTick]);
+  }, [tunnel, method, statusClass, statusCode, decision, search, paused, refreshTick]);
 
   const clearEvents = async () => {
     if (clearing || !canWrite) return;
@@ -263,6 +321,19 @@ export function Inspector() {
               </Select>
             </div>
             <div className="flex flex-col gap-1.5">
+              <Label htmlFor="inspector-status-code" className="text-xs">
+                status code
+              </Label>
+              <Input
+                id="inspector-status-code"
+                className="w-24"
+                placeholder="200"
+                inputMode="numeric"
+                value={statusCode}
+                onChange={(e) => setStatusCode(e.target.value.replace(/[^0-9]/g, "").slice(0, 3))}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-decision" className="text-xs">
                 decision
               </Label>
@@ -302,6 +373,22 @@ export function Inspector() {
               </Button>
               <Button variant="outline" size="sm" onClick={() => setPaused((p) => !p)}>
                 {paused ? "继续刷新" : "暂停刷新"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={events.length === 0}
+                onClick={() => exportEventsJson(events)}
+              >
+                导出 JSON
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={events.length === 0}
+                onClick={() => exportEventsCsv(events)}
+              >
+                导出 CSV
               </Button>
               <Button
                 variant="destructive"

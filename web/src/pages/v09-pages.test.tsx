@@ -187,6 +187,28 @@ describe("Inspector page", () => {
         ),
       ).toBe(true),
     );
+    fireEvent.change(screen.getByLabelText("status code"), {
+      target: { value: "200" },
+    });
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([input]) => String(input).includes("status=200"))).toBe(
+        true,
+      ),
+    );
+
+    const anchors: HTMLAnchorElement[] = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      anchors.push(this);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "导出 JSON" }));
+    fireEvent.click(screen.getByRole("button", { name: "导出 CSV" }));
+    expect(clickSpy).toHaveBeenCalledTimes(2);
+    expect(anchors[0].download).toMatch(/\.json$/);
+    expect(anchors[0].href).toContain("data:application/json");
+    expect(anchors[1].download).toMatch(/\.csv$/);
+    expect(anchors[1].href).toContain("data:text/csv");
 
     fireEvent.click(screen.getByRole("button", { name: "清空事件" }));
     await waitFor(() =>

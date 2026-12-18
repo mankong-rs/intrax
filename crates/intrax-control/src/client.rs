@@ -33,7 +33,9 @@ pub fn spec_id(spec: &TunnelSpec) -> Option<TunnelKey> {
   let selector = match spec.tunnel_type {
     TunnelType::Tcp | TunnelType::Udp => TunnelSelector::Port(spec.public_port?),
     TunnelType::Http | TunnelType::Https => {
-      TunnelSelector::Domain(spec.domain.as_ref()?.to_ascii_lowercase())
+      let raw = spec.domain.as_ref()?;
+      let normalized = intrax_core::tunnel::normalize_route_domain(raw).ok()?;
+      TunnelSelector::Domain(normalized)
     }
     TunnelType::Ext(_) => return None,
   };

@@ -939,6 +939,26 @@ pub fn share_metrics(snap: &ShareStatusSnapshot) -> Vec<TelemetryMetric> {
   ]
 }
 
+/// v0.10 访客 OIDC 状态与登录计数指标。
+pub fn oidc_metrics(svc: &crate::oidc::OidcService) -> Vec<TelemetryMetric> {
+  let snap = svc.status_snapshot();
+  let logins = svc.login_counts();
+  let mut out = vec![
+    TelemetryMetric::gauge_u64("intrax.oidc.enabled", if snap.enabled { 1 } else { 0 }),
+    TelemetryMetric::gauge_u64("intrax.oidc.sessions_active", snap.active_sessions as u64),
+  ];
+  for result in ["ok", "denied", "error", "rate_limited"] {
+    out.push(
+      TelemetryMetric::counter_u64(
+        "intrax.oidc.logins_total",
+        logins.get(result).copied().unwrap_or(0),
+      )
+      .with_attr("result", result),
+    );
+  }
+  out
+}
+
 pub type MetricsSource = Arc<dyn Fn(&SystemSnapshot) -> Vec<TelemetryMetric> + Send + Sync>;
 
 /// 启动 OTLP/HTTP JSON 导出任务；未启用时返回禁用句柄且不创建后台任务。
@@ -1118,6 +1138,37 @@ mod tests {
     assert_eq!(points[0]["attributes"][0]["key"], "tunnel");
     assert_eq!(points[0]["attributes"][0]["value"]["stringValue"], "tcp:1");
     assert_eq!(tunnel["sum"]["aggregationTemporality"], 2);
+  }
+
+  #[test]
+  fn oidc_metrics_include_enabled_sessions_and_logins() {
+    let svc = crate::oidc::OidcService::new(intrax_core::config::OidcConfig {
+      enabled: true,
+      issuer_url: "https://idp.example.com".into(),
+      client_id: "intrax".into(),
+      ..Default::default()
+    });
+    let metrics = oidc_metrics(&svc);
+    assert!(
+      metrics
+        .iter()
+        .any(|m| m.name == "intrax.oidc.enabled" && m.value == TelemetryValue::Int(1))
+    );
+    assert!(
+      metrics
+        .iter()
+        .any(|m| m.name == "intrax.oidc.sessions_active" && m.value == TelemetryValue::Int(0))
+    );
+    for result in ["ok", "denied", "error", "rate_limited"] {
+      assert!(metrics.iter().any(|m| {
+        m.name == "intrax.oidc.logins_total"
+          && m.value == TelemetryValue::Int(0)
+          && m
+            .attributes
+            .iter()
+            .any(|(k, v)| k == "result" && v == result)
+      }));
+    }
   }
 
   #[test]

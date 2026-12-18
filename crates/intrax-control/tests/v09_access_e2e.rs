@@ -37,10 +37,36 @@ async fn http_exchange(port: u16, request: &[u8]) -> String {
   let mut got = Vec::new();
   let mut buf = [0u8; 4096];
   let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+  let mut expected_body: Option<usize> = None;
   loop {
     match tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
       Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-      Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+      Ok(Ok(n)) => {
+        got.extend_from_slice(&buf[..n]);
+        if expected_body.is_none()
+          && let Some(pos) = got.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+          let head = String::from_utf8_lossy(&got[..pos]);
+          let cl = head
+            .lines()
+            .find_map(|l| {
+              let (k, v) = l.split_once(':')?;
+              if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+              } else {
+                None
+              }
+            })
+            .unwrap_or(0);
+          expected_body = Some(pos + 4 + cl);
+        }
+        if let Some(total) = expected_body
+          && got.len() >= total
+        {
+          got.truncate(total);
+          break;
+        }
+      }
     }
   }
   String::from_utf8_lossy(&got).into_owned()

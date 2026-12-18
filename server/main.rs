@@ -598,12 +598,15 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     };
     svc.with_observability(audit.clone(), alerts.clone())
   });
+  let oidc_service = intrax_control::oidc::OidcService::new(config.oidc.clone())
+    .with_observability(audit.clone(), alerts.clone());
   let telemetry = {
     let rt_metrics = runtime_metrics.clone();
     let registry = metrics.clone();
     let acme_for_tel = acme_status.clone();
     let inspector_for_tel = inspector.clone();
     let shares_for_tel = share_service.clone();
+    let oidc_for_tel = oidc_service.clone();
     let source: intrax_control::telemetry::MetricsSource = Arc::new(move |_sys| {
       let mut out = intrax_control::telemetry::runtime_metrics_points(
         &rt_metrics.snapshot(),
@@ -622,6 +625,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       out.extend(intrax_control::telemetry::share_metrics(
         &shares_for_tel.status_snapshot(now_unix()),
       ));
+      out.extend(intrax_control::telemetry::oidc_metrics(&oidc_for_tel));
       out
     });
     intrax_control::telemetry::spawn_telemetry_exporter(
@@ -800,7 +804,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_runtime_metrics(runtime_metrics.clone())
     .with_telemetry(telemetry.clone())
     .with_share_service(share_service.clone())
-    .with_inspector(inspector.clone());
+    .with_inspector(inspector.clone())
+    .with_oidc_service(oidc_service.clone());
   if let Some(ledger) = &ledger {
     server = server.with_ledger(ledger.clone());
   }
@@ -866,6 +871,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       telemetry: Some(telemetry.clone()),
       shares: Some(share_service.clone()),
       inspector: Some(inspector.clone()),
+      oidc: Some(oidc_service.clone()),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {

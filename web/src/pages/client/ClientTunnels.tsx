@@ -109,9 +109,13 @@ function TunnelForm({
             <Input
               id="tunnel-domain"
               className="w-40"
+              placeholder="app.example.com"
               value={form.domain ?? ""}
               onChange={(e) => setForm({ ...form, domain: e.target.value })}
             />
+            <span className="max-w-64 text-xs text-muted-foreground">
+              支持路径前缀 app.example.com/docs 与通配符 *.example.com（HTTPS 透传不支持路径前缀）
+            </span>
           </div>
         ) : (
           <div className="flex flex-col gap-1.5">

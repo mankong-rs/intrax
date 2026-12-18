@@ -3,10 +3,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use intrax_io::error::IoError;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::http::{HttpEvalOutcome, evaluate_terminated_request, read_head};
+use crate::http_proxy::serve_http_connection;
 use crate::server::ServerCore;
 
 pub const MAX_HELLO_SIZE: usize = 16 * 1024;
@@ -36,45 +36,25 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
           _ => return,
         };
       let host = sni.to_ascii_lowercase();
-      let (key, terminate) = match core.route_for(&host).await {
-        Some(v) => v,
-        None => {
-          // 未知域：无法解析 TLS 内 HTTP；关闭连接不泄露信息。
-          return;
-        }
+      let Some((key, terminate)) = core.route_for_host("https", &host).await else {
+        // 未知域：无法解析 TLS 内 HTTP；关闭连接不泄露信息。
+        return;
       };
       if terminate {
-        // 终结模式：服务端持有证书，TLS 在此结束，之后按明文 HTTP 处理。
+        // 终结模式：服务端持有证书，TLS 在此结束，之后交给完整 HTTP/1.1 代理。
         // 注意 read_sni 已消费 ClientHello，需用 ReplayStream 把缓冲字节回灌给接受器。
         let Some(acceptor) = core.terminator() else {
           return;
         };
         let replay = ReplayStream::new(socket, buf);
-        let mut tls = match acceptor.accept(replay).await {
+        let tls = match acceptor.accept(replay).await {
           Ok(t) => t,
           Err(e) => {
             tracing::warn!("tls accept for {host} failed: {e}");
             return;
           }
         };
-        let (head, rest) =
-          match tokio::time::timeout(std::time::Duration::from_secs(10), read_head(&mut tls)).await
-          {
-            Ok(Ok(v)) => v,
-            _ => return,
-          };
-        match evaluate_terminated_request(&core, &key, "https", &host, peer.ip(), &head, &rest)
-          .await
-        {
-          HttpEvalOutcome::Respond(resp) => {
-            let _ = tls.write_all(&resp).await;
-          }
-          HttpEvalOutcome::Forward(plan) => {
-            core
-              .handle_flow_observed(key, tls, plan.prefix, plan.observation)
-              .await;
-          }
-        }
+        serve_http_connection(core, tls, "https", peer.ip()).await;
       } else {
         // 透传模式：整段 TLS 字节原样转发；IP ACL 生效，HTTP-only 策略拒绝/不生效。
         if core.access_rule(&key).has_http_policy() {

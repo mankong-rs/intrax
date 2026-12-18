@@ -15,6 +15,7 @@ import type {
   AcmeStatus,
   BuildInfo,
   InspectorStatus,
+  OidcStatus,
   CertificateInfo,
   ClientSystemConfig,
   LinuxProbeDetail,
@@ -724,6 +725,48 @@ export function InspectorCard({ inspector }: { inspector?: InspectorStatus | nul
           <Field label="buffer" value={`${inspector.stored_events} / ${inspector.max_events}`} />
           <Field label="evicted" value={String(inspector.evicted_total)} />
           <Field label="scope" value="HTTP / HTTPS termination" />
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function OidcCard({ oidc }: { oidc?: OidcStatus | null }) {
+  if (!oidc) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>访客 OIDC/SSO</CardTitle>
+        <CardDescription>
+          HTTP/HTTPS 终结隧道的访客 OIDC 登录（Authorization Code + PKCE、JWKS
+          校验、邮箱/域名/组白名单；默认关闭）。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className={oidc.enabled ? OK : undefined}>
+            {oidc.enabled ? "enabled" : "disabled"}
+          </Badge>
+          <Badge variant="outline" className="font-mono">
+            cookie={oidc.cookie_secure}
+          </Badge>
+          {oidc.enabled ? (
+            <Badge variant="outline" className="font-mono">
+              secret {oidc.client_secret_configured ? "configured" : "public PKCE"}
+            </Badge>
+          ) : null}
+        </div>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+          <Field label="issuer" value={oidc.issuer_url || "—"} />
+          <Field label="client_id" value={oidc.client_id || "—"} />
+          <Field label="scopes" value={oidc.scopes.join(" ") || "—"} />
+          <Field
+            label="whitelists"
+            value={`${oidc.allowed_emails} emails / ${oidc.allowed_domains} domains / ${oidc.allowed_groups} groups`}
+          />
+          <Field label="groups claim" value={oidc.groups_claim} />
+          <Field label="sessions" value={`${oidc.active_sessions} / ${oidc.max_sessions}`} />
+          <Field label="session ttl" value={`${oidc.session_ttl_secs}s`} />
         </div>
       </CardContent>
     </Card>

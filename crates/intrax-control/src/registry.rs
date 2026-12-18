@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
+use intrax_core::tunnel::normalize_route_domain;
 use intrax_core::{IntraxError, TunnelKey, TunnelSelector, TunnelSpec, TunnelType};
 
 pub const AUTO_PORT_START: u16 = 20000;
@@ -79,11 +80,8 @@ impl TunnelRegistry {
         Ok(key)
       }
       TunnelType::Http | TunnelType::Https => {
-        let domain = spec
-          .domain
-          .clone()
-          .ok_or(IntraxError::MissingDomain)?
-          .to_ascii_lowercase();
+        let raw_domain = spec.domain.clone().ok_or(IntraxError::MissingDomain)?;
+        let domain = normalize_route_domain(&raw_domain)?;
         let key = TunnelKey {
           tunnel_type: spec.tunnel_type,
           selector: TunnelSelector::Domain(domain.clone()),
@@ -283,6 +281,36 @@ mod tests {
       Err(IntraxError::DomainConflict {
         domain: "a.example.com".into()
       })
+    );
+  }
+
+  #[test]
+  fn path_and_wildcard_routes_have_normalized_keys() {
+    let mut r = TunnelRegistry::new();
+    let k = r
+      .register(
+        &spec(TunnelType::Http, None, Some("App.Example.com/API/")),
+        "c1",
+      )
+      .unwrap();
+    match &k.selector {
+      TunnelSelector::Domain(d) => assert_eq!(d, "app.example.com/API"),
+      _ => panic!("expected domain"),
+    }
+    let w = r
+      .register(&spec(TunnelType::Http, None, Some("*.example.com")), "c1")
+      .unwrap();
+    match &w.selector {
+      TunnelSelector::Domain(d) => assert_eq!(d, "*.example.com"),
+      _ => panic!("expected domain"),
+    }
+    // 同一 host 的不同 path 不冲突；相同规范化路径冲突。
+    assert!(
+      r.register(
+        &spec(TunnelType::Http, None, Some("App.Example.com/API/")),
+        "c2"
+      )
+      .is_err()
     );
   }
 
