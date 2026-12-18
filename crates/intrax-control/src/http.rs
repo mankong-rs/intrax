@@ -35,6 +35,8 @@ pub(crate) struct ForwardPlan {
   pub method_is_head: bool,
   /// v0.11：W3C trace 上下文上游注入/剥离计划。
   pub trace: TracePlan,
+  /// v0.13：HTTPS 响应的 Alt-Svc 注入值（仅监听成功且允许时；h3 响应自身为 None）。
+  pub alt_svc: Option<String>,
 }
 
 pub(crate) enum HttpEvalOutcome {
@@ -106,6 +108,7 @@ struct EvalContext<'a> {
   meta: RequestMeta,
   req_headers: Option<BTreeMap<String, String>>,
   inspector: Arc<Inspector>,
+  alt_svc: Option<String>,
 }
 
 impl EvalContext<'_> {
@@ -122,6 +125,19 @@ impl EvalContext<'_> {
         .core
         .record_access_denied(self.key, self.peer, audit_reason);
     }
+    let alt_extra: Vec<(&str, &str)>;
+    let extra: &[(&str, &str)] = if let Some(val) = self.alt_svc.as_deref()
+      && !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"))
+    {
+      alt_extra = extra
+        .iter()
+        .copied()
+        .chain(std::iter::once(("Alt-Svc", val)))
+        .collect();
+      &alt_extra
+    } else {
+      extra
+    };
     let resp = access::error_response(status, reason, extra, self.request_id.as_deref());
     self
       .inspector
@@ -323,7 +339,16 @@ pub(crate) fn record_route_not_found(
       None,
     );
   }
-  access::error_response(404, "Not Found", &[], request_id.as_deref())
+  let alt = if protocol != Some("h3") {
+    core.alt_svc_header(scheme, None)
+  } else {
+    None
+  };
+  let extra: Vec<(&str, &str)> = alt
+    .as_deref()
+    .map(|v| vec![("Alt-Svc", v)])
+    .unwrap_or_default();
+  access::error_response(404, "Not Found", &extra, request_id.as_deref())
 }
 
 #[cfg(test)]
@@ -477,6 +502,11 @@ pub(crate) async fn evaluate_terminated_request(
     None
   };
   let rule = core.access_rule(key);
+  let alt_svc = if protocol != Some("h3") {
+    core.alt_svc_header(scheme, Some(&rule))
+  } else {
+    None
+  };
   let route_prefix = tunnel_path_prefix(&tunnel);
   let relative_path = relative_tunnel_path(route_prefix.as_deref(), &parsed.path);
   let share_reserved = relative_path.filter(|rel| is_share_reserved_path(rel));
@@ -507,6 +537,7 @@ pub(crate) async fn evaluate_terminated_request(
     meta,
     req_headers,
     inspector: inspector.clone(),
+    alt_svc: alt_svc.clone(),
   };
 
   if !access::ip_allowed(&rule, visitor_ip) {
@@ -783,6 +814,7 @@ pub(crate) async fn evaluate_terminated_request(
     expect_continue: parsed.expect_continue,
     method_is_head: parsed.is_head(),
     trace: trace_plan,
+    alt_svc,
   }))
 }
 

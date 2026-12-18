@@ -388,6 +388,22 @@ impl ReloadableQuicConfig {
   }
 }
 
+/// v0.13：HTTP/3 QUIC endpoint 的 TLS 配置热替换句柄（新连接生效，已有连接继续使用旧配置）。
+#[derive(Clone)]
+pub struct ReloadableHttp3Config {
+  endpoint: quinn::Endpoint,
+}
+
+impl ReloadableHttp3Config {
+  pub fn new(endpoint: quinn::Endpoint) -> Self {
+    Self { endpoint }
+  }
+
+  pub fn set_server_config(&self, config: quinn::ServerConfig) {
+    self.endpoint.set_server_config(Some(config));
+  }
+}
+
 pub struct QuicAcceptor;
 
 impl QuicAcceptor {

@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::http::ForwardPlan;
 use crate::http_proxy::{
-  FlowBuf, MAX_LINE_SIZE, ResponseFraming, ResponseHead, parse_response_head,
+  FlowBuf, MAX_LINE_SIZE, ResponseFraming, ResponseHead, apply_alt_svc_header, parse_response_head,
   transform_response_headers, upstream_response_keep_alive,
 };
 use crate::http2::{
@@ -39,7 +39,6 @@ fn buf_to_bytes(mut buf: impl Buf) -> Bytes {
 }
 
 /// 访客请求体读取抽象（h2 `RecvStream` 或 h3 `RequestStream` 接收半部）。
-#[allow(dead_code)] // M2 HTTP/3 接入后移除
 pub(crate) enum VisitorRequest {
   H2(RecvStream),
   H3 {
@@ -55,7 +54,6 @@ impl VisitorRequest {
     Self::H2(recv)
   }
 
-  #[allow(dead_code)] // M2 HTTP/3 接入后移除
   pub(crate) fn from_h3(recv: H3RecvStream) -> Self {
     Self::H3 {
       recv: Box::new(recv),
@@ -175,7 +173,6 @@ impl VisitorResponder {
     Self::H2(respond)
   }
 
-  #[allow(dead_code)] // M2 HTTP/3 接入后移除
   pub(crate) fn from_h3(send: H3SendStream) -> Self {
     Self::H3(Box::new(send))
   }
@@ -239,6 +236,7 @@ impl VisitorResponder {
           .send_trailers(trailers)
           .await
           .map_err(|e| e.to_string())?;
+        send.finish().await.map_err(|e| e.to_string())?;
         Ok(())
       }
       _ => Err("visitor response not writable".into()),
@@ -260,7 +258,6 @@ impl VisitorConn {
     }
   }
 
-  #[allow(dead_code)] // M2 HTTP/3 接入后移除
   pub(crate) fn from_h3(recv: H3RecvStream, send: H3SendStream) -> Self {
     Self {
       req: VisitorRequest::from_h3(recv),
@@ -269,7 +266,10 @@ impl VisitorConn {
   }
 }
 
-async fn send_visitor_http1_bytes(resp: &mut VisitorResponder, bytes: &[u8]) -> Result<(), String> {
+pub(crate) async fn send_visitor_http1_bytes(
+  resp: &mut VisitorResponder,
+  bytes: &[u8],
+) -> Result<(), String> {
   let (status, headers, body) = parse_http1_response(bytes)?;
   let out = build_h2_response(status, &headers)?;
   if body.is_empty() {
@@ -280,7 +280,7 @@ async fn send_visitor_http1_bytes(resp: &mut VisitorResponder, bytes: &[u8]) -> 
   resp.send_data(body, true).await
 }
 
-async fn send_visitor_error(
+pub(crate) async fn send_visitor_error(
   resp: &mut VisitorResponder,
   status: u16,
   extra: &[(&str, &str)],
@@ -604,7 +604,8 @@ pub(crate) async fn forward_visitor_to_h1(
     return;
   }
   let status = head.status;
-  let out_headers = transform_response_headers(&head, plan.request_id.as_deref(), &plan.rule);
+  let mut out_headers = transform_response_headers(&head, plan.request_id.as_deref(), &plan.rule);
+  apply_alt_svc_header(&mut out_headers, &plan.rule, plan.alt_svc.as_deref());
   set_inspector_response_from_headers(&plan, status, &out_headers);
   let header_bytes = headers_estimate(&out_headers);
   let resp = match build_h2_response(status, &out_headers) {
@@ -1090,8 +1091,9 @@ pub(crate) async fn forward_visitor_to_h2(
     reason: String::new(),
     headers: upstream_headers,
   };
-  let out_headers =
+  let mut out_headers =
     transform_response_headers(&upstream_head, plan.request_id.as_deref(), &plan.rule);
+  apply_alt_svc_header(&mut out_headers, &plan.rule, plan.alt_svc.as_deref());
   set_inspector_response_from_headers(&plan, status, &out_headers);
   let header_bytes = headers_estimate(&out_headers);
   let out_resp = match build_h2_response(status, &out_headers) {

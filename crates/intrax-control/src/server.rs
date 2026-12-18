@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use intrax_core::capability::{EXT_DATA_MUX, EXT_TUNNEL_GROUP};
 use intrax_core::config::{
-  AccessConfig, AuthMode, DataMuxMode, Http2Config, IdentityBind, IdentityConfig, LbConfig,
-  LbStrategy, LinuxConfig, LinuxToggle, ServerConfig, TraceContextMode,
+  AccessConfig, AuthMode, DataMuxMode, Http2Config, Http3Config, IdentityBind, IdentityConfig,
+  LbConfig, LbStrategy, LinuxConfig, LinuxToggle, ServerConfig, TraceContextMode,
 };
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
@@ -428,6 +428,9 @@ pub struct ServerCore {
   http_rate: Arc<HttpRequestRateLimiter>,
   oidc: Option<OidcService>,
   http2: Http2Config,
+  /// v0.13：HTTP/3 终结配置与运行态（默认关闭）。
+  http3: Http3Config,
+  http3_state: Arc<crate::http3::Http3State>,
   lb: Arc<LbConfig>,
   lb_runtime: Arc<std::sync::Mutex<LbRuntime>>,
   trace_context: TraceContextMode,
@@ -1764,6 +1767,48 @@ impl ServerCore {
     self.http2.clone()
   }
 
+  pub fn http3_config(&self) -> Http3Config {
+    self.http3.clone()
+  }
+
+  pub fn http3_state(&self) -> Arc<crate::http3::Http3State> {
+    self.http3_state.clone()
+  }
+
+  /// v0.13：Alt-Svc 注入值（仅 HTTPS、已监听且 advertise_alt_svc；respect remove_response_headers）。
+  pub(crate) fn alt_svc_header(
+    &self,
+    scheme: &str,
+    rule: Option<&intrax_core::config::TunnelAccessRule>,
+  ) -> Option<String> {
+    if scheme != "https" {
+      return None;
+    }
+    let value = self.http3_state.alt_svc_value()?;
+    if let Some(rule) = rule
+      && rule
+        .remove_response_headers
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case("alt-svc"))
+    {
+      return None;
+    }
+    Some(value)
+  }
+
+  /// 绑定 HTTP/3 UDP 端点（幂等）；失败返回启动错误。
+  pub(crate) async fn ensure_http3_bound(&self) -> Result<(), IoError> {
+    if !self.http3.enabled || self.http3_state.is_listening() {
+      return Ok(());
+    }
+    crate::http3::bind_http3_endpoint(
+      &self.http3_state,
+      &self.bind,
+      &self.https_cert_path,
+      &self.https_key_path,
+    )
+  }
+
   pub fn lb_config(&self) -> LbConfig {
     (*self.lb).clone()
   }
@@ -2072,7 +2117,13 @@ impl ServerCore {
     }
     out.push_str(&self.upstream_pool.render_prometheus());
     out.push_str(&self.websocket_metrics.render_prometheus());
+    out.push_str(&self.http3_state.render_prometheus());
     out
+  }
+
+  /// v0.13：HTTP/3 OTLP 指标（与 Prometheus 同口径）。
+  pub fn http3_otlp_metrics(&self) -> Vec<crate::telemetry::TelemetryMetric> {
+    self.http3_state.otlp_metrics()
   }
 
   pub fn registry_path(&self) -> Option<std::path::PathBuf> {
@@ -3298,6 +3349,8 @@ impl Server {
         http_rate: Arc::new(HttpRequestRateLimiter::new()),
         oidc: None,
         http2: config.http2.clone(),
+        http3: config.http3.clone(),
+        http3_state: crate::http3::Http3State::new(config.http3.clone()),
         lb: Arc::new(config.lb.clone()),
         lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
         upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),
@@ -3420,6 +3473,19 @@ impl Server {
     self
   }
 
+  /// v0.13：绑定 HTTP/3 UDP 端点（默认关闭时 no-op；失败返回明确错误，不静默禁用）。
+  pub async fn bind_http3(&self) -> Result<(), IoError> {
+    self.core.ensure_http3_bound().await
+  }
+
+  pub fn http3_reload(&self) -> Option<intrax_io::quic::ReloadableHttp3Config> {
+    self.core.http3_state().reload_handle()
+  }
+
+  pub fn http3_state(&self) -> Arc<crate::http3::Http3State> {
+    self.core.http3_state()
+  }
+
   /// 返回 (https 端口, 终结证书路径, 终结私钥路径)，供二进制层构建访客 TLS 接受器。
   pub fn https_termination_params(&self) -> (Option<u16>, String, String) {
     (
@@ -3446,6 +3512,15 @@ impl Server {
     mut data_accept: Box<dyn DataAcceptor>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
   ) -> Result<(), IoError> {
+    self.core.ensure_http3_bound().await?;
+    if self.core.http3.enabled {
+      let endpoint = self.core.http3_state.take_endpoint().ok_or_else(|| {
+        IoError::Protocol(IntraxError::InvalidData(
+          "http3 enabled but UDP endpoint was not bound".into(),
+        ))
+      })?;
+      crate::http3::spawn_http3_listener(self.core.clone(), endpoint, shutdown_rx.clone());
+    }
     let core = self.core.clone();
     tokio::spawn(async move {
       loop {
@@ -3622,6 +3697,8 @@ mod session_tests {
       http_rate: Arc::new(HttpRequestRateLimiter::new()),
       oidc: None,
       http2: Http2Config::default(),
+      http3: Http3Config::default(),
+      http3_state: crate::http3::Http3State::new(Http3Config::default()),
       lb: Arc::new(LbConfig::default()),
       lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
       upstream_tls_cache: Arc::new(crate::upstream::UpstreamTlsCache::default()),

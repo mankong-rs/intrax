@@ -1116,6 +1116,60 @@ impl Http2Config {
   }
 }
 
+pub const DEFAULT_HTTP3_MAX_CONCURRENT_STREAMS: u32 = 128;
+pub const DEFAULT_HTTP3_MAX_CONNECTIONS: u32 = 1024;
+pub const DEFAULT_HTTP3_IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// v0.13：HTTP/3 访客终结配置（server；默认关闭，启用需配置 https_port 且端口一致）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http3Config {
+  pub enabled: bool,
+  pub port: u16,
+  pub max_concurrent_streams: u32,
+  pub max_connections: u32,
+  pub idle_timeout_secs: u64,
+  pub advertise_alt_svc: bool,
+}
+
+impl Default for Http3Config {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: 443,
+      max_concurrent_streams: DEFAULT_HTTP3_MAX_CONCURRENT_STREAMS,
+      max_connections: DEFAULT_HTTP3_MAX_CONNECTIONS,
+      idle_timeout_secs: DEFAULT_HTTP3_IDLE_TIMEOUT_SECS,
+      advertise_alt_svc: true,
+    }
+  }
+}
+
+impl Http3Config {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if self.port == 0 {
+      return Err(IntraxError::InvalidData(
+        "http3.port must be 1..=65535".into(),
+      ));
+    }
+    if !(1..=1024).contains(&self.max_concurrent_streams) {
+      return Err(IntraxError::InvalidData(
+        "http3.max_concurrent_streams must be 1..=1024".into(),
+      ));
+    }
+    if !(1..=65535).contains(&self.max_connections) {
+      return Err(IntraxError::InvalidData(
+        "http3.max_connections must be 1..=65535".into(),
+      ));
+    }
+    if !(5..=300).contains(&self.idle_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "http3.idle_timeout_secs must be 5..=300".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
 /// v0.11：隧道组负载均衡策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LbStrategy {
@@ -1447,6 +1501,8 @@ pub struct ServerConfig {
   pub oidc: OidcConfig,
   /// v0.11：HTTP/2/gRPC 终结（默认启用 TLS h2，h2c 默认关闭）。
   pub http2: Http2Config,
+  /// v0.13：HTTP/3 终结（默认关闭；启用需与 https_port 一致）。
+  pub http3: Http3Config,
   /// v0.11：隧道分组负载均衡与健康检查。
   pub lb: LbConfig,
   /// v0.12：上游连接复用池（默认关闭；按隧道 `upstream_pool = "on"` 启用）。
@@ -1493,6 +1549,7 @@ impl Default for ServerConfig {
       inspector: InspectorConfig::default(),
       oidc: OidcConfig::default(),
       http2: Http2Config::default(),
+      http3: Http3Config::default(),
       lb: LbConfig::default(),
       upstream_pool: UpstreamPoolConfig::default(),
     }
@@ -1530,8 +1587,21 @@ impl ServerConfig {
     self.inspector.validate()?;
     self.oidc.validate()?;
     self.http2.validate()?;
+    self.http3.validate()?;
     self.lb.validate()?;
     self.upstream_pool.validate()?;
+    if self.http3.enabled {
+      let Some(https_port) = self.https_port else {
+        return Err(IntraxError::InvalidData(
+          "server: http3.enabled requires https_port".into(),
+        ));
+      };
+      if self.http3.port != https_port {
+        return Err(IntraxError::InvalidData(
+          "server: http3.port must equal https_port when http3.enabled=true".into(),
+        ));
+      }
+    }
     if !self.http2.enabled && self.access.tunnels.values().any(|r| r.upstream_http2) {
       return Err(IntraxError::InvalidData(
         "server: access.upstream_http2 requires http2.enabled=true".into(),
@@ -3166,6 +3236,59 @@ mod tests {
       );
       assert!(lb.validate().is_err());
     }
+  }
+
+  #[test]
+  fn v013_http3_config_defaults_ranges_and_https_port_dependency() {
+    let h3 = Http3Config::default();
+    assert!(!h3.enabled);
+    assert_eq!(h3.port, 443);
+    assert_eq!(h3.max_concurrent_streams, 128);
+    assert_eq!(h3.max_connections, 1024);
+    assert_eq!(h3.idle_timeout_secs, 30);
+    assert!(h3.advertise_alt_svc);
+    assert!(h3.validate().is_ok());
+    for bad in [
+      Http3Config {
+        port: 0,
+        ..h3.clone()
+      },
+      Http3Config {
+        max_concurrent_streams: 0,
+        ..h3.clone()
+      },
+      Http3Config {
+        max_concurrent_streams: 1025,
+        ..h3.clone()
+      },
+      Http3Config {
+        max_connections: 0,
+        ..h3.clone()
+      },
+      Http3Config {
+        idle_timeout_secs: 4,
+        ..h3.clone()
+      },
+      Http3Config {
+        idle_timeout_secs: 301,
+        ..h3.clone()
+      },
+    ] {
+      assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let mut cfg = server();
+    cfg.http3 = Http3Config {
+      enabled: true,
+      ..h3.clone()
+    };
+    assert!(cfg.validate().is_err(), "enabled without https_port");
+    cfg.https_port = Some(8443);
+    assert!(cfg.validate().is_err(), "port mismatch");
+    cfg.http3.port = 8443;
+    assert!(cfg.validate().is_ok());
+    cfg.http3.enabled = false;
+    cfg.http3.port = 443;
+    assert!(cfg.validate().is_ok());
   }
 
   #[test]

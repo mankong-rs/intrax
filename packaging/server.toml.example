@@ -105,6 +105,19 @@ dashboard_bind = "127.0.0.1"
 # max_lifetime_secs = 600           # 1..=86400：连接最长生命周期
 # drain_timeout_secs = 5            # 0..=60：成员移除/会话断开/h2 排空等待上限
 
+# v0.13：HTTP/3 访客终结（UDP；默认关闭；启用时必须 https_port 已配置且 port == https_port）
+# - 证书复用 HTTPS 终结证书（启用 ACME 时为 ACME 证书），TLS 1.3 + ALPN h3；不支持 h3 上游/h3 WebSocket/CONNECT。
+# - 请求头大小上限复用 [http2] max_header_list_size（同时约束 HTTP/2 与 HTTP/3）。
+# - [http3] 变更需重启；证书文件热重载对新建 h3 连接生效。
+# - Alt-Svc 仅在监听成功且 advertise_alt_svc=true 时对 HTTPS h1/h2 响应追加，不覆盖已有 Alt-Svc、尊重 remove_response_headers。
+# [http3]
+# enabled = false                  # 默认关闭；需 https_port 已配置
+# port = 443                       # 1..=65535；enabled=true 时必须等于 https_port（TCP/UDP 同端口）
+# max_concurrent_streams = 128     # 1..=1024：每 QUIC 连接并发请求流上限
+# max_connections = 1024           # 1..=65535：每进程活跃 HTTP/3 QUIC 连接上限（超额 refuse）
+# idle_timeout_secs = 30           # 5..=300：QUIC 空闲超时
+# advertise_alt_svc = true         # HTTPS h1/h2 响应是否追加 Alt-Svc: h3=":<port>"; ma=86400
+
 # v0.11：隧道分组负载均衡与健康检查（协议 v1.4；仅配置 group 的隧道启用多成员，旧服务端/客户端 fail-closed）
 # 同键成员需同 group/同 tls_terminate；UDP 不支持分组；TCP 分组必须显式 public_port。
 # [lb]

@@ -781,6 +781,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       out.extend(intrax_control::telemetry::oidc_metrics(&oidc_for_tel));
       if let Some(core) = lb_tel_core.get() {
         out.extend(core.lb_otlp_metrics(now_unix()));
+        out.extend(core.http3_otlp_metrics());
       }
       out
     });
@@ -985,10 +986,14 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     server = server.with_reloadable_terminator(reload);
     tracing::info!("intrax-server https termination listening on :{port}");
   }
+  // v0.13：HTTP/3 UDP 监听（默认关闭；绑定失败使启动失败）
+  server.bind_http3().await?;
+  let http3_tls_reload = server.http3_reload();
   runtime.set_tls_reload(intrax_dashboard::TlsReload {
     tcp: tcp_tls_reload,
     https: https_tls_reload,
     quic: quic_tls_reload,
+    http3: http3_tls_reload,
     data_enabled: data_tls_enabled,
   });
   runtime.set_server_core(server.core_handle());

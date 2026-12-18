@@ -888,6 +888,7 @@ pub(crate) fn rewrite_response_head(
   rule: &TunnelAccessRule,
   keep_alive: bool,
   upgrade: bool,
+  alt_svc: Option<&str>,
 ) -> Vec<u8> {
   let mut out = String::new();
   if head.reason.is_empty() {
@@ -905,6 +906,12 @@ pub(crate) fn rewrite_response_head(
     .keys()
     .map(|s| s.to_ascii_lowercase())
     .collect();
+  let remove_alt = remove_lower.iter().any(|s| s == "alt-svc");
+  let set_alt = set_lower.iter().any(|s| s == "alt-svc");
+  let upstream_alt = head
+    .headers
+    .iter()
+    .any(|(name, _)| name.eq_ignore_ascii_case("alt-svc"));
   for (name, value) in &head.headers {
     let lower = name.to_ascii_lowercase();
     if matches!(
@@ -929,6 +936,14 @@ pub(crate) fn rewrite_response_head(
   }
   for (name, value) in &rule.set_response_headers {
     out.push_str(&format!("{name}: {value}\r\n"));
+  }
+  if let Some(val) = alt_svc
+    && !val.is_empty()
+    && !remove_alt
+    && !set_alt
+    && !upstream_alt
+  {
+    out.push_str(&format!("Alt-Svc: {val}\r\n"));
   }
   if let Some(id) = request_id {
     out.push_str(&format!("X-Request-Id: {id}\r\n"));
@@ -990,6 +1005,31 @@ pub(crate) fn transform_response_headers(
     out.push(("X-Request-Id".to_string(), id.to_string()));
   }
   out
+}
+
+/// v0.13：为 h2/h3 响应头应用 Alt-Svc 注入（不覆盖已有 Alt-Svc，尊重 remove_response_headers）。
+pub(crate) fn apply_alt_svc_header(
+  headers: &mut Vec<(String, String)>,
+  rule: &TunnelAccessRule,
+  alt_svc: Option<&str>,
+) {
+  let Some(val) = alt_svc.filter(|v| !v.is_empty()) else {
+    return;
+  };
+  if rule
+    .remove_response_headers
+    .iter()
+    .any(|h| h.eq_ignore_ascii_case("alt-svc"))
+  {
+    return;
+  }
+  if headers
+    .iter()
+    .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"))
+  {
+    return;
+  }
+  headers.push(("Alt-Svc".to_string(), val.to_string()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1643,8 +1683,14 @@ where
       );
       return false;
     }
-    let rewritten =
-      rewrite_response_head(&head, plan.request_id.as_deref(), &plan.rule, false, true);
+    let rewritten = rewrite_response_head(
+      &head,
+      plan.request_id.as_deref(),
+      &plan.rule,
+      false,
+      true,
+      plan.alt_svc.as_deref(),
+    );
     let resp_headers = if event_id.is_some() {
       parse_headers_from_head(&rewritten, inspector.config().capture_headers)
     } else {
@@ -1728,6 +1774,7 @@ where
     &plan.rule,
     keep_alive_out,
     false,
+    plan.alt_svc.as_deref(),
   );
   let resp_headers = if event_id.is_some() {
     parse_headers_from_head(&rewritten, inspector.config().capture_headers)
@@ -2070,6 +2117,7 @@ mod tests {
       &rule,
       true,
       false,
+      None,
     ))
     .unwrap();
     assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));

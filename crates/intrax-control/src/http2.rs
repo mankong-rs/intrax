@@ -180,7 +180,7 @@ pub(crate) async fn serve_h2_connection<S>(
   }
 }
 
-fn token_char(b: u8) -> bool {
+pub(crate) fn token_char(b: u8) -> bool {
   b.is_ascii_alphanumeric()
     || matches!(
       b,

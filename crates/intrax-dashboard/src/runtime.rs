@@ -12,7 +12,7 @@ use intrax_core::config::DashboardRole;
 use intrax_dashboard_web::{AuthRole, AuthState, TokenSpec};
 use intrax_io::cert::{CertificateInfo, inspect_certificates, log_certificate_warnings};
 use intrax_io::limiter::Limiter;
-use intrax_io::quic::ReloadableQuicConfig;
+use intrax_io::quic::{ReloadableHttp3Config, ReloadableQuicConfig};
 use intrax_io::tcp::ReloadableTls;
 use intrax_metrics::RuntimeMetrics;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,8 @@ pub struct TlsReload {
   pub tcp: Option<ReloadableTls>,
   pub https: Option<ReloadableTerminator>,
   pub quic: Option<ReloadableQuicConfig>,
+  /// v0.13：HTTP/3 QUIC 端点热替换句柄（仅证书热替换；[http3] 其他字段需重启）。
+  pub http3: Option<ReloadableHttp3Config>,
   /// 启动时 kTLS 数据面 TLS acceptor 是否启用（由 linux 配置/探针决定，运行期不变）。
   pub data_enabled: bool,
 }
@@ -263,7 +265,23 @@ impl RuntimeConfig {
         .map_err(|e| format!("load quic certificate: {e}"))?;
         new_quic = Some(cfg);
       }
-      prepared_tls = Some((new_tcp, new_https, new_quic));
+      let mut new_http3 = None;
+      if handles.http3.is_some() {
+        let https_cert = new.effective_https_cert_path();
+        let https_key = new.effective_https_key_path();
+        let transport = intrax_io::cert::http3_transport_config(
+          stored.http3.max_concurrent_streams,
+          stored.http3.idle_timeout_secs,
+        );
+        let cfg = intrax_io::cert::http3_server_config_from_pem_with_transport(
+          Path::new(&https_cert),
+          Path::new(&https_key),
+          transport,
+        )
+        .map_err(|e| format!("load http3 certificate: {e}"))?;
+        new_http3 = Some(cfg);
+      }
+      prepared_tls = Some((new_tcp, new_https, new_quic, new_http3));
     }
     let new_certs = Self::inspect_server_certificates(&new);
     if tls_handles.is_some() && new_certs.iter().any(|c| !c.is_healthy()) {
@@ -385,6 +403,9 @@ impl RuntimeConfig {
         if https_paths_changed && handles.https.is_some() {
           report.changed.push("https_cert".into());
         }
+        if https_paths_changed && handles.http3.is_some() {
+          report.changed.push("http3_cert".into());
+        }
       } else {
         warn(tls_paths_changed, "tls_cert_path", &mut report.warnings);
         warn(https_paths_changed, "https_cert_path", &mut report.warnings);
@@ -453,6 +474,7 @@ impl RuntimeConfig {
       "inspector",
       &mut report.warnings,
     );
+    warn(new.http3 != stored.http3, "http3", &mut report.warnings);
     warn(
       new.data_mux != stored.data_mux,
       "data_mux",
@@ -468,7 +490,7 @@ impl RuntimeConfig {
       "data_mux_streams",
       &mut report.warnings,
     );
-    if let Some((tcp, https, quic)) = prepared_tls
+    if let Some((tcp, https, quic, http3)) = prepared_tls
       && let Some(handles) = &tls_handles
     {
       if let (Some(reloader), Some((control, data))) = (&handles.tcp, tcp) {
@@ -478,6 +500,9 @@ impl RuntimeConfig {
         terminator.replace(acceptor);
       }
       if let (Some(handle), Some(cfg)) = (&handles.quic, quic) {
+        handle.set_server_config(cfg);
+      }
+      if let (Some(handle), Some(cfg)) = (&handles.http3, http3) {
         handle.set_server_config(cfg);
       }
     }
@@ -668,6 +693,7 @@ mod tests {
         tcp: Some(tls.clone()),
         https: None,
         quic: None,
+        http3: None,
         data_enabled: false,
       })
       .with_certificates(certs_handle.clone());
@@ -854,6 +880,7 @@ mod tests {
         tcp: None,
         https: None,
         quic: Some(qreload),
+        http3: None,
         data_enabled: false,
       });
     std::fs::write(&path, text(&d2)).unwrap();

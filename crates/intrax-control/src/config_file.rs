@@ -4,9 +4,10 @@ use intrax_core::config::{
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
   DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode,
   DnsProviderKind, FailbackMode, HealthHttpVersion, HealthMethod, HealthScheme, Http2Config,
-  IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig,
-  LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
-  TraceContextMode, TunnelAccessRule, UpstreamPoolConfig, UpstreamPoolToggle, UpstreamScheme,
+  Http3Config, IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy,
+  LbTunnelHealthConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint,
+  ShareConfig, TelemetryConfig, TraceContextMode, TunnelAccessRule, UpstreamPoolConfig,
+  UpstreamPoolToggle, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -333,6 +334,37 @@ fn parse_http2(t: Http2Toml) -> Result<Http2Config, String> {
       .websocket_idle_timeout_secs
       .unwrap_or(d.websocket_idle_timeout_secs),
     enable_connect_tunnel: t.enable_connect_tunnel.unwrap_or(d.enable_connect_tunnel),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Http3Toml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub port: Option<u16>,
+  #[serde(default)]
+  pub max_concurrent_streams: Option<u32>,
+  #[serde(default)]
+  pub max_connections: Option<u32>,
+  #[serde(default)]
+  pub idle_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub advertise_alt_svc: Option<bool>,
+}
+
+fn parse_http3(t: Http3Toml) -> Result<Http3Config, String> {
+  let d = Http3Config::default();
+  let cfg = Http3Config {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    port: t.port.unwrap_or(d.port),
+    max_concurrent_streams: t.max_concurrent_streams.unwrap_or(d.max_concurrent_streams),
+    max_connections: t.max_connections.unwrap_or(d.max_connections),
+    idle_timeout_secs: t.idle_timeout_secs.unwrap_or(d.idle_timeout_secs),
+    advertise_alt_svc: t.advertise_alt_svc.unwrap_or(d.advertise_alt_svc),
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -783,6 +815,8 @@ pub struct ServerToml {
   #[serde(default)]
   pub http2: Http2Toml,
   #[serde(default)]
+  pub http3: Http3Toml,
+  #[serde(default)]
   pub lb: LbToml,
   #[serde(default)]
   pub upstream_pool: UpstreamPoolToml,
@@ -1039,6 +1073,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     inspector: parse_inspector(t.inspector)?,
     oidc: parse_oidc(t.oidc)?,
     http2: parse_http2(t.http2)?,
+    http3: parse_http3(t.http3)?,
     lb: parse_lb(t.lb)?,
     upstream_pool: parse_upstream_pool(t.upstream_pool)?,
     limits: intrax_core::config::LimitsConfig {
@@ -2115,6 +2150,55 @@ public_port = 2222
       let toml = format!("{SERVER_TOML}\n{case}");
       assert!(
         parse_server_toml(&toml).is_err(),
+        "expected error for {case}"
+      );
+    }
+  }
+
+  #[test]
+  fn v013_parse_http3_defaults_validation_and_bool() {
+    let (base, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(!base.http3.enabled);
+    assert_eq!(base.http3.port, 443);
+    assert_eq!(base.http3.max_concurrent_streams, 128);
+    assert_eq!(base.http3.max_connections, 1024);
+    assert_eq!(base.http3.idle_timeout_secs, 30);
+    assert!(base.http3.advertise_alt_svc);
+
+    let base_lines: Vec<&str> = SERVER_TOML
+      .lines()
+      .filter(|l| !l.trim_start().starts_with("https_port"))
+      .collect();
+    let with_https = format!("{}\nhttps_port = 8443\n", base_lines.join("\n"));
+    let text = format!(
+      "{with_https}\n[http3]\nenabled = true\nport = 8443\nmax_concurrent_streams = 256\nmax_connections = 2048\nidle_timeout_secs = 45\nadvertise_alt_svc = false\n"
+    );
+    let (cfg, _) = parse_server_toml(&text).unwrap();
+    assert!(cfg.http3.enabled);
+    assert_eq!(cfg.http3.port, 8443);
+    assert_eq!(cfg.http3.max_concurrent_streams, 256);
+    assert_eq!(cfg.http3.max_connections, 2048);
+    assert_eq!(cfg.http3.idle_timeout_secs, 45);
+    assert!(!cfg.http3.advertise_alt_svc);
+
+    let no_https = format!("{SERVER_TOML}\n[http3]\nenabled = true\nport = 443\n");
+    assert!(parse_server_toml(&no_https).is_err());
+    for case in [
+      "[http3]\nenabled = true\nport = 9443\n",
+      "[http3]\nport = 0\n",
+      "[http3]\nmax_concurrent_streams = 1025\n",
+      "[http3]\nmax_connections = 0\n",
+      "[http3]\nidle_timeout_secs = 4\n",
+      "[http3]\nidle_timeout_secs = 301\n",
+      "[http3]\nadvertise_alt_svc = \"yes\"\n",
+    ] {
+      let text = if case.starts_with("[http3]\nenabled = true") {
+        format!("{with_https}\n{case}")
+      } else {
+        format!("{SERVER_TOML}\n{case}")
+      };
+      assert!(
+        parse_server_toml(&text).is_err(),
         "expected error for {case}"
       );
     }

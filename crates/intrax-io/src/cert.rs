@@ -17,6 +17,7 @@ pub const ALPN_MUX: &[u8] = b"intrax-mux";
 pub const ALPN_QUIC: &[u8] = b"intrax-quic";
 /// v0.11：HTTPS 访客终结 ALPN（HTTP/2 优先，保留 HTTP/1.1 fallback）。
 pub const ALPN_H2: &[u8] = b"h2";
+pub const ALPN_HTTP3: &[u8] = b"h3";
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 /// 证书剩余有效期 <= 30 天时产生 warming 告警（不阻止启动/就绪，除非已过期）。
@@ -521,6 +522,61 @@ pub fn quic_server_config_from_pem(
   let quic = QuicServerConfig::try_from(inner).map_err(|e| IoError::Quic(format!("{e:?}")))?;
   let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
   cfg.transport_config(quic_transport_with_datagrams());
+  Ok(cfg)
+}
+
+/// v0.13：HTTP/3 QUIC 传输参数（禁用 datagram/0-RTT；h3 控制/QPACK 单向流保留默认上限）。
+pub fn http3_transport_config(
+  max_concurrent_streams: u32,
+  idle_timeout_secs: u64,
+) -> Arc<quinn::TransportConfig> {
+  let mut t = quinn::TransportConfig::default();
+  t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(max_concurrent_streams.max(1)));
+  // HTTP/3 需要至少 3 条单向流（control + QPACK encoder/decoder），显式给足。
+  t.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+  if let Ok(idle) =
+    quinn::IdleTimeout::try_from(std::time::Duration::from_secs(idle_timeout_secs.max(1)))
+  {
+    t.max_idle_timeout(Some(idle));
+  }
+  // 流/连接流控窗口（常量，避免单流大响应阻塞整个连接）。
+  t.stream_receive_window(quinn::VarInt::from_u32(1_048_576));
+  t.receive_window(quinn::VarInt::from_u32(8_388_608));
+  t.send_window(1_048_576);
+  // 不启用 QUIC datagram（默认关闭）；不启用 0-RTT（rustls max_early_data_size=0）。
+  Arc::new(t)
+}
+
+/// v0.13：HTTP/3 访客终结 TLS/QUIC 服务端配置（TLS 1.3 only、ALPN h3、无客户端证书、无 0-RTT）。
+pub fn http3_server_config_from_pem(
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<quinn::ServerConfig, IoError> {
+  use quinn::crypto::rustls::QuicServerConfig;
+
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let provider = crypto_provider();
+  let mut inner = ServerConfig::builder_with_provider(provider)
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+  inner.alpn_protocols = vec![ALPN_HTTP3.to_vec()];
+  inner.max_early_data_size = 0;
+  let quic = QuicServerConfig::try_from(inner).map_err(|e| IoError::Quic(format!("{e:?}")))?;
+  let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
+  cfg.transport_config(http3_transport_config(128, 30));
+  Ok(cfg)
+}
+
+/// v0.13：按配置的并发流/空闲超时构建 HTTP/3 QUIC 服务端配置（证书热替换时复用同一 transport）。
+pub fn http3_server_config_from_pem_with_transport(
+  cert_path: &Path,
+  key_path: &Path,
+  transport: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ServerConfig, IoError> {
+  let mut cfg = http3_server_config_from_pem(cert_path, key_path)?;
+  cfg.transport_config(transport);
   Ok(cfg)
 }
 
