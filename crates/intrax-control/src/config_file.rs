@@ -1320,11 +1320,11 @@ public_port = 2222
     assert_eq!(cfg.acme.eab_kid.as_deref(), Some("eab-key-id"));
     assert_eq!(cfg.acme.eab_hmac_env.as_deref(), Some("INTRAX_EAB_HMAC"));
     assert_eq!(
-      cfg.effective_https_cert_path(),
+      cfg.effective_https_cert_path().replace('\\', "/"),
       "/var/lib/intrax/acme/cert.pem"
     );
     assert_eq!(
-      cfg.effective_https_key_path(),
+      cfg.effective_https_key_path().replace('\\', "/"),
       "/var/lib/intrax/acme/key.pem"
     );
     assert_eq!(

@@ -385,14 +385,15 @@ async fn tcp_mux_rejects_unknown_pending_stream_before_open_ack() {
   let mut buf = [0u8; 512];
   let mut saw_bind_ack = false;
   let reset_code = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-    loop {
-      if let Some(frame) = dec.try_next().unwrap() {
+    'frames: loop {
+      // 一次 read 可能同时收到 BindAck 与 Reset，必须先排空解码缓冲再等待下一次读取。
+      while let Some(frame) = dec.try_next().unwrap() {
         match frame.kind {
           MuxFrameType::BindAck => saw_bind_ack = true,
           MuxFrameType::OpenAck => panic!("server must not OpenAck unknown pending stream"),
           MuxFrameType::Reset => {
             assert_eq!(frame.stream_id, forged_stream_id);
-            break Some(decode_u32(&frame.payload).unwrap());
+            break 'frames Some(decode_u32(&frame.payload).unwrap());
           }
           MuxFrameType::Goaway => panic!("unexpected Goaway during test"),
           _ => {}
