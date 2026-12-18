@@ -34,6 +34,24 @@ dashboard_bind = "127.0.0.1"
 # [identity.clients."office-nas"]
 # fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+# v0.7：客户端认证模式（默认 legacy 兼容 v0.6 共享 token；registry 使用 clients.json 每客户端凭据）
+# [auth]
+# mode = "legacy"           # legacy | registry
+# registry_file = "/var/lib/intrax/clients.json"
+# 用 CLI 管理注册表（token 只在创建/轮换时显示一次）：
+#   intrax-server client --config server.toml add office-nas --allow tcp:2222
+#   intrax-server client --config server.toml list|revoke|rotate-token|bind-cert ...
+# registry 文件由服务端 mtime 热加载；解析失败保留旧表并写审计/告警；
+# 吊销/禁用/过期会踢在线会话；首次无指纹握手按 TOFU 绑定客户端叶子证书指纹。
+
+# v0.7：访客访问策略（按隧道键，如 "tcp:2222" / "http:app.example.com"；规则为空不限）
+# [access.tunnels."tcp:2222"]
+# allow_cidrs = ["10.0.0.0/8", "192.168.0.0/16"]
+# deny_cidrs = ["10.1.0.0/16"]   # deny 优先；v4/v6 CIDR
+# [access.tunnels."http:app.example.com"]
+# basic_auth_user = "guest"
+# basic_auth_password_hash = "$2b$..."  # argon2id/bcrypt 哈希，禁止明文；仅 HTTP/HTTPS 终结模式生效
+
 # v0.6：主动告警（默认关闭；webhook 与/或 SMTP 至少配置一个通道；密码仅通过 env/file 提供）
 # [alerts]
 # enabled = false

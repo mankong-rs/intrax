@@ -2,6 +2,7 @@ use intrax_io::error::IoError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::access::{RESPONSE_401, RESPONSE_403};
 use crate::server::ServerCore;
 
 pub const MAX_HEAD_SIZE: usize = 16 * 1024;
@@ -51,6 +52,16 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
           return;
         }
       };
+      if !core.visitor_ip_allowed(&key, peer.ip()) {
+        core.record_access_denied(&key, peer.ip(), "ip");
+        let _ = socket.write_all(RESPONSE_403).await;
+        return;
+      }
+      if !core.visitor_basic_auth_ok(&key, &head) {
+        core.record_access_denied(&key, peer.ip(), "basic_auth");
+        let _ = socket.write_all(RESPONSE_401).await;
+        return;
+      }
       if core.admission_denied(&key).await {
         let _ = socket
           .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")

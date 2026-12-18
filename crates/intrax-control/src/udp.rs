@@ -94,6 +94,7 @@ pub async fn udp_tunnel_server(
   mut dr: Box<dyn DataRead>,
   mut dw: Box<dyn DataWrite>,
   handles: Vec<Arc<TunnelHandle>>,
+  peer_filter: Option<Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>>,
 ) -> Result<(), IoError> {
   let state = Arc::new(Mutex::new(ServerUdp {
     sessions: HashMap::new(),
@@ -108,6 +109,9 @@ pub async fn udp_tunnel_server(
     tokio::select! {
       r = udp.recv_from(&mut buf) => {
         let (n, ext) = match r { Ok(v) => v, Err(_) => break };
+        if let Some(filter) = &peer_filter && !filter(ext.ip()) {
+          continue;
+        }
         let sid = {
           let mut st = state.lock().await;
           match st.ext_map.get(&ext) {

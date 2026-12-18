@@ -431,6 +431,10 @@ pub struct ServerConfig {
   pub identity: IdentityConfig,
   /// 主动告警配置（默认关闭）。
   pub alerts: AlertsConfig,
+  /// v0.7：客户端认证模式（默认 legacy；registry 使用 clients.json 每客户端凭据）。
+  pub auth: AuthConfig,
+  /// v0.7：访客访问策略（按隧道键配置 IP CIDR / HTTP Basic Auth）。
+  pub access: AccessConfig,
   /// TCP 数据面多路复用（默认 off）。
   pub data_mux: DataMuxMode,
   pub data_mux_connections: u32,
@@ -470,6 +474,8 @@ impl Default for ServerConfig {
       dashboard_tokens: Vec::new(),
       identity: IdentityConfig::default(),
       alerts: AlertsConfig::default(),
+      auth: AuthConfig::default(),
+      access: AccessConfig::default(),
       data_mux: DataMuxMode::default(),
       data_mux_connections: DEFAULT_DATA_MUX_CONNECTIONS,
       data_mux_streams: DEFAULT_DATA_MUX_STREAMS,
@@ -486,6 +492,8 @@ impl ServerConfig {
     self.limits.validate()?;
     self.identity.validate()?;
     self.alerts.validate()?;
+    self.auth.validate()?;
+    self.access.validate()?;
     validate_data_mux(
       self.data_mux,
       self.data_mux_connections,
@@ -536,6 +544,141 @@ impl ServerConfig {
           "server: dashboard admin token required when dashboard_bind is non-loopback".into(),
         ));
       }
+    }
+    Ok(())
+  }
+}
+
+/// 服务端客户端认证模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthMode {
+  /// 兼容 v0.6：共享 token + 可选 identity 绑定。
+  #[default]
+  Legacy,
+  /// 每客户端凭据注册表（clients.json）。
+  Registry,
+}
+
+impl AuthMode {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "legacy" => Some(Self::Legacy),
+      "registry" => Some(Self::Registry),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Legacy => "legacy",
+      Self::Registry => "registry",
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuthConfig {
+  pub mode: AuthMode,
+  pub registry_file: Option<String>,
+}
+
+impl AuthConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if self.mode == AuthMode::Registry
+      && self
+        .registry_file
+        .as_deref()
+        .is_none_or(|p| p.trim().is_empty())
+    {
+      return Err(IntraxError::InvalidData(
+        "server: auth.registry_file required when auth.mode=registry".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+/// 访客访问策略（按隧道 metrics id，如 `tcp:2222` / `http:app.example.com`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TunnelAccessRule {
+  pub allow_cidrs: Vec<String>,
+  pub deny_cidrs: Vec<String>,
+  pub basic_auth_user: Option<String>,
+  pub basic_auth_password_hash: Option<String>,
+}
+
+fn valid_cidr(s: &str) -> bool {
+  let Some((addr, prefix)) = s.split_once('/') else {
+    return false;
+  };
+  let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+    return false;
+  };
+  let Ok(prefix) = prefix.parse::<u8>() else {
+    return false;
+  };
+  match ip {
+    std::net::IpAddr::V4(_) => prefix <= 32,
+    std::net::IpAddr::V6(_) => prefix <= 128,
+  }
+}
+
+fn valid_password_hash(hash: &str) -> bool {
+  hash.starts_with("$argon2id$")
+    || hash.starts_with("$2a$")
+    || hash.starts_with("$2b$")
+    || hash.starts_with("$2y$")
+}
+
+impl TunnelAccessRule {
+  pub fn validate(&self, id: &str) -> Result<(), IntraxError> {
+    for cidr in &self.allow_cidrs {
+      if !valid_cidr(cidr) {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: invalid allow_cidrs entry {cidr}"
+        )));
+      }
+    }
+    for cidr in &self.deny_cidrs {
+      if !valid_cidr(cidr) {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: invalid deny_cidrs entry {cidr}"
+        )));
+      }
+    }
+    match (&self.basic_auth_user, &self.basic_auth_password_hash) {
+      (None, None) => {}
+      (Some(user), Some(hash)) => {
+        if user.is_empty() {
+          return Err(IntraxError::InvalidData(format!(
+            "access.tunnels.{id}: basic_auth_user must not be empty"
+          )));
+        }
+        if !valid_password_hash(hash) {
+          return Err(IntraxError::InvalidData(format!(
+            "access.tunnels.{id}: basic_auth_password_hash must be argon2id or bcrypt hash"
+          )));
+        }
+      }
+      _ => {
+        return Err(IntraxError::InvalidData(format!(
+          "access.tunnels.{id}: basic_auth_user and basic_auth_password_hash must be set together"
+        )));
+      }
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccessConfig {
+  pub tunnels: BTreeMap<String, TunnelAccessRule>,
+}
+
+impl AccessConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    for (id, rule) in &self.tunnels {
+      rule.validate(id)?;
     }
     Ok(())
   }

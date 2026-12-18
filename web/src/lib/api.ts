@@ -560,3 +560,70 @@ export function removeTunnel(id: string): Promise<void> {
 export function reconnectClient(): Promise<void> {
   return sendJson("POST", "/api/v1/reconnect", {});
 }
+
+export interface TunnelAclRule {
+  tunnel_type: string;
+  public_ports: number[];
+  domain_suffix?: string | null;
+}
+
+export interface RegistryClient {
+  client_id: string;
+  fingerprint_sha256?: string | null;
+  enabled: boolean;
+  created_at: number;
+  expires_at?: number | null;
+  revoked_at?: number | null;
+  allow_tunnels: TunnelAclRule[];
+  online: boolean;
+}
+
+async function registryRequest<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (res.status === 403) throw new Error("forbidden: admin role required");
+  if (res.status === 404 || res.status === 501) throw new Error("registry auth not enabled");
+  if (!res.ok) {
+    const text = (await res.text()).trim();
+    throw new Error(text || `${method} ${path} -> ${res.status}`);
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+export function fetchRegistryClients(): Promise<RegistryClient[]> {
+  return registryRequest("/api/v1/clients");
+}
+
+export interface CreateRegistryClientInput {
+  client_id: string;
+  fingerprint?: string;
+  expires_at?: number | null;
+  allow_tunnels?: TunnelAclRule[];
+}
+
+export function createRegistryClient(
+  input: CreateRegistryClientInput,
+): Promise<{ client: RegistryClient; token: string }> {
+  return registryRequest("/api/v1/clients", "POST", input);
+}
+
+export function revokeRegistryClient(clientId: string): Promise<void> {
+  return registryRequest(`/api/v1/clients/${encodeURIComponent(clientId)}/revoke`, "POST");
+}
+
+export function rotateRegistryToken(
+  clientId: string,
+): Promise<{ client_id: string; token: string }> {
+  return registryRequest(`/api/v1/clients/${encodeURIComponent(clientId)}/rotate-token`, "POST");
+}
+
+export function bindRegistryCert(clientId: string, fingerprint: string): Promise<RegistryClient> {
+  return registryRequest(`/api/v1/clients/${encodeURIComponent(clientId)}/bind-cert`, "POST", {
+    fingerprint,
+  });
+}

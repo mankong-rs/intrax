@@ -1,7 +1,8 @@
 //! 运行态指标：连接、握手失败、接管、准入拒绝、审计写入、配置重载、面板鉴权失败。
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
@@ -86,6 +87,8 @@ struct Inner {
   mux_connections_total: AtomicU64,
   mux_streams_total: AtomicU64,
   mux_auth_failures: AtomicU64,
+  tunnel_rejects_acl: AtomicU64,
+  access_denied_counts: Mutex<BTreeMap<(String, String), u64>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
@@ -113,6 +116,8 @@ pub struct RuntimeSnapshot {
   pub mux_connections_total: u64,
   pub mux_streams_total: u64,
   pub mux_auth_failures_total: u64,
+  pub tunnel_rejects_acl_total: u64,
+  pub access_denied_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -274,6 +279,24 @@ impl RuntimeMetrics {
     self.inner.mux_auth_failures.fetch_add(1, Ordering::Relaxed);
   }
 
+  pub fn tunnel_reject_acl(&self) {
+    self
+      .inner
+      .tunnel_rejects_acl
+      .fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn access_denied(&self, tunnel: &str, reason: &str) {
+    let mut counts = self
+      .inner
+      .access_denied_counts
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    *counts
+      .entry((tunnel.to_string(), reason.to_string()))
+      .or_default() += 1;
+  }
+
   pub fn snapshot(&self) -> RuntimeSnapshot {
     let handshake = [
       &self.inner.handshake_auth,
@@ -317,6 +340,14 @@ impl RuntimeMetrics {
       mux_connections_total: self.inner.mux_connections_total.load(Ordering::Relaxed),
       mux_streams_total: self.inner.mux_streams_total.load(Ordering::Relaxed),
       mux_auth_failures_total: self.inner.mux_auth_failures.load(Ordering::Relaxed),
+      tunnel_rejects_acl_total: self.inner.tunnel_rejects_acl.load(Ordering::Relaxed),
+      access_denied_total: self
+        .inner
+        .access_denied_counts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .sum(),
     }
   }
 
@@ -411,6 +442,28 @@ impl RuntimeMetrics {
       "intrax_mux_auth_failures_total {}\n",
       self.inner.mux_auth_failures.load(Ordering::Relaxed)
     ));
+    out.push_str("# TYPE intrax_tunnel_rejects_total counter\n");
+    out.push_str(&format!(
+      "intrax_tunnel_rejects_total{{reason=\"acl\"}} {}\n",
+      self.inner.tunnel_rejects_acl.load(Ordering::Relaxed)
+    ));
+    {
+      let counts = self
+        .inner
+        .access_denied_counts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      if !counts.is_empty() {
+        out.push_str("# TYPE intrax_access_denied_total counter\n");
+        for ((tunnel, reason), n) in counts.iter() {
+          let tunnel = tunnel.replace('\\', "\\\\").replace('"', "\\\"");
+          let reason = reason.replace('\\', "\\\\").replace('"', "\\\"");
+          out.push_str(&format!(
+            "intrax_access_denied_total{{tunnel=\"{tunnel}\",reason=\"{reason}\"}} {n}\n"
+          ));
+        }
+      }
+    }
     out.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");
     for (mode, c) in [
       ("splice", &self.inner.linux_splice_flows),
@@ -479,6 +532,8 @@ mod tests {
     m.mux_connection_closed();
     m.mux_stream_opened();
     m.mux_auth_failure();
+    m.tunnel_reject_acl();
+    m.access_denied("tcp:2222", "ip");
 
     let snap = m.snapshot();
     assert_eq!(snap.sessions_online, 1);
@@ -494,6 +549,8 @@ mod tests {
     assert_eq!(snap.mux_connections_total, 2);
     assert_eq!(snap.mux_streams_total, 1);
     assert_eq!(snap.mux_auth_failures_total, 1);
+    assert_eq!(snap.tunnel_rejects_acl_total, 1);
+    assert_eq!(snap.access_denied_total, 1);
     let fast = m.fastpath_snapshot();
     assert_eq!(fast.splice_flows, 1);
     assert_eq!(fast.ktls_copy_flows, 1);
@@ -524,6 +581,8 @@ mod tests {
       "intrax_mux_connections_total 2",
       "intrax_mux_streams_total 1",
       "intrax_mux_auth_failures_total 1",
+      "intrax_tunnel_rejects_total{reason=\"acl\"} 1",
+      "intrax_access_denied_total{tunnel=\"tcp:2222\",reason=\"ip\"} 1",
       "intrax_linux_fastpath_flows_total{mode=\"splice\"} 1",
       "intrax_linux_fastpath_flows_total{mode=\"ktls_copy\"} 1",
       "intrax_linux_fastpath_flows_total{mode=\"userspace\"} 1",

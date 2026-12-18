@@ -6,6 +6,7 @@ use intrax_io::error::IoError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::access::{RESPONSE_401, RESPONSE_403};
 use crate::http::{inject_forwarded, read_head};
 use crate::server::ServerCore;
 
@@ -43,6 +44,7 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
       if terminate {
         // 终结模式：服务端持有证书，TLS 在此结束，之后按明文 HTTP 处理。
         // 注意 read_sni 已消费 ClientHello，需用 ReplayStream 把缓冲字节回灌给接受器。
+        let ip_allowed = core.visitor_ip_allowed(&key, peer.ip());
         let Some(acceptor) = core.terminator() else {
           return;
         };
@@ -54,6 +56,11 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
             return;
           }
         };
+        if !ip_allowed {
+          core.record_access_denied(&key, peer.ip(), "ip");
+          let _ = tls.write_all(RESPONSE_403).await;
+          return;
+        }
         let ip = peer.ip().to_string();
         let (head, rest) =
           match tokio::time::timeout(std::time::Duration::from_secs(10), read_head(&mut tls)).await
@@ -61,6 +68,11 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
             Ok(Ok(v)) => v,
             _ => return,
           };
+        if !core.visitor_basic_auth_ok(&key, &head) {
+          core.record_access_denied(&key, peer.ip(), "basic_auth");
+          let _ = tls.write_all(RESPONSE_401).await;
+          return;
+        }
         if core.admission_denied(&key).await {
           let _ = tls
             .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
@@ -71,7 +83,11 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
         prefix.extend_from_slice(&rest);
         core.handle_flow(key, tls, prefix).await;
       } else {
-        // 透传模式：整段 TLS 字节原样转发
+        // 透传模式：整段 TLS 字节原样转发；IP ACL 生效，Basic Auth 无法解析（需终结模式）。
+        if !core.visitor_ip_allowed(&key, peer.ip()) {
+          core.record_access_denied(&key, peer.ip(), "ip");
+          return;
+        }
         if core.admission_denied(&key).await {
           return;
         }

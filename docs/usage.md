@@ -65,8 +65,8 @@ token = "change-me"
 按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
 `dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
 `audit_log`/`audit_max_bytes`/`audit_max_files`（审计 JSONL 与轮转）、`[limits.*]`（隧道/客户端配额与限速，含 `[limits.client_default]`、
-`[limits.clients."office-nas"]`）、`data_mux`/`data_mux_connections`/`data_mux_streams`（TCP 数据面多路复用，默认关闭）、
-`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
+`[limits.clients."office-nas"]`）、`[auth]`/`[access]`（v0.7 零信任注册表与访客策略，默认关闭/兼容）、
+`data_mux`/`data_mux_connections`/`data_mux_streams`（TCP 数据面多路复用，默认关闭）、`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
 [server.toml.example](../packaging/server.toml.example) 或
 [README 第 3 节](../README.md#3-服务端配置servertoml)。
 
@@ -96,6 +96,42 @@ bind = "enforce"  # off | warn | enforce；warn 仅审计/指标，enforce 拒�
 [identity.clients."office-nas"]
 fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
+
+### 零信任认证注册表（v0.7，可选，默认 legacy）
+
+```toml
+[auth]
+mode = "registry"           # legacy（默认，v0.6 共享 token）| registry（每客户端凭据）
+registry_file = "/var/lib/intrax/clients.json"
+```
+
+- `clients.json`（权限 0600，原子写）保存每客户端 `client_id`、token 加盐 SHA-256、证书指纹、启用/过期/吊销与 `allow_tunnels` ACL；不保存明文 token。token 仅在创建/轮换时显示一次。
+- 客户端 Hello 必须带 `client_id` 与有效 token；服务端校验启用/未吊销/未过期/token 哈希/证书指纹；未配置指纹时首次成功握手 TOFU 绑定（审计 `client.cert_bound`）；失败统一返回认证失败 code 1，审计 `session.auth_failed` 细分 `unknown|disabled|expired|revoked|token|fingerprint`。legacy `[identity]` 规则在 registry 模式下仍叠加生效。
+- 文件 mtime 变化自动热加载；格式错误保留旧表并写 `registry.reload` 错误审计/日志；吊销/禁用/过期会立即踢在线会话（先走既有清理/落账流程）。`registry_file` 路径变更需重启。
+- `allow_tunnels` 为空表示允许全部；规则匹配 `tunnel_type`、`public_ports`（空表示任意端口）与 `domain_suffix`（精确或 `.example.com` 后缀，大小写不敏感）；拒绝返回 `TunnelOpened.error` code 14，审计 `tunnel.reject` reason=acl，指标 `intrax_tunnel_rejects_total{reason="acl"}`。
+- CLI（在服务端主机执行，支持 `--config server.toml` 或 `--registry clients.json`）：
+  ```bash
+  intrax-server client add office-nas --allow tcp:2222 --fingerprint <64位hex> --expires 2027-01-01
+  intrax-server client list
+  intrax-server client rotate-token office-nas
+  intrax-server client bind-cert office-nas <64位hex>
+  intrax-server client revoke office-nas
+  ```
+- 面板 admin 角色 API（viewer 写操作 403）：`GET /api/v1/clients`、`POST /api/v1/clients`（一次性返回 token）、`POST /api/v1/clients/{id}/revoke|rotate-token|bind-cert`；全部写 `client.*` 审计；Clients 页面「客户端凭据」tab 提供创建/列表/吊销/轮换/绑定指纹。
+
+### 访客访问策略（v0.7，可选）
+
+```toml
+[access.tunnels."tcp:2222"]
+allow_cidrs = ["10.0.0.0/8", "fd00::/8"]
+deny_cidrs = ["10.1.0.0/16"]     # deny 优先；allow 非空时仅允许匹配项
+[access.tunnels."http:app.example.com"]
+basic_auth_user = "guest"
+basic_auth_password_hash = "$2b$12$..." # 仅支持 argon2id/bcrypt 哈希，禁止明文
+```
+
+- IP CIDR 策略在 TCP/UDP/HTTP/HTTPS 入口生效（v4/v6，deny 优先）；TCP 拒绝直接关闭，HTTP/HTTPS 终结返回 403（不泄露规则细节），审计 `access.denied`、指标 `intrax_access_denied_total{tunnel,reason="ip"}`。
+- Basic Auth 仅对 HTTP/HTTPS **终结模式**生效（透传 HTTPS 服务端无法解密 HTTP，限制同前）；缺失或错误凭据返回 401 + `WWW-Authenticate: Basic`，不记录明文密码；审计/指标 reason=basic_auth。
 
 ### 数据面多路复用（v0.7，可选，默认关闭）
 

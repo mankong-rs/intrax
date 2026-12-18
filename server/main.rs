@@ -40,6 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_report(&report);
     return Ok(());
   }
+  if args.len() >= 2 && args[1] == "client" {
+    handle_client_cli(&args[2..])?;
+    return Ok(());
+  }
   if args.len() >= 2 && args[1] == "backup" {
     let cfg_path = args
       .get(2)
@@ -71,6 +75,225 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let config_path = args.get(1).cloned().unwrap_or_else(|| "server.toml".into());
   let rt = tokio::runtime::Runtime::new()?;
   rt.block_on(run(&config_path))
+}
+
+fn handle_client_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  use intrax_control::client_auth;
+
+  let mut config_path = "server.toml".to_string();
+  let mut registry_override: Option<String> = None;
+  let mut fingerprint: Option<String> = None;
+  let mut expires: Option<u64> = None;
+  let mut allow_specs: Vec<String> = Vec::new();
+  let mut positional: Vec<String> = Vec::new();
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => {
+        i += 1;
+        config_path = args.get(i).ok_or("--config requires a path")?.clone();
+      }
+      "--registry" => {
+        i += 1;
+        registry_override = Some(args.get(i).ok_or("--registry requires a path")?.clone());
+      }
+      "--fingerprint" => {
+        i += 1;
+        fingerprint = Some(
+          args
+            .get(i)
+            .ok_or("--fingerprint requires a hex value")?
+            .clone(),
+        );
+      }
+      "--expires" => {
+        i += 1;
+        let raw = args.get(i).ok_or("--expires requires a timestamp/date")?;
+        expires = Some(parse_ts(raw)?);
+      }
+      "--allow" => {
+        i += 1;
+        allow_specs.push(args.get(i).ok_or("--allow requires a rule")?.clone());
+      }
+      other if other.starts_with("--") => {
+        return Err(format!("unknown client option {other}").into());
+      }
+      other => positional.push(other.to_string()),
+    }
+    i += 1;
+  }
+
+  let cfg = match std::fs::read_to_string(&config_path) {
+    Ok(text) => Some(intrax_control::config_file::parse_server_toml(&text)?.0),
+    Err(e) if registry_override.is_some() => {
+      eprintln!("warning: cannot read {config_path} ({e}); using --registry only");
+      None
+    }
+    Err(e) => return Err(format!("read config {config_path}: {e}").into()),
+  };
+  let registry_path = match registry_override {
+    Some(p) => std::path::PathBuf::from(p),
+    None => {
+      let file = cfg
+        .as_ref()
+        .and_then(|c| c.auth.registry_file.clone())
+        .ok_or(
+          "server.toml [auth] registry_file is not configured (or pass --registry <clients.json>)",
+        )?;
+      std::path::PathBuf::from(file)
+    }
+  };
+  let now = now_unix();
+  let mut audit_action: Option<(&str, String, serde_json::Value)> = None;
+
+  match positional.first().map(String::as_str) {
+    Some("list") => {
+      let clients = client_auth::list_clients(&registry_path)?;
+      if clients.is_empty() {
+        println!("no clients registered");
+      } else {
+        println!(
+          "{:<24} {:<8} {:<18} {:<12} {:<10} allow_tunnels",
+          "client_id", "enabled", "fingerprint", "expires", "revoked"
+        );
+        for c in clients {
+          let fp = c
+            .fingerprint_sha256
+            .as_deref()
+            .map(|f| format!("{}…", &f[..12.min(f.len())]))
+            .unwrap_or_else(|| "-".into());
+          let expires = c
+            .expires_at
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into());
+          let revoked = if c.revoked_at.is_some() { "yes" } else { "no" };
+          let allow = if c.allow_tunnels.is_empty() {
+            "*".to_string()
+          } else {
+            c.allow_tunnels
+              .iter()
+              .map(|r| match r.tunnel_type.as_str() {
+                "http" | "https" => {
+                  format!(
+                    "{}:{}",
+                    r.tunnel_type,
+                    r.domain_suffix.as_deref().unwrap_or("")
+                  )
+                }
+                _ if r.public_ports.is_empty() => format!("{}:*", r.tunnel_type),
+                _ => format!(
+                  "{}:{}",
+                  r.tunnel_type,
+                  r.public_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                ),
+              })
+              .collect::<Vec<_>>()
+              .join(";")
+          };
+          println!(
+            "{:<24} {:<8} {:<18} {:<12} {:<10} {}",
+            c.client_id, c.enabled, fp, expires, revoked, allow
+          );
+        }
+      }
+    }
+    Some("add") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server client add <id> [options]")?;
+      let rules = allow_specs
+        .iter()
+        .map(|s| client_auth::TunnelAclRule::parse(s))
+        .collect::<Result<Vec<_>, _>>()?;
+      let (_, token) = client_auth::add_client(
+        &registry_path,
+        id,
+        fingerprint.as_deref(),
+        expires,
+        rules,
+        now,
+      )?;
+      println!("client {id} created (token shown once):");
+      println!("token: {token}");
+      audit_action = Some((
+        "client.add",
+        format!("client:{id}"),
+        serde_json::json!({"fingerprint": fingerprint.is_some(), "expires_at": expires}),
+      ));
+    }
+    Some("revoke") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server client revoke <id>")?;
+      client_auth::revoke_client(&registry_path, id, now)?;
+      println!("client {id} revoked");
+      audit_action = Some((
+        "client.revoke",
+        format!("client:{id}"),
+        serde_json::json!({}),
+      ));
+    }
+    Some("rotate-token") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server client rotate-token <id>")?;
+      let (_, token) = client_auth::rotate_client_token(&registry_path, id)?;
+      println!("client {id} token rotated (new token shown once):");
+      println!("token: {token}");
+      audit_action = Some((
+        "client.rotate_token",
+        format!("client:{id}"),
+        serde_json::json!({}),
+      ));
+    }
+    Some("bind-cert") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server client bind-cert <id> <fingerprint>")?;
+      let fp = positional
+        .get(2)
+        .ok_or("usage: intrax-server client bind-cert <id> <fingerprint>")?;
+      client_auth::bind_client_cert(&registry_path, id, fp)?;
+      println!("client {id} certificate fingerprint bound");
+      audit_action = Some((
+        "client.bind_cert",
+        format!("client:{id}"),
+        serde_json::json!({}),
+      ));
+    }
+    _ => {
+      return Err(
+        "usage: intrax-server client [--config server.toml] [--registry clients.json] \
+         add <id> [--fingerprint HEX] [--expires TS] [--allow TYPE:VALUE]... | list | \
+         revoke <id> | rotate-token <id> | bind-cert <id> <fingerprint>"
+          .into(),
+      );
+    }
+  }
+
+  if let Some((action, target, detail)) = audit_action
+    && let Some(cfg) = &cfg
+    && let Some(path) = &cfg.audit_log
+  {
+    match intrax_control::audit::AuditLog::open_with_rotation(
+      path,
+      None,
+      cfg.audit_max_bytes,
+      cfg.audit_max_files,
+    ) {
+      Ok(audit) => {
+        let _ = audit.record(
+          intrax_control::audit::AuditEvent::new(action, "cli", target, "ok").with_detail(detail),
+        );
+      }
+      Err(e) => eprintln!("warning: audit record failed: {e}"),
+    }
+  }
+  Ok(())
 }
 
 async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -309,7 +532,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     Transport::Tcp => "tcp",
     Transport::Quic => "quic",
   };
-  let mut server = intrax_control::server::Server::new(config)
+  let mut server = intrax_control::server::Server::try_new(config)?
     .with_control_reload(control_reload.clone())
     .with_metrics(metrics.clone())
     .with_limiter(limiter.clone())

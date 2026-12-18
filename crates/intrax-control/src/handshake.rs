@@ -27,6 +27,20 @@ pub struct HandshakeResult {
   pub capabilities: Capabilities,
 }
 
+/// 协商版本与能力交集（不校验共享 token；供 registry 每客户端凭据模式使用）。
+pub fn negotiate_hello_no_token(hello: &Hello) -> Result<HandshakeResult, IntraxError> {
+  let negotiation = negotiate(
+    ProtocolVersion::CURRENT,
+    hello.version,
+    &server_capabilities(),
+    &hello.capabilities,
+  )?;
+  Ok(HandshakeResult {
+    version: negotiation.version,
+    capabilities: negotiation.capabilities,
+  })
+}
+
 /// 校验 Token、协商版本与能力交集。
 pub fn negotiate_hello(server_token: &str, hello: &Hello) -> Result<HandshakeResult, IntraxError> {
   if !constant_time_eq(hello.token.as_bytes(), server_token.as_bytes()) {

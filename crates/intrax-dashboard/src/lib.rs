@@ -177,6 +177,22 @@ pub async fn serve(
         "/api/v1/sessions/{owner}/disconnect",
         axum::routing::post(disconnect_handler),
       )
+      .route(
+        "/api/v1/clients",
+        get(registry_clients_handler).post(create_client_handler),
+      )
+      .route(
+        "/api/v1/clients/{id}/revoke",
+        axum::routing::post(revoke_client_handler),
+      )
+      .route(
+        "/api/v1/clients/{id}/rotate-token",
+        axum::routing::post(rotate_client_token_handler),
+      )
+      .route(
+        "/api/v1/clients/{id}/bind-cert",
+        axum::routing::post(bind_client_cert_handler),
+      )
       .route("/ws", get(ws_handler)),
   );
   let app = with_auth(app, auth).with_state(state);
@@ -1162,6 +1178,273 @@ async fn disconnect_handler(
   }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RegistryClientView {
+  client_id: String,
+  fingerprint_sha256: Option<String>,
+  enabled: bool,
+  created_at: u64,
+  expires_at: Option<u64>,
+  revoked_at: Option<u64>,
+  allow_tunnels: Vec<intrax_control::client_auth::TunnelAclRule>,
+  online: bool,
+}
+
+fn registry_client_view(
+  rec: intrax_control::client_auth::ClientRecord,
+  online: &std::collections::BTreeSet<String>,
+) -> RegistryClientView {
+  let online_flag = online.contains(&rec.client_id);
+  RegistryClientView {
+    client_id: rec.client_id,
+    fingerprint_sha256: rec.fingerprint_sha256,
+    enabled: rec.enabled,
+    created_at: rec.created_at,
+    expires_at: rec.expires_at,
+    revoked_at: rec.revoked_at,
+    allow_tunnels: rec.allow_tunnels,
+    online: online_flag,
+  }
+}
+
+#[derive(Deserialize)]
+struct CreateClientBody {
+  client_id: String,
+  #[serde(default)]
+  fingerprint: Option<String>,
+  #[serde(default)]
+  expires_at: Option<u64>,
+  #[serde(default)]
+  allow_tunnels: Vec<intrax_control::client_auth::TunnelAclRule>,
+}
+
+#[derive(Deserialize)]
+struct BindCertBody {
+  fingerprint: String,
+}
+
+async fn online_client_ids(state: &AppState) -> std::collections::BTreeSet<String> {
+  let mut out = std::collections::BTreeSet::new();
+  if let Some(core) = &state.core {
+    for s in core.sessions().await {
+      if let Some(cid) = s.client_id {
+        out.insert(cid);
+      }
+    }
+  }
+  out
+}
+
+async fn registry_clients_handler(State(state): State<AppState>) -> Response {
+  let Some(core) = &state.core else {
+    return (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response();
+  };
+  let Some(clients) = core.registry_clients() else {
+    return (StatusCode::NOT_IMPLEMENTED, "registry auth not enabled").into_response();
+  };
+  let online = online_client_ids(&state).await;
+  let list: Vec<RegistryClientView> = clients
+    .into_iter()
+    .map(|c| registry_client_view(c, &online))
+    .collect();
+  Json(list).into_response()
+}
+
+async fn create_client_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(body): Json<CreateClientBody>,
+) -> Response {
+  let Some(core) = &state.core else {
+    return (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response();
+  };
+  let Some(path) = core.registry_path() else {
+    return (StatusCode::NOT_IMPLEMENTED, "registry auth not enabled").into_response();
+  };
+  let now = now_unix();
+  let id = body.client_id.clone();
+  let write = state.config_write.clone().lock_owned().await;
+  let fp = body.fingerprint.clone();
+  let allow = body.allow_tunnels.clone();
+  let result = tokio::task::spawn_blocking(move || {
+    let _write = write;
+    intrax_control::client_auth::add_client(&path, &id, fp.as_deref(), body.expires_at, allow, now)
+  })
+  .await;
+  match result {
+    Ok(Ok((record, token))) => {
+      if let Err(e) = core.reload_auth_registry().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+      }
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(
+          AuditEvent::new(
+            "client.add",
+            &principal.name,
+            format!("client:{}", record.client_id),
+            "ok",
+          )
+          .with_detail(serde_json::json!({"expires_at": record.expires_at})),
+        );
+      }
+      let online = online_client_ids(&state).await;
+      Json(serde_json::json!({
+        "client": registry_client_view(record, &online),
+        "token": token,
+      }))
+      .into_response()
+    }
+    Ok(Err(e)) => {
+      let status = if e.contains("already exists") {
+        StatusCode::CONFLICT
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+async fn revoke_client_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+  let Some(core) = &state.core else {
+    return (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response();
+  };
+  let Some(path) = core.registry_path() else {
+    return (StatusCode::NOT_IMPLEMENTED, "registry auth not enabled").into_response();
+  };
+  let now = now_unix();
+  let id2 = id.clone();
+  let write = state.config_write.clone().lock_owned().await;
+  let result = tokio::task::spawn_blocking(move || {
+    let _write = write;
+    intrax_control::client_auth::revoke_client(&path, &id2, now)
+  })
+  .await;
+  match result {
+    Ok(Ok(_)) => {
+      if let Err(e) = core.reload_auth_registry().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+      }
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(AuditEvent::new(
+          "client.revoke",
+          &principal.name,
+          format!("client:{id}"),
+          "ok",
+        ));
+      }
+      StatusCode::NO_CONTENT.into_response()
+    }
+    Ok(Err(e)) => {
+      let status = if e.contains("not found") {
+        StatusCode::NOT_FOUND
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+async fn rotate_client_token_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+  let Some(core) = &state.core else {
+    return (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response();
+  };
+  let Some(path) = core.registry_path() else {
+    return (StatusCode::NOT_IMPLEMENTED, "registry auth not enabled").into_response();
+  };
+  let id2 = id.clone();
+  let write = state.config_write.clone().lock_owned().await;
+  let result = tokio::task::spawn_blocking(move || {
+    let _write = write;
+    intrax_control::client_auth::rotate_client_token(&path, &id2)
+  })
+  .await;
+  match result {
+    Ok(Ok((_, token))) => {
+      if let Err(e) = core.reload_auth_registry().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+      }
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(AuditEvent::new(
+          "client.rotate_token",
+          &principal.name,
+          format!("client:{id}"),
+          "ok",
+        ));
+      }
+      Json(serde_json::json!({"client_id": id, "token": token})).into_response()
+    }
+    Ok(Err(e)) => {
+      let status = if e.contains("not found") {
+        StatusCode::NOT_FOUND
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+async fn bind_client_cert_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  axum::extract::Path(id): axum::extract::Path<String>,
+  Json(body): Json<BindCertBody>,
+) -> Response {
+  let Some(core) = &state.core else {
+    return (StatusCode::NOT_IMPLEMENTED, "sessions not enabled").into_response();
+  };
+  let Some(path) = core.registry_path() else {
+    return (StatusCode::NOT_IMPLEMENTED, "registry auth not enabled").into_response();
+  };
+  let id2 = id.clone();
+  let fp = body.fingerprint;
+  let write = state.config_write.clone().lock_owned().await;
+  let result = tokio::task::spawn_blocking(move || {
+    let _write = write;
+    intrax_control::client_auth::bind_client_cert(&path, &id2, &fp)
+  })
+  .await;
+  match result {
+    Ok(Ok(record)) => {
+      if let Err(e) = core.reload_auth_registry().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+      }
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(AuditEvent::new(
+          "client.bind_cert",
+          &principal.name,
+          format!("client:{id}"),
+          "ok",
+        ));
+      }
+      let online = online_client_ids(&state).await;
+      Json(registry_client_view(record, &online)).into_response()
+    }
+    Ok(Err(e)) => {
+      let status = if e.contains("not found") {
+        StatusCode::NOT_FOUND
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
 async fn meta_handler(State(state): State<AppState>) -> Json<Meta> {
   Json(meta_payload(state.started_at))
 }
@@ -1568,5 +1851,108 @@ mod tests {
     )
     .await;
     assert_eq!(disabled.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn registry_admin_handlers_add_list_rotate_bind_revoke() {
+    let tmp = TempDir::new("registry-admin");
+    let registry = tmp.0.join("clients.json");
+    let cfg = ServerConfig {
+      auth: intrax_core::config::AuthConfig {
+        mode: intrax_core::config::AuthMode::Registry,
+        registry_file: Some(registry.to_string_lossy().into_owned()),
+      },
+      ..ServerConfig::default()
+    };
+    let core = intrax_control::server::Server::try_new(cfg)
+      .unwrap()
+      .core_handle();
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let mut s = state(None, None);
+    s.core = Some(core);
+    s.audit = Some(audit.clone());
+
+    let resp = create_client_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(CreateClientBody {
+        client_id: "office-nas".into(),
+        fingerprint: None,
+        expires_at: Some(now_ts() + 3600),
+        allow_tunnels: vec![intrax_control::client_auth::TunnelAclRule::parse("tcp:2222").unwrap()],
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let token = body["token"].as_str().unwrap().to_string();
+    assert!(!token.is_empty());
+    assert_eq!(body["client"]["client_id"], "office-nas");
+
+    let resp = registry_clients_handler(State(s.clone())).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(list[0].get("token_hash").is_none());
+    assert!(list[0].get("token_salt").is_none());
+
+    let resp = rotate_client_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path("office-nas".into()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let rotated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(rotated["token"].as_str().unwrap(), token);
+
+    let resp = bind_client_cert_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path("office-nas".into()),
+      Json(BindCertBody {
+        fingerprint: "e".repeat(64),
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let bound: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(bound["fingerprint_sha256"], "e".repeat(64));
+
+    let resp = revoke_client_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path("office-nas".into()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = registry_clients_handler(State(s.clone())).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(list[0]["revoked_at"].is_number());
+    for action in [
+      "client.add",
+      "client.rotate_token",
+      "client.bind_cert",
+      "client.revoke",
+    ] {
+      assert!(
+        !audit.query(Some(action), None, 10).is_empty(),
+        "missing audit {action}"
+      );
+    }
   }
 }

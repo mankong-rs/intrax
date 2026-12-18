@@ -95,6 +95,8 @@ intrax-server gencert ./certs
 | `audit_log`          | string? | 审计日志 JSONL 路径；缺省关闭审计            |
 | `audit_max_bytes`    | u64?    | 审计单文件上限（字节），默认 64 MiB；`0` 关闭轮转 |
 | `audit_max_files`    | u32?    | 审计保留文件数（含当前，1..=100），默认 5；轮转为 `.1..N` |
+| `[auth]`             | table?  | v0.7 客户端认证：`mode = "legacy|registry"`，registry 需 `registry_file`（clients.json） |
+| `[access.tunnels."<id>"]` | table? | v0.7 访客访问策略：`allow_cidrs`/`deny_cidrs`（v4/v6 CIDR，deny 优先）、HTTP/HTTPS 终结 Basic Auth（argon2id/bcrypt 哈希） |
 | `data_mux`           | string? | TCP 数据面多路复用 `off`（默认）/`auto`；双方 auto 且协议 v1.3 协商成功启用 |
 | `data_mux_connections` | u32?  | mux 持久连接数上限 1..=16，默认 4（服务端为每会话连接上限） |
 | `data_mux_streams`   | u32?    | 单条 mux 连接最大流数 1..=4096，默认 512（协商取双方较小值） |
@@ -104,6 +106,10 @@ intrax-server gencert ./certs
 >
 > 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
 > TCP 数据面多路复用（v0.7）：两端设置 `data_mux = "auto"` 且协商协议 v1.3 后，数据面使用 ALPN=`intrax-mux` 持久 TLS 连接承载多条逻辑流（每流/连接窗口流控、半关闭与重置）；任一方关闭、能力不满足或 mux 握手失败时自动回退原有 v1.2 逐流数据连接。QUIC 传输不受影响。指标见 `intrax_mux_*`，System 页面展示 mux 配置与计数。
+> 
+> **零信任准入与访客策略（v0.7）**：`[auth] mode="registry"` 使用 `registry_file`（`clients.json`）按客户端凭据校验：每客户端 token 加盐 SHA-256、证书指纹绑定（未指定时首次成功握手 TOFU 绑定）、启用/过期/吊销检查；不匹配统一返回认证失败（code 1）并写细分原因审计 `session.auth_failed`；吊销/禁用/过期经文件 mtime 热加载后踢在线会话。CLI：`intrax-server client --config server.toml add <id> [--fingerprint HEX] [--expires TS] [--allow tcp:2222]`、`list`、`revoke <id>`、`rotate-token <id>`、`bind-cert <id> <HEX>`（token 仅创建/轮换时显示一次；`--registry` 可显式指定文件）。客户端注册隧道受 `allow_tunnels` ACL 约束（空表示不限；拒绝返回错误码 14、审计 `tunnel.reject` reason=acl、指标 `intrax_tunnel_rejects_total{reason="acl"}`）。访客侧 `[access.tunnels."<id>"]` 支持 IP CIDR allow/deny（TCP/UDP/HTTP/HTTPS 全入口，deny 优先）与 HTTP/HTTPS 终结 Basic Auth（401 + `WWW-Authenticate`，透传 HTTPS 无法解析限制见 usage）；面板 Clients 页「客户端凭据」tab 支持 admin CRUD/吊销/轮换/绑定指纹，viewer 只读。
+>
+> **客户端身份**：配置 `client_id` 后，重连保持同一计量/配额/审计身份；同一服务端上相同 `client_id` 的新连接会接管旧会话（旧会话被踢并先完成账本落账清理）。未配置时按 `session-N` 计量（重连会分段，且不套用客户端配额）。
 
 示例：
 
@@ -224,7 +230,7 @@ intrax-server server.toml
 
 > **多服务端故障转移（v0.7）**：客户端可用 `[[servers]]` 替代 `server_addr`/`server_port`（二者互斥）。连接失败按 `failover_after_failures` 阈值切换到下一个 priority 服务端（同优先级按配置顺序），退避封顶 `failover_backoff_max_secs`；`failback="auto"` 在当前会话稳定后后台探测更高优先级 server，探测成功才回切；`failback="manual"` 不自动回切。面板 `/api/v1/status` 与 `/api/v1/system` 返回 `servers`/`failover` 状态与历史，`/metrics` 输出 `intrax_client_failover_total{from,to,reason}`。当前 `[[servers]]`/`failover` 变更需重启客户端。
 >
-> **客户端身份**：配置 `client_id` 后，重连保持同一计量/配额/审计身份；同一服务端上相同 `client_id` 的新连接会接管旧会话（旧会话被踢并先完成账本落账清理）。未配置时按 `session-N` 计量（重连会分段，且不套用客户端配额）。
+
 
 启动：
 

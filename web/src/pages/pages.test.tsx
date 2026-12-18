@@ -52,6 +52,52 @@ const LIMITS_FIXTURE = {
   clients: {},
 };
 
+describe("Clients registry credentials", () => {
+  it("creates a client and shows one-time token", async () => {
+    useAppStore.setState({
+      role: "server",
+      principal: { name: "admin", role: "admin" },
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/sessions") return jsonResponse([]);
+      if (url === "/api/v1/clients" && (init?.method ?? "GET") === "GET") return jsonResponse([]);
+      if (url === "/api/v1/clients" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { client_id: string };
+        return jsonResponse({
+          client: {
+            client_id: body.client_id,
+            enabled: true,
+            created_at: 1,
+            allow_tunnels: [],
+            online: false,
+          },
+          token: "one-time-secret-token",
+        });
+      }
+      return jsonResponse({});
+    });
+    const { unmount } = render(<Clients />);
+    const tab = await screen.findByText("客户端凭据");
+    fireEvent.pointerDown(tab, { button: 0, ctrlKey: false });
+    fireEvent.mouseDown(tab, { button: 0 });
+    fireEvent.click(tab);
+    fireEvent.change(await screen.findByLabelText("client id"), {
+      target: { value: "office-nas" },
+    });
+    fireEvent.click(screen.getByText("创建"));
+    expect(await screen.findByText("one-time-secret-token")).toBeInTheDocument();
+    const post = fetchMock.mock.calls.find(
+      (c) => (c[1] as RequestInit | undefined)?.method === "POST",
+    );
+    expect(post).toBeTruthy();
+    expect(JSON.parse(String((post![1] as RequestInit).body))).toMatchObject({
+      client_id: "office-nas",
+    });
+    unmount();
+  });
+});
+
 describe("Limits page", () => {
   it("adds a client override and saves new fields", async () => {
     const fetchMock = vi

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use intrax_core::capability::EXT_DATA_MUX;
 use intrax_core::config::{
-  DataMuxMode, IdentityBind, IdentityConfig, LinuxConfig, LinuxToggle, ServerConfig,
+  AccessConfig, AuthMode, DataMuxMode, IdentityBind, IdentityConfig, LinuxConfig, LinuxToggle,
+  ServerConfig,
 };
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
@@ -17,8 +18,8 @@ use intrax_core::mux::{
 };
 use intrax_core::{
   ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID,
-  IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelType, constant_time_eq,
-  validate_client_id,
+  ERR_TUNNEL_ACL, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelType,
+  constant_time_eq, validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
@@ -36,8 +37,10 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 
+use crate::access;
 use crate::audit::{AuditEvent, AuditLog};
-use crate::handshake::negotiate_hello;
+use crate::client_auth::{AuthRegistry, ClientRecord};
+use crate::handshake::{negotiate_hello, negotiate_hello_no_token};
 use crate::registry::TunnelRegistry;
 use crate::udp::udp_tunnel_server;
 
@@ -369,6 +372,8 @@ pub struct ServerCore {
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
   linux: LinuxConfig,
   handshake_auth: HandshakeAuthLimiter,
+  auth_registry: Option<AuthRegistry>,
+  access: Arc<std::sync::RwLock<AccessConfig>>,
   data_mux: DataMuxMode,
   data_mux_connections: u32,
   data_mux_streams: u32,
@@ -703,6 +708,130 @@ impl ServerCore {
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
 
+  /// 访客 IP CIDR 策略（按隧道键查找；无规则默认允许）。
+  pub fn visitor_ip_allowed(&self, key: &TunnelKey, ip: IpAddr) -> bool {
+    let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    match cfg.tunnels.get(&metrics_id(key)) {
+      Some(rule) => access::ip_allowed(rule, ip),
+      None => true,
+    }
+  }
+
+  /// HTTP/HTTPS 终结模式访客 Basic Auth 策略（透传 HTTPS 无法解析，不调用）。
+  pub fn visitor_basic_auth_ok(&self, key: &TunnelKey, head: &[u8]) -> bool {
+    let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    match cfg.tunnels.get(&metrics_id(key)) {
+      Some(rule) => access::basic_auth_ok(rule, head),
+      None => true,
+    }
+  }
+
+  pub fn visitor_basic_auth_enabled(&self, key: &TunnelKey) -> bool {
+    let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    cfg
+      .tunnels
+      .get(&metrics_id(key))
+      .is_some_and(access::basic_auth_enabled)
+  }
+
+  pub fn record_access_denied(&self, key: &TunnelKey, peer: IpAddr, reason: &str) {
+    let id = metrics_id(key);
+    self.runtime.access_denied(&id, reason);
+    self.audit(
+      "access.denied",
+      "system",
+      format!("tunnel:{id}"),
+      "denied",
+      Some(serde_json::json!({"reason": reason, "peer": peer.to_string()})),
+    );
+  }
+
+  pub fn registry_path(&self) -> Option<std::path::PathBuf> {
+    self.auth_registry.as_ref().map(|r| r.path().to_path_buf())
+  }
+
+  pub fn registry_clients(&self) -> Option<Vec<ClientRecord>> {
+    self.auth_registry.as_ref().map(|r| r.snapshot())
+  }
+
+  pub fn registry_is_active(&self, client_id: &str) -> bool {
+    self
+      .auth_registry
+      .as_ref()
+      .is_some_and(|r| r.is_active_at(client_id, now_unix()))
+  }
+
+  /// 重载注册表并立即断开已吊销/禁用/过期的在线会话（面板 CRUD 后调用）。
+  pub async fn reload_auth_registry(&self) -> Result<(), String> {
+    let Some(reg) = &self.auth_registry else {
+      return Ok(());
+    };
+    reg.reload()?;
+    self.kick_inactive_sessions().await;
+    Ok(())
+  }
+
+  pub async fn kick_client_sessions(&self, client_id: &str, reason: &str) {
+    let targets: Vec<(String, Arc<tokio::sync::Notify>)> = {
+      let map = self.clients.read().await;
+      map
+        .iter()
+        .filter(|(_, s)| s.client_id.as_deref() == Some(client_id))
+        .map(|(owner, s)| (owner.clone(), s.kick.clone()))
+        .collect()
+    };
+    for (owner, kick) in targets {
+      kick.notify_one();
+      self.audit(
+        "session.kick",
+        "system",
+        format!("session:{owner}"),
+        "ok",
+        Some(serde_json::json!({"reason": reason, "client_id": client_id})),
+      );
+    }
+  }
+
+  async fn kick_inactive_sessions(&self) {
+    let Some(reg) = &self.auth_registry else {
+      return;
+    };
+    let now = now_unix();
+    let targets: Vec<(String, Option<String>)> = {
+      let map = self.clients.read().await;
+      map
+        .iter()
+        .map(|(owner, s)| (owner.clone(), s.client_id.clone()))
+        .collect()
+    };
+    for (owner, cid) in targets {
+      let Some(cid) = cid else { continue };
+      let reason = match reg.get(&cid) {
+        None => Some("removed"),
+        Some(rec) if !rec.is_active_at(now) => Some(if rec.revoked_at.is_some() {
+          "revoked"
+        } else if !rec.enabled {
+          "disabled"
+        } else {
+          "expired"
+        }),
+        Some(_) => None,
+      };
+      if let Some(reason) = reason
+        && let Some(session) = self.clients.read().await.get(&owner)
+      {
+        session.kick.notify_one();
+        self.audit(
+          "session.kick",
+          "system",
+          format!("session:{owner}"),
+          "ok",
+          Some(serde_json::json!({"reason": reason, "client_id": cid})),
+        );
+      }
+    }
+  }
+
   /// 校验并接管一条 mux 数据连接，把入站逻辑流按 pending stream_id 路由给业务流程。
   async fn handle_mux_incoming(&self, incoming: MuxServerHandshake) {
     let session_id = incoming.bind.session_id;
@@ -843,38 +972,112 @@ impl ServerCore {
       }
     };
     let control_token = self.control.token();
-    let (version, caps) = match negotiate_hello(&control_token, &hello) {
-      Ok(r) => {
-        if let Some(ip) = peer_ip {
-          self.handshake_auth.record_success(ip);
+    let (version, caps) = if let Some(registry) = &self.auth_registry {
+      let negotiated = match negotiate_hello_no_token(&hello) {
+        Ok(r) => r,
+        Err(e) => {
+          self.runtime.handshake_failure(HandshakeFailure::Version);
+          let _ = control
+            .send(&Message::HelloResponse(HelloResponse {
+              negotiated_version: ProtocolVersion::CURRENT,
+              session_id: 0,
+              error: Some(OpError {
+                code: e.code(),
+                message: e.to_string(),
+              }),
+              server_version: None,
+              server_platform: None,
+              mux_token: None,
+            }))
+            .await;
+          return Ok(());
         }
-        (r.version, r.capabilities)
+      };
+      match registry.authenticate(
+        hello.client_id.as_deref(),
+        &hello.token,
+        peer_fingerprint.as_deref(),
+        crate::state::now_unix(),
+      ) {
+        Ok(outcome) => {
+          if let Some(ip) = peer_ip {
+            self.handshake_auth.record_success(ip);
+          }
+          if outcome.tofu_bound {
+            self.audit(
+              "client.cert_bound",
+              client_actor(Some(&outcome.record.client_id)),
+              format!("client:{}", outcome.record.client_id),
+              "ok",
+              Some(serde_json::json!({
+                "fingerprint": outcome.record.fingerprint_sha256
+              })),
+            );
+          }
+          (negotiated.version, negotiated.capabilities)
+        }
+        Err(reason) => {
+          if let Some(ip) = peer_ip {
+            self.handshake_auth.record_failure(ip);
+          }
+          self.runtime.handshake_failure(HandshakeFailure::Auth);
+          self.audit(
+            "session.auth_failed",
+            client_actor(hello.client_id.as_deref()),
+            "session",
+            "denied",
+            Some(serde_json::json!({"reason": reason.as_str()})),
+          );
+          let _ = control
+            .send(&Message::HelloResponse(HelloResponse {
+              negotiated_version: ProtocolVersion::CURRENT,
+              session_id: 0,
+              error: Some(OpError {
+                code: IntraxError::AuthFailed.code(),
+                message: "authentication failed".into(),
+              }),
+              server_version: None,
+              server_platform: None,
+              mux_token: None,
+            }))
+            .await;
+          return Ok(());
+        }
       }
-      Err(e) => {
-        let reason = match e {
-          IntraxError::VersionMismatch { .. } => HandshakeFailure::Version,
-          _ => HandshakeFailure::Auth,
-        };
-        if matches!(e, IntraxError::AuthFailed)
-          && let Some(ip) = peer_ip
-        {
-          self.handshake_auth.record_failure(ip);
+    } else {
+      match negotiate_hello(&control_token, &hello) {
+        Ok(r) => {
+          if let Some(ip) = peer_ip {
+            self.handshake_auth.record_success(ip);
+          }
+          (r.version, r.capabilities)
         }
-        self.runtime.handshake_failure(reason);
-        let _ = control
-          .send(&Message::HelloResponse(HelloResponse {
-            negotiated_version: ProtocolVersion::CURRENT,
-            session_id: 0,
-            error: Some(OpError {
-              code: e.code(),
-              message: e.to_string(),
-            }),
-            server_version: None,
-            server_platform: None,
-            mux_token: None,
-          }))
-          .await;
-        return Ok(());
+        Err(e) => {
+          let reason = match e {
+            IntraxError::VersionMismatch { .. } => HandshakeFailure::Version,
+            _ => HandshakeFailure::Auth,
+          };
+          if matches!(e, IntraxError::AuthFailed)
+            && let Some(ip) = peer_ip
+          {
+            self.handshake_auth.record_failure(ip);
+          }
+          self.runtime.handshake_failure(reason);
+          let _ = control
+            .send(&Message::HelloResponse(HelloResponse {
+              negotiated_version: ProtocolVersion::CURRENT,
+              session_id: 0,
+              error: Some(OpError {
+                code: e.code(),
+                message: e.to_string(),
+              }),
+              server_version: None,
+              server_platform: None,
+              mux_token: None,
+            }))
+            .await;
+          return Ok(());
+        }
       }
     };
     if let Some(cid) = &hello.client_id
@@ -1092,6 +1295,36 @@ impl ServerCore {
             match msg {
               Message::OpenTunnel(OpenTunnel { spec }) => {
                 let ty = tunnel_type_str(spec.tunnel_type);
+                let acl_denied = if let (Some(registry), Some(cid)) =
+                  (&self.auth_registry, client_id.as_deref())
+                {
+                  let now = crate::state::now_unix();
+                  !registry
+                    .get(cid)
+                    .is_some_and(|rec| rec.is_active_at(now) && rec.allow_tunnel(&spec))
+                } else {
+                  false
+                };
+                if acl_denied {
+                  self.runtime.tunnel_reject_acl();
+                  self.audit(
+                    "tunnel.reject",
+                    actor.clone(),
+                    format!("tunnel:{ty}"),
+                    "denied",
+                    Some(serde_json::json!({"reason": "acl"})),
+                  );
+                  control
+                    .send(&Message::TunnelOpened(TunnelOpened {
+                      tunnel_key: None,
+                      error: Some(OpError {
+                        code: ERR_TUNNEL_ACL,
+                        message: "tunnel rejected by client access policy".into(),
+                      }),
+                    }))
+                    .await?;
+                  continue;
+                }
                 match self.registry.write().await.register_with_client(
                   &spec,
                   &owner,
@@ -1332,10 +1565,14 @@ impl ServerCore {
     let k = key.clone();
     let handle = tokio::spawn(async move {
       loop {
-        let (socket, _) = match listener.accept().await {
+        let (socket, peer) = match listener.accept().await {
           Ok(v) => v,
           Err(_) => continue,
         };
+        if !core.visitor_ip_allowed(&k, peer.ip()) {
+          core.record_access_denied(&k, peer.ip(), "ip");
+          continue;
+        }
         let core = core.clone();
         let key = k.clone();
         tokio::spawn(async move {
@@ -1415,7 +1652,16 @@ impl ServerCore {
         }
         None => Vec::new(),
       };
-      let res = udp_tunnel_server(udp, dr, dw, limit_handles).await;
+      let core_filter = core.clone();
+      let key_filter = k.clone();
+      let peer_filter: Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync> = Arc::new(move |ip| {
+        let allowed = core_filter.visitor_ip_allowed(&key_filter, ip);
+        if !allowed {
+          core_filter.record_access_denied(&key_filter, ip, "ip");
+        }
+        allowed
+      });
+      let res = udp_tunnel_server(udp, dr, dw, limit_handles, Some(peer_filter)).await;
       if let Some(c) = &tcounters {
         c.flow_ended(res.is_err());
       }
@@ -1435,9 +1681,30 @@ pub struct Server {
 
 impl Server {
   pub fn new(config: ServerConfig) -> Self {
+    Self::try_new(config).unwrap_or_else(|e| panic!("invalid server config: {e}"))
+  }
+
+  /// 校验并构造服务端（registry 模式会加载 clients.json；格式错误则启动失败）。
+  pub fn try_new(config: ServerConfig) -> Result<Self, IoError> {
+    let auth_registry = match config.auth.mode {
+      AuthMode::Legacy => None,
+      AuthMode::Registry => {
+        let path = config.auth.registry_file.clone().ok_or_else(|| {
+          IoError::Protocol(IntraxError::InvalidData(
+            "auth.registry_file required for registry mode".into(),
+          ))
+        })?;
+        Some(AuthRegistry::open(path).map_err(|e| {
+          IoError::Protocol(IntraxError::InvalidData(format!(
+            "auth registry load failed: {e}"
+          )))
+        })?)
+      }
+    };
+    let access = Arc::new(std::sync::RwLock::new(config.access.clone()));
     let config_max_clients = config.max_clients;
     let config_max_flows = config.max_connections_per_client;
-    Self {
+    Ok(Self {
       core: ServerCore {
         control: ControlReload::new(config.token, config.identity),
         registry: Arc::new(RwLock::new(TunnelRegistry::new())),
@@ -1465,6 +1732,8 @@ impl Server {
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
         linux: config.linux,
         handshake_auth: HandshakeAuthLimiter::default(),
+        auth_registry,
+        access,
         data_mux: config.data_mux,
         data_mux_connections: config.data_mux_connections,
         data_mux_streams: config.data_mux_streams,
@@ -1472,7 +1741,7 @@ impl Server {
         mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         mux_next_conn_id: Arc::new(AtomicU64::new(1)),
       },
-    }
+    })
   }
 
   /// 使用共享的可热更新控制面凭据（token + identity bindings）。
@@ -1608,6 +1877,40 @@ impl Server {
       }
     });
 
+    if let Some(reg) = self.core.auth_registry.clone() {
+      let core = self.core.clone();
+      let mut sr = shutdown_rx.clone();
+      tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+          tokio::select! {
+            _ = tick.tick() => {
+              if let Some(result) = reg.reload_if_changed() {
+                match result {
+                  Ok(()) => {
+                    core.audit("registry.reload", "system", "clients", "ok", None);
+                    core.kick_inactive_sessions().await;
+                  }
+                  Err(e) => {
+                    core.audit(
+                      "registry.reload",
+                      "system",
+                      "clients",
+                      "error",
+                      Some(serde_json::json!({"error": e})),
+                    );
+                    tracing::warn!("auth registry reload failed (keeping old): {e}");
+                  }
+                }
+              }
+            }
+            _ = sr.changed() => {
+              if *sr.borrow() { break; }
+            }
+          }
+        }
+      });
+    }
     if let Some(port) = self.core.http_port {
       let core = self.core.clone();
       let bind = self.core.bind.clone();
@@ -1678,6 +1981,8 @@ mod session_tests {
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
       linux: LinuxConfig::default(),
       handshake_auth: HandshakeAuthLimiter::default(),
+      auth_registry: None,
+      access: Arc::new(std::sync::RwLock::new(AccessConfig::default())),
       data_mux: DataMuxMode::Off,
       data_mux_connections: 4,
       data_mux_streams: 512,

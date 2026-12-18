@@ -1,8 +1,9 @@
 use intrax_core::config::{
-  AlertsConfig, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
-  DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
-  DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig,
-  LimitsConfig, LinuxConfig, LinuxToggle, ServerEndpoint,
+  AccessConfig, AlertsConfig, AuthConfig, AuthMode, DEFAULT_AUDIT_MAX_BYTES,
+  DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS, DEFAULT_DATA_MUX_STREAMS,
+  DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS, DashboardRole,
+  DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig, LimitsConfig,
+  LinuxConfig, LinuxToggle, ServerEndpoint, TunnelAccessRule,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -154,6 +155,71 @@ fn parse_data_mux(mode: Option<String>) -> Result<DataMuxMode, String> {
   }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AuthToml {
+  #[serde(default)]
+  pub mode: Option<String>,
+  #[serde(default)]
+  pub registry_file: Option<String>,
+}
+
+fn parse_auth(t: AuthToml) -> Result<AuthConfig, String> {
+  let mode = match t.mode.as_deref() {
+    None => AuthMode::default(),
+    Some(v) => AuthMode::parse(v)
+      .ok_or_else(|| format!("unknown auth.mode {v} (expected legacy|registry)"))?,
+  };
+  let cfg = AuthConfig {
+    mode,
+    registry_file: t.registry_file,
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AccessToml {
+  #[serde(default)]
+  pub tunnels: std::collections::BTreeMap<String, TunnelAccessToml>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelAccessToml {
+  #[serde(default)]
+  pub allow_cidrs: Vec<String>,
+  #[serde(default)]
+  pub deny_cidrs: Vec<String>,
+  #[serde(default)]
+  pub basic_auth_user: Option<String>,
+  #[serde(default)]
+  pub basic_auth_password_hash: Option<String>,
+}
+
+fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
+  let cfg = AccessConfig {
+    tunnels: t
+      .tunnels
+      .into_iter()
+      .map(|(id, r)| {
+        (
+          id,
+          TunnelAccessRule {
+            allow_cidrs: r.allow_cidrs,
+            deny_cidrs: r.deny_cidrs,
+            basic_auth_user: r.basic_auth_user,
+            basic_auth_password_hash: r.basic_auth_password_hash,
+          },
+        )
+      })
+      .collect(),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerToml {
@@ -194,6 +260,10 @@ pub struct ServerToml {
   pub identity: IdentityToml,
   #[serde(default)]
   pub alerts: AlertsToml,
+  #[serde(default)]
+  pub auth: AuthToml,
+  #[serde(default)]
+  pub access: AccessToml,
   #[serde(default)]
   pub data_mux: Option<String>,
   #[serde(default)]
@@ -376,6 +446,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_tokens,
     identity,
     alerts: parse_alerts(t.alerts),
+    auth: parse_auth(t.auth)?,
+    access: parse_access(t.access)?,
     data_mux: parse_data_mux(t.data_mux)?,
     data_mux_connections: t
       .data_mux_connections
@@ -1113,5 +1185,41 @@ public_port = 2222
     assert!(parse_client_toml(&bad_threshold).is_err());
     let missing_port = CLIENT_TOML.replace("server_port = 7000\n", "");
     assert!(parse_client_toml(&missing_port).is_err());
+  }
+
+  #[test]
+  fn parse_server_auth_registry_and_access_policy() {
+    let toml = format!(
+      "{SERVER_TOML}\n[auth]\nmode = \"registry\"\nregistry_file = \"/var/lib/intrax/clients.json\"\n\n[access.tunnels.\"tcp:2222\"]\nallow_cidrs = [\"10.0.0.0/8\", \"fd00::/8\"]\ndeny_cidrs = [\"10.1.0.0/16\"]\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert_eq!(cfg.auth.mode, AuthMode::Registry);
+    assert_eq!(
+      cfg.auth.registry_file.as_deref(),
+      Some("/var/lib/intrax/clients.json")
+    );
+    let rule = cfg.access.tunnels.get("tcp:2222").unwrap();
+    assert_eq!(rule.allow_cidrs.len(), 2);
+    assert_eq!(rule.deny_cidrs, vec!["10.1.0.0/16"]);
+    assert!(rule.basic_auth_user.is_none());
+  }
+
+  #[test]
+  fn parse_server_rejects_bad_auth_and_access_config() {
+    let missing_file = format!("{SERVER_TOML}\n[auth]\nmode = \"registry\"\n");
+    assert!(parse_server_toml(&missing_file).is_err());
+    let bad_mode = format!("{SERVER_TOML}\n[auth]\nmode = \"weird\"\n");
+    assert!(parse_server_toml(&bad_mode).is_err());
+    let bad_cidr =
+      format!("{SERVER_TOML}\n[access.tunnels.\"tcp:1\"]\nallow_cidrs = [\"10.0.0.0/99\"]\n");
+    assert!(parse_server_toml(&bad_cidr).is_err());
+    let plaintext = format!(
+      "{SERVER_TOML}\n[access.tunnels.\"http:a.example.com\"]\nbasic_auth_user = \"guest\"\nbasic_auth_password_hash = \"secret\"\n"
+    );
+    assert!(parse_server_toml(&plaintext).is_err());
+    let partial_auth = format!(
+      "{SERVER_TOML}\n[access.tunnels.\"http:a.example.com\"]\nbasic_auth_user = \"guest\"\n"
+    );
+    assert!(parse_server_toml(&partial_auth).is_err());
   }
 }
