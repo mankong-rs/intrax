@@ -996,12 +996,17 @@ dependencies = [
 
 [[package]]
 name = "intrax-bench"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
+ "bytes",
+ "h2",
+ "http",
  "pem",
  "rcgen",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

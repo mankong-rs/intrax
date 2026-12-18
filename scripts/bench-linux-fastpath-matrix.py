@@ -11,7 +11,9 @@
 - 每个 (mode, workload, connections) 组合重复调用基准脚本并聚合中位数/min/max；
 - 30 分钟 128 并发 soak 可单独传入 --seconds 1800 （或使用 --soak 追加一个
   connections=128, workload=download, seconds=1800 的条目）；
-- 只产出测量报告，不自动修改 `[linux]` 默认值；默认 auto 决策仍需完整 §7.2 门禁。
+- 只产出测量报告，不自动修改 `[linux]` 默认值；默认 auto 决策仍需完整 §7.2 门禁；
+- `--workloads` 也可选 HTTP 负载 http1/h2/grpc-unary/grpc-bidi（经 HTTPS 终结入口，
+  需要 --runner rust；fastpath 对其不适用，只有 mux 会计入 inconclusive）。
 """
 
 from __future__ import annotations
@@ -23,6 +25,9 @@ import statistics
 import subprocess
 import sys
 from pathlib import Path
+
+HTTP_WORKLOADS = ("http1", "h2", "grpc-unary", "grpc-bidi")
+RATE_WORKLOADS = ("shortconn", "latency") + HTTP_WORKLOADS
 
 
 def parse_list(s: str) -> list[str]:
@@ -53,9 +58,16 @@ def main() -> int:
     p.add_argument("--server-ssh", default="", help="双机链路：远端运行 intrax-server，如 root@192.0.2.10")
     p.add_argument("--server-bin-dir", default="", help="双机链路：远端 intrax-server 目录")
     p.add_argument("--server-ip", default="", help="双机链路：客户端连接的服务端地址（缺省取 --server-ssh 的 host）")
+    p.add_argument("--streams-per-conn", type=int, default=1, help="HTTP 负载：每条 h2 连接的并发流数")
+    p.add_argument("--body-size", type=int, default=16384, help="HTTP 负载：http1/h2 响应体字节数")
+    p.add_argument("--message-size", type=int, default=1024, help="gRPC 负载：每条消息的字节数")
     args = p.parse_args()
     if args.repeats < 1:
         print("--repeats must be >= 1", file=sys.stderr)
+        return 2
+    workloads = parse_list(args.workloads)
+    if args.runner != "rust" and any(w in HTTP_WORKLOADS for w in workloads):
+        print("HTTP workloads (http1/h2/grpc-*) require --runner rust", file=sys.stderr)
         return 2
     matrix_script = Path(__file__).with_name("bench-linux-fastpath.py")
     runner = Path(__file__).with_name("bench-run.py" if args.runner == "rust" else "bench-linux-fastpath.py")
@@ -73,7 +85,7 @@ def main() -> int:
             extra += ["--server-ip", args.server_ip]
     entries = []
     for mode in parse_list(args.modes):
-        for workload in parse_list(args.workloads):
+        for workload in workloads:
             for conn in parse_list(args.connections):
                 entries.append((mode, workload, int(conn), args.seconds))
     if args.soak:
@@ -99,6 +111,12 @@ def main() -> int:
                 "--mux-streams", str(args.mux_streams),
                 "--port-base", str(port),
             ] + extra
+            if workload in HTTP_WORKLOADS:
+                cmd += [
+                    "--streams-per-conn", str(args.streams_per_conn),
+                    "--body-size", str(args.body_size),
+                    "--message-size", str(args.message_size),
+                ]
             port = args.port_base + ((port - args.port_base + 10) % 1000)
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
@@ -174,7 +192,7 @@ def main() -> int:
                 round(statistics.median(cpu_request_ms), 4) if cpu_request_ms else None
             ),
             "requests": {"median": round(statistics.median(requests), 1), "total_last": requests[-1]},
-            "request_rate_per_s": round(statistics.median(rate), 2) if workload in ("shortconn", "latency") else None,
+            "request_rate_per_s": round(statistics.median(rate), 2) if workload in RATE_WORKLOADS else None,
             "latency_p50_ms": (round(statistics.median([x["p50"] for x in lat]), 4) if lat else None),
             "latency_p99_ms": (round(statistics.median([x["p99"] for x in lat]), 4) if lat else None),
             "latency_p999_ms": (round(statistics.median([x.get("p999") or 0 for x in lat]), 4) if lat else None),
@@ -191,6 +209,7 @@ def main() -> int:
         print(f"{mode} {workload} conns={conn} mux={args.mux} secs={seconds}: "
               f"median={summary['throughput_mib_s']['median']} MiB/s, "
               f"cpu_s/GiB={summary['cpu_sec_per_gib']['median'] if summary['cpu_sec_per_gib'] else None}"
+              + (f", req/s={summary['request_rate_per_s']}" if summary["request_rate_per_s"] is not None else "")
               + (" [INCONCLUSIVE: " + summary["inconclusive_reason"] + "]" if inconclusive else ""),
               file=sys.stderr)
     out = {

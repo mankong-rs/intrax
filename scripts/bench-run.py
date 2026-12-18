@@ -8,7 +8,9 @@ bench-linux-fastpath-matrix.py 聚合、被 bench-compare.py 对比。相比旧�
 - 预热与测量在同一进程内完成，连接不在预热后重建；
 - 收发字节按固定步长抽样校验，校验错误计入 errors；
 - `--server-ssh user@host`：intrax-server 运行在远端 Linux（单端快路径），
-  服务端面板经 SSH 本地转发读取，服务端 CPU/RSS/fd 经 SSH 采样。
+  服务端面板经 SSH 本地转发读取，服务端 CPU/RSS/fd 经 SSH 采样；
+- `http1`/`h2`/`grpc-unary`/`grpc-bidi` 负载经服务端 HTTPS 终结入口与 `https` 隧道测量
+  （gRPC 负载以 h2c 转发到目标端，其余为 HTTP/1.1 上游）。
 
 示例（loopback，release 构建）：
   python3 scripts/bench-run.py --bin-dir target/release --fastpath userspace \
@@ -37,13 +39,23 @@ import threading
 import time
 from pathlib import Path
 
-WORKLOADS = ["download", "upload", "bidirectional", "latency", "shortconn"]
-LATENCY_WORKLOADS = ("latency", "shortconn")
+TCP_WORKLOADS = ["download", "upload", "bidirectional", "latency", "shortconn"]
+# 经 intrax HTTPS 终结入口的访客负载（HTTP 负载需要 TLS，因此走 https 隧道）。
+HTTP_WORKLOADS = ["http1", "h2", "grpc-unary", "grpc-bidi"]
+WORKLOADS = TCP_WORKLOADS + HTTP_WORKLOADS
+LATENCY_WORKLOADS = ("latency", "shortconn") + tuple(HTTP_WORKLOADS)
 REQ_BYTES = 64
+# 本地端口块（相对端口基址的偏移）：0 控制，1 服务端面板，2 客户端面板，3 目标端，
+# 4 TCP 公网端口，5 目标端 stats，6 HTTPS 入口，7 SSH 面板转发。
+PORT_BLOCK = 8
+PORT_STRIDE = 10
+PORT_BLOCK_TRIES = 60
+BENCH_DOMAIN = "bench.local"
 HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") and sys.platform.startswith("linux") else 100
 
 
 def load_legacy():
+    sys.dont_write_bytecode = True  # 不在 scripts/ 下留下 __pycache__
     path = Path(__file__).with_name("bench-linux-fastpath.py")
     loader = importlib.machinery.SourceFileLoader("intrax_legacy_bench", str(path))
     spec = importlib.util.spec_from_loader("intrax_legacy_bench", loader)
@@ -61,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup", type=float, default=2.0, help="预热时长（秒）")
     p.add_argument("--connections", type=int, default=1, help="并发连接数")
     p.add_argument("--chunk", type=int, default=65536, help="传输块大小（字节）")
-    p.add_argument("--port-base", type=int, default=8100, help="本地端口基址（占用 base..base+6）")
+    p.add_argument("--port-base", type=int, default=8100, help="端口基址（占用 base..base+7，被占用时整块顺延）")
     p.add_argument("--mux", choices=["off", "auto"], default="off", help="数据面多路复用配置（双方同一值）")
     p.add_argument("--mux-connections", type=int, default=4)
     p.add_argument("--mux-streams", type=int, default=512)
@@ -70,7 +82,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--server-ssh", default="", help="远端运行 intrax-server，如 root@192.0.2.10；缺省为 loopback")
     p.add_argument("--server-bin-dir", default="", help="远端 intrax-server 所在目录（--server-ssh 时必填）")
     p.add_argument("--server-ip", default="", help="客户端连接的服务端地址；缺省取 --server-ssh 的 host")
-    p.add_argument("--sans", default="", help="证书 SAN，逗号分隔；缺省 localhost,127.0.0.1[,server-ip]")
+    p.add_argument("--sans", default="", help="证书 SAN，逗号分隔；缺省 localhost,127.0.0.1[,server-ip][,bench.local]")
+    p.add_argument("--streams-per-conn", type=int, default=1, help="HTTP 负载：每条 h2 连接的并发流数（≤ 服务端 [http2] max_concurrent_streams）")
+    p.add_argument("--body-size", type=int, default=16384, help="HTTP 负载：http1/h2 响应体字节数")
+    p.add_argument("--message-size", type=int, default=1024, help="gRPC 负载：每条消息的字节数")
     p.add_argument("--out", default="", help="可选：JSON 结果输出路径")
     return p.parse_args()
 
@@ -78,15 +93,15 @@ def parse_args() -> argparse.Namespace:
 class RemoteServer:
     """经 SSH 在远端启动 intrax-server，并提供 PID 与面板转发。"""
 
-    def __init__(self, args: argparse.Namespace, workdir: Path, server_cfg_name: str):
+    def __init__(self, args: argparse.Namespace, workdir: Path, server_cfg_name: str, base: int, fwd_port: int):
         self.ssh_target = args.server_ssh
         self.bin_dir = args.server_bin_dir
         self.local_dir = workdir
-        self.remote_dir = f"/tmp/intrax-bench-{os.getpid()}-{args.port_base}"
+        self.remote_dir = f"/tmp/intrax-bench-{os.getpid()}-{base}"
         self.cfg_name = server_cfg_name
         self.pid: int | None = None
         self.tunnel: subprocess.Popen | None = None
-        self.fwd_port = args.port_base + 6
+        self.fwd_port = fwd_port
 
     def ssh(self, remote_cmd: str, timeout: float = 30.0, check: bool = True) -> str:
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.ssh_target, remote_cmd]
@@ -236,15 +251,35 @@ def main() -> int:
         print("--server-bin-dir is required with --server-ssh", file=sys.stderr)
         return 2
     server_ip = args.server_ip or (args.server_ssh.split("@")[-1] if remote else "127.0.0.1")
+    http = args.workload in HTTP_WORKLOADS
+    grpc = args.workload.startswith("grpc")
     sans = args.sans.split(",") if args.sans else ["localhost", "127.0.0.1", server_ip]
+    if http and BENCH_DOMAIN not in sans:
+        sans.append(BENCH_DOMAIN)
+    if http and not 1 <= args.streams_per_conn <= 128:
+        # 服务端 [http2] max_concurrent_streams 默认 128；超出会被拒绝流。
+        print("--streams-per-conn must be in 1..=128", file=sys.stderr)
+        return 2
+    if http and (args.body_size < 0 or args.message_size < 1):
+        print("invalid benchmark arguments", file=sys.stderr)
+        return 2
 
-    base = args.port_base
-    control_port, server_dash, client_dash, target_port, public_port, stats_port, _fwd = [base + i for i in range(7)]
-    local_ports = [client_dash, target_port, stats_port] + ([] if remote else [control_port, server_dash, public_port, _fwd])
-    for p in local_ports:
-        if not legacy.free_port_ok(p):
-            print(f"port {p} is in use; choose another --port-base", file=sys.stderr)
-            return 2
+    # 找一整块空闲端口：主机临时端口范围可能与基准端口重叠（如 Linux 10000-65535），
+    # 任一端口被占用就整块顺延，避免运行中途撞端口。
+    base = None
+    for candidate in range(args.port_base, min(args.port_base + PORT_BLOCK_TRIES * PORT_STRIDE, 65536), PORT_STRIDE):
+        if candidate + PORT_BLOCK > 65535:
+            break
+        if all(legacy.free_port_ok(candidate + i) for i in range(PORT_BLOCK)):
+            base = candidate
+            break
+    if base is None:
+        print(f"no free port block of {PORT_BLOCK} found from {args.port_base}", file=sys.stderr)
+        return 2
+    control_port, server_dash, client_dash, target_port, public_port, stats_port, https_port, _fwd = [
+        base + i for i in range(PORT_BLOCK)
+    ]
+    entry_port = https_port if http else public_port
 
     with tempfile.TemporaryDirectory(prefix="intrax-bench-") as td:
         root = Path(td)
@@ -257,6 +292,38 @@ def main() -> int:
         linux_sec = legacy.fastpath_linux_section(args.fastpath)
         server_cfg = root / "server.toml"
         client_cfg = root / "client.toml"
+        # HTTP 负载走 HTTPS 终结入口：服务端开 https_port，gRPC 负载以 h2c 转发到目标端。
+        # 根表的标量键必须排在 [linux] 之前，[access.tunnels.*] 表放在其后。
+        server_https_sec = ""
+        server_access_sec = ""
+        if http:
+            server_https_sec = (
+                f"https_port = {https_port}\n"
+                'https_cert_path = "certs/server.crt"\n'
+                'https_key_path = "certs/server.key"\n'
+            )
+            server_access_sec = (
+                f'\n[access.tunnels."https:{BENCH_DOMAIN}"]\n'
+                f'upstream_http2 = {"true" if grpc else "false"}\n'
+            )
+        # TCP 负载：公网端口隧道；HTTP 负载：服务端终结 TLS 的 https 域名隧道。
+        if http:
+            tunnel_sec = (
+                "[[tunnels]]\n"
+                'type = "https"\n'
+                f'domain = "{BENCH_DOMAIN}"\n'
+                'local_host = "127.0.0.1"\n'
+                f"local_port = {target_port}\n"
+                "tls_terminate = true\n"
+            )
+        else:
+            tunnel_sec = (
+                "[[tunnels]]\n"
+                'type = "tcp"\n'
+                'local_host = "127.0.0.1"\n'
+                f"local_port = {target_port}\n"
+                f"public_port = {public_port}\n"
+            )
         server_cfg.write_text(
             f'''bind = "{server_ip if remote else "127.0.0.1"}"
 control_port = {control_port}
@@ -269,7 +336,7 @@ dashboard_bind = "127.0.0.1"
 data_mux = "{args.mux}"
 data_mux_connections = {args.mux_connections}
 data_mux_streams = {args.mux_streams}
-{linux_sec}'''
+{server_https_sec}{linux_sec}{server_access_sec}'''
         )
         client_cfg.write_text(
             f'''server_addr = "{server_ip}"
@@ -286,12 +353,7 @@ data_mux = "{args.mux}"
 data_mux_connections = {args.mux_connections}
 data_mux_streams = {args.mux_streams}
 {linux_sec}
-[[tunnels]]
-type = "tcp"
-local_host = "127.0.0.1"
-local_port = {target_port}
-public_port = {public_port}
-'''
+{tunnel_sec}'''
         )
         server_base = f"http://127.0.0.1:{_fwd}" if remote else f"http://127.0.0.1:{server_dash}"
         client_base = f"http://127.0.0.1:{client_dash}"
@@ -307,8 +369,11 @@ public_port = {public_port}
                 return remote_srv.resources()
             return legacy.proc_resources(pid) if proc_local_linux else {}
 
+        target_cmd = [str(bench_bin), "target", "--port", str(target_port), "--stats-port", str(stats_port)]
+        if http:
+            target_cmd += ["--proto", "http", "--body-size", str(args.body_size)]
         target = subprocess.Popen(
-            [str(bench_bin), "target", "--port", str(target_port), "--stats-port", str(stats_port)],
+            target_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -318,7 +383,7 @@ public_port = {public_port}
         try:
             legacy.wait_for(lambda: tcp_port_open("127.0.0.1", target_port), 10, "bench target")
             if remote:
-                remote_srv = RemoteServer(args, root, "server.toml")
+                remote_srv = RemoteServer(args, root, "server.toml", base, _fwd)
                 remote_srv.start()
                 remote_srv.wait_tunnel()
                 server_alive = remote_srv.alive
@@ -353,9 +418,9 @@ public_port = {public_port}
 
             legacy.wait_for(session_ready, 30, "client session connected", lambda: client.poll() is not None)
             if remote:
-                legacy.wait_for(lambda: tcp_port_open(server_ip, public_port), 20, "public port on remote server")
+                legacy.wait_for(lambda: tcp_port_open(server_ip, entry_port), 20, "entry port on remote server")
             else:
-                legacy.wait_for(lambda: tcp_port_open("127.0.0.1", public_port), 10, "public port")
+                legacy.wait_for(lambda: tcp_port_open("127.0.0.1", entry_port), 10, "entry port")
             time.sleep(0.5)
 
             stats_before = legacy.http_json(f"http://127.0.0.1:{stats_port}/") or {}
@@ -386,12 +451,20 @@ public_port = {public_port}
                 str(bench_bin), "load",
                 "--workload", args.workload,
                 "--host", host_for_load,
-                "--port", str(public_port),
+                "--port", str(entry_port),
                 "--connections", str(args.connections),
                 "--warmup", str(args.warmup),
                 "--seconds", str(args.seconds),
                 "--chunk", str(args.chunk),
             ]
+            if http:
+                load_cmd += [
+                    "--sni", BENCH_DOMAIN,
+                    "--ca", str(certs / "ca.crt"),
+                    "--streams-per-conn", str(args.streams_per_conn),
+                    "--body-size", str(args.body_size),
+                    "--message-size", str(args.message_size),
+                ]
             load = subprocess.run(load_cmd, capture_output=True, text=True)
             if sampler_thread is not None:
                 timeline_stop.set()
@@ -420,6 +493,9 @@ public_port = {public_port}
             elif args.workload == "upload":
                 bytes_total = load_res["bytes_tx"]
             elif args.workload == "bidirectional":
+                bytes_total = load_res["bytes_rx"] + load_res["bytes_tx"]
+            elif http:
+                # HTTP 负载：请求体 + 响应体字节。
                 bytes_total = load_res["bytes_rx"] + load_res["bytes_tx"]
             else:
                 bytes_total = 2 * REQ_BYTES * load_res["requests"]
@@ -453,10 +529,14 @@ public_port = {public_port}
                 except Exception as e:
                     fastpath[name] = {"error": str(e)}
                     sysinfos[name] = {}
-            if remote:
+            if http:
+                # HTTP 负载由服务端 HTTPS 终结后经隧道转发，不经过 TCP 中继快路径：不适用。
+                fp_ok, fp_reason = None, "n/a: HTTPS termination path"
+            elif remote:
                 fp_ok, fp_reason = verify_fastpath_end(args.fastpath, fastpath, "server")
             else:
                 fp_ok, fp_reason = legacy.verify_fastpath(args.fastpath, fastpath, args.mux)
+            fp_failed = fp_ok is False
             mux_ok, mux_reason = legacy.verify_mux(args.mux, sysinfos.get("server", {}), sysinfos.get("client", {}))
             server_runtime = sysinfos.get("server", {}).get("runtime") or {}
             mux_info = {
@@ -478,6 +558,8 @@ public_port = {public_port}
                 "host": platform.node(),
                 "link": "remote" if remote else "loopback",
                 "server_host": args.server_ssh if remote else None,
+                "port_base": base,
+                "entry_port": entry_port,
                 "loadgen": "intrax-bench",
                 "config": {
                     "fastpath": args.fastpath,
@@ -489,6 +571,9 @@ public_port = {public_port}
                     "warmup": args.warmup,
                     "connections": args.connections,
                     "chunk": args.chunk,
+                    "streams_per_conn": args.streams_per_conn if http else None,
+                    "body_size": args.body_size if http and not grpc else None,
+                    "message_size": args.message_size if grpc else None,
                 },
                 "elapsed_sec": round(elapsed, 4),
                 "bytes": bytes_total,
@@ -510,11 +595,11 @@ public_port = {public_port}
                 "fastpath": fastpath,
                 "mux": mux_info,
                 "effective": {
-                    "fastpath": {"requested": args.fastpath, "ok": fp_ok, "reason": fp_reason},
+                    "fastpath": {"requested": args.fastpath, "ok": fp_ok, "applicable": not http, "reason": fp_reason},
                     "mux": {"requested": args.mux, "ok": mux_ok, "reason": mux_reason},
                 },
-                "inconclusive": not (fp_ok and mux_ok),
-                "inconclusive_reason": None if (fp_ok and mux_ok) else (fp_reason or mux_reason),
+                "inconclusive": not ((not fp_failed) and mux_ok),
+                "inconclusive_reason": None if (not fp_failed and mux_ok) else (fp_reason if fp_failed else mux_reason),
             }
             text = json.dumps(result, ensure_ascii=False, indent=2)
             print(text)
@@ -522,13 +607,13 @@ public_port = {public_port}
                 Path(args.out).write_text(text + "\n")
             if errors:
                 print(f"warning: {errors} load error(s) (connect/io/verify)", file=sys.stderr)
-            if not fp_ok:
+            if fp_failed:
                 print(f"warning: fastpath requested={args.fastpath} not effective: {fp_reason}", file=sys.stderr)
             if not mux_ok:
                 print(f"warning: mux requested={args.mux} not effective: {mux_reason}", file=sys.stderr)
             if errors:
                 return 4
-            if args.strict_fastpath and (not fp_ok or not mux_ok):
+            if args.strict_fastpath and (fp_failed or not mux_ok):
                 return 3
             return 0
         except Exception as e:

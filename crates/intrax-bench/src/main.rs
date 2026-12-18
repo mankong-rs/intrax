@@ -3,6 +3,8 @@
 
 mod certs;
 mod histogram;
+mod http_load;
+mod http_target;
 mod load;
 mod pattern;
 mod target;

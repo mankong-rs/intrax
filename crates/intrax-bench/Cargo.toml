@@ -22,6 +22,11 @@ tokio = { workspace = true, features = [
   "time",
   "macros",
 ] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
 rcgen = { workspace = true }
 pem = { workspace = true }
 serde_json = { workspace = true }

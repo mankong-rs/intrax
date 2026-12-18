@@ -14,24 +14,25 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::histogram::Histogram;
+use crate::http_load::{self, HTTP_WORKLOADS, HttpCfg, HttpSizes};
 use crate::pattern;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
+pub(crate) enum Phase {
   Warmup,
   Measure,
   Stop,
 }
 
 const REQ_BYTES: usize = 64;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const EOF_TIMEOUT: Duration = Duration::from_secs(5);
 const TICKS_PER_SEC: f64 = 100.0;
 /// 短连接负载的绝对运行上限，防止控制信号丢失后无限建连。
 const MAX_RUN: Duration = Duration::from_secs(7 * 24 * 3600);
 
-const WORKLOADS: &[&str] = &[
+const TCP_WORKLOADS: &[&str] = &[
   "download",
   "upload",
   "bidirectional",
@@ -47,16 +48,16 @@ struct Cfg {
 }
 
 #[derive(Default)]
-struct ConnResult {
-  bytes_rx: u64,
-  bytes_tx: u64,
-  requests: u64,
-  connects: u64,
-  connect_errors: u64,
-  io_errors: u64,
-  verify_errors: u64,
-  latency: Histogram,
-  connect_latency: Histogram,
+pub(crate) struct ConnResult {
+  pub(crate) bytes_rx: u64,
+  pub(crate) bytes_tx: u64,
+  pub(crate) requests: u64,
+  pub(crate) connects: u64,
+  pub(crate) connect_errors: u64,
+  pub(crate) io_errors: u64,
+  pub(crate) verify_errors: u64,
+  pub(crate) latency: Histogram,
+  pub(crate) connect_latency: Histogram,
 }
 
 fn fail(msg: &str) -> ExitCode {
@@ -64,7 +65,7 @@ fn fail(msg: &str) -> ExitCode {
   ExitCode::from(2)
 }
 
-fn ms(d: Duration) -> f64 {
+pub(crate) fn ms(d: Duration) -> f64 {
   d.as_secs_f64() * 1000.0
 }
 
@@ -91,6 +92,11 @@ pub async fn run(args: &[String]) -> ExitCode {
   let mut warmup = 0.0f64;
   let mut seconds = 10.0f64;
   let mut chunk: usize = 64 * 1024;
+  let mut sni = String::new();
+  let mut ca: Option<std::path::PathBuf> = None;
+  let mut streams_per_conn: usize = 1;
+  let mut body_size: usize = 16 * 1024;
+  let mut message_size: usize = 1024;
   let mut iter = args.iter();
   while let Some(a) = iter.next() {
     match a.as_str() {
@@ -106,15 +112,48 @@ pub async fn run(args: &[String]) -> ExitCode {
           .and_then(|v| v.parse().ok())
           .unwrap_or(64 * 1024)
       }
+      "--sni" => sni = iter.next().cloned().unwrap_or_default(),
+      "--ca" => ca = iter.next().map(std::path::PathBuf::from),
+      "--streams-per-conn" => {
+        streams_per_conn = iter.next().and_then(|v| v.parse().ok()).unwrap_or(1)
+      }
+      "--body-size" => {
+        body_size = iter
+          .next()
+          .and_then(|v| v.parse().ok())
+          .unwrap_or(16 * 1024)
+      }
+      "--message-size" => message_size = iter.next().and_then(|v| v.parse().ok()).unwrap_or(1024),
       _ => {}
     }
   }
-  if !WORKLOADS.contains(&workload.as_str()) {
+  let is_http = HTTP_WORKLOADS.contains(&workload.as_str());
+  if !is_http && !TCP_WORKLOADS.contains(&workload.as_str()) {
     return fail(&format!(
       "--workload must be one of {}",
-      WORKLOADS.join(",")
+      [TCP_WORKLOADS, HTTP_WORKLOADS].concat().join(",")
     ));
   }
+  let http_cfg = if is_http {
+    let sni = if sni.is_empty() { host.clone() } else { sni };
+    match HttpCfg::new(
+      &workload,
+      &host,
+      port.unwrap_or(0),
+      &sni,
+      &ca.unwrap_or_else(|| std::path::PathBuf::from("ca.crt")),
+      HttpSizes {
+        message_size,
+        streams_per_conn,
+        body_size,
+      },
+    ) {
+      Ok(c) => Some(Arc::new(c)),
+      Err(e) => return fail(&e),
+    }
+  } else {
+    None
+  };
   let Some(port) = port else {
     return fail("--port is required");
   };
@@ -133,10 +172,14 @@ pub async fn run(args: &[String]) -> ExitCode {
   let ready = Arc::new(AtomicU64::new(0));
   let mut set = tokio::task::JoinSet::new();
   for _ in 0..connections {
-    let cfg = cfg.clone();
     let rx = phase_rx.clone();
     let ready = ready.clone();
-    set.spawn(async move { conn_task(&cfg, rx, ready).await });
+    if let Some(http) = http_cfg.clone() {
+      set.spawn(async move { http_load::conn_task(http, rx, ready).await });
+    } else {
+      let cfg = cfg.clone();
+      set.spawn(async move { conn_task(&cfg, rx, ready).await });
+    }
   }
   // 短连接负载每请求新建连接，没有“全部就绪”的概念。
   if cfg.workload != "shortconn" {
@@ -178,7 +221,7 @@ pub async fn run(args: &[String]) -> ExitCode {
     total.latency.merge(&r.latency);
     total.connect_latency.merge(&r.connect_latency);
   }
-  let has_latency = matches!(cfg.workload.as_str(), "latency" | "shortconn");
+  let has_latency = is_http || matches!(cfg.workload.as_str(), "latency" | "shortconn");
   let bytes = total.bytes_rx + total.bytes_tx;
   let out = serde_json::json!({
     "tool": "intrax-bench",
@@ -202,6 +245,13 @@ pub async fn run(args: &[String]) -> ExitCode {
     "verify_errors": total.verify_errors,
     "latency": if has_latency { total.latency.summary() } else { serde_json::Value::Null },
     "connect_latency": total.connect_latency.summary(),
+    "streams_per_conn": if is_http { Some(streams_per_conn) } else { None },
+    "body_size": if is_http { Some(body_size) } else { None },
+    "message_size": if is_http && cfg.workload.starts_with("grpc") {
+      Some(message_size)
+    } else {
+      None
+    },
     "loadgen_cpu_sec": cpu0.zip(cpu1).map(|(a, b)| round4(b - a)),
   });
   // stdout 可能接管道后被提前关闭，写失败不应 panic。
@@ -216,11 +266,11 @@ fn round4(v: f64) -> f64 {
   (v * 10_000.0).round() / 10_000.0
 }
 
-fn measuring(rx: &watch::Receiver<Phase>) -> bool {
+pub(crate) fn measuring(rx: &watch::Receiver<Phase>) -> bool {
   matches!(*rx.borrow(), Phase::Measure)
 }
 
-fn stopped(rx: &watch::Receiver<Phase>) -> bool {
+pub(crate) fn stopped(rx: &watch::Receiver<Phase>) -> bool {
   matches!(*rx.borrow(), Phase::Stop)
 }
 

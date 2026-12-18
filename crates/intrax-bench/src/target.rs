@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::http_target;
 use crate::pattern;
 
 const BLOCK: usize = 64 * 1024;
@@ -31,14 +32,24 @@ fn fail(msg: &str) -> ExitCode {
   ExitCode::from(2)
 }
 
-/// `intrax-bench target --port P [--bind 127.0.0.1] [--stats-port P]`
+/// `intrax-bench target --port P [--bind 127.0.0.1] [--stats-port P]
+/// [--proto tcp|http] [--body-size N]`
 pub async fn run(args: &[String]) -> ExitCode {
   let mut port: Option<u16> = None;
   let mut stats_port: Option<u16> = None;
   let mut bind = "127.0.0.1".to_string();
+  let mut proto = "tcp".to_string();
+  let mut body_size: usize = 16 * 1024;
   let mut iter = args.iter();
   while let Some(a) = iter.next() {
     match a.as_str() {
+      "--proto" => proto = iter.next().cloned().unwrap_or_default(),
+      "--body-size" => {
+        body_size = iter
+          .next()
+          .and_then(|v| v.parse().ok())
+          .unwrap_or(16 * 1024)
+      }
       "--port" => port = iter.next().and_then(|v| v.parse().ok()),
       "--stats-port" => stats_port = iter.next().and_then(|v| v.parse().ok()),
       "--bind" => bind = iter.next().cloned().unwrap_or_default(),
@@ -46,8 +57,13 @@ pub async fn run(args: &[String]) -> ExitCode {
     }
   }
   let Some(port) = port else {
-    return fail("usage: intrax-bench target --port P [--bind ADDR] [--stats-port P]");
+    return fail(
+      "usage: intrax-bench target --port P [--bind ADDR] [--stats-port P] [--proto tcp|http] [--body-size N]",
+    );
   };
+  if proto != "tcp" && proto != "http" {
+    return fail("--proto must be tcp or http");
+  }
   let listener = match TcpListener::bind((bind.as_str(), port)).await {
     Ok(l) => l,
     Err(e) => return fail(&format!("bind {bind}:{port}: {e}")),
@@ -78,7 +94,7 @@ pub async fn run(args: &[String]) -> ExitCode {
   let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
   let _ = writeln!(
     std::io::stdout(),
-    "{{\"target\":\"tcp\",\"bind\":\"{bind}\",\"port\":{actual_port}}}"
+    "{{\"target\":\"{proto}\",\"bind\":\"{bind}\",\"port\":{actual_port}}}"
   );
   loop {
     let (stream, _peer): (TcpStream, SocketAddr) = match listener.accept().await {
@@ -90,6 +106,12 @@ pub async fn run(args: &[String]) -> ExitCode {
       }
     };
     let stats = stats.clone();
+    if proto == "http" {
+      tokio::spawn(async move {
+        http_target::handle(stream, body_size).await;
+      });
+      continue;
+    }
     tokio::spawn(async move {
       handle(stream, stats).await;
     });
