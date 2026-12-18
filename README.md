@@ -7,6 +7,7 @@
 - 加密：双向 TLS（mTLS），客户端必须持有 CA 签发的客户端证书
 - Linux 加速（v0.3，默认关闭）：kTLS TLS1.3 数据面卸载与 `splice(2)` 零拷贝 relay，启动探针验证并支持逐流回退用户态 TLS
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
+- 安全边界、热轮换与运维闭环（v0.6）：客户端 `client_id` 证书指纹绑定、面板 viewer/admin 多角色、服务端/客户端证书与 token 热轮换、Webhook/SMTP 主动告警、账本审计备份恢复、Playwright E2E 与发布签名证明/跨版本 CI
 - 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）与 CSV/JSONL 导出、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板与控制端口握手鉴权失败限速、账本/审计存储占用观测、前端路由拆包与 Linux 基准脚本
 - 可选实验特性：`io-uring` feature 仍为实验模块，不参与生产数据面
 

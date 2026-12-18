@@ -2,6 +2,18 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.6.0（2026-12-18）
+
+安全边界、热轮换、主动告警与发布工程：
+
+- **客户端身份绑定**：`[identity] bind = "off|warn|enforce"` + `client_id` ↔ 叶子证书 SHA-256 指纹；`warn` 审计/指标，`enforce` 拒绝（错误码 11）；`SessionInfo` 暴露 `client_cert_fingerprint`；默认 off 兼容。
+- **面板多角色**：`[[dashboard_tokens]]`（name/role/token，`viewer|admin`），legacy `dashboard_token` 视为 admin；`/api/v1/auth`；viewer 只读，写操作 403；审计记录真实 actor；前端顶栏角色徽标与 viewer 写操作禁用。
+- **证书/Token 热轮换**：服务端 reload/SIGHUP 热替换 TLS/HTTPS/CA 证书、控制面注册 token、identity、面板 tokens、alerts（新连接生效、旧连接保持，失败保留旧态，共享证书列表与 `/readyz` 同步）；客户端 SIGHUP 重载证书/token/面板 tokens 并重连；QUIC 证书热轮换需重启（文档说明）。
+- **主动告警**：`[alerts]` 支持 Webhook JSON（HTTP/HTTPS）与 SMTP（STARTTLS/TLS/none、AUTH LOGIN，密码仅 env/file）；证书临期/过期/解析失败、配置重载失败、审计写入错误事件；有界队列、冷却去重、重试与 Prometheus 指标；支持热更新。
+- **备份恢复 CLI**：`intrax-server backup/restore` 目录包（manifest + sha256 + ledger/audit，不含秘密），校验/路径安全/原子写入，拒绝非空目标（`--force` 覆盖）；恢复后服务可启动读取。
+- **数据面与基准**：配额下调在途 chunk 边界与取消释放预留测试；`scripts/bench-linux-fastpath-matrix.py` 矩阵/重复/soak 编排（默认值仍 `off`，完整 §7.2 门禁未完成）。
+- **发布工程与测试**：CHANGELOG Release Notes 自动更新 workflow、Playwright 浏览器 E2E（角色/System/审计导出/旧后端降级）、旧后端 Vitest 回归、CI 跨版本二进制矩阵、GitHub artifact attestations。
+
 ## v0.5.0（2026-12-18）
 
 生产可靠性与运维加固：
