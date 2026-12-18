@@ -11,18 +11,20 @@
   - ACME 证书专用于 HTTPS 访客终结，自动解析为 `<storage_dir>/cert.pem`/`key.pem`（0600 原子写），不覆盖控制面 mTLS/QUIC 内部 CA 证书；账号凭据 `account.json`（0600）记录 directory 并拒绝不匹配目录静默复用。
   - 首次无有效证书时启动阶段临时绑定 `http_port` 完成签发（失败则启动失败并报错）；已有证书时后台到期前自动续期，成功后调用 runtime 热替换 HTTPS 终结证书，失败保留旧证书并指数退避重试。
   - HTTP 路由优先响应 `GET /.well-known/acme-challenge/<token>`（不进隧道路由/ACL/流计数）；审计 `acme.issued`/`acme.renewed`/`acme.failed`/`acme.reload_failed`、告警与 Prometheus `intrax_acme_*` 指标；`/api/v1/system.acme` 与 System 页「ACME 自动证书」卡片展示状态，证书列表 kind=`acme`。
-  - 面板 admin 可通过 System 页「立即检查/续期」按钮或 `POST /api/v1/acme/renew` 请求后台续期任务立即执行一次强制签发（审计 `acme.renew_requested`，viewer 403）。
-  - 使用 `instant-acme` 0.8（ring 后端）并增加本地 mock ACME HTTPS 集成测试，覆盖账号/下单/HTTP-01/ready/finalize/下载、0600 落盘与账号目录校验。
+  - 面板 admin 可通过 System 页「立即检查/续期」按钮或 `POST /api/v1/acme/renew` 请求后台续期任务立即执行一次强制签发（审计 `acme.renew_requested`，viewer 403）；状态快照补充 `check_interval_secs`/`timeout_secs`/`eab_enabled`，System 卡片展示检查间隔、超时与 EAB 标记。
+  - 新增 External Account Binding 支持：`[acme] eab_kid` + `eab_hmac_env`（成对校验，HMAC 密钥从环境变量读取并支持 base64url/标准 base64 解码，新账号创建携带 `externalAccountBinding`，已有账号无需保留密钥），兼容 ZeroSSL/Google Trust Services 等 ACME 服务商。
+  - 使用 `instant-acme` 0.8（ring 后端）并增加本地 mock ACME HTTPS 集成测试，覆盖账号/下单/HTTP-01/ready/finalize/下载、EAB 绑定、挑战阶段超时错误与 token 清理、0600 落盘与账号目录校验。
 - **可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭）**：
   - 新增 server/client `[telemetry]` 配置（`enabled`/`otlp_endpoint`/`service_name`/`headers_env`/`interval_secs`/`timeout_secs`）；默认关闭，保留 Prometheus 为主指标通道；配置变更需重启。可选 `headers_env` 从环境变量读取 OTLP 附加 HTTP 头（`key=value,key2=value2`，值支持 `%XX` 编码），避免把 collector 凭据写入配置文件。
   - 轻量 exporter 向 `<otlp_endpoint>/v1/metrics` 与 `/v1/traces` 周期导出主机/进程、运行态、mux/fastpath、tunnel/client、ACME 指标，以及 session/flow.relay/mux.connection/config.reload/acme.issue/failover spans（带 `request.id` 等脱敏属性）；有界队列丢弃计数，不阻塞热路径。
+  - 优雅退出时尽力 flush 队列中待导出的 span（受 `timeout_secs` 单次限制），避免最后一次间隔内的 span 丢失；`/api/v1/system.telemetry` 增加 `headers_env`/`headers_configured`（不暴露 header 值）并在 System 卡片展示自定义头配置状态。
   - `/api/v1/system.telemetry`、`/metrics`（`intrax_telemetry_*`）与 System 页「OpenTelemetry 导出」卡片展示导出状态；补齐客户端 OpenFlow 生命周期流级计数（mux/legacy/UDP），面板 active/total flows 收敛。
 - **mux 观测与健壮性**：
   - 服务端 e2e 增加未知/非本会话 pending 流须在 `OpenAck` 前 `RESET` 的用例；io mux 增加小窗口多流并发压力测试；core fuzz 增加 `MuxFrame`/`MuxStreamDecoder` 分片往返、畸形输入不 panic 与超长 payload 拒绝测试。
 - **公开仓库发布工程与文档**：
   - 恢复 `dist-workspace.toml` `github-attestations = true` 并重新生成 `.github/workflows/release.yml`（公开仓库平台构建生成 artifact attestation）；新增 `.github/dependabot.yml`（cargo/npm/github-actions 周更分组 PR）。
   - 新增 `SECURITY.md`、`CONTRIBUTING.md`；README/docs/packaging 配置示例同步 `[acme]`/`[telemetry]`、GPG Secrets 配置与 attestation 校验说明；设计文档 `docs/superpowers/specs/2026-12-18-v0.8-production-acme-design.md`。
-- **验证与已知限制**：本地/PVE x86_64/ARM64 的门禁与性能测量记录见 `docs/experiments/2026-12-18-v0.8-production-acme-validation.md`。`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`（完整 §7.2 矩阵/30 分钟 soak 与 ARM online_rekey 对照仍未全部完成）；ACME 首版仅支持 HTTP-01（不支持 TLS-ALPN-01/DNS-01/通配符），要求 `http_port`/`https_port` 且首次签发需能绑定 `http_port`；Telemetry 为 OTLP HTTP JSON 轻量实现，配置变更需重启、队列满会丢弃 span。
+- **验证与已知限制**：本地/PVE x86_64/ARM64 的门禁与性能测量记录见 `docs/experiments/2026-12-18-v0.8-production-acme-validation.md`。`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`（完整 §7.2 矩阵/30 分钟 soak 与 ARM online_rekey 对照仍未全部完成）；ACME 首版仅支持 HTTP-01（不支持 TLS-ALPN-01/DNS-01/通配符），要求 `http_port`/`https_port` 且首次签发需能绑定 `http_port`，EAB 仅在新账号创建时使用；Telemetry 为 OTLP HTTP JSON 轻量实现，配置变更需重启、队列满会丢弃 span，退出 flush 为单批 best-effort。
 
 ## v0.7.0（2026-12-18）
 

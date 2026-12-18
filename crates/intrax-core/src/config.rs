@@ -400,6 +400,14 @@ impl AlertsConfig {
 pub const DEFAULT_TELEMETRY_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_TELEMETRY_TIMEOUT_SECS: u64 = 5;
 
+fn is_valid_env_var_name(var: &str) -> bool {
+  let mut bytes = var.bytes();
+  let first_ok = bytes
+    .next()
+    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+  first_ok && var.len() <= 128 && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出配置（server/client；默认关闭）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelemetryConfig {
@@ -448,16 +456,12 @@ impl TelemetryConfig {
         "telemetry.service_name must be 1..=128 [A-Za-z0-9._-]".into(),
       ));
     }
-    if let Some(var) = &self.headers_env {
-      let mut bytes = var.bytes();
-      let first_ok = bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-      if !first_ok || var.len() > 128 || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return Err(IntraxError::InvalidData(
-          "telemetry.headers_env must be a valid environment variable name".into(),
-        ));
-      }
+    if let Some(var) = &self.headers_env
+      && !is_valid_env_var_name(var)
+    {
+      return Err(IntraxError::InvalidData(
+        "telemetry.headers_env must be a valid environment variable name".into(),
+      ));
     }
     if let Some(endpoint) = &self.otlp_endpoint
       && (!(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
@@ -527,6 +531,10 @@ pub struct AcmeConfig {
   pub check_interval_secs: u64,
   /// 单次 ACME 下单/挑战/签发操作超时（秒），避免 ACME 服务端停滞阻塞启动或续期任务。
   pub timeout_secs: u64,
+  /// 可选 External Account Binding Key ID（与 `eab_hmac_env` 成对配置；部分 ACME 服务商要求）。
+  pub eab_kid: Option<String>,
+  /// 可选环境变量名，保存 EAB HMAC 密钥（base64url/标准 base64；不写入配置文件）。
+  pub eab_hmac_env: Option<String>,
 }
 
 impl Default for AcmeConfig {
@@ -540,6 +548,8 @@ impl Default for AcmeConfig {
       renew_before_days: DEFAULT_ACME_RENEW_BEFORE_DAYS,
       check_interval_secs: DEFAULT_ACME_CHECK_INTERVAL_SECS,
       timeout_secs: DEFAULT_ACME_TIMEOUT_SECS,
+      eab_kid: None,
+      eab_hmac_env: None,
     }
   }
 }
@@ -585,6 +595,29 @@ impl AcmeConfig {
       return Err(IntraxError::InvalidData(
         "acme.timeout_secs must be 1..=600".into(),
       ));
+    }
+    match (&self.eab_kid, &self.eab_hmac_env) {
+      (None, None) => {}
+      (Some(kid), Some(env)) => {
+        if kid.is_empty()
+          || kid.len() > 256
+          || kid.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+          return Err(IntraxError::InvalidData(
+            "acme.eab_kid must be 1..=256 non-whitespace characters".into(),
+          ));
+        }
+        if !is_valid_env_var_name(env) {
+          return Err(IntraxError::InvalidData(
+            "acme.eab_hmac_env must be a valid environment variable name".into(),
+          ));
+        }
+      }
+      _ => {
+        return Err(IntraxError::InvalidData(
+          "acme.eab_kid and acme.eab_hmac_env must be configured together".into(),
+        ));
+      }
     }
     if !(self.directory_url.starts_with("https://") || self.directory_url.starts_with("http://"))
       || self.directory_url.chars().any(char::is_whitespace)

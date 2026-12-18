@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use instant_acme::{
-  Account, AccountBuilder, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier,
-  NewAccount, NewOrder, OrderStatus, RetryPolicy,
+  Account, AccountBuilder, AccountCredentials, AuthorizationStatus, ChallengeType,
+  ExternalAccountKey, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use intrax_core::config::AcmeConfig;
 use intrax_io::cert::{CertificateInfo, inspect_certificate, load_private_key};
@@ -180,6 +181,9 @@ pub struct AcmeStatusSnapshot {
   pub domains: Vec<String>,
   pub directory_url: String,
   pub renew_before_days: u32,
+  pub check_interval_secs: u64,
+  pub timeout_secs: u64,
+  pub eab_enabled: bool,
   pub last_attempt_at: Option<u64>,
   pub last_success_at: Option<u64>,
   pub last_error_at: Option<u64>,
@@ -265,6 +269,9 @@ impl AcmeStatus {
       domains: self.cfg.domains.clone(),
       directory_url: self.cfg.directory_url.clone(),
       renew_before_days: self.cfg.renew_before_days,
+      check_interval_secs: self.cfg.check_interval_secs,
+      timeout_secs: self.cfg.timeout_secs,
+      eab_enabled: self.cfg.eab_kid.is_some() && self.cfg.eab_hmac_env.is_some(),
       last_attempt_at: Self::opt(self.last_attempt_at.load(Ordering::Relaxed)),
       last_success_at: Self::opt(self.last_success_at.load(Ordering::Relaxed)),
       last_error_at: Self::opt(self.last_error_at.load(Ordering::Relaxed)),
@@ -396,6 +403,38 @@ fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
   Ok(())
 }
 
+fn decode_eab_hmac(raw: &str) -> Result<Vec<u8>, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return Err("ACME EAB HMAC key is empty".into());
+  }
+  let decoded = [
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed),
+    base64::engine::general_purpose::URL_SAFE.decode(trimmed),
+    base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed),
+    base64::engine::general_purpose::STANDARD.decode(trimmed),
+  ]
+  .into_iter()
+  .find_map(Result::ok)
+  .ok_or_else(|| "ACME EAB HMAC key is not valid base64/base64url".to_string())?;
+  if decoded.is_empty() {
+    return Err("ACME EAB HMAC key is empty".into());
+  }
+  Ok(decoded)
+}
+
+fn resolve_eab_key(cfg: &AcmeConfig) -> Result<Option<ExternalAccountKey>, String> {
+  match (&cfg.eab_kid, &cfg.eab_hmac_env) {
+    (Some(kid), Some(env)) => {
+      let raw = std::env::var(env).map_err(|_| format!("ACME eab_hmac_env {env} is not set"))?;
+      let decoded = decode_eab_hmac(&raw)?;
+      Ok(Some(ExternalAccountKey::new(kid.clone(), &decoded)))
+    }
+    (None, None) => Ok(None),
+    _ => Err("ACME eab_kid and eab_hmac_env must be configured together".into()),
+  }
+}
+
 async fn load_or_create_account<F>(cfg: &AcmeConfig, mut builder: F) -> Result<Account, String>
 where
   F: FnMut() -> Result<AccountBuilder, String>,
@@ -419,6 +458,7 @@ where
       .await
       .map_err(|e| format!("ACME account load: {e}"))
   } else {
+    let eab = resolve_eab_key(cfg)?;
     let contacts: Vec<String> = cfg
       .email
       .as_ref()
@@ -434,7 +474,7 @@ where
           only_return_existing: false,
         },
         cfg.directory_url.clone(),
-        None,
+        eab.as_ref(),
       )
       .await
       .map_err(|e| format!("ACME account create: {e}"))?;
@@ -833,7 +873,24 @@ mod tests {
       renew_before_days: 30,
       check_interval_secs: 3600,
       timeout_secs: 120,
+      eab_kid: None,
+      eab_hmac_env: None,
     }
+  }
+
+  #[test]
+  fn decode_eab_hmac_supports_base64url_and_standard_encodings() {
+    let raw = b"external-account-hmac";
+    let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let std_padded = base64::engine::general_purpose::STANDARD.encode(raw);
+    assert_eq!(decode_eab_hmac(&url).unwrap(), raw);
+    assert_eq!(decode_eab_hmac(&format!(" {std_padded}\n")).unwrap(), raw);
+    assert!(decode_eab_hmac("").unwrap_err().contains("empty"));
+    assert!(
+      decode_eab_hmac("not valid base64!!")
+        .unwrap_err()
+        .contains("not valid base64")
+    );
   }
 
   #[test]
@@ -1035,9 +1092,25 @@ mod tests {
     out.into_bytes()
   }
 
+  fn account_request_has_eab_binding(body: &str) -> bool {
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(body) else {
+      return false;
+    };
+    let Some(payload) = request["payload"].as_str() else {
+      return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+      return false;
+    };
+    let Ok(inner) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+      return false;
+    };
+    inner.get("externalAccountBinding").is_some()
+  }
+
   async fn read_mock_request<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
-  ) -> Result<(String, String), String> {
+  ) -> Result<(String, String, Vec<u8>), String> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1063,14 +1136,15 @@ mod tests {
         body_len = v.trim().parse::<usize>().unwrap_or(0);
       }
     }
-    let mut have_body = buf.len().saturating_sub(header_end + 4);
-    while have_body < body_len {
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < body_len {
       let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
       if n == 0 {
         break;
       }
-      have_body += n;
+      body.extend_from_slice(&chunk[..n]);
     }
+    body.truncate(body_len);
     let line = head
       .split("\r\n")
       .next()
@@ -1078,7 +1152,7 @@ mod tests {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    Ok((method, path))
+    Ok((method, path, body))
   }
 
   #[tokio::test]
@@ -1107,7 +1181,8 @@ mod tests {
     let port = listener.local_addr().unwrap().port();
     let base = format!("https://localhost:{port}");
     let store = AcmeChallengeStore::new();
-    let mock_state = Arc::new(Mutex::new((false, false))); // (challenge_ready, finalized)
+    // (challenge_ready, finalized, last_new_account_body, challenge_delay_ms)
+    let mock_state = Arc::new(Mutex::new((false, false, None::<String>, 0u64)));
     let server_store = store.clone();
     let server_cert = server_cert_pem.clone();
     let server_base = base.clone();
@@ -1127,7 +1202,7 @@ mod tests {
           let Ok(mut tls) = acceptor.accept(tcp).await else {
             return;
           };
-          let Ok((method, path)) = read_mock_request(&mut tls).await else {
+          let Ok((method, path, request_body)) = read_mock_request(&mut tls).await else {
             return;
           };
           let path_only = path.split('?').next().unwrap_or(&path);
@@ -1144,12 +1219,15 @@ mod tests {
               None,
             ),
             ("HEAD", "/new-nonce") => ("200 OK", None, String::new(), None),
-            ("POST", "/new-account") => (
-              "200 OK",
-              Some("application/json"),
-              "{}".into(),
-              Some(format!("{base}/acct/1")),
-            ),
+            ("POST", "/new-account") => {
+              state.lock().unwrap().2 = Some(String::from_utf8_lossy(&request_body).into_owned());
+              (
+                "200 OK",
+                Some("application/json"),
+                "{}".into(),
+                Some(format!("{base}/acct/1")),
+              )
+            }
             ("POST", "/new-order") => (
               "201 Created",
               Some("application/json"),
@@ -1175,6 +1253,10 @@ mod tests {
                     None,
                   )
               } else {
+                let delay_ms = state.lock().unwrap().3;
+                if delay_ms > 0 {
+                  tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
                 state.lock().unwrap().0 = true;
                 (
                   "200 OK",
@@ -1198,7 +1280,9 @@ mod tests {
               )
             }
             ("POST", "/order/1") => {
-              let (ready, finalized) = *state.lock().unwrap();
+              let guard = state.lock().unwrap();
+              let (ready, finalized) = (guard.0, guard.1);
+              drop(guard);
               if finalized {
                 (
                   "200 OK",
@@ -1272,6 +1356,8 @@ mod tests {
       renew_before_days: 30,
       check_interval_secs: 3600,
       timeout_secs: 120,
+      eab_kid: None,
+      eab_hmac_env: None,
     };
     let result = issue_certificate_with_builder(&cfg, &store, || {
       Account::builder_with_root(&ca_pem_path).map_err(|e| format!("ACME test client init: {e}"))
@@ -1287,6 +1373,11 @@ mod tests {
     assert!(cfg.account_path().exists());
     assert!(cfg.certificate_path().exists());
     assert!(cfg.key_path().exists());
+    let first_account_body = mock_state.lock().unwrap().2.clone().unwrap_or_default();
+    assert!(
+      !account_request_has_eab_binding(&first_account_body),
+      "account without EAB must not include externalAccountBinding"
+    );
     let info = inspect_certificate("acme", &cfg.certificate_path());
     assert!(info.error.is_none() && !info.expired);
     #[cfg(unix)]
@@ -1297,6 +1388,56 @@ mod tests {
         assert_eq!(mode, 0o600, "file {p:?} must be 0600");
       }
     }
+
+    // EAB：新账号创建请求需携带 externalAccountBinding（HMAC 密钥来自环境变量）
+    let eab_dir = dir.join("eab-acme");
+    let eab_env = format!(
+      "INTRAX_TEST_EAB_HMAC_{}_{}",
+      std::process::id(),
+      TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    // SAFETY: unique test-only environment name scoped to this test process.
+    unsafe { std::env::set_var(&eab_env, "c2VjcmV0LWtleQ==") };
+    let mut eab_cfg = cfg.clone();
+    eab_cfg.storage_dir = eab_dir.to_string_lossy().into_owned();
+    eab_cfg.eab_kid = Some("kid-123".into());
+    eab_cfg.eab_hmac_env = Some(eab_env.clone());
+    *mock_state.lock().unwrap() = (false, false, None, 0);
+    let result = issue_certificate_with_builder(&eab_cfg, &store, || {
+      Account::builder_with_root(&ca_pem_path).map_err(|e| format!("ACME test client init: {e}"))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.domains, vec!["app.example.com"]);
+    let eab_body = mock_state.lock().unwrap().2.clone().unwrap_or_default();
+    assert!(
+      account_request_has_eab_binding(&eab_body),
+      "account with EAB must include externalAccountBinding: {eab_body}"
+    );
+    assert!(eab_cfg.account_path().exists());
+    assert!(store.is_empty());
+    // SAFETY: cleanup the unique test-only environment variable.
+    unsafe { std::env::remove_var(&eab_env) };
+
+    // 超时：挑战阶段超时后必须返回错误并清理 challenge token
+    let mut timeout_cfg = cfg.clone();
+    timeout_cfg.storage_dir = dir.join("timeout-acme").to_string_lossy().into_owned();
+    timeout_cfg.timeout_secs = 1;
+    *mock_state.lock().unwrap() = (false, false, None, 2500);
+    let err = issue_certificate_with_builder(&timeout_cfg, &store, || {
+      Account::builder_with_root(&ca_pem_path).map_err(|e| format!("ACME test client init: {e}"))
+    })
+    .await
+    .unwrap_err();
+    assert!(
+      err.contains("ACME issuance timed out after 1s"),
+      "unexpected error: {err}"
+    );
+    assert!(
+      store.is_empty(),
+      "challenge tokens must be cleared after timeout"
+    );
+    assert!(!timeout_cfg.certificate_path().exists());
 
     // 账号凭据 directory 不匹配时必须拒绝静默复用
     let mut wrong = cfg.clone();

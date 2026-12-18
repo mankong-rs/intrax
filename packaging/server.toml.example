@@ -107,6 +107,8 @@ dashboard_bind = "127.0.0.1"
 # renew_before_days = 30                  # 1..=365
 # check_interval_secs = 3600              # 1..=86400
 # timeout_secs = 120                      # 单次下单/挑战/签发超时 1..=600 秒
+# eab_kid = "your-eab-key-id"             # 可选；部分 ACME 服务商要求 External Account Binding（与 eab_hmac_env 成对）
+# eab_hmac_env = "INTRAX_ACME_EAB_HMAC"   # 环境变量保存 base64url/标准 base64 编码的 EAB HMAC 密钥，不写入配置
 # 面板 admin 可在 System 页点击「立即检查/续期」或 POST /api/v1/acme/renew 触发一次强制续期。
 
 # v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭；保留 Prometheus 为主）

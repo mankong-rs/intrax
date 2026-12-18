@@ -589,6 +589,14 @@ export function AcmeCard({
           <Badge variant="outline" className="font-mono">
             renew_before={acme.renew_before_days}d
           </Badge>
+          <Badge variant="outline" className="font-mono">
+            check={acme.check_interval_secs}s timeout={acme.timeout_secs}s
+          </Badge>
+          {acme.eab_enabled ? (
+            <Badge variant="outline" className="font-mono">
+              EAB
+            </Badge>
+          ) : null}
           {onRenew ? (
             <Button
               variant="outline"
@@ -656,6 +664,14 @@ export function TelemetryCard({ telemetry }: { telemetry?: TelemetryStatus | nul
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
           <Field label="endpoint" value={telemetry.endpoint ?? "—"} />
           <Field label="service" value={telemetry.service_name} />
+          <Field
+            label="headers"
+            value={
+              telemetry.headers_env
+                ? `${telemetry.headers_env} (${telemetry.headers_configured ? "configured" : "unset"})`
+                : "—"
+            }
+          />
           <Field
             label="metrics exports"
             value={`${telemetry.metrics_exports_success_total} ok / ${telemetry.metrics_exports_failure_total} failed`}

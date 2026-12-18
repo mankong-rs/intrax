@@ -210,6 +210,8 @@ pub struct TelemetryStatusSnapshot {
   pub enabled: bool,
   pub endpoint: Option<String>,
   pub service_name: String,
+  pub headers_env: Option<String>,
+  pub headers_configured: bool,
   pub interval_secs: u64,
   pub timeout_secs: u64,
   pub metrics_exports_success_total: u64,
@@ -227,6 +229,7 @@ pub struct TelemetryStatusSnapshot {
 pub struct TelemetryHandle {
   config: TelemetryConfig,
   service_name: String,
+  headers_configured: bool,
   stats: Arc<Stats>,
   tx: Option<mpsc::Sender<TelemetrySpan>>,
 }
@@ -245,6 +248,7 @@ impl TelemetryHandle {
     Self {
       config,
       service_name,
+      headers_configured: false,
       stats: Arc::new(Stats::default()),
       tx: None,
     }
@@ -299,6 +303,8 @@ impl TelemetryHandle {
       enabled: self.enabled(),
       endpoint: cfg.otlp_endpoint.clone(),
       service_name: self.service_name.clone(),
+      headers_env: cfg.headers_env.clone(),
+      headers_configured: self.headers_configured,
       interval_secs: cfg.interval_secs,
       timeout_secs: cfg.timeout_secs,
       metrics_exports_success_total: self.stats.metrics_ok.load(Ordering::Relaxed),
@@ -916,11 +922,13 @@ pub async fn spawn_telemetry_exporter(
     },
     None => Vec::new(),
   };
+  let headers_configured = !extra_headers.is_empty();
   let (tx, mut rx) = mpsc::channel::<TelemetrySpan>(EVENT_QUEUE_CAPACITY);
   let stats = Arc::new(Stats::default());
   let handle = TelemetryHandle {
     config: config.clone(),
     service_name: service_name.clone(),
+    headers_configured,
     stats: stats.clone(),
     tx: Some(tx),
   };
@@ -992,6 +1000,30 @@ pub async fn spawn_telemetry_exporter(
         }
         changed = shutdown_rx.changed() => {
           if changed.is_err() || *shutdown_rx.borrow() {
+            while span_batch.len() < MAX_TRACE_BATCH {
+              match rx.try_recv() {
+                Ok(span) => span_batch.push(span),
+                Err(_) => break,
+              }
+            }
+            if !span_batch.is_empty() {
+              let traces_json = build_traces_payload(&service_name, &span_batch);
+              let traces_body = serde_json::to_vec(&traces_json).unwrap_or_default();
+              let res = tokio::time::timeout(
+                timeout,
+                post_json(&traces_url, &extra_headers, &traces_body),
+              )
+              .await;
+              let result = match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("timeout".to_string()),
+              };
+              if let Err(e) = &result {
+                tracing::debug!("OTLP traces flush failed on shutdown: {e}");
+              }
+              stats.record("traces", result);
+            }
             break;
           }
         }
@@ -1245,7 +1277,7 @@ mod tests {
 
     let cfg = TelemetryConfig {
       enabled: true,
-      otlp_endpoint: Some(format!("http://{addr}")),
+      otlp_endpoint: Some(format!("http://{addr}/")),
       service_name: Some("intrax-test".into()),
       headers_env: None,
       interval_secs: 1,
@@ -1283,12 +1315,146 @@ mod tests {
     assert!(snap.metrics_exports_success_total >= 1);
     assert!(snap.traces_exports_success_total >= 1);
     assert!(snap.last_success_at.is_some());
+    assert!(snap.headers_env.is_none());
+    assert!(!snap.headers_configured);
     assert!(
       handle
         .render_prometheus()
         .contains("signal=\"metrics\",result=\"success\"")
     );
     let _ = tx.send(true);
+    collector.abort();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn exporter_flushes_pending_spans_with_custom_headers_on_shutdown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received_metrics = Arc::new(AtomicBool::new(false));
+    let received_traces = Arc::new(AtomicBool::new(false));
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let metrics_flag = received_metrics.clone();
+    let traces_flag = received_traces.clone();
+    let auth_flag = saw_auth.clone();
+    let collector = tokio::spawn(async move {
+      loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+          break;
+        };
+        let metrics_flag = metrics_flag.clone();
+        let traces_flag = traces_flag.clone();
+        let auth_flag = auth_flag.clone();
+        tokio::spawn(async move {
+          let mut buf = Vec::new();
+          let mut chunk = [0u8; 4096];
+          let header_end = loop {
+            let Ok(n) = socket.read(&mut chunk).await else {
+              return;
+            };
+            if n == 0 {
+              return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+              break pos;
+            }
+          };
+          let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+          if head.contains("Authorization: Bearer flush-token") {
+            auth_flag.store(true, Ordering::SeqCst);
+          }
+          let mut content_len = 0usize;
+          for line in head.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+              && k.trim().eq_ignore_ascii_case("content-length")
+            {
+              content_len = v.trim().parse().unwrap_or(0);
+            }
+          }
+          let mut body = buf[header_end + 4..].to_vec();
+          while body.len() < content_len {
+            let Ok(n) = socket.read(&mut chunk).await else {
+              return;
+            };
+            if n == 0 {
+              break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+          }
+          body.truncate(content_len);
+          let req_line = head.lines().next().unwrap_or("");
+          if req_line.starts_with("POST /v1/metrics ") {
+            metrics_flag.store(true, Ordering::SeqCst);
+          } else if req_line.starts_with("POST /v1/traces ") {
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if parsed["resourceSpans"][0]["scopeSpans"][0]["spans"]
+              .as_array()
+              .is_some_and(|a| a.iter().any(|s| s["name"] == "shutdown.span"))
+            {
+              traces_flag.store(true, Ordering::SeqCst);
+            }
+          }
+          let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        });
+      }
+    });
+
+    let env_name = format!("INTRAX_TEST_OTLP_HEADERS_{}", std::process::id());
+    // SAFETY: unique test-only environment name scoped to this test process.
+    unsafe { std::env::set_var(&env_name, "Authorization=Bearer%20flush-token") };
+    let cfg = TelemetryConfig {
+      enabled: true,
+      otlp_endpoint: Some(format!("http://{addr}/")),
+      service_name: Some("intrax-test".into()),
+      headers_env: Some(env_name.clone()),
+      interval_secs: 3600,
+      timeout_secs: 2,
+    };
+    let (tx, rx) = watch::channel(false);
+    let handle = spawn_telemetry_exporter(cfg, "intrax-test", Arc::new(|_| Vec::new()), rx).await;
+    for _ in 0..40 {
+      if received_metrics.load(Ordering::SeqCst) {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+      received_metrics.load(Ordering::SeqCst),
+      "initial metrics export did not reach mock collector"
+    );
+    let snap = handle.snapshot();
+    assert_eq!(snap.headers_env.as_deref(), Some(env_name.as_str()));
+    assert!(snap.headers_configured);
+    assert_eq!(
+      snap.endpoint.as_deref(),
+      Some(format!("http://{addr}/").as_str())
+    );
+    handle.record_span("shutdown.span", Duration::from_millis(1), Vec::new());
+    let _ = tx.send(true);
+    let mut flushed = false;
+    for _ in 0..60 {
+      if received_traces.load(Ordering::SeqCst)
+        && handle.snapshot().traces_exports_success_total >= 1
+      {
+        flushed = true;
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+      flushed,
+      "pending spans were not flushed on shutdown: traces={} successes={}",
+      received_traces.load(Ordering::SeqCst),
+      handle.snapshot().traces_exports_success_total
+    );
+    assert!(
+      saw_auth.load(Ordering::SeqCst),
+      "custom OTLP headers were not sent"
+    );
+    // SAFETY: cleanup the unique test-only environment variable.
+    unsafe { std::env::remove_var(&env_name) };
     collector.abort();
   }
 

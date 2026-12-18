@@ -305,6 +305,9 @@ export interface AcmeStatus {
   domains: string[];
   directory_url: string;
   renew_before_days: number;
+  check_interval_secs: number;
+  timeout_secs: number;
+  eab_enabled: boolean;
   last_attempt_at?: number | null;
   last_success_at?: number | null;
   last_error_at?: number | null;
@@ -318,6 +321,8 @@ export interface TelemetryStatus {
   enabled: boolean;
   endpoint?: string | null;
   service_name: string;
+  headers_env?: string | null;
+  headers_configured: boolean;
   interval_secs: number;
   timeout_secs: number;
   metrics_exports_success_total: number;

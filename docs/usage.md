@@ -190,6 +190,8 @@ storage_dir = "/var/lib/intrax/acme" # account.json/cert.pem/key.pem 均 0600 �
 renew_before_days = 30              # 剩余天数 <= 该值时自动续期
 check_interval_secs = 3600          # 后台检查间隔
 timeout_secs = 120                  # 单次 ACME 下单/挑战/签发超时（1..=600 秒）
+# eab_kid = "your-eab-key-id"       # 可选：External Account Binding Key ID（部分服务商要求）
+# eab_hmac_env = "INTRAX_ACME_EAB_HMAC" # 环境变量保存 base64url/base64 编码的 EAB HMAC 密钥（与 eab_kid 成对）
 ```
 
 - ACME 通过 **HTTP-01** 为 HTTPS 访客终结（`https_port`）签发证书；启用时必须同时配置 `http_port` 与 `https_port`。`http_port` 上的 `GET /.well-known/acme-challenge/<token>` 会由服务端直接响应挑战（优先于隧道 Host 路由，不进入访客 ACL/Basic Auth/流计数）；请确保公网 80 端口可达该 `http_port`（或通过端口映射）。
@@ -198,6 +200,7 @@ timeout_secs = 120                  # 单次 ACME 下单/挑战/签发超时（1
 - 账号凭据位于 `storage_dir/account.json`；更换 `directory_url` 后旧账号凭据会拒绝复用并提示清理，避免意外重建账号。测试/预发可指向 Pebble 等本地 ACME directory。
 - 观测：审计 `acme.issued`/`acme.renewed`/`acme.failed`/`acme.reload_failed`；告警事件 `acme.renewed`/`acme.failed`/`acme.reload_failed`；`/api/v1/system` 返回 `acme` 状态（domains/directory、最近成功/尝试/错误、成功/失败计数、下次检查时间），System 页展示「ACME 自动证书」卡片；Prometheus 输出 `intrax_acme_enabled`、`intrax_acme_renewals_total{result}`、`intrax_acme_last_{success,attempt,error}_timestamp_seconds`，证书有效期仍在 `certificates`（kind=`acme`）与证书指标中。
 - 手动续期：面板 admin 可点击 System 页「立即检查/续期」按钮，或调用 `POST /api/v1/acme/renew`（viewer 403，ACME 未启用返回 501），后台续期任务会立即执行一次强制签发并写 `acme.renew_requested` 审计；重复请求会合并处理。单次签发受 `timeout_secs` 限制，超时按失败处理并清理 HTTP-01 挑战 token。
+- External Account Binding：ZeroSSL/Google Trust Services 等要求 EAB 的 ACME 目录可配置 `eab_kid` 与环境变量名 `eab_hmac_env`（环境变量值为 base64url 或标准 base64 编码的 HMAC 密钥，建议通过权限受限的 env 文件提供，不要把密钥写入 `server.toml`）。EAB 仅在新账号创建时发送 `externalAccountBinding`；已有 `account.json` 时按既有账号恢复，无需保留该环境变量。
 - `[acme]` 配置变更需重启；证书自动续期本身通过既有热轮换生效。
 
 ### OpenTelemetry 导出（v0.8，可选，默认关闭）
@@ -214,8 +217,8 @@ timeout_secs = 5                        # 1..=30
 
 - 轻量 OTLP/HTTP JSON exporter，不引入完整 OpenTelemetry SDK/运行时；默认关闭，Prometheus 仍是主指标通道。server/client 均支持（客户端在 `client.toml` 配置同名 `[telemetry]`）。
 - 指标覆盖主机/进程（内存、RSS、CPU%、fd）、运行态（会话/握手失败/mux/ACL/admission/config reload）、tunnel/client 计数、fastpath flows/fallbacks、ACME 状态；traces 以有界队列导出 session、flow.relay、mux.connection、config.reload、acme.issue、failover spans，附带 `request.id`、tunnel/client/session 等脱敏属性。队列满时丢弃 span 并计数，不阻塞数据面。
-- 状态与指标：`/api/v1/system.telemetry`（enabled/endpoint/service/interval/最近成功与错误/成功失败计数/spans dropped）、System 页「OpenTelemetry 导出」卡片；Prometheus 输出 `intrax_telemetry_enabled`、`intrax_telemetry_exports_total{signal,result}`、`intrax_telemetry_spans_dropped_total`。
-- 安全：仅发送脱敏指标/属性，不包含 token、证书/私钥或完整路径；HTTPS endpoint 使用系统根证书校验（不支持跳过 TLS 验证）。若 collector 需要认证头，用 `headers_env` 指向环境变量（例如 `OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20<token>"`），不要把凭据直接写入配置文件；非法/空头条目会被忽略且值中的 CR/LF 会被拒绝。`[telemetry]` 变更需重启（reload warnings/客户端 SIGHUP 会提示）。
+- 状态与指标：`/api/v1/system.telemetry`（enabled/endpoint/service/headers_env/headers_configured/interval/最近成功与错误/成功失败计数/spans dropped）、System 页「OpenTelemetry 导出」卡片；Prometheus 输出 `intrax_telemetry_enabled`、`intrax_telemetry_exports_total{signal,result}`、`intrax_telemetry_spans_dropped_total`。
+- 退出与安全：进程优雅退出时会尽力发送队列中尚未导出的 span（单次请求受 `timeout_secs` 限制）。仅发送脱敏指标/属性，不包含 token、证书/私钥或完整路径；HTTPS endpoint 使用系统根证书校验（不支持跳过 TLS 验证）。若 collector 需要认证头，用 `headers_env` 指向环境变量（例如 `OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20<token>"`），不要把凭据直接写入配置文件；非法/空头条目会被忽略且值中的 CR/LF 会被拒绝，`headers_configured` 反映是否成功解析出非空附加头（不回显值）。`[telemetry]` 变更需重启（reload warnings/客户端 SIGHUP 会提示）。
 
 `server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA/QUIC 证书、注册 token、identity、面板 tokens、
 `[limits]`、`[alerts]`、`[access]`、`clients.json` 注册表内容与 `ledger_flush_secs`；新连接/新请求生效、旧连接保持，

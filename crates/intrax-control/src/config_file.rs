@@ -183,6 +183,10 @@ pub struct AcmeToml {
   pub check_interval_secs: Option<u64>,
   #[serde(default)]
   pub timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub eab_kid: Option<String>,
+  #[serde(default)]
+  pub eab_hmac_env: Option<String>,
 }
 
 fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
@@ -196,6 +200,8 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
     renew_before_days: t.renew_before_days.unwrap_or(d.renew_before_days),
     check_interval_secs: t.check_interval_secs.unwrap_or(d.check_interval_secs),
     timeout_secs: t.timeout_secs.unwrap_or(d.timeout_secs),
+    eab_kid: t.eab_kid,
+    eab_hmac_env: t.eab_hmac_env,
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -1303,7 +1309,7 @@ public_port = 2222
   #[test]
   fn parse_server_acme_config_and_effective_paths() {
     let toml = format!(
-      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"app.example.com\", \"api.example.com\"]\nemail = \"ops@example.com\"\ndirectory_url = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\nstorage_dir = \"/var/lib/intrax/acme\"\nrenew_before_days = 20\ncheck_interval_secs = 600\ntimeout_secs = 90\n"
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"app.example.com\", \"api.example.com\"]\nemail = \"ops@example.com\"\ndirectory_url = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\nstorage_dir = \"/var/lib/intrax/acme\"\nrenew_before_days = 20\ncheck_interval_secs = 600\ntimeout_secs = 90\neab_kid = \"eab-key-id\"\neab_hmac_env = \"INTRAX_EAB_HMAC\"\n"
     );
     let (cfg, _) = parse_server_toml(&toml).unwrap();
     assert!(cfg.acme.enabled);
@@ -1311,6 +1317,8 @@ public_port = 2222
     assert_eq!(cfg.acme.renew_before_days, 20);
     assert_eq!(cfg.acme.check_interval_secs, 600);
     assert_eq!(cfg.acme.timeout_secs, 90);
+    assert_eq!(cfg.acme.eab_kid.as_deref(), Some("eab-key-id"));
+    assert_eq!(cfg.acme.eab_hmac_env.as_deref(), Some("INTRAX_EAB_HMAC"));
     assert_eq!(
       cfg.effective_https_cert_path(),
       "/var/lib/intrax/acme/cert.pem"
@@ -1344,6 +1352,10 @@ public_port = 2222
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ncheck_interval_secs = 0\n",
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ntimeout_secs = 0\n",
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ntimeout_secs = 601\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\neab_kid = \"only-kid\"\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\neab_hmac_env = \"ONLY_ENV\"\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\neab_kid = \"bad kid\"\neab_hmac_env = \"EAB_HMAC\"\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\neab_kid = \"kid\"\neab_hmac_env = \"BAD-NAME\"\n",
       "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\nstorage_dir = \"  \"\n",
     ];
     for case in cases {

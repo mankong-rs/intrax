@@ -12,7 +12,7 @@ function jsonResponse(body: unknown, status = 200) {
 
 afterEach(() => {
   vi.restoreAllMocks();
-  useAppStore.setState({ role: null, meta: null });
+  useAppStore.setState({ role: null, meta: null, principal: null });
 });
 
 describe("System page", () => {
@@ -106,6 +106,9 @@ describe("System page", () => {
           domains: ["app.example.com"],
           directory_url: "https://acme-staging-v02.api.letsencrypt.org/directory",
           renew_before_days: 30,
+          check_interval_secs: 3600,
+          timeout_secs: 120,
+          eab_enabled: true,
           last_attempt_at: 1900000000,
           last_success_at: 1900000000,
           last_error_at: null,
@@ -118,6 +121,8 @@ describe("System page", () => {
           enabled: true,
           endpoint: "http://127.0.0.1:4318",
           service_name: "intrax-server",
+          headers_env: "OTEL_EXPORTER_OTLP_HEADERS",
+          headers_configured: true,
           interval_secs: 15,
           timeout_secs: 5,
           metrics_exports_success_total: 4,
@@ -175,8 +180,11 @@ describe("System page", () => {
     expect(await screen.findByText("ACME 自动证书")).toBeInTheDocument();
     expect(await screen.findByText("app.example.com")).toBeInTheDocument();
     expect(await screen.findByText("2 ok / 0 failed")).toBeInTheDocument();
+    expect(await screen.findByText("check=3600s timeout=120s")).toBeInTheDocument();
+    expect(await screen.findByText("EAB")).toBeInTheDocument();
     expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
     expect(await screen.findByText("http://127.0.0.1:4318")).toBeInTheDocument();
+    expect(await screen.findByText("OTEL_EXPORTER_OTLP_HEADERS (configured)")).toBeInTheDocument();
     expect(await screen.findByText("4 ok / 0 failed")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "立即检查/续期" }));
     await waitFor(() =>
@@ -258,6 +266,8 @@ describe("System page", () => {
           enabled: false,
           endpoint: null,
           service_name: "intrax-client",
+          headers_env: null,
+          headers_configured: false,
           interval_secs: 15,
           timeout_secs: 5,
           metrics_exports_success_total: 0,
@@ -280,6 +290,42 @@ describe("System page", () => {
     expect(await screen.findByText("data_mux=auto")).toBeInTheDocument();
     expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
     expect(await screen.findByText("disabled")).toBeInTheDocument();
+    unmount();
+  });
+
+  it("disables ACME renew button for viewer role", async () => {
+    useAppStore.setState({
+      role: "server",
+      meta: { role: "server", version: "0.8.0", protocol_version: "1.3" },
+      principal: { name: "viewer", role: "viewer" },
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        acme: {
+          enabled: true,
+          domains: ["app.example.com"],
+          directory_url: "https://acme.example.com/directory",
+          renew_before_days: 30,
+          check_interval_secs: 3600,
+          timeout_secs: 120,
+          eab_enabled: false,
+          last_attempt_at: null,
+          last_success_at: null,
+          last_error_at: null,
+          last_error: null,
+          renewals_success_total: 0,
+          renewals_failure_total: 0,
+          next_check_at: null,
+        },
+      }),
+    );
+    const { unmount } = render(<System />);
+    const button = await screen.findByRole("button", { name: "立即检查/续期" });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === "/api/v1/acme/renew")).toBe(
+      false,
+    );
     unmount();
   });
 
