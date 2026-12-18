@@ -187,6 +187,7 @@ pub(crate) fn record_route_not_found(
   peer: IpAddr,
   head: &[u8],
 ) -> Vec<u8> {
+  let visitor_ip = core.resolve_visitor_ip(peer, head);
   let inspector = core.inspector_handle();
   let enabled = inspector.enabled();
   let request_id = enabled.then(generate_request_id);
@@ -203,7 +204,7 @@ pub(crate) fn record_route_not_found(
     }
     None => ("-".to_string(), "-".to_string(), true),
   };
-  let meta = request_meta("unknown", scheme, host, peer, &method, path, stripped);
+  let meta = request_meta("unknown", scheme, host, visitor_ip, &method, path, stripped);
   inspector.http.record_request("unknown", Some(404));
   if enabled {
     inspector.record_completed(
@@ -232,6 +233,7 @@ pub(crate) async fn evaluate_terminated_request(
   rest: &[u8],
 ) -> HttpEvalOutcome {
   let tunnel = metrics_id(key);
+  let visitor_ip = core.resolve_visitor_ip(peer, head);
   let inspector = core.inspector_handle();
   let inspector_enabled = inspector.enabled();
   let request_id = inspector_enabled.then(generate_request_id);
@@ -247,7 +249,7 @@ pub(crate) async fn evaluate_terminated_request(
       &tunnel,
       scheme,
       &host.to_ascii_lowercase(),
-      peer,
+      visitor_ip,
       "-",
       "-".into(),
       true,
@@ -256,7 +258,7 @@ pub(crate) async fn evaluate_terminated_request(
       core,
       key,
       tunnel,
-      peer,
+      peer: visitor_ip,
       head,
       request_id,
       meta,
@@ -270,7 +272,7 @@ pub(crate) async fn evaluate_terminated_request(
     &tunnel,
     scheme,
     &host.to_ascii_lowercase(),
-    peer,
+    visitor_ip,
     rt.method,
     recorded_path,
     query_stripped,
@@ -279,7 +281,7 @@ pub(crate) async fn evaluate_terminated_request(
     core,
     key,
     tunnel: tunnel.clone(),
-    peer,
+    peer: visitor_ip,
     head,
     request_id: request_id.clone(),
     meta,
@@ -287,7 +289,7 @@ pub(crate) async fn evaluate_terminated_request(
     inspector: inspector.clone(),
   };
 
-  if !access::ip_allowed(&rule, peer) {
+  if !access::ip_allowed(&rule, visitor_ip) {
     return ctx.deny("deny_ip", 403, "Forbidden", &[], Some("ip"));
   }
   if !method_allowed(&rule, rt.method) {
@@ -303,7 +305,7 @@ pub(crate) async fn evaluate_terminated_request(
   if rule.rate_limit_rps > 0
     && !core.check_http_rate_limit(
       &tunnel,
-      peer,
+      visitor_ip,
       rule.rate_limit_rps,
       rule.effective_rate_burst(),
     )
@@ -351,7 +353,7 @@ pub(crate) async fn evaluate_terminated_request(
         Ok(next) => next,
         Err(_) => return ctx.deny("bad_request", 400, "Bad Request", &[], None),
       };
-      if let Some(remaining) = shares.blocked_for(peer) {
+      if let Some(remaining) = shares.blocked_for(visitor_ip) {
         let retry = remaining.as_secs().max(1).to_string();
         return ctx.deny(
           "deny_share",
@@ -361,9 +363,9 @@ pub(crate) async fn evaluate_terminated_request(
           None,
         );
       }
-      match shares.redeem(token, &tunnel, now) {
+      match shares.redeem(token, &tunnel, next.as_deref(), now) {
         Ok(outcome) => {
-          shares.record_success_for_ip(peer);
+          shares.record_success_for_ip(visitor_ip);
           core.audit(
             "share.redeem",
             format!("share:{}", outcome.share.id),
@@ -372,7 +374,7 @@ pub(crate) async fn evaluate_terminated_request(
             Some(serde_json::json!({
               "share_id": outcome.share.id,
               "label": outcome.share.label,
-              "client_ip": peer.to_string(),
+              "client_ip": visitor_ip.to_string(),
             })),
           );
           inspector.http.record_request(&tunnel, Some(302));
@@ -388,19 +390,23 @@ pub(crate) async fn evaluate_terminated_request(
             if secure { "; Secure" } else { "" }
           );
           return HttpEvalOutcome::Respond(share_redirect_response(
-            &next,
+            &outcome.redirect_to,
             &cookie,
             request_id.as_deref(),
           ));
         }
+        Err(RedeemError::InvalidTarget) => {
+          return ctx.deny("bad_request", 400, "Bad Request", &[], None);
+        }
         Err(e) => {
-          shares.record_failure_for_ip(peer);
+          shares.record_failure_for_ip(visitor_ip);
           let (status, reason) = match e {
             RedeemError::NotFound => (404, "Not Found"),
             RedeemError::Gone => (410, "Gone"),
-            RedeemError::Disabled | RedeemError::Capacity | RedeemError::Persist(_) => {
-              (503, "Service Unavailable")
-            }
+            RedeemError::Disabled
+            | RedeemError::InvalidTarget
+            | RedeemError::Capacity
+            | RedeemError::Persist(_) => (503, "Service Unavailable"),
           };
           return ctx.deny("deny_share", status, reason, &[], None);
         }
@@ -409,7 +415,7 @@ pub(crate) async fn evaluate_terminated_request(
       let cookie = cookie_value(head, SHARE_COOKIE_NAME);
       let ok = cookie
         .as_deref()
-        .is_some_and(|session| shares.validate_session(session, &tunnel, now));
+        .is_some_and(|session| shares.validate_session(session, &tunnel, rt.path, now));
       if !ok {
         return ctx.deny("deny_share", 401, "Unauthorized", &[], Some("share"));
       }
@@ -423,7 +429,7 @@ pub(crate) async fn evaluate_terminated_request(
   let force_close = inspector_enabled || rule.has_http_policy();
   let mut prefix = inject_forwarded_with_options(
     head,
-    &peer.to_string(),
+    &visitor_ip.to_string(),
     scheme,
     request_id.as_deref(),
     force_close,

@@ -84,7 +84,10 @@ async fn http_visitor_basic_auth_gate() {
   let server_cfg = ServerConfig {
     token: "access-token".into(),
     http_port: Some(http_port),
-    access: AccessConfig { tunnels },
+    access: AccessConfig {
+      tunnels,
+      ..Default::default()
+    },
     ..ServerConfig::default()
   };
   tokio::spawn(
@@ -186,7 +189,10 @@ async fn tcp_visitor_ip_deny_closes_connection_and_counts() {
   let metrics = Arc::new(MetricsRegistry::new());
   let server_cfg = ServerConfig {
     token: "access-token".into(),
-    access: AccessConfig { tunnels },
+    access: AccessConfig {
+      tunnels,
+      ..Default::default()
+    },
     ..ServerConfig::default()
   };
   tokio::spawn(

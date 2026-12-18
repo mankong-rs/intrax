@@ -104,6 +104,40 @@ pub fn basic_auth_ok(rule: &TunnelAccessRule, head: &[u8]) -> bool {
   constant_time_eq(got_user.as_bytes(), user.as_bytes()) && verify_password(password, hash)
 }
 
+/// 判断对端 IP 是否属于配置的可信代理 CIDR。
+pub fn is_trusted_proxy(trusted: &[String], ip: IpAddr) -> bool {
+  trusted.iter().any(|cidr| {
+    cidr
+      .parse::<IpNet>()
+      .map(|net| net.contains(&ip))
+      .unwrap_or(false)
+  })
+}
+
+/// 解析有效访客 IP：仅当直接对端属于可信代理时解析 `X-Forwarded-For`，
+/// 从右向左跳过可信代理，取第一个非可信地址；解析失败/缺失时回退到对端 IP。
+pub fn resolve_visitor_ip(trusted: &[String], peer: IpAddr, head: &[u8]) -> IpAddr {
+  if trusted.is_empty() || !is_trusted_proxy(trusted, peer) {
+    return peer;
+  }
+  let Some(raw) = header_value(head, "x-forwarded-for") else {
+    return peer;
+  };
+  let chain: Vec<IpAddr> = raw
+    .split(',')
+    .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+    .collect();
+  if chain.is_empty() {
+    return peer;
+  }
+  for ip in chain.iter().rev() {
+    if !is_trusted_proxy(trusted, *ip) {
+      return *ip;
+    }
+  }
+  chain[0]
+}
+
 /// 解析 HTTP 请求行（仅 HTTP/1.x 终结路径使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestTarget<'a> {
@@ -322,5 +356,38 @@ mod tests {
     let wrong = base64::engine::general_purpose::STANDARD.encode("guest:wrong");
     let head = format!("GET / HTTP/1.1\r\nAuthorization: Basic {wrong}\r\n\r\n");
     assert!(!basic_auth_ok(&r, head.as_bytes()));
+  }
+
+  #[test]
+  fn trusted_proxy_xff_resolution() {
+    let trusted = vec!["10.0.0.0/8".to_string(), "127.0.0.1/32".to_string()];
+    let peer: IpAddr = "127.0.0.1".parse().unwrap();
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 203.0.113.7, 10.1.2.3\r\n\r\n";
+    assert_eq!(
+      resolve_visitor_ip(&trusted, peer, head),
+      "203.0.113.7".parse::<IpAddr>().unwrap()
+    );
+    // 直接用对端不可信时忽略 XFF
+    let untrusted: IpAddr = "198.51.100.5".parse().unwrap();
+    assert_eq!(resolve_visitor_ip(&trusted, untrusted, head), untrusted);
+    // 代理链全为可信时退回最左项
+    let only_trusted = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.0.0.5\r\n\r\n";
+    assert_eq!(
+      resolve_visitor_ip(&trusted, peer, only_trusted),
+      "10.0.0.5".parse::<IpAddr>().unwrap()
+    );
+    // 缺失或非法 XFF 回退 peer
+    assert_eq!(
+      resolve_visitor_ip(&trusted, peer, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
+      peer
+    );
+    assert_eq!(
+      resolve_visitor_ip(
+        &trusted,
+        peer,
+        b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: bad\r\n\r\n"
+      ),
+      peer
+    );
   }
 }

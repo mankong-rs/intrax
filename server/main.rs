@@ -308,6 +308,7 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
   let mut ttl_secs: Option<u64> = None;
   let mut max_uses: Option<u32> = None;
   let mut label: Option<String> = None;
+  let mut path_prefix: Option<String> = None;
   let mut positional: Vec<String> = Vec::new();
   let mut i = 0usize;
   while i < args.len() {
@@ -341,6 +342,10 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
       "--label" => {
         i += 1;
         label = Some(args.get(i).ok_or("--label requires a value")?.clone());
+      }
+      "--path-prefix" => {
+        i += 1;
+        path_prefix = Some(args.get(i).ok_or("--path-prefix requires a value")?.clone());
       }
       other if other.starts_with("--") => {
         return Err(format!("unknown share option {other}").into());
@@ -382,6 +387,7 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         CreateShareInput {
           tunnel,
           label,
+          path_prefix,
           ttl_secs,
           max_uses,
           created_by: "cli".into(),
@@ -390,13 +396,14 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
       )?;
       println!("share {} created (link shown once):", created.share.id);
       println!(
-        "tunnel={} label={} expires_at={} max_uses={}",
+        "tunnel={} label={} path_prefix={} expires_at={} max_uses={}",
         created.share.tunnel,
         if created.share.label.is_empty() {
           "-"
         } else {
           &created.share.label
         },
+        created.share.path_prefix.as_deref().unwrap_or("/"),
         created.share.expires_at,
         created
           .share
@@ -412,8 +419,8 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("no shares");
       } else {
         println!(
-          "{:<14} {:<28} {:<10} {:<14} {:<10} {:<12} label",
-          "id", "tunnel", "status", "expires_at", "uses", "created_by"
+          "{:<14} {:<28} {:<12} {:<10} {:<14} {:<10} {:<12} label",
+          "id", "tunnel", "path", "status", "expires_at", "uses", "created_by"
         );
         for s in shares {
           let uses = match s.max_uses {
@@ -421,9 +428,10 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             None => format!("{}", s.used_total),
           };
           println!(
-            "{:<14} {:<28} {:<10} {:<14} {:<10} {:<12} {}",
+            "{:<14} {:<28} {:<12} {:<10} {:<14} {:<10} {:<12} {}",
             s.id,
             s.tunnel,
+            s.path_prefix.as_deref().unwrap_or("/"),
             s.status,
             s.expires_at,
             uses,
@@ -442,7 +450,7 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     _ => {
       return Err(
-        "usage: intrax-server share [--config server.toml] create --tunnel http:<domain> --ttl <secs> [--max-uses N] [--label TEXT] | list | revoke <id>"
+        "usage: intrax-server share [--config server.toml] create --tunnel http:<domain> --ttl <secs> [--max-uses N] [--label TEXT] [--path-prefix /docs] | list | revoke <id>"
           .into(),
       );
     }

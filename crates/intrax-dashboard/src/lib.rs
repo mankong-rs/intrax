@@ -1254,6 +1254,8 @@ struct CreateShareBody {
   tunnel: String,
   #[serde(default)]
   label: Option<String>,
+  #[serde(default)]
+  path_prefix: Option<String>,
   ttl_secs: u64,
   #[serde(default)]
   max_uses: Option<u32>,
@@ -1298,6 +1300,7 @@ async fn create_share_handler(
   let input = CreateShareInput {
     tunnel: body.tunnel,
     label: body.label,
+    path_prefix: body.path_prefix,
     ttl_secs: body.ttl_secs,
     max_uses: body.max_uses,
     created_by: principal.name,
@@ -2292,6 +2295,7 @@ mod tests {
       Json(CreateShareBody {
         tunnel: "http:app.example.com".into(),
         label: Some("demo".into()),
+        path_prefix: Some("/docs".into()),
         ttl_secs: 600,
         max_uses: Some(2),
       }),
@@ -2307,6 +2311,7 @@ mod tests {
     assert!(url.starts_with("http://app.example.com/.well-known/intrax/share/"));
     assert!(body["share"].get("token_sha256").is_none());
     assert_eq!(body["share"]["status"], "active");
+    assert_eq!(body["share"]["path_prefix"], "/docs");
 
     let resp = shares_list_handler(State(s.clone())).await;
     assert_eq!(resp.status(), StatusCode::OK);

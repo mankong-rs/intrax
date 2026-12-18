@@ -52,6 +52,7 @@ export function Shares() {
   const [showCreate, setShowCreate] = useState(false);
   const [tunnel, setTunnel] = useState("https:app.example.com");
   const [label, setLabel] = useState("");
+  const [pathPrefix, setPathPrefix] = useState("");
   const [ttlSecs, setTtlSecs] = useState(3600);
   const [maxUses, setMaxUses] = useState("");
   const [creating, setCreating] = useState(false);
@@ -81,12 +82,14 @@ export function Shares() {
       const result = await createShare({
         tunnel: trimmedTunnel,
         label: label.trim() || undefined,
+        path_prefix: pathPrefix.trim() || undefined,
         ttl_secs: ttlSecs,
         max_uses: parsedMax,
       });
       setCreated(result);
       setShowCreate(false);
       setLabel("");
+      setPathPrefix("");
       setMaxUses("");
       refresh();
       toast.success("分享链接已创建（链接仅显示一次）");
@@ -167,6 +170,7 @@ export function Shares() {
                 <TableRow>
                   <TableHead>id</TableHead>
                   <TableHead>tunnel</TableHead>
+                  <TableHead>path</TableHead>
                   <TableHead>label</TableHead>
                   <TableHead>status</TableHead>
                   <TableHead>expires</TableHead>
@@ -180,6 +184,7 @@ export function Shares() {
                   <TableRow key={s.id}>
                     <TableCell className="font-mono text-xs">{s.id}</TableCell>
                     <TableCell className="font-mono text-xs">{s.tunnel}</TableCell>
+                    <TableCell className="font-mono text-xs">{s.path_prefix ?? "/"}</TableCell>
                     <TableCell>{s.label || "—"}</TableCell>
                     <TableCell>
                       <Badge variant="outline" className={STATUS_BADGE[s.status]}>
@@ -232,6 +237,15 @@ export function Shares() {
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="share-label">label（可选）</Label>
               <Input id="share-label" value={label} onChange={(e) => setLabel(e.target.value)} />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="share-path-prefix">path_prefix（可选，默认全路径）</Label>
+              <Input
+                id="share-path-prefix"
+                placeholder="/docs"
+                value={pathPrefix}
+                onChange={(e) => setPathPrefix(e.target.value)}
+              />
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="share-ttl">ttl_secs</Label>
@@ -300,6 +314,10 @@ export function Shares() {
                 <div>
                   <div className="text-xs text-muted-foreground">tunnel</div>
                   <div className="font-mono">{created.share.tunnel}</div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground">path_prefix</div>
+                  <div className="font-mono">{created.share.path_prefix ?? "/"}</div>
                 </div>
                 <div>
                   <div className="text-xs text-muted-foreground">expires</div>

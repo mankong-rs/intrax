@@ -886,6 +886,17 @@ impl ServerCore {
     self.http_rate.check(tunnel, ip, rps, burst, Instant::now())
   }
 
+  /// 解析 HTTP(S) 终结请求的有效访客 IP（仅在可信代理后信任 X-Forwarded-For）。
+  pub fn resolve_visitor_ip(&self, peer: IpAddr, head: &[u8]) -> IpAddr {
+    let trusted = self
+      .access
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .trusted_proxies
+      .clone();
+    access::resolve_visitor_ip(&trusted, peer, head)
+  }
+
   pub fn set_access_config(&self, cfg: AccessConfig) {
     *self.access.write().unwrap_or_else(|e| e.into_inner()) = cfg;
   }

@@ -8,11 +8,13 @@
 
 - **HTTP 访问策略 v2（可选，默认行为兼容）**：
   - `[access.tunnels]` 新增 `allow_methods`（大写 HTTP method 白名单，405 + `Allow`）、`rate_limit_rps`/`rate_limit_burst`（按 tunnel+访客 IP 的请求令牌桶，429 + `Retry-After`，有界桶表）、`require_share`（要求有效分享会话）；仅 HTTP/HTTPS 终结生效，非 HTTP 键/HTTPS 透传配置在注册/校验时拒绝。
+  - 新增 `[access] trusted_proxies` 可信反向代理/CDN CIDR：仅对来自可信代理的 HTTP/HTTPS 终结请求解析 `X-Forwarded-For`（从右向左跳过可信代理取首个非可信地址，失败回退对端 IP）作为有效访客 IP，统一用于 IP ACL、请求限速、分享兑换限速/审计、Inspector `client_ip` 与上游 `X-Forwarded-For`/`X-Real-IP` 注入；直连访客 XFF 仍被剥离，HTTPS 透传仍按对端 IP 处理。
   - 统一检查顺序：ACME challenge → 路由 → IP CIDR → 方法白名单 → 请求限速 → Basic Auth → Share 会话/兑换 → 准入/配额；拒绝写 `access.denied` 审计与 `intrax_http_requests_total{tunnel,status_class}`/`intrax_http_rate_limited_total{tunnel}` 指标。
   - 启用 Inspector 或新 HTTP 策略/分享要求时，对上游请求改写 `Connection: close` 确保逐请求鉴权/限速/采集语义准确，并跳过 Linux splice 快路径（走用户态 relay）；未启用时保持旧行为。
 - **临时分享链接与访客会话（`[share]`，默认关闭）**：
   - 新增 `ShareService`：`shares.json` 0600 原子写/mtime 热加载（损坏保留旧表并审计/告警）、32 字节 CSPRNG token 仅存 SHA-256、TTL/`max_uses`/撤销、内存有界访客会话、兑换失败按 IP 限速。
   - 访客访问 `/.well-known/intrax/share/<token>`（支持安全相对 `?next=`）兑换 `HttpOnly; SameSite=Lax` 会话 Cookie（`cookie_secure = auto|always|never`）并 302 跳转；过期/撤销/达上限统一 410，跨隧道隔离，撤销/过期即时失效；`max_uses` 只限制兑换次数（已发放会话有效到过期/撤销）。
+  - 分享链接支持可选 `path_prefix`（CLI `--path-prefix`、API/面板字段）：限定会话只能访问该路径前缀（`/docs` 边界匹配，不匹配 `/docs2`），未提供 `next` 时默认跳转前缀，`next` 超出前缀返回 400 且不消耗次数，越界请求返回 401 但不销毁会话。
   - CLI：`intrax-server share --config server.toml create --tunnel ... --ttl ... [--max-uses N] [--label TEXT] | list | revoke <id>`；管理 API：`GET|POST /api/v1/shares`、`POST /api/v1/shares/{id}/revoke`（admin 写，viewer 403，未启用 501）；审计 `share.create`/`share.revoke`/`share.redeem`（不含 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。
 - **HTTP 请求观测 Inspector（`[inspector]`，默认关闭）**：
   - 有界内存环形缓冲（`max_events` 10..=5000，满淘汰最旧计数）记录 HTTP/HTTPS 终结请求元数据（方法/host/path/状态码/延迟/字节/decision/客户端 IP/request_id/可选脱敏 Header），不落盘、不捕获正文；默认 `strip_query=true`、`capture_headers=false`；Header 捕获受 4 KiB/事件与截断限制，授权/Cookie/API key/token/secret/password 等强制 `[REDACTED]`；分享兑换路径 token 脱敏。

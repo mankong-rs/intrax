@@ -133,10 +133,51 @@ fn percent_decode(input: &str) -> String {
   String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 解析并校验 `?next=`：仅允许站内相对路径，默认 `/`。
-pub fn parse_next_path(query: Option<&str>) -> Result<String, String> {
+/// 规范化可选分享路径前缀：None/`/` 表示整个隧道；返回 `Some("/prefix")` 时仅授权该前缀。
+pub fn normalize_share_path_prefix(raw: Option<&str>) -> Result<Option<String>, String> {
+  let Some(raw) = raw else {
+    return Ok(None);
+  };
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return Err("path_prefix must not be empty (omit for all paths)".into());
+  }
+  if !trimmed.starts_with('/')
+    || trimmed.starts_with("//")
+    || trimmed.contains('?')
+    || trimmed.contains('#')
+    || trimmed.len() > 256
+    || trimmed.chars().any(|c| c.is_control() || c == '\\')
+  {
+    return Err("path_prefix must be an absolute path without query/fragment/control chars".into());
+  }
+  if trimmed.split('/').any(|seg| seg == ".." || seg == ".") {
+    return Err("path_prefix must not contain traversal segments".into());
+  }
+  let normalized = trimmed.trim_end_matches('/');
+  if normalized.is_empty() || normalized == "/" {
+    return Ok(None);
+  }
+  Ok(Some(normalized.to_string()))
+}
+
+pub fn path_within_prefix(prefix: Option<&str>, path: &str) -> bool {
+  let Some(prefix) = prefix else {
+    return true;
+  };
+  if prefix == "/" {
+    return true;
+  }
+  path == prefix
+    || path
+      .strip_prefix(prefix)
+      .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 解析并校验 `?next=`：仅允许站内相对路径；未提供时返回 None。
+pub fn parse_next_path(query: Option<&str>) -> Result<Option<String>, String> {
   let Some(query) = query else {
-    return Ok("/".into());
+    return Ok(None);
   };
   let mut raw = None;
   for pair in query.split('&') {
@@ -149,10 +190,10 @@ pub fn parse_next_path(query: Option<&str>) -> Result<String, String> {
     }
   }
   let Some(raw) = raw else {
-    return Ok("/".into());
+    return Ok(None);
   };
   let decoded = percent_decode(&raw);
-  validate_next_path(&decoded)
+  validate_next_path(&decoded).map(Some)
 }
 
 fn validate_next_path(next: &str) -> Result<String, String> {
@@ -182,6 +223,8 @@ pub struct ShareRecord {
   pub tunnel: String,
   #[serde(default)]
   pub label: String,
+  #[serde(default)]
+  pub path_prefix: Option<String>,
   pub token_sha256: String,
   pub created_at: u64,
   pub created_by: String,
@@ -218,6 +261,7 @@ impl ShareRecord {
       id: self.id.clone(),
       tunnel: self.tunnel.clone(),
       label: self.label.clone(),
+      path_prefix: self.path_prefix.clone(),
       created_at: self.created_at,
       created_by: self.created_by.clone(),
       expires_at: self.expires_at,
@@ -236,6 +280,7 @@ pub struct ShareView {
   pub id: String,
   pub tunnel: String,
   pub label: String,
+  pub path_prefix: Option<String>,
   pub created_at: u64,
   pub created_by: String,
   pub expires_at: u64,
@@ -290,6 +335,11 @@ fn validate_shares_file(file: &SharesFile) -> Result<(), String> {
     }
     if s.label.chars().any(char::is_control) || s.label.len() > 128 {
       return Err(format!("invalid label for share {}", s.id));
+    }
+    let normalized = normalize_share_path_prefix(s.path_prefix.as_deref())
+      .map_err(|e| format!("invalid path_prefix for share {}: {e}", s.id))?;
+    if normalized != s.path_prefix {
+      return Err(format!("unnormalized path_prefix for share {}", s.id));
     }
   }
   Ok(())
@@ -357,6 +407,7 @@ fn write_shares_file(path: &Path, file: &SharesFile) -> Result<(), String> {
 pub struct CreateShareInput {
   pub tunnel: String,
   pub label: Option<String>,
+  pub path_prefix: Option<String>,
   pub ttl_secs: u64,
   pub max_uses: Option<u32>,
   pub created_by: String,
@@ -381,6 +432,7 @@ pub enum RedeemError {
   Disabled,
   NotFound,
   Gone,
+  InvalidTarget,
   Capacity,
   Persist(String),
 }
@@ -391,6 +443,7 @@ impl RedeemError {
       Self::Disabled => "disabled",
       Self::NotFound => "not_found",
       Self::Gone => "gone",
+      Self::InvalidTarget => "invalid_target",
       Self::Capacity => "capacity",
       Self::Persist(_) => "persist",
     }
@@ -402,6 +455,7 @@ pub struct RedeemOutcome {
   pub share: ShareView,
   pub session_id: String,
   pub max_age_secs: u64,
+  pub redirect_to: String,
 }
 
 #[derive(Debug, Clone)]
@@ -560,6 +614,7 @@ impl ShareService {
     if label.len() > 128 || label.chars().any(char::is_control) {
       return Err("label must be <=128 chars without control characters".into());
     }
+    let path_prefix = normalize_share_path_prefix(input.path_prefix.as_deref())?;
     if input.created_by.is_empty() || input.created_by.len() > 128 {
       return Err("created_by must be 1..=128 chars".into());
     }
@@ -592,6 +647,7 @@ impl ShareService {
       id: id.clone(),
       tunnel: input.tunnel.clone(),
       label: label.clone(),
+      path_prefix: path_prefix.clone(),
       token_sha256: token_hash,
       created_at: now,
       created_by: input.created_by.clone(),
@@ -701,7 +757,13 @@ impl ShareService {
   }
 
   /// 兑换分享链接：原子递增 used_total 并持久化，成功后创建内存访客会话。
-  pub fn redeem(&self, token: &str, tunnel: &str, now: u64) -> Result<RedeemOutcome, RedeemError> {
+  pub fn redeem(
+    &self,
+    token: &str,
+    tunnel: &str,
+    requested_next: Option<&str>,
+    now: u64,
+  ) -> Result<RedeemOutcome, RedeemError> {
     if !self.cfg.enabled {
       return Err(RedeemError::Disabled);
     }
@@ -738,6 +800,16 @@ impl ShareService {
       self.record_failure();
       return Err(RedeemError::Gone);
     }
+    let redirect_to = match requested_next {
+      Some(next) => {
+        let path = next.split('?').next().unwrap_or(next);
+        if !next.starts_with('/') || !path_within_prefix(rec.path_prefix.as_deref(), path) {
+          return Err(RedeemError::InvalidTarget);
+        }
+        next.to_string()
+      }
+      None => rec.path_prefix.clone().unwrap_or_else(|| "/".into()),
+    };
     Self::purge_expired_sessions(&mut st, now);
     if st.sessions.len() >= self.cfg.max_sessions {
       self.record_failure();
@@ -783,10 +855,11 @@ impl ShareService {
       share: view,
       session_id,
       max_age_secs,
+      redirect_to,
     })
   }
 
-  pub fn validate_session(&self, session_id: &str, tunnel: &str, now: u64) -> bool {
+  pub fn validate_session(&self, session_id: &str, tunnel: &str, path: &str, now: u64) -> bool {
     if !self.cfg.enabled || session_id.is_empty() {
       return false;
     }
@@ -800,17 +873,18 @@ impl ShareService {
       st.sessions.remove(session_id);
       return false;
     }
-    let active = st
+    let share = st
       .file
       .shares
       .iter()
       .find(|s| s.id == session.share_id)
-      .is_some_and(|s| s.tunnel == tunnel && s.revoked_at.is_none() && s.expires_at > now);
-    if !active {
+      .filter(|s| s.tunnel == tunnel && s.revoked_at.is_none() && s.expires_at > now)
+      .cloned();
+    let Some(share) = share else {
       st.sessions.remove(session_id);
       return false;
-    }
-    true
+    };
+    path_within_prefix(share.path_prefix.as_deref(), path)
   }
 
   pub fn session_count(&self, now: u64) -> usize {
@@ -973,6 +1047,7 @@ mod tests {
     CreateShareInput {
       tunnel: tunnel.into(),
       label: Some("preview".into()),
+      path_prefix: None,
       ttl_secs: 600,
       max_uses: Some(2),
       created_by: "admin".into(),
@@ -1009,29 +1084,33 @@ mod tests {
     // 错误隧道不兑换
     assert_eq!(
       svc
-        .redeem(&token, "https:other.example.com", 1_001)
+        .redeem(&token, "https:other.example.com", None, 1_001)
         .unwrap_err(),
       RedeemError::NotFound
     );
-    let first = svc.redeem(&token, "https:app.example.com", 1_010).unwrap();
-    assert!(svc.validate_session(&first.session_id, "https:app.example.com", 1_020));
-    assert!(!svc.validate_session(&first.session_id, "https:other.example.com", 1_020));
-    assert!(!svc.validate_session(&first.session_id, "https:app.example.com", 1_010 + 301));
+    let first = svc
+      .redeem(&token, "https:app.example.com", None, 1_010)
+      .unwrap();
+    assert!(svc.validate_session(&first.session_id, "https:app.example.com", "/", 1_020));
+    assert!(!svc.validate_session(&first.session_id, "https:other.example.com", "/", 1_020));
+    assert!(!svc.validate_session(&first.session_id, "https:app.example.com", "/", 1_010 + 301));
     // 再次兑换到达 max_uses=2，之后 Gone
-    let second = svc.redeem(&token, "https:app.example.com", 1_030).unwrap();
-    assert!(svc.validate_session(&second.session_id, "https:app.example.com", 1_031));
+    let second = svc
+      .redeem(&token, "https:app.example.com", None, 1_030)
+      .unwrap();
+    assert!(svc.validate_session(&second.session_id, "https:app.example.com", "/", 1_031));
     assert_eq!(
       svc
-        .redeem(&token, "https:app.example.com", 1_040)
+        .redeem(&token, "https:app.example.com", None, 1_040)
         .unwrap_err(),
       RedeemError::Gone
     );
     // 撤销使已有会话立即失效
     svc.revoke(&created.share.id, "admin", 1_050).unwrap();
-    assert!(!svc.validate_session(&first.session_id, "https:app.example.com", 1_051));
+    assert!(!svc.validate_session(&first.session_id, "https:app.example.com", "/", 1_051));
     assert_eq!(
       svc
-        .redeem(&token, "https:app.example.com", 1_060)
+        .redeem(&token, "https:app.example.com", None, 1_060)
         .unwrap_err(),
       RedeemError::Gone
     );
@@ -1053,7 +1132,9 @@ mod tests {
       .unwrap();
     let token = created.url.rsplit('/').next().unwrap().to_string();
     assert_eq!(
-      svc.redeem(&token, "http:app.example.com", 106).unwrap_err(),
+      svc
+        .redeem(&token, "http:app.example.com", None, 106)
+        .unwrap_err(),
       RedeemError::Gone
     );
     assert!(svc.create(input("tcp:2222"), 100).is_err());
@@ -1071,7 +1152,11 @@ mod tests {
     let created = svc.create(input("https:app.example.com"), 100).unwrap();
     let token = created.url.rsplit('/').next().unwrap().to_string();
     std::fs::write(&path, "{invalid").unwrap();
-    assert!(svc.redeem(&token, "https:app.example.com", 101).is_ok());
+    assert!(
+      svc
+        .redeem(&token, "https:app.example.com", None, 101)
+        .is_ok()
+    );
     // 写回有效文件后会重新加载（旧令牌仍可，新状态读取）
     std::fs::remove_file(&path).unwrap();
     let listed = svc.list(102).unwrap();
@@ -1080,11 +1165,53 @@ mod tests {
   }
 
   #[test]
-  fn next_path_validation_rejects_open_redirects() {
-    assert_eq!(parse_next_path(None).unwrap(), "/");
+  fn share_path_prefix_scopes_redirect_and_session() {
+    let path = tmp_path("prefix").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let mut req = input("https:app.example.com");
+    req.path_prefix = Some("/docs/".into());
+    let created = svc.create(req, 100).unwrap();
+    assert_eq!(created.share.path_prefix.as_deref(), Some("/docs"));
+    let token = created.url.rsplit('/').next().unwrap().to_string();
+    // 未提供 next 时默认跳转到前缀路径
+    let out = svc
+      .redeem(&token, "https:app.example.com", None, 101)
+      .unwrap();
+    assert_eq!(out.redirect_to, "/docs");
+    assert!(svc.validate_session(&out.session_id, "https:app.example.com", "/docs", 102));
+    assert!(svc.validate_session(&out.session_id, "https:app.example.com", "/docs/a?x=1", 102));
+    assert!(!svc.validate_session(&out.session_id, "https:app.example.com", "/docs2", 102));
+    assert!(!svc.validate_session(&out.session_id, "https:app.example.com", "/", 102));
+    // 显式 next 超出前缀时拒绝且不消耗次数
+    let mut req2 = input("https:app.example.com");
+    req2.path_prefix = Some("/docs".into());
+    let created2 = svc.create(req2, 103).unwrap();
+    let token2 = created2.url.rsplit('/').next().unwrap().to_string();
     assert_eq!(
-      parse_next_path(Some("next=%2Fdashboard%3Fx%3D1")).unwrap(),
-      "/dashboard?x=1"
+      svc
+        .redeem(&token2, "https:app.example.com", Some("/other"), 104)
+        .unwrap_err(),
+      RedeemError::InvalidTarget
+    );
+    let out2 = svc
+      .redeem(&token2, "https:app.example.com", Some("/docs/a?b=1"), 105)
+      .unwrap();
+    assert_eq!(out2.redirect_to, "/docs/a?b=1");
+    // 非法前缀拒绝
+    let mut bad = input("https:app.example.com");
+    bad.path_prefix = Some("/docs/../secret".into());
+    assert!(svc.create(bad, 106).is_err());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn next_path_validation_rejects_open_redirects() {
+    assert_eq!(parse_next_path(None).unwrap(), None);
+    assert_eq!(
+      parse_next_path(Some("next=%2Fdashboard%3Fx%3D1"))
+        .unwrap()
+        .as_deref(),
+      Some("/dashboard?x=1")
     );
     for bad in [
       "next=//evil.com",

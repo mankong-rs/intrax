@@ -1056,10 +1056,19 @@ impl TunnelAccessRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessConfig {
   pub tunnels: BTreeMap<String, TunnelAccessRule>,
+  /// v0.9：可信反向代理/CDN 的 CIDR 列表；仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For。
+  pub trusted_proxies: Vec<String>,
 }
 
 impl AccessConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
+    for cidr in &self.trusted_proxies {
+      if !valid_cidr(cidr) {
+        return Err(IntraxError::InvalidData(format!(
+          "access.trusted_proxies contains invalid CIDR entry {cidr}"
+        )));
+      }
+    }
     for (id, rule) in &self.tunnels {
       rule.validate(id)?;
     }

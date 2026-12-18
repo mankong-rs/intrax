@@ -319,6 +319,8 @@ fn parse_auth(t: AuthToml) -> Result<AuthConfig, String> {
 pub struct AccessToml {
   #[serde(default)]
   pub tunnels: std::collections::BTreeMap<String, TunnelAccessToml>,
+  #[serde(default)]
+  pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -363,6 +365,7 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
         )
       })
       .collect(),
+    trusted_proxies: t.trusted_proxies,
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -1504,7 +1507,7 @@ public_port = 2222
   #[test]
   fn parse_access_v2_share_and_inspector_config() {
     let toml = format!(
-      "{SERVER_TOML}\n[share]\nenabled = true\nregistry_file = \"/var/lib/intrax/shares.json\"\nmax_ttl_secs = 7200\nsession_ttl_secs = 300\nmax_sessions = 200\ncookie_secure = \"always\"\n[inspector]\nenabled = true\nmax_events = 120\ncapture_headers = true\nstrip_query = false\n[access.tunnels.\"http:app.example.com\"]\nallow_methods = [\"GET\", \"POST\"]\nrate_limit_rps = 10\nrate_limit_burst = 20\nrequire_share = true\n"
+      "{SERVER_TOML}\n[share]\nenabled = true\nregistry_file = \"/var/lib/intrax/shares.json\"\nmax_ttl_secs = 7200\nsession_ttl_secs = 300\nmax_sessions = 200\ncookie_secure = \"always\"\n[inspector]\nenabled = true\nmax_events = 120\ncapture_headers = true\nstrip_query = false\n[access]\ntrusted_proxies = [\"127.0.0.1/32\", \"10.0.0.0/8\"]\n[access.tunnels.\"http:app.example.com\"]\nallow_methods = [\"GET\", \"POST\"]\nrate_limit_rps = 10\nrate_limit_burst = 20\nrequire_share = true\n"
     );
     let (cfg, _) = parse_server_toml(&toml).unwrap();
     assert!(cfg.share.enabled);
@@ -1520,6 +1523,8 @@ public_port = 2222
     assert_eq!(cfg.inspector.max_events, 120);
     assert!(cfg.inspector.capture_headers);
     assert!(!cfg.inspector.strip_query);
+    assert_eq!(cfg.access.trusted_proxies.len(), 2);
+    assert_eq!(cfg.access.trusted_proxies[0], "127.0.0.1/32");
     let rule = &cfg.access.tunnels["http:app.example.com"];
     assert_eq!(rule.allow_methods, vec!["GET", "POST"]);
     assert_eq!(rule.rate_limit_rps, 10);
@@ -1552,6 +1557,8 @@ public_port = 2222
       "[share]\nenabled = true\ncookie_secure = \"bad\"\n",
       "[inspector]\nmax_events = 9\n",
       "[inspector]\nmax_events = 5001\n",
+      "[access]\ntrusted_proxies = [\"not-a-cidr\"]\n",
+      "[access]\ntrusted_proxies = [\"10.0.0.0/33\"]\n",
     ];
     for case in cases {
       let toml = format!("{SERVER_TOML}\n{case}");

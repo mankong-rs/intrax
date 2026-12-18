@@ -686,6 +686,7 @@ export interface ShareView {
   id: string;
   tunnel: string;
   label: string;
+  path_prefix?: string | null;
   created_at: number;
   created_by: string;
   expires_at: number;
@@ -704,6 +705,7 @@ export interface SharesResponse {
 export interface CreateShareInput {
   tunnel: string;
   label?: string;
+  path_prefix?: string | null;
   ttl_secs: number;
   max_uses?: number | null;
 }

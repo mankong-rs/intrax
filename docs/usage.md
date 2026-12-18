@@ -141,6 +141,9 @@ basic_auth_password_hash = "$2b$12$..." # 仅支持 argon2id/bcrypt 哈希，禁
 在 `[access.tunnels."http:..."/"https:..."]` 上新增字段（仅 HTTP/HTTPS **终结**生效；`https` 透传 `tls_terminate=false` 配置这些字段会在隧道注册时被拒绝，access reload 后既有透传隧道命中 HTTP-only 策略时路由 fail-closed 并告警）：
 
 ```toml
+[access]
+trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"] # 可选：可信反向代理/CDN 的 CIDR
+
 [access.tunnels."http:app.example.com"]
 basic_auth_user = "guest"
 basic_auth_password_hash = "$2b$12$..." # 可选：与分享/限速叠加
@@ -154,6 +157,7 @@ require_share = true                    # 需要有效分享链接会话（需�
 - 方法名大小写敏感且配置必须大写；`HEAD`/`OPTIONS` 不做隐式放行。`rate_limit_burst` 必须与 `rate_limit_rps` 成对（rps=0 时 burst 必须为 0）。
 - 启用 Inspector 或上述新 HTTP 策略/`require_share` 时，对上游请求改写 `Connection: close`（移除 `Keep-Alive`/`Proxy-Connection`）让每个访客连接对应一个 HTTP 请求，保证逐请求鉴权/限速/分享/采集准确；Linux 上同时跳过 splice 零拷贝快路径（走用户态 relay，若启用 kTLS 仍为 ktls_copy）。未启用相关能力时行为与旧版本一致。
 - 拒绝请求写 `access.denied` 审计（reason=`ip|method|rate_limit|basic_auth|share`），指标 `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`，并在 Inspector 开启时记录事件。
+- **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。
 
 ### 临时分享链接与访客会话（v0.9，可选，默认关闭）
 
@@ -170,15 +174,16 @@ cookie_secure = "auto"                  # auto（HTTPS 终结加 Secure）| alwa
 - 目标隧道必须在 `[access.tunnels]` 配置 `require_share = true`；未配置 `require_share` 的隧道访问行为不变（分享链接不会生效）。
 - CLI（服务端主机执行，服务端进程可同时运行；CLI 修改 `shares.json` 后服务端按 mtime 热加载）：
   ```bash
-  intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 --max-uses 3 --label "客户预览"
+  intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 --max-uses 3 --label "客户预览" [--path-prefix /docs]
   intrax-server share --config server.toml list
   intrax-server share --config server.toml revoke <id>
   ```
   创建时 stdout 打印完整链接（仅显示一次）与 id；`list` 只展示元数据（不显示 token/哈希）。
-- 链接格式：`https://app.example.com/.well-known/intrax/share/<token>`（HTTP 隧道为 `http://...`）；可附加 `?next=/相对路径`（仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/反斜杠/`#`）。访问该路径成功兑换后返回 `302` + `Set-Cookie: intrax_share=<sid>; Path=/; HttpOnly; SameSite=Lax[; Secure]`，随后跳转 `next`（默认 `/`）；普通请求无有效会话返回 `401`。
+- 链接格式：`https://app.example.com/.well-known/intrax/share/<token>`（HTTP 隧道为 `http://...`）；可附加 `?next=/相对路径`（仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/反斜杠/`#`，且若配置了 `path_prefix` 必须位于该前缀内）。访问该路径成功兑换后返回 `302` + `Set-Cookie: intrax_share=<sid>; Path=/; HttpOnly; SameSite=Lax[; Secure]`，随后跳转 `next`（未提供时默认 `path_prefix` 或 `/`）；普通请求无有效会话或访问范围超出 `path_prefix` 返回 `401`（不销毁会话）。
+- `path_prefix`（可选，规范化如 `/docs`，不允许 `..`/query/fragment/控制字符，根 `/` 视为全路径）：把链接限定为只访问该路径前缀（边界匹配 `/docs` 或 `/docs/...`，不匹配 `/docs2`）；`next` 超出前缀返回 400 且不消耗次数。
 - Token：32 字节 CSPRNG base64url，仅创建时显示一次，`shares.json` 仅存 SHA-256；`max_uses` 仅限制兑换次数（达到上限后再次兑换 410，已发放会话仍有效直到过期/撤销）；过期/撤销/达上限/不存在分别返回 410/410/410/404；兑换失败按来源 IP 限速（60s 内 10 次失败封禁 60s，429）。
 - 文件与并发：`shares.json` 0600 原子写；格式损坏时保留旧表并写 `share.registry_reload_failed` 审计/告警；`[share]` 字段变更需重启。重启后内存会话清空（访客需重新打开链接，未超 max_uses 时可用同一链接再次兑换）。
-- 管理 API：`GET /api/v1/shares`（返回 `{enabled, shares}`，无 token/哈希；viewer 可读）、`POST /api/v1/shares`（admin，body `{tunnel,label?,ttl_secs,max_uses?}`，返回 `{share,url}`，url 仅此一次）、`POST /api/v1/shares/{id}/revoke`（admin）；viewer 写操作 403，未启用返回 501。审计 `share.create`/`share.revoke`/`share.redeem`（不记录 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。面板 **Shares** 页支持创建/复制一次性链接/列表/撤销。
+- 管理 API：`GET /api/v1/shares`（返回 `{enabled, shares}`，无 token/哈希；viewer 可读）、`POST /api/v1/shares`（admin，body `{tunnel,label?,path_prefix?,ttl_secs,max_uses?}`，返回 `{share,url}`，url 仅此一次）、`POST /api/v1/shares/{id}/revoke`（admin）；viewer 写操作 403，未启用返回 501。审计 `share.create`/`share.revoke`/`share.redeem`（不记录 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。面板 **Shares** 页支持创建/复制一次性链接/列表/撤销。
 - 会话 Cookie 校验绑定分享 id 与隧道键；撤销/过期/注册表重载移除后立即失效；会话只存内存，不写盘。
 
 ### HTTP 请求观测 Inspector（v0.9，可选，默认关闭）
@@ -631,7 +636,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | ACME 证书未生效 | 确认启用时同时配置 `http_port` 与 `https_port`，HTTPS 终结证书自动使用 `<storage_dir>/cert.pem`/`key.pem`（控制面 mTLS 仍用 `tls_cert_path`/`ca_cert_path`）；续期成功后自动热替换，`/api/v1/system.certificates` kind=`acme` 可查看有效期 |
 | OTel 导出无数据/失败 | 检查 `telemetry.enabled=true`、`otlp_endpoint` http(s) 可达与 collector 的 `/v1/metrics`、`/v1/traces`；查看 `/api/v1/system.telemetry.last_error` 与 `intrax_telemetry_exports_total{signal,result}`；需要认证头时检查 `headers_env` 指向的环境变量是否为 `key=value,key2=value2` 且启动时已设置；`[telemetry]` 修改需重启 |
 | 分享链接创建失败/未生效 | 确认 `[share] enabled=true` 且目标隧道为 `http:`/`https:` 终结（`tls_terminate=true`）并在 `[access.tunnels]` 配置 `require_share=true`；`https` 透传不被允许；链接是否过期/撤销/已达 max_uses（410）或 token 错误（404）；查看 `/api/v1/system` 日志与 `share.*` 审计 |
-| 分享兑换后仍 401 | 浏览器未携带 `Cookie: intrax_share=...`（检查 cookie_secure：HTTP 部署使用 `always` 需要 TLS 关闭前置或改 `auto/never`）；分享已撤销/过期；服务端重启后会话清空（重新打开仍在有效期与次数内的链接）；请求 Host 需匹配目标隧道 |
+| 分享兑换后仍 401 | 浏览器未携带 `Cookie: intrax_share=...`（检查 cookie_secure：HTTP 部署使用 `always` 需要 TLS 关闭前置或改 `auto/never`）；分享已撤销/过期；服务端重启后会话清空（重新打开仍在有效期与次数内的链接）；请求 Host 需匹配目标隧道；请求路径超出分享 `path_prefix` 范围 |
 | Inspector 无事件/无 Header | 确认 `[inspector] enabled=true` 且访问的是 HTTP 或 HTTPS 终结隧道（`tls_terminate=false` 透传不采集）；`capture_headers=false` 时 Header 为未捕获；环形缓冲满会淘汰旧事件（看 `evicted_total`）；旧后端不支持会显示降级提示 |
 
 ## 7. 安全建议

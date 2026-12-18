@@ -20,6 +20,7 @@ const SHARE = {
   id: "sh_12345678",
   tunnel: "https:app.example.com",
   label: "demo",
+  path_prefix: "/docs",
   created_at: 100,
   created_by: "admin",
   expires_at: 4102444800,
@@ -46,12 +47,14 @@ describe("Shares page", () => {
         const body = JSON.parse(String(init?.body)) as {
           tunnel: string;
           label?: string;
+          path_prefix?: string;
           ttl_secs: number;
           max_uses?: number;
         };
         expect(body).toMatchObject({
           tunnel: "https:app.example.com",
           label: "preview",
+          path_prefix: "/docs",
           ttl_secs: 3600,
           max_uses: 1,
         });
@@ -77,6 +80,9 @@ describe("Shares page", () => {
     });
     fireEvent.change(screen.getByLabelText("label（可选）"), {
       target: { value: "preview" },
+    });
+    fireEvent.change(screen.getByLabelText("path_prefix（可选，默认全路径）"), {
+      target: { value: "/docs" },
     });
     fireEvent.change(screen.getByLabelText("max_uses（可选，留空不限）"), {
       target: { value: "1" },

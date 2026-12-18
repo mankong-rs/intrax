@@ -45,6 +45,9 @@ dashboard_bind = "127.0.0.1"
 # 吊销/禁用/过期会踢在线会话；首次无指纹握手按 TOFU 绑定客户端叶子证书指纹。
 
 # v0.7：访客访问策略（按隧道键，如 "tcp:2222" / "http:app.example.com"；规则为空不限）
+# v0.9：可信反向代理/CDN 的 CIDR（仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For 作为访客 IP）
+# [access]
+# trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
 # [access.tunnels."tcp:2222"]
 # allow_cidrs = ["10.0.0.0/8", "192.168.0.0/16"]
 # deny_cidrs = ["10.1.0.0/16"]   # deny 优先；v4/v6 CIDR
@@ -126,7 +129,7 @@ dashboard_bind = "127.0.0.1"
 # timeout_secs = 5                        # 1..=30
 
 # v0.9：临时分享链接与访客会话（可选，默认关闭；变更需重启）
-# 管理：intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 [--max-uses N] [--label TEXT]
+# 管理：intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 [--max-uses N] [--label TEXT] [--path-prefix /docs]
 #       /api/v1/shares 与面板 Shares 页；目标隧道需在 [access.tunnels] 配置 require_share=true。
 # [share]
 # enabled = false

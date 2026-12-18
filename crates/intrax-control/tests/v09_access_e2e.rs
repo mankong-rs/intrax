@@ -163,7 +163,10 @@ async fn http_access_v2_and_inspector_capture() {
   let server_cfg = ServerConfig {
     token: "v09-token".into(),
     http_port: Some(http_port),
-    access: AccessConfig { tunnels },
+    access: AccessConfig {
+      tunnels,
+      ..Default::default()
+    },
     inspector: InspectorConfig {
       enabled: true,
       max_events: 50,
@@ -310,6 +313,7 @@ async fn share_link_redemption_session_and_revoke_e2e() {
       CreateShareInput {
         tunnel: "http:app.example.com".into(),
         label: Some("e2e".into()),
+        path_prefix: Some("/hello".into()),
         ttl_secs: 600,
         max_uses: Some(1),
         created_by: "admin".into(),
@@ -331,7 +335,10 @@ async fn share_link_redemption_session_and_revoke_e2e() {
   let server_cfg = ServerConfig {
     token: "share-token".into(),
     http_port: Some(http_port),
-    access: AccessConfig { tunnels },
+    access: AccessConfig {
+      tunnels,
+      ..Default::default()
+    },
     share: share_cfg,
     ..ServerConfig::default()
   };
@@ -375,6 +382,11 @@ async fn share_link_redemption_session_and_revoke_e2e() {
   );
   let resp = http_exchange(http_port, authed.as_bytes()).await;
   assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+  let outside = format!(
+    "GET /other HTTP/1.1\r\nHost: app.example.com\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+  );
+  let resp = http_exchange(http_port, outside.as_bytes()).await;
+  assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"), "resp={resp}");
 
   // 达到 max_uses=1 后再次兑换返回 410；会话仍有效直到撤销/过期
   let resp = http_exchange(http_port, redeem_req.as_bytes()).await;
@@ -413,7 +425,10 @@ async fn https_termination_method_policy_and_inspector_capture() {
   let server_cfg = ServerConfig {
     token: "https-v09".into(),
     https_port: Some(https_port),
-    access: AccessConfig { tunnels },
+    access: AccessConfig {
+      tunnels,
+      ..Default::default()
+    },
     inspector: InspectorConfig {
       enabled: true,
       max_events: 20,
@@ -528,6 +543,90 @@ async fn https_termination_method_policy_and_inspector_capture() {
       && e.decision == "allow"
       && e.path == "/ok"
       && e.query_stripped
+  }));
+
+  client_task.abort();
+  backend.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_proxy_uses_forwarded_for_for_acl_and_inspector() {
+  let certs = generate_test_certs();
+  let server_tls = server_tls_config(&certs).unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+  let backend = spawn_backend().await;
+  let http_port = free_port().await;
+  let mut tunnels = BTreeMap::new();
+  tunnels.insert(
+    "http:app.example.com".to_string(),
+    TunnelAccessRule {
+      deny_cidrs: vec!["203.0.113.9/32".into()],
+      ..Default::default()
+    },
+  );
+  let server_cfg = ServerConfig {
+    token: "proxy-token".into(),
+    http_port: Some(http_port),
+    access: AccessConfig {
+      tunnels,
+      trusted_proxies: vec!["127.0.0.1/32".into()],
+    },
+    inspector: InspectorConfig {
+      enabled: true,
+      max_events: 20,
+      capture_headers: false,
+      strip_query: true,
+    },
+    ..ServerConfig::default()
+  };
+  let server = Server::new(server_cfg);
+  let core = server.core_handle();
+  let inspector = server.inspector_handle();
+  tokio::spawn(server.run(Box::new(c_acc), Box::new(d_acc)));
+  let dialer = TcpDialer {
+    server_addr: ctrl_addr,
+    control_config: client_tls_config(&certs, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
+  };
+  let client_task = tokio::spawn(
+    Client::new(client_config("proxy-token", backend.addr.port())).run(Box::new(dialer)),
+  );
+  wait_route(&core, "app.example.com").await;
+
+  let denied = b"GET /blocked HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: close\r\n\r\n";
+  let resp = http_exchange(http_port, denied).await;
+  assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+
+  let allowed = b"GET /proxied HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 198.51.100.7\r\nConnection: close\r\n\r\n";
+  let resp = http_exchange(http_port, allowed).await;
+  assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+  let backend_req = backend.requests.lock().unwrap().last().cloned().unwrap();
+  assert!(
+    backend_req.contains("X-Forwarded-For: 198.51.100.7\r\n"),
+    "req={backend_req}"
+  );
+  assert!(
+    backend_req.contains("X-Real-IP: 198.51.100.7\r\n"),
+    "req={backend_req}"
+  );
+
+  let view = inspector.query(&InspectorQuery {
+    limit: 20,
+    ..Default::default()
+  });
+  assert!(view.events.iter().any(|e| {
+    e.decision == "deny_ip"
+      && e.status == Some(403)
+      && e.client_ip == "203.0.113.9"
+      && e.path == "/blocked"
+  }));
+  assert!(view.events.iter().any(|e| {
+    e.decision == "allow"
+      && e.status == Some(200)
+      && e.client_ip == "198.51.100.7"
+      && e.path == "/proxied"
   }));
 
   client_task.abort();
