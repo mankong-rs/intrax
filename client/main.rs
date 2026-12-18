@@ -126,6 +126,18 @@ async fn run(
   let shared_config = Arc::new(std::sync::RwLock::new(config.clone()));
   let token_handle = Arc::new(std::sync::RwLock::new(config.token.clone()));
   let client_auth = intrax_client_dashboard::auth_state_from_config(&config);
+  let telemetry = {
+    let st = state.clone();
+    let source: intrax_control::telemetry::MetricsSource =
+      Arc::new(move |_sys| intrax_control::telemetry::client_status_metrics(&st.snapshot()));
+    intrax_control::telemetry::spawn_telemetry_exporter(
+      config.telemetry.clone(),
+      "intrax-client",
+      source,
+      shutdown_rx.clone(),
+    )
+    .await
+  };
   // 启动时先验证证书/私钥可加载，并校验所有 server 端点配置。
   for server in config.effective_servers() {
     let transport = config.transport_for(&server);
@@ -151,8 +163,19 @@ async fn run(
       handle.clone(),
     ));
     let sr = shutdown_rx.clone();
+    let telemetry_for_dashboard = telemetry.clone();
     tokio::spawn(async move {
-      if let Err(e) = intrax_client_dashboard::serve(&bind, port, st, auth, Some(mgr), sr).await {
+      if let Err(e) = intrax_client_dashboard::serve(
+        &bind,
+        port,
+        st,
+        auth,
+        Some(mgr),
+        Some(telemetry_for_dashboard),
+        sr,
+      )
+      .await
+      {
         tracing::error!("client dashboard error: {e}");
       }
     });
@@ -223,6 +246,7 @@ async fn run(
     .with_config_handle(shared_config.clone())
     .with_token_handle(token_handle)
     .with_state(state)
+    .with_telemetry(telemetry)
     .with_commands(cmd_rx);
   let mut sr = shutdown_rx.clone();
   tokio::select! {
@@ -331,6 +355,9 @@ fn reload_client_config(
   }
   if new.linux != current.linux {
     return Err("client [linux] changes require restart".into());
+  }
+  if new.telemetry != current.telemetry {
+    return Err("client [telemetry] changes require restart".into());
   }
   let mut next = current.clone();
   next.server_addr = new.server_addr;

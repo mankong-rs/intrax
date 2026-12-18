@@ -2,6 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
+  AcmeCard,
   BuildInfoCard,
   CertificateCard,
   ConfigSummaryCard,
@@ -11,6 +12,7 @@ import {
   PeerCard,
   ServersCard,
   StorageCard,
+  TelemetryCard,
 } from "@/components/system-panels";
 import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
@@ -114,6 +116,10 @@ export function System() {
               }
         }
       />
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <AcmeCard acme={data.acme} />
+        <TelemetryCard telemetry={data.telemetry} />
+      </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CertificateCard certificates={data.certificates} />
         <StorageCard storage={data.storage} />

@@ -14,4 +14,5 @@ pub mod logbuf;
 pub mod registry;
 pub mod server;
 pub mod state;
+pub mod telemetry;
 pub mod udp;

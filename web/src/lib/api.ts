@@ -300,6 +300,37 @@ export interface StorageSnapshot {
   audit: StorageEntry;
 }
 
+export interface AcmeStatus {
+  enabled: boolean;
+  domains: string[];
+  directory_url: string;
+  renew_before_days: number;
+  last_attempt_at?: number | null;
+  last_success_at?: number | null;
+  last_error_at?: number | null;
+  last_error?: string | null;
+  renewals_success_total: number;
+  renewals_failure_total: number;
+  next_check_at?: number | null;
+}
+
+export interface TelemetryStatus {
+  enabled: boolean;
+  endpoint?: string | null;
+  service_name: string;
+  interval_secs: number;
+  timeout_secs: number;
+  metrics_exports_success_total: number;
+  metrics_exports_failure_total: number;
+  traces_exports_success_total: number;
+  traces_exports_failure_total: number;
+  spans_dropped_total: number;
+  last_export_at?: number | null;
+  last_success_at?: number | null;
+  last_error_at?: number | null;
+  last_error?: string | null;
+}
+
 export interface SystemInfo {
   build?: BuildInfo;
   host?: SystemHost | null;
@@ -318,6 +349,8 @@ export interface SystemInfo {
   peer?: SystemPeer | null;
   certificates?: CertificateInfo[] | null;
   storage?: StorageSnapshot | null;
+  acme?: AcmeStatus | null;
+  telemetry?: TelemetryStatus | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {

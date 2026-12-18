@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use intrax_control::state::{ClientState, ClientStatus, LinuxProbeDetail, LogEntry, TunnelStatus};
+use intrax_control::telemetry::{TelemetryHandle, TelemetryStatusSnapshot};
 use intrax_core::config::DashboardRole;
 pub use intrax_dashboard_web::AuthState as ClientAuthState;
 use intrax_dashboard_web::{AuthRole, AuthState, Principal, TokenSpec, with_assets, with_auth};
@@ -24,6 +25,7 @@ struct AppState {
   client: Arc<ClientState>,
   manager: Option<Arc<ClientManager>>,
   sampler: SystemSampler,
+  telemetry: Option<TelemetryHandle>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -341,6 +343,7 @@ struct SystemView {
   failover: intrax_control::state::FailoverStatus,
   peer: PeerView,
   certificates: Vec<intrax_io::cert::CertificateInfo>,
+  telemetry: Option<TelemetryStatusSnapshot>,
 }
 
 async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
@@ -413,6 +416,7 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
       last_pong_at: snap.last_pong_at,
     },
     certificates: s.client.certificates(),
+    telemetry: s.telemetry.as_ref().map(|t| t.snapshot()),
   })
 }
 
@@ -582,6 +586,9 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
     &s.client.certificates(),
     now,
   ));
+  if let Some(telemetry) = &s.telemetry {
+    text.push_str(&telemetry.render_prometheus());
+  }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
 
@@ -607,6 +614,7 @@ pub async fn serve(
   state: Arc<ClientState>,
   auth: AuthState,
   manager: Option<Arc<ClientManager>>,
+  telemetry: Option<TelemetryHandle>,
   mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
   let sampler: SystemSampler = tokio::task::spawn_blocking(SystemSampler::new)
@@ -626,6 +634,7 @@ pub async fn serve(
     client: state,
     manager,
     sampler,
+    telemetry,
   };
   let app = with_auth(
     with_assets(
@@ -688,6 +697,7 @@ mod tests {
       client: state.clone(),
       manager: None,
       sampler: SystemSampler::default(),
+      telemetry: None,
     };
     let resp = readyz_handler(State(app)).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -696,6 +706,7 @@ mod tests {
       client: state.clone(),
       manager: None,
       sampler: SystemSampler::default(),
+      telemetry: None,
     };
     let resp = readyz_handler(State(app)).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -708,6 +719,7 @@ mod tests {
       client: state,
       manager: None,
       sampler: SystemSampler::default(),
+      telemetry: None,
     };
     let resp = readyz_handler(State(app)).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -735,6 +747,7 @@ mod tests {
       client: state,
       manager: None,
       sampler: SystemSampler::default(),
+      telemetry: None,
     };
     let Json(view) = system_handler(State(app)).await;
     let text = serde_json::to_string(&view).unwrap();

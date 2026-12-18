@@ -43,6 +43,7 @@ use crate::audit::{AuditEvent, AuditLog};
 use crate::client_auth::{AuthRegistry, ClientRecord};
 use crate::handshake::{negotiate_hello, negotiate_hello_no_token};
 use crate::registry::TunnelRegistry;
+use crate::telemetry::TelemetryHandle;
 use crate::udp::udp_tunnel_server;
 
 pub fn metrics_id(key: &TunnelKey) -> String {
@@ -382,6 +383,7 @@ pub struct ServerCore {
   mux_conn_counts: Arc<std::sync::Mutex<HashMap<u64, u32>>>,
   mux_next_conn_id: Arc<AtomicU64>,
   acme_challenges: AcmeChallengeStore,
+  telemetry: Option<TelemetryHandle>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -588,9 +590,20 @@ impl ServerCore {
       map: self.active_flows.clone(),
       owner: owner.clone(),
     };
+    let mut flow_span = self.telemetry.as_ref().and_then(|t| t.span("flow.relay"));
+    if let Some(span) = flow_span.as_mut() {
+      span.add_attr("tunnel", id.clone());
+      span.add_attr("owner", owner.clone());
+      if let Some(cid) = &client_id {
+        span.add_attr("client_id", cid.clone());
+      }
+    }
     let (sid, outbound, rx) = match self.begin_flow(&key).await {
       Ok(v) => v,
       Err(e) => {
+        if let Some(span) = flow_span.as_mut() {
+          span.set_failed(true);
+        }
         tracing::warn!("begin flow for {key:?} failed: {e}");
         return;
       }
@@ -614,6 +627,9 @@ impl ServerCore {
         }
         if let Some(c) = &ccounters {
           c.flow_ended(true);
+        }
+        if let Some(span) = flow_span.as_mut() {
+          span.set_failed(true);
         }
         self.pending.lock().await.remove(&sid);
         tracing::warn!("flow {sid} timed out waiting data stream");
@@ -661,6 +677,10 @@ impl ServerCore {
               .runtime
               .linux_fastpath_fallback(LinuxFallbackReason::SpliceUnsupported);
           }
+          if let Some(span) = flow_span.as_mut() {
+            span.add_attr("fastpath", "splice");
+            span.set_failed(res.is_err());
+          }
           if let Some(c) = &tcounters {
             c.flow_ended(res.is_err());
           }
@@ -680,6 +700,9 @@ impl ServerCore {
         boxed
       }
     };
+    if let Some(span) = flow_span.as_mut() {
+      span.add_attr("fastpath", if is_ktls { "ktls_copy" } else { "userspace" });
+    }
     if is_ktls {
       self
         .runtime
@@ -706,6 +729,9 @@ impl ServerCore {
     };
     let dw: Box<dyn DataWrite> = Box::new(CountingWrite::new(dw, ingress_targets));
     let res = relay_halves(dr, dw, fallback_socket, prefix).await;
+    if let Some(span) = flow_span.as_mut() {
+      span.set_failed(res.is_err());
+    }
     if let Some(c) = &tcounters {
       c.flow_ended(res.is_err());
     }
@@ -857,7 +883,14 @@ impl ServerCore {
 
   /// 校验并接管一条 mux 数据连接，把入站逻辑流按 pending stream_id 路由给业务流程。
   async fn handle_mux_incoming(&self, incoming: MuxServerHandshake) {
+    let mut mux_span = self
+      .telemetry
+      .as_ref()
+      .and_then(|t| t.span("mux.connection"));
     let session_id = incoming.bind.session_id;
+    if let Some(span) = mux_span.as_mut() {
+      span.add_attr("session_id", session_id.to_string());
+    }
     let session = self.mux_sessions.read().await.get(&session_id).cloned();
     let authorized = match &session {
       Some(info) => {
@@ -868,6 +901,10 @@ impl ServerCore {
     };
     let Some(session) = session.filter(|_| authorized) else {
       self.runtime.mux_auth_failure();
+      if let Some(span) = mux_span.as_mut() {
+        span.set_failed(true);
+        span.add_attr("reason", "auth");
+      }
       tracing::warn!(
         "mux bind rejected: unknown session or invalid token (session_id={session_id})"
       );
@@ -888,6 +925,10 @@ impl ServerCore {
       }
     };
     if over_limit {
+      if let Some(span) = mux_span.as_mut() {
+        span.set_failed(true);
+        span.add_attr("reason", "connection_limit");
+      }
       tracing::warn!("mux bind rejected: connection limit reached (session_id={session_id})");
       incoming.reject(MUX_ERR_CANCELLED).await;
       return;
@@ -902,6 +943,10 @@ impl ServerCore {
     let mut conn = match incoming.accept(conn_id, options).await {
       Ok(c) => c,
       Err(e) => {
+        if let Some(span) = mux_span.as_mut() {
+          span.set_failed(true);
+          span.add_attr("reason", "accept");
+        }
         tracing::warn!("mux bind accept failed (session_id={session_id}): {e}");
         self.dec_mux_connections(session_id);
         return;
@@ -966,6 +1011,7 @@ impl ServerCore {
   }
 
   async fn handle_control(self, mut control: Box<dyn ControlChannel>) -> Result<(), IoError> {
+    let mut session_span = self.telemetry.as_ref().and_then(|t| t.span("session"));
     let peer_ip = control.peer_addr().map(|a| a.ip());
     let peer_fingerprint = control.peer_cert_fingerprint();
     if let Some(ip) = peer_ip
@@ -1533,6 +1579,14 @@ impl ServerCore {
     } else {
       "eof"
     };
+    if let Some(span) = session_span.as_mut() {
+      span.add_attr("session_id", session_id.to_string());
+      if let Some(cid) = &client_id {
+        span.add_attr("client_id", cid.clone());
+      }
+      span.add_attr("reason", reason);
+      span.set_failed(result.is_err());
+    }
     self.audit(
       "session.disconnect",
       "system",
@@ -1771,8 +1825,15 @@ impl Server {
         mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         mux_next_conn_id: Arc::new(AtomicU64::new(1)),
         acme_challenges: AcmeChallengeStore::new(),
+        telemetry: None,
       },
     })
+  }
+
+  /// 挂载可选 OpenTelemetry span 导出句柄。
+  pub fn with_telemetry(mut self, telemetry: TelemetryHandle) -> Self {
+    self.core.telemetry = Some(telemetry);
+    self
   }
 
   /// 共享 ACME HTTP-01 挑战表（后台续期任务写入、HTTP 路由读取）。
@@ -2026,6 +2087,7 @@ mod session_tests {
       mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
       mux_next_conn_id: Arc::new(AtomicU64::new(1)),
       acme_challenges: AcmeChallengeStore::new(),
+      telemetry: None,
     }
   }
 

@@ -423,6 +423,31 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   } else {
     None
   };
+  let telemetry = {
+    let rt_metrics = runtime_metrics.clone();
+    let registry = metrics.clone();
+    let acme_for_tel = acme_status.clone();
+    let source: intrax_control::telemetry::MetricsSource = Arc::new(move |_sys| {
+      let mut out = intrax_control::telemetry::runtime_metrics_points(
+        &rt_metrics.snapshot(),
+        &rt_metrics.fastpath_snapshot(),
+      );
+      out.extend(intrax_control::telemetry::registry_metrics(
+        &registry.snapshot(),
+      ));
+      if let Some(acme) = &acme_for_tel {
+        out.extend(intrax_control::telemetry::acme_metrics(&acme.snapshot()));
+      }
+      out
+    });
+    intrax_control::telemetry::spawn_telemetry_exporter(
+      config.telemetry.clone(),
+      "intrax-server",
+      source,
+      shutdown_rx.clone(),
+    )
+    .await
+  };
   if let Some(status) = &acme_status {
     let store = intrax_control::acme::AcmeChallengeStore::new();
     intrax_control::acme::ensure_startup_certificate(
@@ -433,6 +458,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       status,
       audit.as_ref(),
       alerts.as_ref(),
+      Some(&telemetry),
     )
     .await
     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -478,10 +504,25 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup())?;
     let rt = runtime.clone();
+    let tel = telemetry.clone();
     tokio::spawn(async move {
       while hup.recv().await.is_some() {
         let rt = rt.clone();
-        match tokio::task::spawn_blocking(move || rt.reload("system")).await {
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || rt.reload("system")).await;
+        let outcome = match &result {
+          Ok(Ok(_)) => "ok",
+          _ => "error",
+        };
+        tel.record_span(
+          "config.reload",
+          started.elapsed(),
+          vec![
+            ("actor".into(), "system".into()),
+            ("outcome".into(), outcome.into()),
+          ],
+        );
+        match result {
           Ok(Ok(report)) => tracing::info!(
             "config reloaded: changed={:?} warnings={:?}",
             report.changed,
@@ -569,7 +610,8 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_control_reload(control_reload.clone())
     .with_metrics(metrics.clone())
     .with_limiter(limiter.clone())
-    .with_runtime_metrics(runtime_metrics.clone());
+    .with_runtime_metrics(runtime_metrics.clone())
+    .with_telemetry(telemetry.clone());
   if let Some(ledger) = &ledger {
     server = server.with_ledger(ledger.clone());
   }
@@ -607,6 +649,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       status,
       audit.clone(),
       alerts.clone(),
+      Some(telemetry.clone()),
       on_renewed,
       shutdown_rx.clone(),
     );
@@ -633,6 +676,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       certificates,
       alerts: alerts.clone(),
       acme: acme_status.clone(),
+      telemetry: Some(telemetry.clone()),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {

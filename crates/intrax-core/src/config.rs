@@ -397,6 +397,76 @@ impl AlertsConfig {
   }
 }
 
+pub const DEFAULT_TELEMETRY_INTERVAL_SECS: u64 = 15;
+pub const DEFAULT_TELEMETRY_TIMEOUT_SECS: u64 = 5;
+
+/// v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出配置（server/client；默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryConfig {
+  pub enabled: bool,
+  pub otlp_endpoint: Option<String>,
+  pub service_name: Option<String>,
+  pub interval_secs: u64,
+  pub timeout_secs: u64,
+}
+
+impl Default for TelemetryConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      otlp_endpoint: None,
+      service_name: None,
+      interval_secs: DEFAULT_TELEMETRY_INTERVAL_SECS,
+      timeout_secs: DEFAULT_TELEMETRY_TIMEOUT_SECS,
+    }
+  }
+}
+
+impl TelemetryConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if self.interval_secs == 0 || self.interval_secs > 3600 {
+      return Err(IntraxError::InvalidData(
+        "telemetry.interval_secs must be 1..=3600".into(),
+      ));
+    }
+    if self.timeout_secs == 0 || self.timeout_secs > 30 {
+      return Err(IntraxError::InvalidData(
+        "telemetry.timeout_secs must be 1..=30".into(),
+      ));
+    }
+    if let Some(name) = &self.service_name
+      && (name.is_empty()
+        || name.len() > 128
+        || !name
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    {
+      return Err(IntraxError::InvalidData(
+        "telemetry.service_name must be 1..=128 [A-Za-z0-9._-]".into(),
+      ));
+    }
+    if let Some(endpoint) = &self.otlp_endpoint
+      && (!(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
+        || endpoint.chars().any(char::is_whitespace))
+    {
+      return Err(IntraxError::InvalidData(
+        "telemetry.otlp_endpoint must be a http(s) URL".into(),
+      ));
+    }
+    if self.enabled
+      && self
+        .otlp_endpoint
+        .as_deref()
+        .is_none_or(|endpoint| endpoint.trim().is_empty())
+    {
+      return Err(IntraxError::InvalidData(
+        "telemetry.otlp_endpoint required when telemetry.enabled=true".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
 /// 默认 ACME directory（Let's Encrypt production）。
 pub const DEFAULT_ACME_DIRECTORY_URL: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const DEFAULT_ACME_STORAGE_DIR: &str = "acme";
@@ -589,6 +659,8 @@ pub struct ServerConfig {
   pub linux: LinuxConfig,
   /// v0.8：ACME HTTP-01 自动证书（仅 HTTPS 访客终结；默认关闭）。
   pub acme: AcmeConfig,
+  /// v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭）。
+  pub telemetry: TelemetryConfig,
 }
 
 impl Default for ServerConfig {
@@ -626,6 +698,7 @@ impl Default for ServerConfig {
       audit_max_files: DEFAULT_AUDIT_MAX_FILES,
       linux: LinuxConfig::default(),
       acme: AcmeConfig::default(),
+      telemetry: TelemetryConfig::default(),
     }
   }
 }
@@ -656,6 +729,7 @@ impl ServerConfig {
     self.auth.validate()?;
     self.access.validate()?;
     self.acme.validate()?;
+    self.telemetry.validate()?;
     if self.acme.enabled {
       if self.http_port.is_none() {
         return Err(IntraxError::InvalidData(
@@ -933,6 +1007,8 @@ pub struct ClientConfig {
   pub data_mux_streams: u32,
   /// Linux 平台加速开关。
   pub linux: LinuxConfig,
+  /// v0.8：可选 OpenTelemetry OTLP/HTTP JSON 导出（默认关闭）。
+  pub telemetry: TelemetryConfig,
 }
 
 impl Default for ClientConfig {
@@ -960,6 +1036,7 @@ impl Default for ClientConfig {
       data_mux_connections: DEFAULT_DATA_MUX_CONNECTIONS,
       data_mux_streams: DEFAULT_DATA_MUX_STREAMS,
       linux: LinuxConfig::default(),
+      telemetry: TelemetryConfig::default(),
     }
   }
 }
@@ -990,6 +1067,7 @@ impl ClientConfig {
   pub fn validate(&self) -> Result<(), IntraxError> {
     validate_dashboard_tokens(&self.dashboard_tokens)?;
     self.alerts.validate()?;
+    self.telemetry.validate()?;
     validate_data_mux(
       self.data_mux,
       self.data_mux_connections,

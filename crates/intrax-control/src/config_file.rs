@@ -3,7 +3,7 @@ use intrax_core::config::{
   DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS, DEFAULT_DATA_MUX_STREAMS,
   DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS, DashboardRole,
   DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig, LimitsConfig,
-  LinuxConfig, LinuxToggle, ServerEndpoint, TunnelAccessRule,
+  LinuxConfig, LinuxToggle, ServerEndpoint, TelemetryConfig, TunnelAccessRule,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -198,6 +198,34 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
   Ok(cfg)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub otlp_endpoint: Option<String>,
+  #[serde(default)]
+  pub service_name: Option<String>,
+  #[serde(default)]
+  pub interval_secs: Option<u64>,
+  #[serde(default)]
+  pub timeout_secs: Option<u64>,
+}
+
+fn parse_telemetry(t: TelemetryToml) -> Result<TelemetryConfig, String> {
+  let d = TelemetryConfig::default();
+  let cfg = TelemetryConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    otlp_endpoint: t.otlp_endpoint,
+    service_name: t.service_name,
+    interval_secs: t.interval_secs.unwrap_or(d.interval_secs),
+    timeout_secs: t.timeout_secs.unwrap_or(d.timeout_secs),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
 fn parse_auth(t: AuthToml) -> Result<AuthConfig, String> {
   let mode = match t.mode.as_deref() {
     None => AuthMode::default(),
@@ -314,6 +342,8 @@ pub struct ServerToml {
   pub linux: LinuxToml,
   #[serde(default)]
   pub acme: AcmeToml,
+  #[serde(default)]
+  pub telemetry: TelemetryToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -393,6 +423,8 @@ pub struct ClientToml {
   pub data_mux_streams: Option<u32>,
   #[serde(default)]
   pub linux: LinuxToml,
+  #[serde(default)]
+  pub telemetry: TelemetryToml,
 }
 
 #[derive(Deserialize)]
@@ -494,6 +526,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     audit_max_files: t.audit_max_files.unwrap_or(DEFAULT_AUDIT_MAX_FILES),
     linux: parse_linux(t.linux)?,
     acme: parse_acme(t.acme)?,
+    telemetry: parse_telemetry(t.telemetry)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -601,6 +634,7 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
       .unwrap_or(DEFAULT_DATA_MUX_CONNECTIONS),
     data_mux_streams: t.data_mux_streams.unwrap_or(DEFAULT_DATA_MUX_STREAMS),
     linux: parse_linux(t.linux)?,
+    telemetry: parse_telemetry(t.telemetry)?,
   };
   config.validate().map_err(|e| e.to_string())?;
   Ok((config, transport))
@@ -1315,5 +1349,47 @@ public_port = 2222
     assert!(parse_server_toml(&format!("{missing_http}\n{acme}")).is_err());
     let missing_https = SERVER_TOML.replace("https_port = 8443\n", "");
     assert!(parse_server_toml(&format!("{missing_https}\n{acme}")).is_err());
+  }
+
+  #[test]
+  fn parse_telemetry_config_and_validation() {
+    let server = format!(
+      "{SERVER_TOML}\n[telemetry]\nenabled = true\notlp_endpoint = \"https://collector.example.com:4318\"\nservice_name = \"intrax-edge\"\ninterval_secs = 30\ntimeout_secs = 8\n"
+    );
+    let (cfg, _) = parse_server_toml(&server).unwrap();
+    assert!(cfg.telemetry.enabled);
+    assert_eq!(
+      cfg.telemetry.otlp_endpoint.as_deref(),
+      Some("https://collector.example.com:4318")
+    );
+    assert_eq!(cfg.telemetry.service_name.as_deref(), Some("intrax-edge"));
+    assert_eq!(cfg.telemetry.interval_secs, 30);
+    assert_eq!(cfg.telemetry.timeout_secs, 8);
+
+    let client = CLIENT_TOML.replace(
+      "[[tunnels]]",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\n[[tunnels]]",
+    );
+    let (ccfg, _) = parse_client_toml(&client).unwrap();
+    assert!(ccfg.telemetry.enabled);
+    assert_eq!(ccfg.telemetry.interval_secs, 15);
+    assert_eq!(ccfg.telemetry.timeout_secs, 5);
+
+    let (defaults, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(!defaults.telemetry.enabled);
+    assert!(defaults.telemetry.otlp_endpoint.is_none());
+
+    for case in [
+      "[telemetry]\nenabled = true\n",
+      "[telemetry]\notlp_endpoint = \"ftp://collector\"\n",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\ninterval_secs = 0\n",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\ntimeout_secs = 31\n",
+      "[telemetry]\nenabled = true\notlp_endpoint = \"https://x\"\nservice_name = \"bad name\"\n",
+    ] {
+      assert!(
+        parse_server_toml(&format!("{SERVER_TOML}\n{case}")).is_err(),
+        "expected error for {case}"
+      );
+    }
   }
 }

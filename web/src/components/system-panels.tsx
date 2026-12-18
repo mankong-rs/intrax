@@ -12,6 +12,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type {
+  AcmeStatus,
   BuildInfo,
   CertificateInfo,
   ClientSystemConfig,
@@ -24,6 +25,7 @@ import type {
   SystemPeer,
   SystemPeers,
   SystemProcess,
+  TelemetryStatus,
   FastpathFlows,
   FastpathFallbacks,
 } from "@/lib/api";
@@ -556,6 +558,107 @@ export function MuxCard({
             <Field label="auth failures" value={String(status.auth_failures)} />
           ) : null}
         </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function AcmeCard({ acme }: { acme?: AcmeStatus | null }) {
+  if (!acme) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>ACME 自动证书</CardTitle>
+        <CardDescription>HTTP-01 自动签发/续期，续期成功后热替换 HTTPS 终结证书。</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className={acme.enabled ? OK : undefined}>
+            {acme.enabled ? "enabled" : "disabled"}
+          </Badge>
+          <Badge variant="outline" className="font-mono">
+            renew_before={acme.renew_before_days}d
+          </Badge>
+        </div>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+          <Field label="domains" value={acme.domains.join(", ") || "—"} />
+          <Field label="directory" value={acme.directory_url} />
+          <Field
+            label="renewals"
+            value={`${acme.renewals_success_total} ok / ${acme.renewals_failure_total} failed`}
+          />
+          <Field
+            label="last success"
+            value={
+              acme.last_success_at ? new Date(acme.last_success_at * 1000).toLocaleString() : "—"
+            }
+          />
+          <Field
+            label="last attempt"
+            value={
+              acme.last_attempt_at ? new Date(acme.last_attempt_at * 1000).toLocaleString() : "—"
+            }
+          />
+          <Field
+            label="next check"
+            value={acme.next_check_at ? new Date(acme.next_check_at * 1000).toLocaleString() : "—"}
+          />
+        </div>
+        {acme.last_error ? (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 font-mono text-xs text-destructive">
+            {acme.last_error}
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function TelemetryCard({ telemetry }: { telemetry?: TelemetryStatus | null }) {
+  if (!telemetry) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>OpenTelemetry 导出</CardTitle>
+        <CardDescription>
+          可选 OTLP/HTTP JSON 指标与 span 导出（默认关闭；不替代 Prometheus）。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className={telemetry.enabled ? OK : undefined}>
+            {telemetry.enabled ? "enabled" : "disabled"}
+          </Badge>
+          <Badge variant="outline" className="font-mono">
+            interval={telemetry.interval_secs}s timeout={telemetry.timeout_secs}s
+          </Badge>
+        </div>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+          <Field label="endpoint" value={telemetry.endpoint ?? "—"} />
+          <Field label="service" value={telemetry.service_name} />
+          <Field
+            label="metrics exports"
+            value={`${telemetry.metrics_exports_success_total} ok / ${telemetry.metrics_exports_failure_total} failed`}
+          />
+          <Field
+            label="traces exports"
+            value={`${telemetry.traces_exports_success_total} ok / ${telemetry.traces_exports_failure_total} failed`}
+          />
+          <Field label="spans dropped" value={String(telemetry.spans_dropped_total)} />
+          <Field
+            label="last success"
+            value={
+              telemetry.last_success_at
+                ? new Date(telemetry.last_success_at * 1000).toLocaleString()
+                : "—"
+            }
+          />
+        </div>
+        {telemetry.last_error ? (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 font-mono text-xs text-destructive">
+            {telemetry.last_error}
+          </div>
+        ) : null}
       </CardContent>
     </Card>
   );

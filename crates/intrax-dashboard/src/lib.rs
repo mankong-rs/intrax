@@ -18,6 +18,7 @@ use intrax_control::acme::{AcmeStatus, AcmeStatusSnapshot};
 use intrax_control::alerts::AlertDispatcher;
 use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
 use intrax_control::state::LinuxProbeDetail;
+use intrax_control::telemetry::{TelemetryHandle, TelemetryStatusSnapshot};
 use intrax_core::ServerConfig;
 use intrax_dashboard_web::{with_assets, with_auth};
 use intrax_io::cert::CertificateInfo;
@@ -66,6 +67,7 @@ struct AppState {
   certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
   alerts: Option<AlertDispatcher>,
   acme: Option<Arc<AcmeStatus>>,
+  telemetry: Option<TelemetryHandle>,
 }
 
 fn now_ts() -> u64 {
@@ -92,6 +94,7 @@ pub struct DashboardCtx {
   pub certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
   pub alerts: Option<AlertDispatcher>,
   pub acme: Option<Arc<AcmeStatus>>,
+  pub telemetry: Option<TelemetryHandle>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -124,6 +127,7 @@ pub async fn serve(
     certificates: ctx.certificates,
     alerts: ctx.alerts,
     acme: ctx.acme,
+    telemetry: ctx.telemetry,
   };
 
   let hs = state.clone();
@@ -239,6 +243,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(acme) = &state.acme {
     text.push_str(&acme.render_prometheus());
+  }
+  if let Some(telemetry) = &state.telemetry {
+    text.push_str(&telemetry.render_prometheus());
   }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
@@ -843,6 +850,7 @@ struct SystemView {
   certificates: Vec<CertificateInfo>,
   storage: StorageSnapshot,
   acme: Option<AcmeStatusSnapshot>,
+  telemetry: Option<TelemetryStatusSnapshot>,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -948,6 +956,7 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
       .clone(),
     storage: storage_snapshot(cfg.ledger_dir.as_deref(), cfg.audit_log.as_deref()),
     acme: state.acme.as_ref().map(|a| a.snapshot()),
+    telemetry: state.telemetry.as_ref().map(|t| t.snapshot()),
   })
 }
 
@@ -1151,7 +1160,24 @@ async fn reload_handler(
     return (StatusCode::NOT_IMPLEMENTED, "config reload not enabled").into_response();
   };
   let actor = principal.name;
-  match tokio::task::spawn_blocking(move || runtime.reload(&actor)).await {
+  let telemetry = state.telemetry.clone();
+  let started = std::time::Instant::now();
+  let result = tokio::task::spawn_blocking(move || runtime.reload(&actor)).await;
+  if let Some(telemetry) = telemetry {
+    let outcome = match &result {
+      Ok(Ok(_)) => "ok",
+      _ => "error",
+    };
+    telemetry.record_span(
+      "config.reload",
+      started.elapsed(),
+      vec![
+        ("actor".into(), "dashboard".into()),
+        ("outcome".into(), outcome.into()),
+      ],
+    );
+  }
+  match result {
     Ok(Ok(report)) => Json(report).into_response(),
     Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1646,6 +1672,7 @@ mod tests {
       certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
       alerts: None,
       acme: None,
+      telemetry: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1704,6 +1731,7 @@ mod tests {
       certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
       alerts: None,
       acme: None,
+      telemetry: None,
     }
   }
 

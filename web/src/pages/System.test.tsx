@@ -101,6 +101,35 @@ describe("System page", () => {
           ledger: { enabled: true, ready: true, files: 3, bytes: 4096, backups: 0 },
           audit: { enabled: true, ready: true, files: 3, bytes: 2048, backups: 2 },
         },
+        acme: {
+          enabled: true,
+          domains: ["app.example.com"],
+          directory_url: "https://acme-staging-v02.api.letsencrypt.org/directory",
+          renew_before_days: 30,
+          last_attempt_at: 1900000000,
+          last_success_at: 1900000000,
+          last_error_at: null,
+          last_error: null,
+          renewals_success_total: 2,
+          renewals_failure_total: 0,
+          next_check_at: 1900003600,
+        },
+        telemetry: {
+          enabled: true,
+          endpoint: "http://127.0.0.1:4318",
+          service_name: "intrax-server",
+          interval_secs: 15,
+          timeout_secs: 5,
+          metrics_exports_success_total: 4,
+          metrics_exports_failure_total: 0,
+          traces_exports_success_total: 3,
+          traces_exports_failure_total: 0,
+          spans_dropped_total: 0,
+          last_export_at: 1900000000,
+          last_success_at: 1900000000,
+          last_error_at: null,
+          last_error: null,
+        },
         runtime: {
           sessions_online: 1,
           handshake_failures_total: 0,
@@ -143,6 +172,12 @@ describe("System page", () => {
     expect(await screen.findByText("剩余 10 天")).toBeInTheDocument();
     expect(await screen.findByText("即将到期")).toBeInTheDocument();
     expect(await screen.findByText("账本与审计存储")).toBeInTheDocument();
+    expect(await screen.findByText("ACME 自动证书")).toBeInTheDocument();
+    expect(await screen.findByText("app.example.com")).toBeInTheDocument();
+    expect(await screen.findByText("2 ok / 0 failed")).toBeInTheDocument();
+    expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
+    expect(await screen.findByText("http://127.0.0.1:4318")).toBeInTheDocument();
+    expect(await screen.findByText("4 ok / 0 failed")).toBeInTheDocument();
     unmount();
   });
 
@@ -209,6 +244,22 @@ describe("System page", () => {
             at: 1900000000,
           },
         },
+        telemetry: {
+          enabled: false,
+          endpoint: null,
+          service_name: "intrax-client",
+          interval_secs: 15,
+          timeout_secs: 5,
+          metrics_exports_success_total: 0,
+          metrics_exports_failure_total: 0,
+          traces_exports_success_total: 0,
+          traces_exports_failure_total: 0,
+          spans_dropped_total: 0,
+          last_export_at: null,
+          last_success_at: null,
+          last_error_at: null,
+          last_error: null,
+        },
       }),
     );
     const { unmount } = render(<System />);
@@ -217,6 +268,8 @@ describe("System page", () => {
     expect(await screen.findByText("backup")).toBeInTheDocument();
     expect(await screen.findByText(/primary → backup/)).toBeInTheDocument();
     expect(await screen.findByText("data_mux=auto")).toBeInTheDocument();
+    expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
+    expect(await screen.findByText("disabled")).toBeInTheDocument();
     unmount();
   });
 

@@ -442,6 +442,11 @@ impl RuntimeConfig {
     warn(new.linux != stored.linux, "linux", &mut report.warnings);
     warn(new.acme != stored.acme, "acme", &mut report.warnings);
     warn(
+      new.telemetry != stored.telemetry,
+      "telemetry",
+      &mut report.warnings,
+    );
+    warn(
       new.data_mux != stored.data_mux,
       "data_mux",
       &mut report.warnings,

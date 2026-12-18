@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use crate::handshake::client_capabilities;
 use crate::server::metrics_id;
 use crate::state::{ClientState, ConnectionState, now_unix};
+use crate::telemetry::{TelemetryHandle, TelemetrySpanGuard};
 use crate::udp::udp_client_bridge;
 
 const REGISTER_RETRIES: u32 = 10;
@@ -92,21 +93,29 @@ impl ClientHandle {
 struct ClientFlowGuard {
   counters: Option<Arc<intrax_metrics::Counters>>,
   failed: bool,
+  span: Option<TelemetrySpanGuard>,
 }
 
 impl ClientFlowGuard {
-  fn start(counters: Option<Arc<intrax_metrics::Counters>>) -> Self {
+  fn start(
+    counters: Option<Arc<intrax_metrics::Counters>>,
+    span: Option<TelemetrySpanGuard>,
+  ) -> Self {
     if let Some(c) = &counters {
       c.flow_started();
     }
     Self {
       counters,
       failed: true,
+      span,
     }
   }
 
   fn succeed(&mut self) {
     self.failed = false;
+    if let Some(span) = self.span.as_mut() {
+      span.set_failed(false);
+    }
   }
 }
 
@@ -114,6 +123,9 @@ impl Drop for ClientFlowGuard {
   fn drop(&mut self) {
     if let Some(c) = &self.counters {
       c.flow_ended(self.failed);
+    }
+    if let Some(mut span) = self.span.take() {
+      span.set_failed(self.failed);
     }
   }
 }
@@ -142,6 +154,7 @@ pub struct Client {
   failback_after: Duration,
   state: Option<Arc<ClientState>>,
   cmd_rx: Option<mpsc::UnboundedReceiver<ClientCommand>>,
+  telemetry: Option<TelemetryHandle>,
   /// 当前期望配置；面板修改和删除在重连后仍然有效。
   desired_specs: std::sync::Mutex<Vec<TunnelSpec>>,
 }
@@ -159,8 +172,15 @@ impl Client {
       failback_after: DEFAULT_FAILBACK_STABLE,
       state: None,
       cmd_rx: None,
+      telemetry: None,
       desired_specs: std::sync::Mutex::new(desired_specs),
     }
+  }
+
+  /// 挂载可选 OpenTelemetry span 导出句柄。
+  pub fn with_telemetry(mut self, telemetry: TelemetryHandle) -> Self {
+    self.telemetry = Some(telemetry);
+    self
   }
 
   /// 使用共享 token 句柄（客户端 SIGHUP 热轮换注册 token 后新会话生效）。
@@ -364,6 +384,11 @@ impl Client {
           if let Some(s) = &self.state {
             s.record_failover(&server.name, &servers[next].name, "connect_failed");
           }
+          if let Some(mut span) = self.telemetry.as_ref().and_then(|t| t.span("failover")) {
+            span.add_attr("from", server.name.clone());
+            span.add_attr("to", servers[next].name.clone());
+            span.add_attr("reason", "connect_failed");
+          }
           tracing::warn!(
             "failover server {} -> {} after {fail_streak} consecutive failures",
             server.name,
@@ -397,6 +422,12 @@ impl Client {
     connected: &AtomicBool,
     better_servers: &[ServerEndpoint],
   ) -> Result<SessionExit, IoError> {
+    let mut session_span = self.telemetry.as_ref().and_then(|t| t.span("session"));
+    if let Some(span) = session_span.as_mut() {
+      span.add_attr("server", server.name.clone());
+      span.add_attr("addr", server.addr.clone());
+      span.add_attr("port", server.port.to_string());
+    }
     let cfg = self.current_config();
     let transport = cfg.transport_for(server);
     let linux_cfg = cfg.linux;
@@ -414,6 +445,10 @@ impl Client {
       }
     };
     let session_id = resp.session_id;
+    if let Some(span) = session_span.as_mut() {
+      span.add_attr("session_id", session_id.to_string());
+      span.add_attr("transport", transport_name(transport));
+    }
     if let Some(e) = resp.error {
       return Err(IoError::Protocol(IntraxError::InvalidData(format!(
         "handshake rejected: code={} msg={}",
@@ -580,7 +615,12 @@ impl Client {
                   .state
                   .as_ref()
                   .and_then(|s| s.metrics().tunnel(&metrics_id(&tunnel_key)));
-                let flow_guard = ClientFlowGuard::start(counters.clone());
+                let mut flow_span = self.telemetry.as_ref().and_then(|t| t.span("flow.relay"));
+                if let Some(span) = flow_span.as_mut() {
+                  span.add_attr("tunnel", metrics_id(&tunnel_key));
+                  span.add_attr("stream_id", stream_id.to_string());
+                }
+                let flow_guard = ClientFlowGuard::start(counters.clone(), flow_span);
                 let open_result = control
                   .open_data(stream_id, &tunnel_key, spec.tunnel_type)
                   .await;
