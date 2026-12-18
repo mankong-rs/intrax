@@ -955,7 +955,15 @@ impl ServerCore {
     let now = now_unix();
     let transition = {
       let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
-      rt.record_probe(&key, &member.owner, now, ok, reason.as_deref(), &self.lb)
+      rt.record_probe(
+        &key,
+        &member.owner,
+        now,
+        ok,
+        reason.as_deref(),
+        elapsed_ms,
+        &self.lb,
+      )
     };
     if ok {
       tracing::debug!(

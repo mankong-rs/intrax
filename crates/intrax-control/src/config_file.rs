@@ -3,9 +3,10 @@ use intrax_core::config::{
   CookieSecureMode, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
   DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode,
-  Http2Config, IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy,
-  LbTunnelHealthConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint,
-  ShareConfig, TelemetryConfig, TraceContextMode, TunnelAccessRule, UpstreamScheme,
+  HealthHttpVersion, HealthMethod, HealthScheme, Http2Config, IdentityBind, IdentityConfig,
+  InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig, LimitsConfig, LinuxConfig,
+  LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig, TraceContextMode,
+  TunnelAccessRule, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -53,6 +54,10 @@ pub struct AlertsToml {
   #[serde(default)]
   pub cert_warn_days: Option<u32>,
   #[serde(default)]
+  pub lb_transitions: Option<bool>,
+  #[serde(default)]
+  pub lb_min_interval_secs: Option<u64>,
+  #[serde(default)]
   pub smtp_host: Option<String>,
   #[serde(default)]
   pub smtp_port: Option<u16>,
@@ -86,6 +91,8 @@ fn parse_alerts(t: AlertsToml) -> AlertsConfig {
     smtp_password_env: t.smtp_password_env,
     smtp_password_file: t.smtp_password_file,
     smtp_tls: t.smtp_tls.unwrap_or(d.smtp_tls),
+    lb_transitions: t.lb_transitions.unwrap_or(d.lb_transitions),
+    lb_min_interval_secs: t.lb_min_interval_secs.unwrap_or(d.lb_min_interval_secs),
   }
 }
 
@@ -305,6 +312,43 @@ pub struct LbTunnelHealthToml {
   pub health_expected_status_min: Option<u16>,
   #[serde(default)]
   pub health_expected_status_max: Option<u16>,
+  #[serde(default)]
+  pub health_http_version: Option<String>,
+  #[serde(default)]
+  pub health_scheme: Option<String>,
+  #[serde(default)]
+  pub health_host: Option<String>,
+  #[serde(default)]
+  pub health_method: Option<String>,
+  #[serde(default)]
+  pub health_grpc_service: Option<String>,
+}
+
+fn parse_health_http_version(value: Option<String>) -> Result<HealthHttpVersion, String> {
+  match value.as_deref() {
+    None | Some("auto") => Ok(HealthHttpVersion::Auto),
+    Some("http1") => Ok(HealthHttpVersion::Http1),
+    Some("h2") => Ok(HealthHttpVersion::H2),
+    Some(other) => Err(format!(
+      "health_http_version must be auto|http1|h2 (got {other:?})"
+    )),
+  }
+}
+
+fn parse_health_scheme(value: Option<String>) -> Result<HealthScheme, String> {
+  match value.as_deref() {
+    None | Some("http") => Ok(HealthScheme::Http),
+    Some("https") => Ok(HealthScheme::Https),
+    Some(other) => Err(format!("health_scheme must be http|https (got {other:?})")),
+  }
+}
+
+fn parse_health_method(value: Option<String>) -> Result<HealthMethod, String> {
+  match value.as_deref() {
+    None | Some("GET") => Ok(HealthMethod::Get),
+    Some("HEAD") => Ok(HealthMethod::Head),
+    Some(other) => Err(format!("health_method must be GET|HEAD (got {other:?})")),
+  }
 }
 
 #[derive(Deserialize, Default)]
@@ -323,6 +367,8 @@ pub struct LbToml {
   #[serde(default)]
   pub health_timeout_secs: Option<u64>,
   #[serde(default)]
+  pub health_success_threshold: Option<u32>,
+  #[serde(default)]
   pub tunnels: std::collections::BTreeMap<String, LbTunnelHealthToml>,
 }
 
@@ -338,7 +384,14 @@ fn parse_lb(t: LbToml) -> Result<LbConfig, String> {
     .into_iter()
     .map(|(id, h)| {
       let hd = LbTunnelHealthConfig::default();
-      (
+      let health_http_version = parse_health_http_version(h.health_http_version)
+        .map_err(|e| format!("lb.tunnels.{id}: {e}"))?;
+      let health_scheme =
+        parse_health_scheme(h.health_scheme).map_err(|e| format!("lb.tunnels.{id}: {e}"))?;
+      let health_method =
+        parse_health_method(h.health_method).map_err(|e| format!("lb.tunnels.{id}: {e}"))?;
+      let health_grpc_service = h.health_grpc_service.filter(|s| !s.is_empty());
+      Ok((
         id,
         LbTunnelHealthConfig {
           health_path: h.health_path,
@@ -348,10 +401,15 @@ fn parse_lb(t: LbToml) -> Result<LbConfig, String> {
           health_expected_status_max: h
             .health_expected_status_max
             .unwrap_or(hd.health_expected_status_max),
+          health_http_version,
+          health_scheme,
+          health_host: h.health_host,
+          health_method,
+          health_grpc_service,
         },
-      )
+      ))
     })
-    .collect();
+    .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
   let cfg = LbConfig {
     strategy,
     max_members: t.max_members.unwrap_or(d.max_members),
@@ -359,6 +417,9 @@ fn parse_lb(t: LbToml) -> Result<LbConfig, String> {
     cooldown_secs: t.cooldown_secs.unwrap_or(d.cooldown_secs),
     health_interval_secs: t.health_interval_secs.unwrap_or(d.health_interval_secs),
     health_timeout_secs: t.health_timeout_secs.unwrap_or(d.health_timeout_secs),
+    health_success_threshold: t
+      .health_success_threshold
+      .unwrap_or(d.health_success_threshold),
     tunnels,
   };
   cfg.validate().map_err(|e| e.to_string())?;

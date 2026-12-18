@@ -315,6 +315,10 @@ pub struct AlertsConfig {
   pub smtp_password_file: Option<String>,
   /// starttls（默认）| tls | none
   pub smtp_tls: String,
+  /// v0.12：LB 成员健康转换告警（默认 true）。
+  pub lb_transitions: bool,
+  /// v0.12：同一 tunnel+owner+方向健康转换告警的最小间隔（秒，默认 60）。
+  pub lb_min_interval_secs: u64,
 }
 
 impl Default for AlertsConfig {
@@ -333,6 +337,8 @@ impl Default for AlertsConfig {
       smtp_password_env: None,
       smtp_password_file: None,
       smtp_tls: "starttls".into(),
+      lb_transitions: true,
+      lb_min_interval_secs: 60,
     }
   }
 }
@@ -354,6 +360,11 @@ impl AlertsConfig {
     if self.min_interval_secs > 86400 {
       return Err(IntraxError::InvalidData(
         "alerts.min_interval_secs must be <= 86400".into(),
+      ));
+    }
+    if !(1..=3600).contains(&self.lb_min_interval_secs) {
+      return Err(IntraxError::InvalidData(
+        "alerts.lb_min_interval_secs must be 1..=3600".into(),
       ));
     }
     if self.cert_warn_days == 0 || self.cert_warn_days > 3650 {
@@ -1038,13 +1049,73 @@ pub const DEFAULT_LB_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_LB_HEALTH_TIMEOUT_SECS: u64 = 2;
 pub const DEFAULT_LB_HEALTH_STATUS_MIN: u16 = 200;
 pub const DEFAULT_LB_HEALTH_STATUS_MAX: u16 = 299;
+pub const DEFAULT_LB_HEALTH_SUCCESS_THRESHOLD: u32 = 1;
 
-/// v0.11：可选按隧道键的主动健康探测配置。
+/// v0.12：主动探测 HTTP 版本（`auto` 跟随该隧道 `upstream_http2`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthHttpVersion {
+  #[default]
+  Auto,
+  Http1,
+  H2,
+}
+
+impl HealthHttpVersion {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      HealthHttpVersion::Auto => "auto",
+      HealthHttpVersion::Http1 => "http1",
+      HealthHttpVersion::H2 => "h2",
+    }
+  }
+}
+
+/// v0.12：主动探测上游协议（`https` 经上游 TLS，复用 M4.1 上游连接）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthScheme {
+  #[default]
+  Http,
+  Https,
+}
+
+impl HealthScheme {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      HealthScheme::Http => "http",
+      HealthScheme::Https => "https",
+    }
+  }
+}
+
+/// v0.12：主动探测 HTTP 方法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthMethod {
+  #[default]
+  Get,
+  Head,
+}
+
+impl HealthMethod {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      HealthMethod::Get => "GET",
+      HealthMethod::Head => "HEAD",
+    }
+  }
+}
+
+/// v0.11：可选按隧道键的主动健康探测配置（v0.12 扩展协议/方法/主机/HTTPS/gRPC）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LbTunnelHealthConfig {
   pub health_path: Option<String>,
   pub health_expected_status_min: u16,
   pub health_expected_status_max: u16,
+  pub health_http_version: HealthHttpVersion,
+  pub health_scheme: HealthScheme,
+  pub health_host: Option<String>,
+  pub health_method: HealthMethod,
+  /// 非空时改用 gRPC `grpc.health.v1.Health/Check`（期望 200 + trailer `grpc-status: 0`）。
+  pub health_grpc_service: Option<String>,
 }
 
 impl Default for LbTunnelHealthConfig {
@@ -1053,6 +1124,11 @@ impl Default for LbTunnelHealthConfig {
       health_path: None,
       health_expected_status_min: DEFAULT_LB_HEALTH_STATUS_MIN,
       health_expected_status_max: DEFAULT_LB_HEALTH_STATUS_MAX,
+      health_http_version: HealthHttpVersion::Auto,
+      health_scheme: HealthScheme::Http,
+      health_host: None,
+      health_method: HealthMethod::Get,
+      health_grpc_service: None,
     }
   }
 }
@@ -1066,6 +1142,8 @@ pub struct LbConfig {
   pub cooldown_secs: u64,
   pub health_interval_secs: u64,
   pub health_timeout_secs: u64,
+  /// v0.12：连续主动探测成功达到阈值才恢复 healthy（1 = 立即恢复，v0.11 行为）。
+  pub health_success_threshold: u32,
   pub tunnels: BTreeMap<String, LbTunnelHealthConfig>,
 }
 
@@ -1078,6 +1156,7 @@ impl Default for LbConfig {
       cooldown_secs: DEFAULT_LB_COOLDOWN_SECS,
       health_interval_secs: 0,
       health_timeout_secs: DEFAULT_LB_HEALTH_TIMEOUT_SECS,
+      health_success_threshold: DEFAULT_LB_HEALTH_SUCCESS_THRESHOLD,
       tunnels: BTreeMap::new(),
     }
   }
@@ -1133,6 +1212,11 @@ impl LbConfig {
         "lb.health_timeout_secs must be 1..=30".into(),
       ));
     }
+    if !(1..=10).contains(&self.health_success_threshold) {
+      return Err(IntraxError::InvalidData(
+        "lb.health_success_threshold must be 1..=10".into(),
+      ));
+    }
     for (id, cfg) in &self.tunnels {
       let Some(kind) = valid_lb_tunnel_key(id) else {
         return Err(IntraxError::InvalidData(format!(
@@ -1163,6 +1247,40 @@ impl LbConfig {
         return Err(IntraxError::InvalidData(format!(
           "lb.tunnels.{id}: health_expected_status_min/max must be 100..=599 with min <= max"
         )));
+      }
+      // v0.12：探测协议扩展仅适用于配置了 health_path 的 HTTP/HTTPS 隧道。
+      if kind == "tcp"
+        && (cfg.health_http_version != HealthHttpVersion::Auto
+          || cfg.health_scheme != HealthScheme::Http
+          || cfg.health_host.is_some()
+          || cfg.health_method != HealthMethod::Get
+          || cfg.health_grpc_service.is_some())
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: health_http_version/health_scheme/health_host/health_method/health_grpc_service are only valid for http/https tunnels with health_path"
+        )));
+      }
+      if let Some(host) = &cfg.health_host
+        && !valid_upstream_sni(host)
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: health_host must be a valid hostname or IP literal"
+        )));
+      }
+      if let Some(svc) = &cfg.health_grpc_service {
+        if svc.is_empty()
+          || svc.len() > 128
+          || svc.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+          return Err(IntraxError::InvalidData(format!(
+            "lb.tunnels.{id}: health_grpc_service must be 1..=128 non-whitespace chars"
+          )));
+        }
+        if cfg.health_http_version == HealthHttpVersion::Http1 {
+          return Err(IntraxError::InvalidData(format!(
+            "lb.tunnels.{id}: health_grpc_service requires health_http_version h2 (or auto)"
+          )));
+        }
       }
     }
     Ok(())
@@ -2587,6 +2705,7 @@ mod tests {
         health_path: Some("/healthz".into()),
         health_expected_status_min: 200,
         health_expected_status_max: 299,
+        ..Default::default()
       },
     );
     assert!(lb.validate().is_ok());
@@ -2606,6 +2725,7 @@ mod tests {
         health_path: Some("/h".into()),
         health_expected_status_min: 300,
         health_expected_status_max: 299,
+        ..Default::default()
       },
     );
     assert!(lb.validate().is_err());
