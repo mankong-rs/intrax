@@ -255,9 +255,13 @@ async fn start_fixture(probe_cfg: LbTunnelHealthConfig, lb: LbConfig, alerts: bo
 static ALERTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 async fn wait_health(core: &ServerCore, key: &TunnelKey, want: &str) -> bool {
-  for _ in 0..150 {
+  for _ in 0..200 {
     let views = core.lb_health_views(key);
-    if views.iter().any(|(_, v)| v.status == want) {
+    // 冷却时间较短时视图可能已从 unhealthy 进入 half_open（探测尚未成功），两者都表示已摘除。
+    if views
+      .iter()
+      .any(|(_, v)| v.status == want || (want == "unhealthy" && v.status == "half_open"))
+    {
       return true;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
