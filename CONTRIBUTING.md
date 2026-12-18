@@ -72,3 +72,14 @@ details in public issues.
 
 By contributing, you agree that your contributions are licensed under the MIT
 License (see [LICENSE](LICENSE)).
+
+
+## 测试与跨平台注意事项
+
+- 禁止把 `Path::display()`/`to_string_lossy()` 等文件系统路径直接拼进 TOML 基本字符串
+  （双引号）；请使用 `intrax_control::config_file::toml_path_value` 或
+  `toml_basic_string_escape`，或 TOML 单引号字面量。Windows 反斜杠会被 TOML 当作转义。
+- 需要平台绝对路径的测试按平台构造（Unix `/tmp/...`，Windows `C:\...`）；Unix 权限/
+  可执行位断言用 `#[cfg(unix)]`。
+- `crates/intrax-control/tests/toml_path_guard.rs` 会扫描仓库拦截上述问题；提交/合并前
+  需通过 Ubuntu/macOS/Windows CI，发布顺序见 `docs/development-workflow.md`。

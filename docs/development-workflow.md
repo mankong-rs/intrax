@@ -126,6 +126,19 @@ cargo dist generate --check
 
 ---
 
+### 3.1 跨平台测试夹具与 TOML 路径禁令
+
+- 禁止把 `Path::display()`/`to_string_lossy()` 或 `join().display()` 直接拼进 TOML
+  基本字符串（双引号）：Windows 反斜杠会被 TOML 解释为转义序列（如 `\U` 非法转义），
+  导致 Windows 测试失败或路径值变化。必须使用
+  `intrax_control::config_file::toml_path_value(&path)` /
+  `toml_basic_string_escape(&str)`，或使用 TOML 单引号字面量 `'...'`（值中不能含单引号/换行）。
+- 需要平台绝对路径的断言按平台生成（Unix `/tmp/...`，Windows `C:\...`）；Unix 文件
+  权限/可执行位测试用 `#[cfg(unix)]` 标记。
+- `crates/intrax-control/tests/toml_path_guard.rs` 在 `cargo test --workspace` 中扫描仓库
+  并阻止危险插值；不得删除或放宽。新增 TOML/配置测试必须先在分支 CI（Ubuntu/macOS/
+  Windows）通过再合并 main，禁止只看本机测试结果。
+
 ## 4. Linux 平台与快路径专项验证
 
 修改 `crates/intrax-io/src/linux/`、`tcp` 数据连接、限额器或 Linux 配置时，除常规
@@ -191,7 +204,8 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 2. 修改根 `Cargo.toml` 版本号（例如 `0.3.1`），更新 `Cargo.lock`。
 3. 更新 `README.md` / `docs/usage.md` 中示例 tag、变更说明与已知限制；如为补丁版本，
    说明修复内容与兼容性影响。
-4. 执行第 3、4 节全部门禁；确认 `cargo dist plan --tag=vX.Y.Z` 的产物列表与附件唯一。
+4. 执行第 3、4 节全部门禁；先在 `main` 等待 CI 三平台全绿，再运行
+   `scripts/release-preflight.sh vX.Y.Z` 确认 `cargo dist plan --tag=vX.Y.Z` 的产物列表与附件唯一。
 
 ### 6.2 配置示例附件约定
 
@@ -222,17 +236,36 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 
 ### 6.4 合并、打 tag 与观察
 
+**禁止先打 tag 再等 CI。** 顺序固定：
+
 ```bash
-# 在功能分支完成提交后
+# 0) 功能/fix 分支已推送且分支 CI 全绿（push feat/** 或 fix/** 会触发 CI）
+# 1) 合并并推送 main
 git checkout main
 git pull --ff-only origin main
 git merge --ff-only feat/vX.Y-<topic>
 git push origin main
 
-# 版本 tag（轻量 tag，与现有历史一致）
+# 2) 等待该 main commit 的 CI 全部作业成功（必须包含 test (windows-latest)）；
+#    不要推送 tag，直到 CI 完成且全绿
+gh run list --limit 5
+gh run view <run-id> --json status,conclusion,jobs
+
+# 3) 在干净 main 上执行发布前强制门禁（校验 tag 不存在、版本一致、CI 全绿、
+#    本地 Rust/前端/deny/dist/配置归档确定性）；失败则禁止打 tag
+scripts/release-preflight.sh vX.Y.Z
+
+# 4) 才允许创建并推送版本 tag（轻量 tag，与现有历史一致）
 git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
+
+- 分支 CI 触发条件：`main`、`feat/**`、`fix/**`（`.github/workflows/ci.yml`）；其它
+  分支可先开 PR 或调整分支名以触发三平台测试。
+- 违反此顺序导致坏 tag 时：不移动/删除已发布 tag，按 patch 前向修复，且 patch 同样
+  必须走完整分支 CI → main CI → `scripts/release-preflight.sh` 门禁；v0.11.0/v0.11.1
+  的 Windows TOML 路径事故即为教训（详见
+  `docs/experiments/2026-12-19-release-process-retrospective.md`）。
 
 推送 tag 后触发 `Release`，推送到 `main` 触发 `CI`：
 

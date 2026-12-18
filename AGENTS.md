@@ -45,6 +45,9 @@ cd web && npm run check && npm run test && npm run build && cd ..
 
 cargo dist plan --tag=vX.Y.Z
 cargo dist generate --check
+
+# 发布前强制门禁（main CI 全绿后运行；见“发布顺序”）
+scripts/release-preflight.sh vX.Y.Z
 ```
 
 - 不要等 CI 才发现格式、编译、lint、依赖或 dist 配置问题。
@@ -55,6 +58,36 @@ cargo dist generate --check
 - 涉及内核能力差异时遵循 `probe_basic`（基础握手/splice）与 `probe`（含在线 TX/RX 换钥）
   的分级；在不支持的内核上必须输出明确 skip 原因，不得把 skip 当作已通过验证。
 - 报告结果时如实说明实际执行的命令、失败/跳过项和未完成门禁。
+
+### 跨平台测试与 TOML 路径（强制）
+
+- **禁止把文件系统路径直接写入 TOML 基本字符串（双引号）**：不得把
+  `Path::display()`、`to_string_lossy()`、`certs.join(...).display()` 等直接作为 `format!`
+  参数拼进包含 TOML 路径键（`tls_cert_path`/`tls_key_path`/`ca_cert_path`/`https_cert_path`/
+  `https_key_path`/`client_cert_path`/`client_key_path`/`storage_dir`/`registry_file`/
+  `ledger_dir`/`audit_log`/`dns_hook` 等）的双引号字符串；Windows 反斜杠会被 TOML 当作
+  转义序列，v0.11.0/v0.11.1 曾因此连续出现 Windows CI 失败与补丁发布。
+- 统一使用 `intrax_control::config_file::toml_path_value(&path)`（返回不含引号的 TOML
+  转义值）或 `toml_basic_string_escape(&str)`；静态路径可用 TOML 单引号字面量 `'...'`
+  （值不能含 `'` 或换行）。
+- 需要平台绝对路径的测试（尤其用 `Path::is_absolute()` 校验的 `dns_hook`）必须按平台
+  构造（Windows 盘符路径、Unix `/tmp/...`）；Unix 专属权限/执行位断言必须使用
+  `#[cfg(unix)]`。
+- `crates/intrax-control/tests/toml_path_guard.rs` 会随 `cargo test --workspace` 扫描仓库并
+  拦截上述危险插值；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
+  Ubuntu/macOS/Windows CI 全绿后才能合并。
+
+### 发布顺序（强制）
+
+- 禁止推送 tag 后再等 CI。固定顺序：
+  1. 功能/fix 分支推送（触发 `feat/**`/`fix/**` 分支 CI，含 Windows `test`）；
+  2. 分支 CI 全绿后合并 `main` 并推送；
+  3. 等待该 `main` commit 的 CI 全部作业成功（含 `test (windows-latest)`）；
+  4. 在 `main` 上运行 `scripts/release-preflight.sh vX.Y.Z`（校验 tag 不存在、版本一致、
+     CI 全绿、本地 Rust/前端/deny/dist/配置归档确定性）；
+  5. 才允许 `git tag vX.Y.Z && git push origin vX.Y.Z`。
+- 已发布 tag 不得移动/删除；坏 tag 只能 patch 前向修复，且每个 patch 也必须完整走上述
+  门禁，禁止凭猜测连续补丁发布。
 
 ### 前端规则
 

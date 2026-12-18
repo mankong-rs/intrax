@@ -792,6 +792,36 @@ fn parse_transport(s: &str) -> Result<Transport, String> {
   }
 }
 
+/// 将任意字符串转义为可安全嵌入 TOML 基本字符串（双引号）的内容（不包含两侧引号）。
+///
+/// 测试/配置生成中禁止把 `Path::display()`/`to_string_lossy()` 直接插入 TOML 双引号字符串：
+/// Windows 路径反斜杠会被 TOML 当作转义序列导致解析失败或路径变化。请使用本函数或
+/// `toml_path_value`。
+pub fn toml_basic_string_escape(value: &str) -> String {
+  let mut out = String::with_capacity(value.len() + 8);
+  for ch in value.chars() {
+    match ch {
+      '\\' => out.push_str("\\\\"),
+      '"' => out.push_str("\\\""),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      '\u{08}' => out.push_str("\\b"),
+      '\u{0c}' => out.push_str("\\f"),
+      c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+        out.push_str(&format!("\\u{:04X}", c as u32));
+      }
+      c => out.push(c),
+    }
+  }
+  out
+}
+
+/// 将文件系统路径转义为 TOML 基本字符串的值（不含两侧引号，跨平台安全）。
+pub fn toml_path_value(path: &std::path::Path) -> String {
+  toml_basic_string_escape(&path.to_string_lossy())
+}
+
 pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), String> {
   let t: ServerToml = toml::from_str(input).map_err(|e| e.to_string())?;
   let transport = parse_transport(&t.transport)?;
@@ -1916,12 +1946,14 @@ public_port = 2222
 
   #[test]
   fn v011_parse_http2_lb_dns01_trace_and_group_and_writeback() {
-    // TOML 基本字符串中的 dns_hook 值需为当前平台绝对路径（Windows 盘符路径需转义反斜杠）。
-    let (toml_hook, expected_hook) = if cfg!(windows) {
-      ("C:\\\\hook.exe", "C:\\hook.exe")
+    // TOML 基本字符串中的 dns_hook 值需为当前平台绝对路径，统一通过转义 helper 写入。
+    let hook_path = if cfg!(windows) {
+      std::path::PathBuf::from(r"C:\hook.exe")
     } else {
-      ("/usr/local/bin/hook", "/usr/local/bin/hook")
+      std::path::PathBuf::from("/usr/local/bin/hook")
     };
+    let toml_hook = toml_path_value(&hook_path);
+    let expected_hook = hook_path.to_string_lossy().into_owned();
     let toml = format!(
       "{SERVER_TOML}\n[http2]\nenabled = true\nenable_h2c = true\nmax_concurrent_streams = 256\nmax_header_list_size = 65536\nupstream_handshake_timeout_secs = 7\n[lb]\nstrategy = \"least_connections\"\nmax_members = 8\nfailure_threshold = 2\ncooldown_secs = 15\nhealth_interval_secs = 10\nhealth_timeout_secs = 3\n[lb.tunnels.\"http:app.example.com\"]\nhealth_path = \"/healthz\"\nhealth_expected_status_min = 200\nhealth_expected_status_max = 204\n[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\ntrace_context = \"propagate\"\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nchallenge = \"dns-01\"\ndns_hook = \"{toml_hook}\"\ndns_propagation_secs = 5\ndns_hook_timeout_secs = 12\n[access.tunnels.\"http:app.example.com\"]\nupstream_http2 = true\n"
     );
@@ -1942,7 +1974,7 @@ public_port = 2222
     assert_eq!(cfg.telemetry.trace_context, TraceContextMode::Propagate);
     assert!(cfg.acme.enabled);
     assert_eq!(cfg.acme.challenge, AcmeChallengeType::Dns01);
-    assert_eq!(cfg.acme.dns_hook.as_deref(), Some(expected_hook));
+    assert_eq!(cfg.acme.dns_hook.as_deref(), Some(expected_hook.as_str()));
     assert_eq!(cfg.acme.dns_propagation_secs, 5);
     assert_eq!(cfg.acme.dns_hook_timeout_secs, 12);
     assert!(cfg.access.tunnels["http:app.example.com"].upstream_http2);
@@ -1986,5 +2018,28 @@ public_port = 2222
     let (again, _) = parse_client_toml(&written).unwrap();
     assert_eq!(again.tunnels[0].group.as_deref(), Some("web"));
     let _ = std::fs::remove_file(&tmp);
+  }
+
+  #[test]
+  fn toml_path_value_escapes_windows_paths_quotes_and_controls() {
+    let win = std::path::Path::new(r"C:\Users\ops\acme hook");
+    let escaped = toml_path_value(win);
+    assert_eq!(escaped, r"C:\\Users\\ops\\acme hook");
+    let doc = format!("dns_hook = \"{escaped}\"\n");
+    let value: toml::Value = toml::from_str(&doc).unwrap();
+    assert_eq!(value["dns_hook"].as_str(), Some(r"C:\Users\ops\acme hook"));
+
+    let tricky = "a\"b\\c\nd\te";
+    let escaped = toml_basic_string_escape(tricky);
+    assert_eq!(escaped, r#"a\"b\\c\nd\te"#);
+    let doc = format!("value = \"{escaped}\"\n");
+    let value: toml::Value = toml::from_str(&doc).unwrap();
+    assert_eq!(value["value"].as_str(), Some(tricky));
+
+    // Unix 路径同样安全，并经真实解析器往返。
+    let unix = std::path::Path::new("/tmp/intrax hook");
+    let doc = format!("path = \"{}\"\n", toml_path_value(unix));
+    let value: toml::Value = toml::from_str(&doc).unwrap();
+    assert_eq!(value["path"].as_str(), Some("/tmp/intrax hook"));
   }
 }
