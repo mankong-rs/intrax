@@ -213,7 +213,7 @@ pub(crate) fn h1_ws_upgrade_response(
     reason: "Switching Protocols".into(),
     headers,
   };
-  crate::http_proxy::rewrite_response_head(&head, request_id, rule, false, true)
+  crate::http_proxy::rewrite_response_head(&head, request_id, rule, false, true, None)
 }
 
 pub(crate) struct H2WsRequest {
