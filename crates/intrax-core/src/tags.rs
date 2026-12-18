@@ -77,6 +77,8 @@ pub const SPEC_LOCAL_PORT: u16 = 3;
 pub const SPEC_PUBLIC_PORT: u16 = 4;
 pub const SPEC_DOMAIN: u16 = 5;
 pub const SPEC_TLS_TERMINATE: u16 = 6;
+/// v0.11（协议 v1.4）：隧道组名（UTF-8 1..=64，[A-Za-z0-9._-]；非 critical）。
+pub const SPEC_GROUP: u16 = 7;
 
 // TunnelKey 嵌套
 pub const KEY_TYPE: u16 = 1;

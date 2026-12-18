@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use intrax_core::capability::EXT_DATA_MUX;
+use intrax_core::capability::{EXT_DATA_MUX, EXT_TUNNEL_GROUP};
 use intrax_core::config::{
-  AccessConfig, AuthMode, DataMuxMode, IdentityBind, IdentityConfig, LinuxConfig, LinuxToggle,
-  ServerConfig,
+  AccessConfig, AuthMode, DataMuxMode, Http2Config, IdentityBind, IdentityConfig, LbConfig,
+  LbStrategy, LinuxConfig, LinuxToggle, ServerConfig, TraceContextMode,
 };
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
@@ -18,8 +18,8 @@ use intrax_core::mux::{
 };
 use intrax_core::{
   ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID,
-  ERR_TUNNEL_ACL, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelType,
-  constant_time_eq, validate_client_id,
+  ERR_TUNNEL_ACL, ERR_TUNNEL_GROUP, IntraxError, Message, ProtocolVersion, TunnelKey,
+  TunnelSelector, TunnelType, constant_time_eq, validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
@@ -43,8 +43,9 @@ use crate::audit::{AuditEvent, AuditLog};
 use crate::client_auth::{AuthRegistry, ClientRecord};
 use crate::handshake::{negotiate_hello, negotiate_hello_no_token};
 use crate::inspector::{FlowObservation, Inspector};
+use crate::lb::{HealthTransition, LbRuntime};
 use crate::oidc::OidcService;
-use crate::registry::TunnelRegistry;
+use crate::registry::{TunnelRegistry, TunnelState};
 use crate::router::Router;
 use crate::share::ShareService;
 use crate::telemetry::TelemetryHandle;
@@ -92,6 +93,13 @@ fn count_targets(
     ingress.push(c.bytes_ingress.clone());
   }
   (egress, ingress)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectError {
+  NotRegistered,
+  NoHealthy,
+  ClientQuota,
 }
 
 struct PendingFlow {
@@ -392,6 +400,10 @@ pub struct ServerCore {
   inspector: Arc<Inspector>,
   http_rate: Arc<HttpRequestRateLimiter>,
   oidc: Option<OidcService>,
+  http2: Http2Config,
+  lb: Arc<LbConfig>,
+  lb_runtime: Arc<std::sync::Mutex<LbRuntime>>,
+  trace_context: TraceContextMode,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -419,6 +431,11 @@ pub(crate) struct FlowCleanup {
   tcounters: Option<Arc<intrax_metrics::Counters>>,
   ccounters: Option<Arc<intrax_metrics::Counters>>,
   span: Option<crate::telemetry::TelemetrySpanGuard>,
+  lb_runtime: Arc<std::sync::Mutex<LbRuntime>>,
+  lb_cfg: Arc<LbConfig>,
+  lb_key: TunnelKey,
+  lb_owner: String,
+  audit: Option<AuditLog>,
 }
 
 impl FlowCleanup {
@@ -442,6 +459,57 @@ impl Drop for FlowCleanup {
     let _ = self.outbound.send(Message::FlowClosed(FlowClosed {
       stream_id: self.sid,
     }));
+    let now = now_unix();
+    let transition = {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      if failed {
+        rt.record_failure(
+          &self.lb_key,
+          &self.lb_owner,
+          now,
+          "flow failed",
+          &self.lb_cfg,
+        )
+      } else {
+        rt.record_flow_success(&self.lb_key, &self.lb_owner, now)
+      }
+    };
+    if let Some(t) = transition {
+      audit_lb_transition(self.audit.as_ref(), &self.lb_key, &t);
+    }
+  }
+}
+
+fn audit_lb_transition(audit: Option<&AuditLog>, key: &TunnelKey, t: &HealthTransition) {
+  let action = if t.to == "healthy" {
+    "lb.member_recovered"
+  } else {
+    "lb.member_unhealthy"
+  };
+  if let Some(log) = audit {
+    let event = AuditEvent::new(
+      action,
+      "system",
+      format!("tunnel:{}", metrics_id(key)),
+      if t.to == "healthy" { "ok" } else { "error" },
+    )
+    .with_detail(serde_json::json!({
+      "owner": t.owner,
+      "from": t.from,
+      "to": t.to,
+      "reason": t.reason,
+      "at": t.at,
+    }));
+    let _ = log.record(event);
+  }
+  if t.to != "healthy" {
+    tracing::warn!(
+      "tunnel {} member {} became {} ({}); consecutive failures threshold/cooldown applied",
+      t.tunnel,
+      t.owner,
+      t.to,
+      t.reason.clone().unwrap_or_default()
+    );
   }
 }
 
@@ -582,27 +650,136 @@ impl ServerCore {
     let Some(l) = &self.limiter else {
       return false;
     };
-    let client_id = self
-      .registry
-      .read()
-      .await
-      .get(key)
-      .and_then(|s| s.client_id.clone());
     let now = now_unix();
     if l.handle_tunnel(&metrics_id(key), now).over_quota(now) {
       self.runtime.admission_denied(AdmissionDenied::TunnelQuota);
       return true;
     }
-    if let Some(cid) = client_id.as_deref()
-      && l.handle_client(cid, now).over_quota(now)
-    {
-      self.runtime.admission_denied(AdmissionDenied::ClientQuota);
-      return true;
+    let members = self.registry.read().await.members(key);
+    if members.is_empty() {
+      return false;
     }
-    false
+    // 任一成员（无 client_id 的遗留成员视为不受客户端配额限制）未超额则放行；
+    // 组内全部成员客户端配额超额时才拒绝。
+    let any_ok = members.iter().any(|m| match m.client_id.as_deref() {
+      None => true,
+      Some(cid) => !l.handle_client(cid, now).over_quota(now),
+    });
+    if !any_ok {
+      self.runtime.admission_denied(AdmissionDenied::ClientQuota);
+      true
+    } else {
+      false
+    }
   }
 
-  /// 分配流 ID、登记 pending、经客户端 outbound 发 OpenFlow，返回 (sid, outbound, rx)。
+  /// v0.11：按 LB 策略/健康状态/客户端配额选择成员（非组单成员保持旧行为）。
+  pub(crate) async fn select_flow_target(
+    &self,
+    key: &TunnelKey,
+    now: u64,
+  ) -> Result<TunnelState, SelectError> {
+    let members = self.registry.read().await.members(key);
+    if members.is_empty() {
+      return Err(SelectError::NotRegistered);
+    }
+    if members.len() == 1 && members[0].spec.group.is_none() {
+      return Ok(members[0].clone());
+    }
+    let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+    let active = self.active_flows.lock().unwrap_or_else(|e| e.into_inner());
+    let mut eligible: Vec<usize> = Vec::new();
+    let mut any_health = false;
+    for (idx, m) in members.iter().enumerate() {
+      if !rt.selectable(key, &m.owner, now) {
+        continue;
+      }
+      any_health = true;
+      if let Some(l) = &self.limiter
+        && let Some(cid) = m.client_id.as_deref()
+        && l.handle_client(cid, now).over_quota(now)
+      {
+        continue;
+      }
+      eligible.push(idx);
+    }
+    if eligible.is_empty() {
+      let err = if any_health {
+        SelectError::ClientQuota
+      } else {
+        SelectError::NoHealthy
+      };
+      rt.record_selection(
+        key,
+        match err {
+          SelectError::ClientQuota => "client_quota",
+          _ => "no_healthy",
+        },
+      );
+      return Err(err);
+    }
+    let idx = match self.lb.strategy {
+      LbStrategy::RoundRobin => {
+        let start = rt.next_rr_index(key, members.len());
+        let mut picked = eligible[0];
+        for off in 0..members.len() {
+          let i = (start + off) % members.len();
+          if eligible.contains(&i) {
+            picked = i;
+            break;
+          }
+        }
+        picked
+      }
+      LbStrategy::LeastConnections => *eligible
+        .iter()
+        .min_by_key(|&&i| (active.get(&members[i].owner).copied().unwrap_or(0), i))
+        .unwrap_or(&eligible[0]),
+    };
+    let chosen = members[idx].clone();
+    rt.claim_selection(key, &chosen.owner, now);
+    rt.record_selection(key, "ok");
+    Ok(chosen)
+  }
+
+  /// 分配流 ID、登记 pending、经指定成员 outbound 发 OpenFlow。
+  async fn begin_flow_for(
+    &self,
+    key: &TunnelKey,
+    owner: &str,
+  ) -> Result<
+    (
+      u32,
+      mpsc::UnboundedSender<Message>,
+      oneshot::Receiver<Box<dyn DataStream>>,
+    ),
+    IoError,
+  > {
+    let outbound = self
+      .clients
+      .read()
+      .await
+      .get(owner)
+      .map(|s| s.outbound.clone())
+      .ok_or(IoError::Closed)?;
+    let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
+    let (tx, rx) = oneshot::channel();
+    self.pending.lock().await.insert(
+      sid,
+      PendingFlow {
+        owner: owner.to_string(),
+        key: key.clone(),
+        tx,
+      },
+    );
+    let _ = outbound.send(Message::OpenFlow(OpenFlow {
+      stream_id: sid,
+      tunnel_key: key.clone(),
+    }));
+    Ok((sid, outbound, rx))
+  }
+
+  /// 兼容旧调用：取首成员打开流（UDP 等非分组路径）。
   async fn begin_flow(
     &self,
     key: &TunnelKey,
@@ -621,19 +798,33 @@ impl ServerCore {
       .get(key)
       .map(|s| s.owner.clone())
       .ok_or(IoError::Protocol(IntraxError::TunnelNotFound))?;
+    self.begin_flow_for(key, &owner).await
+  }
+
+  /// v0.11：主动健康探测专用内部 flow（直接指定成员 owner，绕过路由/策略/配额/限速/账本/Inspector/连接指标）。
+  pub(crate) async fn open_raw_member_flow(
+    &self,
+    key: &TunnelKey,
+    owner: &str,
+    timeout_secs: u64,
+  ) -> Result<Box<dyn DataStream>, String> {
+    let exists = self.registry.read().await.member(key, owner).is_some();
+    if !exists {
+      return Err("member not registered".into());
+    }
     let outbound = self
       .clients
       .read()
       .await
-      .get(&owner)
+      .get(owner)
       .map(|s| s.outbound.clone())
-      .ok_or(IoError::Closed)?;
+      .ok_or_else(|| "client offline".to_string())?;
     let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
     let (tx, rx) = oneshot::channel();
     self.pending.lock().await.insert(
       sid,
       PendingFlow {
-        owner: owner.clone(),
+        owner: owner.to_string(),
         key: key.clone(),
         tx,
       },
@@ -642,7 +833,182 @@ impl ServerCore {
       stream_id: sid,
       tunnel_key: key.clone(),
     }));
-    Ok((sid, outbound, rx))
+    match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), rx).await {
+      Ok(Ok(stream)) => Ok(stream),
+      Ok(Err(_)) => {
+        self.pending.lock().await.remove(&sid);
+        Err("data stream cancelled".into())
+      }
+      Err(_) => {
+        self.pending.lock().await.remove(&sid);
+        Err("data stream timeout".into())
+      }
+    }
+  }
+
+  fn active_probe_enabled(&self, key: &TunnelKey, spec: &intrax_core::TunnelSpec) -> bool {
+    match spec.tunnel_type {
+      TunnelType::Tcp => true,
+      TunnelType::Http | TunnelType::Https => self
+        .lb
+        .tunnels
+        .get(&metrics_id(key))
+        .and_then(|c| c.health_path.as_deref())
+        .is_some(),
+      _ => false,
+    }
+  }
+
+  async fn probe_member_once(
+    &self,
+    key: &TunnelKey,
+    member: &TunnelState,
+  ) -> (bool, Option<String>) {
+    match member.spec.tunnel_type {
+      TunnelType::Tcp => {
+        let mut stream = match self
+          .open_raw_member_flow(key, &member.owner, self.lb.health_timeout_secs)
+          .await
+        {
+          Ok(s) => s,
+          Err(e) => return (false, Some(format!("tcp open: {e}"))),
+        };
+        let mut buf = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(150), stream.read(&mut buf)).await {
+          Ok(Ok(0)) => (false, Some("local service closed".into())),
+          Ok(Ok(_)) => (true, None),
+          Ok(Err(e)) => (false, Some(format!("tcp read: {e}"))),
+          Err(_) => (true, None),
+        }
+      }
+      TunnelType::Http | TunnelType::Https => {
+        let id = metrics_id(key);
+        let Some(cfg) = self.lb.tunnels.get(&id) else {
+          return (true, None);
+        };
+        let Some(path) = cfg.health_path.as_deref() else {
+          return (true, None);
+        };
+        let host = match &key.selector {
+          TunnelSelector::Domain(d) => d.clone(),
+          _ => "localhost".to_string(),
+        };
+        let req = format!(
+          "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: intrax-health\r\nConnection: close\r\n\r\n"
+        );
+        let mut stream = match self
+          .open_raw_member_flow(key, &member.owner, self.lb.health_timeout_secs)
+          .await
+        {
+          Ok(s) => s,
+          Err(e) => return (false, Some(format!("http open: {e}"))),
+        };
+        if let Err(e) = stream.write(req.as_bytes()).await {
+          return (false, Some(format!("http write: {e}")));
+        }
+        let mut head = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+          if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+          }
+          if head.len() >= 8192 {
+            return (false, Some("response header too large".into()));
+          }
+          match stream.read(&mut tmp).await {
+            Ok(0) => return (false, Some("response closed early".into())),
+            Ok(n) => head.extend_from_slice(&tmp[..n]),
+            Err(e) => return (false, Some(format!("http read: {e}"))),
+          }
+        }
+        let text = String::from_utf8_lossy(&head);
+        let status = text
+          .lines()
+          .next()
+          .and_then(|l| l.split_whitespace().nth(1))
+          .and_then(|s| s.parse::<u16>().ok());
+        match status {
+          Some(code)
+            if code >= cfg.health_expected_status_min && code <= cfg.health_expected_status_max =>
+          {
+            (true, None)
+          }
+          Some(code) => (
+            false,
+            Some(format!(
+              "unexpected status {code} (expected {}..={})",
+              cfg.health_expected_status_min, cfg.health_expected_status_max
+            )),
+          ),
+          None => (false, Some("invalid HTTP status line".into())),
+        }
+      }
+      _ => (true, None),
+    }
+  }
+
+  async fn run_health_probe(&self, key: TunnelKey, member: TunnelState) {
+    let started = Instant::now();
+    let timeout = Duration::from_secs(self.lb.health_timeout_secs.max(1));
+    let (ok, reason) =
+      match tokio::time::timeout(timeout, self.probe_member_once(&key, &member)).await {
+        Ok(v) => v,
+        Err(_) => (false, Some("health probe timeout".into())),
+      };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let now = now_unix();
+    let transition = {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      rt.record_probe(&key, &member.owner, now, ok, reason.as_deref(), &self.lb)
+    };
+    if ok {
+      tracing::debug!(
+        "health probe ok tunnel={} owner={} latency_ms={}",
+        metrics_id(&key),
+        member.owner,
+        elapsed_ms
+      );
+    } else {
+      tracing::warn!(
+        "health probe failed tunnel={} owner={} latency_ms={} reason={}",
+        metrics_id(&key),
+        member.owner,
+        elapsed_ms,
+        reason.clone().unwrap_or_default()
+      );
+    }
+    if let Some(t) = transition {
+      audit_lb_transition(self.audit.as_ref(), &key, &t);
+    }
+  }
+
+  pub(crate) async fn health_tick(&self) {
+    let interval = self.lb.health_interval_secs;
+    if interval == 0 {
+      return;
+    }
+    let now = now_unix();
+    let groups = self.registry.read().await.groups_snapshot();
+    let mut due: Vec<(TunnelKey, TunnelState)> = Vec::new();
+    {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      for (key, members) in groups {
+        for m in members {
+          if !self.active_probe_enabled(&key, &m.spec) {
+            continue;
+          }
+          if rt.due_for_probe(&key, &m.owner, now, interval) {
+            due.push((key.clone(), m.clone()));
+          }
+        }
+      }
+    }
+    for (key, member) in due {
+      let core = self.clone();
+      tokio::spawn(async move {
+        core.run_health_probe(key, member).await;
+      });
+    }
   }
 
   /// 完整流生命周期：OpenFlow → 等待数据流 → 前缀转发 → FlowClosed。
@@ -703,18 +1069,31 @@ impl ServerCore {
     &self,
     key: &TunnelKey,
     request_id: Option<&str>,
+    trace_id: Option<&str>,
   ) -> Result<FlowExchange, String> {
     let id = metrics_id(key);
-    let (owner, client_key, client_id) = self
-      .registry
-      .read()
-      .await
-      .get(key)
-      .map(|s| (s.owner.clone(), s.client_key.clone(), s.client_id.clone()))
-      .ok_or_else(|| "tunnel not registered".to_string())?;
+    let target = match self.select_flow_target(key, now_unix()).await {
+      Ok(t) => t,
+      Err(SelectError::NotRegistered) => return Err("tunnel not registered".into()),
+      Err(SelectError::NoHealthy) => {
+        let _ = &id;
+        self.audit_no_healthy(key);
+        return Err("no healthy member".into());
+      }
+      Err(SelectError::ClientQuota) => {
+        self.runtime.admission_denied(AdmissionDenied::ClientQuota);
+        return Err("client quota exceeded".into());
+      }
+    };
+    let (owner, client_key, client_id) = (target.owner, target.client_key, target.client_id);
     if owner.is_empty() {
       return Err("tunnel not registered".into());
     }
+    self
+      .lb_runtime
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .register_member(key, &owner);
     {
       let mut a = self.active_flows.lock().unwrap_or_else(|e| e.into_inner());
       let n = a.entry(owner.clone()).or_insert(0);
@@ -738,13 +1117,18 @@ impl ServerCore {
       if let Some(rid) = request_id {
         span.add_attr("request_id", rid.to_string());
       }
+      if let Some(tid) = trace_id {
+        span.set_trace_id(tid.to_string());
+        span.add_attr("trace_id", tid.to_string());
+      }
     }
-    let (sid, outbound, rx) = match self.begin_flow(key).await {
+    let (sid, outbound, rx) = match self.begin_flow_for(key, &owner).await {
       Ok(v) => v,
       Err(e) => {
         if let Some(span) = flow_span.as_mut() {
           span.set_failed(true);
         }
+        self.mark_member_failure(key, &owner, &format!("begin flow failed: {e}"));
         return Err(format!("begin flow failed: {e}"));
       }
     };
@@ -771,6 +1155,7 @@ impl ServerCore {
           span.set_failed(true);
         }
         self.pending.lock().await.remove(&sid);
+        self.mark_member_failure(key, &owner, "data stream timeout");
         return Err("data stream timeout".into());
       }
     };
@@ -803,6 +1188,11 @@ impl ServerCore {
       tcounters,
       ccounters,
       span: flow_span,
+      lb_runtime: self.lb_runtime.clone(),
+      lb_cfg: self.lb.clone(),
+      lb_key: key.clone(),
+      lb_owner: owner.clone(),
+      audit: self.audit.clone(),
     };
     Ok(FlowExchange {
       reader: dr,
@@ -826,13 +1216,20 @@ impl ServerCore {
       tracing::warn!("admission denied (quota) for {id}");
       return;
     }
-    let (owner, client_key, client_id) = self
-      .registry
-      .read()
-      .await
-      .get(&key)
-      .map(|s| (s.owner.clone(), s.client_key.clone(), s.client_id.clone()))
-      .unwrap_or_else(|| (String::new(), String::new(), None));
+    let target = match self.select_flow_target(&key, now_unix()).await {
+      Ok(t) => t,
+      Err(e) => {
+        if matches!(e, SelectError::NoHealthy) {
+          self.audit_no_healthy(&key);
+        }
+        if let Some(obs) = observation.take() {
+          obs.fail(format!("member selection failed: {e:?}"));
+        }
+        tracing::warn!("flow for tunnel {id} member selection failed: {e:?}");
+        return;
+      }
+    };
+    let (owner, client_key, client_id) = (target.owner, target.client_key, target.client_id);
     if owner.is_empty() {
       if let Some(obs) = observation.take() {
         obs.fail("tunnel not registered".into());
@@ -868,12 +1265,13 @@ impl ServerCore {
         span.add_attr("request_id", obs.request_id.clone());
       }
     }
-    let (sid, outbound, rx) = match self.begin_flow(&key).await {
+    let (sid, outbound, rx) = match self.begin_flow_for(&key, &owner).await {
       Ok(v) => v,
       Err(e) => {
         if let Some(span) = flow_span.as_mut() {
           span.set_failed(true);
         }
+        self.mark_member_failure(&key, &owner, &format!("begin flow failed: {e}"));
         if let Some(obs) = observation.take() {
           obs.fail(format!("begin flow failed: {e}"));
         }
@@ -905,6 +1303,7 @@ impl ServerCore {
           span.set_failed(true);
         }
         self.pending.lock().await.remove(&sid);
+        self.mark_member_failure(&key, &owner, "data stream timeout");
         if let Some(obs) = observation.take() {
           obs.fail("data stream timeout".into());
         }
@@ -963,6 +1362,11 @@ impl ServerCore {
           }
           if let Some(c) = &ccounters {
             c.flow_ended(res.is_err());
+          }
+          if res.is_err() {
+            self.mark_member_failure(&key, &owner, "splice relay failed");
+          } else {
+            self.mark_member_success(&key, &owner);
           }
           let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
           return;
@@ -1024,6 +1428,11 @@ impl ServerCore {
     }
     if let Some(c) = &ccounters {
       c.flow_ended(res.is_err());
+    }
+    if res.is_err() {
+      self.mark_member_failure(&key, &owner, "relay failed");
+    } else {
+      self.mark_member_success(&key, &owner);
     }
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
@@ -1100,6 +1509,88 @@ impl ServerCore {
 
   pub fn oidc_service_handle(&self) -> Option<OidcService> {
     self.oidc.clone()
+  }
+
+  pub fn http2_config(&self) -> Http2Config {
+    self.http2.clone()
+  }
+
+  pub fn lb_config(&self) -> LbConfig {
+    (*self.lb).clone()
+  }
+
+  pub fn trace_context(&self) -> TraceContextMode {
+    self.trace_context
+  }
+
+  pub(crate) fn mark_member_failure(&self, key: &TunnelKey, owner: &str, reason: &str) {
+    let now = now_unix();
+    let transition = {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      rt.record_failure(key, owner, now, reason, &self.lb)
+    };
+    if let Some(t) = transition {
+      audit_lb_transition(self.audit.as_ref(), key, &t);
+    }
+  }
+
+  pub(crate) fn mark_member_success(&self, key: &TunnelKey, owner: &str) {
+    let now = now_unix();
+    let transition = {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      rt.record_flow_success(key, owner, now)
+    };
+    if let Some(t) = transition {
+      audit_lb_transition(self.audit.as_ref(), key, &t);
+    }
+  }
+
+  fn audit_no_healthy(&self, key: &TunnelKey) {
+    let now = now_unix();
+    let allow = {
+      let mut rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+      rt.should_audit_no_healthy(key, now, 5)
+    };
+    if allow {
+      let id = metrics_id(key);
+      self.audit(
+        "lb.no_healthy_member",
+        "system",
+        format!("tunnel:{id}"),
+        "denied",
+        Some(serde_json::json!({"tunnel": id})),
+      );
+    }
+  }
+
+  /// v0.11：某隧道当前各成员健康快照（含未注册但保留状态的 owner，按 owner 排序）。
+  pub fn lb_health_views(&self, key: &TunnelKey) -> Vec<(String, crate::lb::MemberHealthView)> {
+    let now = now_unix();
+    self
+      .lb_runtime
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .members_health(key, now)
+  }
+
+  pub async fn tunnel_members(&self, key: &TunnelKey) -> Vec<TunnelState> {
+    self.registry.read().await.members(key)
+  }
+
+  pub fn member_active_flows(&self, owner: &str) -> u64 {
+    self
+      .active_flows
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(owner)
+      .copied()
+      .unwrap_or(0) as u64
+  }
+
+  /// v0.11：LB Prometheus 指标（members/healthy/health_checks/selections）。
+  pub fn lb_prometheus(&self) -> String {
+    let rt = self.lb_runtime.lock().unwrap_or_else(|e| e.into_inner());
+    crate::lb::render_prometheus(&rt, now_unix())
   }
 
   pub fn check_http_rate_limit(&self, tunnel: &str, ip: IpAddr, rps: u32, burst: u32) -> bool {
@@ -1755,19 +2246,90 @@ impl ServerCore {
                     continue;
                   }
                 }
-                match self.registry.write().await.register_with_client(
+                if spec.group.is_some()
+                  && (version.minor < 4 || !caps.supports_extension(EXT_TUNNEL_GROUP))
+                {
+                  let err = IntraxError::TunnelGroup(
+                    "tunnel group requires protocol v1.4 + EXT_TUNNEL_GROUP".into(),
+                  );
+                  self.audit(
+                    "tunnel.reject",
+                    actor.clone(),
+                    format!("tunnel:{ty}"),
+                    "denied",
+                    Some(serde_json::json!({
+                      "reason": "protocol_group_unsupported",
+                      "code": err.code(),
+                      "message": err.to_string(),
+                    })),
+                  );
+                  control
+                    .send(&Message::TunnelOpened(TunnelOpened {
+                      tunnel_key: None,
+                      error: Some(OpError {
+                        code: ERR_TUNNEL_GROUP,
+                        message: err.to_string(),
+                      }),
+                    }))
+                    .await?;
+                  continue;
+                }
+                let outcome = self.registry.write().await.register_managed(
                   &spec,
                   &owner,
                   &client_key,
                   client_id.as_deref(),
-                ) {
-                  Ok(key) => {
+                  self.lb.max_members,
+                );
+                match outcome {
+                  Ok(outcome) => {
+                    let key = outcome.key;
+                    let group_created = outcome.group_created;
+                    if !group_created {
+                      self
+                        .lb_runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_member(&key, &owner);
+                      self.audit(
+                        "lb.member_join",
+                        actor.clone(),
+                        format!("tunnel:{}", metrics_id(&key)),
+                        "ok",
+                        Some(serde_json::json!({
+                          "type": ty,
+                          "group": spec.group,
+                          "member_count": outcome.member_count,
+                        })),
+                      );
+                      control
+                        .send(&Message::TunnelOpened(TunnelOpened {
+                          tunnel_key: Some(key),
+                          error: None,
+                        }))
+                        .await?;
+                      continue;
+                    }
+                    self
+                      .lb_runtime
+                      .lock()
+                      .unwrap_or_else(|e| e.into_inner())
+                      .register_member(&key, &owner);
                     let mut route_inserted = false;
                     if matches!(key.selector, TunnelSelector::Domain(_)) {
                       match self.routes.write().await.insert(&key, spec.tls_terminate) {
                         Ok(()) => route_inserted = true,
                         Err(msg) => {
-                          self.registry.write().await.unregister(&key);
+                          self
+                            .registry
+                            .write()
+                            .await
+                            .unregister_member(&key, &owner);
+                          self
+                            .lb_runtime
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove_member(&key, &owner);
                           self.audit(
                             "tunnel.reject",
                             actor.clone(),
@@ -1808,7 +2370,7 @@ impl ServerCore {
                           actor.clone(),
                           format!("tunnel:{}", metrics_id(&key)),
                           "ok",
-                          Some(serde_json::json!({"type": ty})),
+                          Some(serde_json::json!({"type": ty, "group": spec.group})),
                         );
                         control
                           .send(&Message::TunnelOpened(TunnelOpened {
@@ -1821,7 +2383,16 @@ impl ServerCore {
                         if route_inserted {
                           self.routes.write().await.remove(&key);
                         }
-                        self.registry.write().await.unregister(&key);
+                        self
+                          .registry
+                          .write()
+                          .await
+                          .unregister_member(&key, &owner);
+                        self
+                          .lb_runtime
+                          .lock()
+                          .unwrap_or_else(|e| e.into_inner())
+                          .remove_member(&key, &owner);
                         self.audit(
                           "tunnel.reject",
                           actor.clone(),
@@ -1861,24 +2432,50 @@ impl ServerCore {
                   .registry
                   .read()
                   .await
-                  .get(&tunnel_key)
-                  .map(|s| s.owner == owner)
-                  .unwrap_or(false);
+                  .member(&tunnel_key, &owner)
+                  .is_some();
                 if !owns {
                   tracing::warn!("tunnel close ignored: owner mismatch {tunnel_key:?}");
                 } else {
-                  self.routes.write().await.remove(&tunnel_key);
-                  self.abort_listener(&tunnel_key).await;
-                  self.registry.write().await.unregister(&tunnel_key);
-                  self.audit(
-                    "tunnel.close",
-                    actor.clone(),
-                    format!("tunnel:{}", metrics_id(&tunnel_key)),
-                    "ok",
-                    None,
-                  );
-                  self.retire_tunnel_metrics(&tunnel_key);
-                  self.flush_ledger_after_retire();
+                  let removed = self
+                    .registry
+                    .write()
+                    .await
+                    .unregister_member(&tunnel_key, &owner);
+                  self
+                    .lb_runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_member(&tunnel_key, &owner);
+                  match removed {
+                    Some((_member, false)) => {
+                      let remaining = self.registry.read().await.members(&tunnel_key).len();
+                      self.audit(
+                        "lb.member_leave",
+                        actor.clone(),
+                        format!("tunnel:{}", metrics_id(&tunnel_key)),
+                        "ok",
+                        Some(serde_json::json!({
+                          "reason": "client_close",
+                          "remaining_members": remaining,
+                        })),
+                      );
+                    }
+                    Some((_member, true)) => {
+                      self.routes.write().await.remove(&tunnel_key);
+                      self.abort_listener(&tunnel_key).await;
+                      self.audit(
+                        "tunnel.close",
+                        actor.clone(),
+                        format!("tunnel:{}", metrics_id(&tunnel_key)),
+                        "ok",
+                        None,
+                      );
+                      self.retire_tunnel_metrics(&tunnel_key);
+                      self.flush_ledger_after_retire();
+                    }
+                    None => {}
+                  }
                 }
               }
               Message::Ping(Ping { seq }) => {
@@ -1921,18 +2518,37 @@ impl ServerCore {
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .remove(&session_id);
-    let removed = self.registry.write().await.unregister_owner(&owner);
-    for key in removed {
-      self.routes.write().await.remove(&key);
-      self.abort_listener(&key).await;
-      self.audit(
-        "tunnel.close",
-        actor.clone(),
-        format!("tunnel:{}", metrics_id(&key)),
-        "ok",
-        Some(serde_json::json!({"reason": "session_disconnect"})),
-      );
-      self.retire_tunnel_metrics(&key);
+    let removed_members = self.registry.write().await.unregister_owner_members(&owner);
+    self
+      .lb_runtime
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove_owner(&owner);
+    for (key, _member, empty) in removed_members {
+      if empty {
+        self.routes.write().await.remove(&key);
+        self.abort_listener(&key).await;
+        self.audit(
+          "tunnel.close",
+          actor.clone(),
+          format!("tunnel:{}", metrics_id(&key)),
+          "ok",
+          Some(serde_json::json!({"reason": "session_disconnect"})),
+        );
+        self.retire_tunnel_metrics(&key);
+      } else {
+        let remaining = self.registry.read().await.members(&key).len();
+        self.audit(
+          "lb.member_leave",
+          actor.clone(),
+          format!("tunnel:{}", metrics_id(&key)),
+          "ok",
+          Some(serde_json::json!({
+            "reason": "session_disconnect",
+            "remaining_members": remaining,
+          })),
+        );
+      }
     }
     self.retire_client_metrics(&client_key);
     self.flush_ledger_after_retire();
@@ -2195,6 +2811,10 @@ impl Server {
         inspector: Arc::new(Inspector::new(config.inspector.clone())),
         http_rate: Arc::new(HttpRequestRateLimiter::new()),
         oidc: None,
+        http2: config.http2.clone(),
+        lb: Arc::new(config.lb.clone()),
+        lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
+        trace_context: config.telemetry.trace_context,
       },
     })
   }
@@ -2349,9 +2969,8 @@ impl Server {
                   .registry
                   .read()
                   .await
-                  .get(&key)
-                  .map(|s| s.owner == entry.owner)
-                  .unwrap_or(false);
+                  .member(&key, &entry.owner)
+                  .is_some();
               if owned {
                 let _ = entry.tx.send(stream);
               } else {
@@ -2415,6 +3034,24 @@ impl Server {
       let bind = self.core.bind.clone();
       tokio::spawn(async move {
         crate::https::https_router(port, bind, core).await;
+      });
+    }
+    if self.core.lb.health_interval_secs > 0 {
+      let core = self.core.clone();
+      let mut sr = shutdown_rx.clone();
+      tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+          tokio::select! {
+            _ = tick.tick() => core.health_tick().await,
+            changed = sr.changed() => {
+              if changed.is_err() || *sr.borrow() {
+                break;
+              }
+            }
+          }
+        }
       });
     }
 
@@ -2487,6 +3124,10 @@ mod session_tests {
       inspector: Arc::new(Inspector::new(Default::default())),
       http_rate: Arc::new(HttpRequestRateLimiter::new()),
       oidc: None,
+      http2: Http2Config::default(),
+      lb: Arc::new(LbConfig::default()),
+      lb_runtime: Arc::new(std::sync::Mutex::new(LbRuntime::default())),
+      trace_context: TraceContextMode::Off,
     }
   }
 
@@ -2700,6 +3341,7 @@ mod session_tests {
       public_port: None,
       domain: Some("disc.test".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
 
@@ -2804,6 +3446,7 @@ mod session_tests {
       public_port: None,
       domain: Some("stable.test".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
 
@@ -2867,6 +3510,7 @@ mod session_tests {
       public_port: None,
       domain: Some("takeover.test".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
 
@@ -2982,6 +3626,7 @@ mod session_tests {
       public_port: None,
       domain: Some("audit.test".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
 
@@ -3106,6 +3751,7 @@ mod session_tests {
       public_port: None,
       domain: Some("quota.test".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     let (tx, mut rx, task) = spawn_session(&core);

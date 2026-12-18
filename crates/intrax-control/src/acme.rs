@@ -12,7 +12,7 @@ use instant_acme::{
   Account, AccountBuilder, AccountCredentials, AuthorizationStatus, ChallengeType,
   ExternalAccountKey, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
-use intrax_core::config::AcmeConfig;
+use intrax_core::config::{AcmeChallengeType, AcmeConfig};
 use intrax_io::cert::{CertificateInfo, inspect_certificate, load_private_key};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -184,6 +184,8 @@ pub struct AcmeStatusSnapshot {
   pub check_interval_secs: u64,
   pub timeout_secs: u64,
   pub eab_enabled: bool,
+  pub challenge: String,
+  pub dns_hook_configured: bool,
   pub last_attempt_at: Option<u64>,
   pub last_success_at: Option<u64>,
   pub last_error_at: Option<u64>,
@@ -272,6 +274,15 @@ impl AcmeStatus {
       check_interval_secs: self.cfg.check_interval_secs,
       timeout_secs: self.cfg.timeout_secs,
       eab_enabled: self.cfg.eab_kid.is_some() && self.cfg.eab_hmac_env.is_some(),
+      challenge: match self.cfg.challenge {
+        AcmeChallengeType::Http01 => "http-01".into(),
+        AcmeChallengeType::Dns01 => "dns-01".into(),
+      },
+      dns_hook_configured: self
+        .cfg
+        .dns_hook
+        .as_ref()
+        .is_some_and(|h| !h.trim().is_empty()),
       last_attempt_at: Self::opt(self.last_attempt_at.load(Ordering::Relaxed)),
       last_success_at: Self::opt(self.last_success_at.load(Ordering::Relaxed)),
       last_error_at: Self::opt(self.last_error_at.load(Ordering::Relaxed)),
@@ -554,6 +565,8 @@ where
 {
   let timeout_secs = cfg.timeout_secs.max(1);
   let mut inserted = Vec::new();
+  let mut dns_presented: Vec<DnsPresented> = Vec::new();
+  validate_dns_hook_runtime(cfg)?;
   let work = async {
     let account = load_or_create_account(cfg, &mut factory).await?;
     let identifiers: Vec<Identifier> = cfg.domains.iter().cloned().map(Identifier::Dns).collect();
@@ -569,22 +582,52 @@ where
         while let Some(auth_result) = authorizations.next().await {
           let mut authz = auth_result.map_err(|e| format!("ACME authorization: {e}"))?;
           match authz.status {
-            AuthorizationStatus::Pending => {
-              let mut challenge = authz
-                .challenge(ChallengeType::Http01)
-                .ok_or_else(|| "ACME order has no http-01 challenge".to_string())?;
-              let token = challenge.token.clone();
-              if token.is_empty() {
-                return Err("ACME http-01 challenge token is empty".into());
+            AuthorizationStatus::Pending => match cfg.challenge {
+              AcmeChallengeType::Http01 => {
+                let mut challenge = authz
+                  .challenge(ChallengeType::Http01)
+                  .ok_or_else(|| "ACME order has no http-01 challenge".to_string())?;
+                let token = challenge.token.clone();
+                if token.is_empty() {
+                  return Err("ACME http-01 challenge token is empty".into());
+                }
+                let key_auth = challenge.key_authorization().as_str().to_string();
+                store.insert(token.clone(), key_auth);
+                inserted.push(token);
+                challenge
+                  .set_ready()
+                  .await
+                  .map_err(|e| format!("ACME http-01 set_ready: {e}"))?;
               }
-              let key_auth = challenge.key_authorization().as_str().to_string();
-              store.insert(token.clone(), key_auth);
-              inserted.push(token);
-              challenge
-                .set_ready()
-                .await
-                .map_err(|e| format!("ACME http-01 set_ready: {e}"))?;
-            }
+              AcmeChallengeType::Dns01 => {
+                let mut challenge = authz
+                  .challenge(ChallengeType::Dns01)
+                  .ok_or_else(|| "ACME order has no dns-01 challenge".to_string())?;
+                let token = challenge.token.clone();
+                if token.is_empty() {
+                  return Err("ACME dns-01 challenge token is empty".into());
+                }
+                let key_auth = challenge.key_authorization().as_str().to_string();
+                let txt = dns01_txt_value(&key_auth);
+                let identifier = challenge.identifier().to_string();
+                let dns_name = dns01_record_name(&identifier);
+                run_dns_hook(cfg, "present", &dns_name, &identifier, &token, &txt).await?;
+                dns_presented.push(DnsPresented {
+                  dns_name: dns_name.clone(),
+                  identifier: identifier.clone(),
+                  token: token.clone(),
+                  txt: txt.clone(),
+                });
+                let prop = cfg.dns_propagation_secs;
+                if prop > 0 {
+                  tokio::time::sleep(Duration::from_secs(prop)).await;
+                }
+                challenge
+                  .set_ready()
+                  .await
+                  .map_err(|e| format!("ACME dns-01 set_ready: {e}"))?;
+              }
+            },
             AuthorizationStatus::Valid => {}
             other => {
               return Err(format!("ACME authorization unexpected status: {other:?}"));
@@ -619,7 +662,131 @@ where
   for token in inserted {
     store.remove(&token);
   }
+  for dns in dns_presented {
+    if let Err(e) = run_dns_hook(
+      cfg,
+      "cleanup",
+      &dns.dns_name,
+      &dns.identifier,
+      &dns.token,
+      &dns.txt,
+    )
+    .await
+    {
+      tracing::warn!(
+        "ACME dns-01 cleanup failed domain={} dns_name={}: {e}",
+        dns.identifier,
+        dns.dns_name
+      );
+    }
+  }
   result
+}
+
+#[derive(Debug, Clone)]
+struct DnsPresented {
+  dns_name: String,
+  identifier: String,
+  token: String,
+  txt: String,
+}
+
+/// RFC 8555 DNS-01 TXT 值：base64url(SHA-256(key authorization))，无填充。
+fn dns01_txt_value(key_authorization: &str) -> String {
+  let digest = ring::digest::digest(&ring::digest::SHA256, key_authorization.as_bytes());
+  base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref())
+}
+
+/// 将 ACME identifier（可含 `*.`）转换为 `_acme-challenge.<base>` TXT 记录名。
+fn dns01_record_name(identifier: &str) -> String {
+  let base = identifier.strip_prefix("*.").unwrap_or(identifier);
+  format!("_acme-challenge.{base}")
+}
+
+/// 校验 ACME DNS-01 hook 文件存在、为常规文件且可执行（不修改文件）。
+pub fn validate_dns_hook_file(hook: &str) -> Result<(), String> {
+  let meta =
+    std::fs::metadata(hook).map_err(|e| format!("ACME dns_hook {hook} is not accessible: {e}"))?;
+  if !meta.is_file() {
+    return Err(format!("ACME dns_hook {hook} is not a regular file"));
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 == 0 {
+      return Err(format!("ACME dns_hook {hook} is not executable"));
+    }
+  }
+  Ok(())
+}
+
+fn validate_dns_hook_runtime(cfg: &AcmeConfig) -> Result<(), String> {
+  if cfg.challenge != AcmeChallengeType::Dns01 {
+    return Ok(());
+  }
+  let hook = cfg
+    .dns_hook
+    .as_deref()
+    .ok_or_else(|| "ACME dns-01 requires dns_hook".to_string())?;
+  validate_dns_hook_file(hook)
+}
+
+/// 以固定 argv/环境变量直接执行本地 hook（不经 shell），带单次超时；超时 kill 子进程。
+async fn run_dns_hook(
+  cfg: &AcmeConfig,
+  action: &str,
+  dns_name: &str,
+  identifier: &str,
+  token: &str,
+  txt: &str,
+) -> Result<(), String> {
+  let hook = cfg
+    .dns_hook
+    .as_deref()
+    .ok_or_else(|| "ACME dns_hook not configured".to_string())?;
+  let mut cmd = tokio::process::Command::new(hook);
+  cmd
+    .arg(action)
+    .arg(dns_name)
+    .arg(txt)
+    .env("INTRAX_ACME_ACTION", action)
+    .env("INTRAX_ACME_DOMAIN", identifier)
+    .env("INTRAX_ACME_TOKEN", token)
+    .env("INTRAX_ACME_TXT_VALUE", txt)
+    .env("INTRAX_ACME_DNS_NAME", dns_name)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+  let child = cmd
+    .spawn()
+    .map_err(|e| format!("spawn dns hook failed: {e}"))?;
+  let timeout = Duration::from_secs(cfg.dns_hook_timeout_secs.max(1));
+  match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    Ok(Ok(out)) => {
+      if out.status.success() {
+        Ok(())
+      } else {
+        let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        err.truncate(256);
+        stdout.truncate(256);
+        Err(format!(
+          "dns hook {action} exited with {} (stdout={stdout:?} stderr={err:?})",
+          out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into())
+        ))
+      }
+    }
+    Ok(Err(e)) => Err(format!("wait dns hook failed: {e}")),
+    Err(_) => Err(format!(
+      "dns hook {action} timed out after {}s",
+      cfg.dns_hook_timeout_secs.max(1)
+    )),
+  }
 }
 
 /// 执行一次 ACME 下单/HTTP-01/签发/原子落盘。调用方需保证 HTTP-01 challenge 路径可被访问。
@@ -721,12 +888,17 @@ pub async fn ensure_startup_certificate(
   if has_valid_cert {
     return Ok(());
   }
-  let listener = TcpListener::bind((bind, http_port)).await.map_err(|e| {
-    format!("ACME initial issuance requires http_port {http_port} but bind failed: {e}")
-  })?;
-  let (stop_tx, stop_rx) = watch::channel(false);
-  let server_store = store.clone();
-  let server_task = tokio::spawn(serve_challenge_listener(listener, server_store, stop_rx));
+  let (stop_tx, server_task) = if cfg.challenge == AcmeChallengeType::Http01 {
+    let listener = TcpListener::bind((bind, http_port)).await.map_err(|e| {
+      format!("ACME initial issuance requires http_port {http_port} but bind failed: {e}")
+    })?;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server_store = store.clone();
+    let task = tokio::spawn(serve_challenge_listener(listener, server_store, stop_rx));
+    (Some(stop_tx), Some(task))
+  } else {
+    (None, None)
+  };
   status.record_attempt();
   let mut span = obs.telemetry.as_ref().and_then(|t| t.span("acme.issue"));
   if let Some(span) = span.as_mut() {
@@ -734,8 +906,12 @@ pub async fn ensure_startup_certificate(
     span.add_attr("domains", cfg.domains.join(","));
   }
   let result = issue_certificate(cfg, store).await;
-  let _ = stop_tx.send(true);
-  let _ = server_task.await;
+  if let Some(stop_tx) = stop_tx {
+    let _ = stop_tx.send(true);
+  }
+  if let Some(task) = server_task {
+    let _ = task.await;
+  }
   match result {
     Ok(info) => {
       if let Some(span) = span.as_mut() {
@@ -875,6 +1051,7 @@ mod tests {
       timeout_secs: 120,
       eab_kid: None,
       eab_hmac_env: None,
+      ..AcmeConfig::default()
     }
   }
 
@@ -1358,6 +1535,7 @@ mod tests {
       timeout_secs: 120,
       eab_kid: None,
       eab_hmac_env: None,
+      ..AcmeConfig::default()
     };
     let result = issue_certificate_with_builder(&cfg, &store, || {
       Account::builder_with_root(&ca_pem_path).map_err(|e| format!("ACME test client init: {e}"))
@@ -1449,6 +1627,155 @@ mod tests {
     );
 
     server_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn dns01_txt_value_and_record_names() {
+    assert_eq!(
+      dns01_txt_value("test-key-auth"),
+      "4GZMxm8Y5iwjmVTvcWJ44K2wMWBpH71g2NBzEIW10A0"
+    );
+    assert_eq!(
+      dns01_txt_value("evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"),
+      "fqCqppIU5x4CzrsYu4Z3Ngm3MCCbqr9g5D1JmZef8Tk"
+    );
+    assert_eq!(
+      dns01_record_name("*.example.com"),
+      "_acme-challenge.example.com"
+    );
+    assert_eq!(
+      dns01_record_name("sub.example.com"),
+      "_acme-challenge.sub.example.com"
+    );
+  }
+
+  #[test]
+  fn status_snapshot_reports_challenge_and_hook_configuration() {
+    let mut cfg = test_cfg();
+    cfg.challenge = AcmeChallengeType::Dns01;
+    cfg.dns_hook = Some("/usr/local/bin/dns-hook".into());
+    let snap = AcmeStatus::new(&cfg).snapshot();
+    assert_eq!(snap.challenge, "dns-01");
+    assert!(snap.dns_hook_configured);
+    let http_snap = AcmeStatus::new(&test_cfg()).snapshot();
+    assert_eq!(http_snap.challenge, "http-01");
+    assert!(!http_snap.dns_hook_configured);
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn dns_hook_runs_fixed_argv_env_and_handles_failure_and_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = format!(
+      "/tmp/intrax-acme-hook-test-{}-{}",
+      std::process::id(),
+      TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = format!("{dir}/record.txt");
+    let script = format!("{dir}/hook.sh");
+    std::fs::write(
+      &script,
+      format!(
+        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" \"$INTRAX_ACME_ACTION\" \"$INTRAX_ACME_DOMAIN\" \"$INTRAX_ACME_TOKEN\" \"$INTRAX_ACME_DNS_NAME\" >> {record}\n"
+      ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = test_cfg();
+    cfg.challenge = AcmeChallengeType::Dns01;
+    cfg.dns_hook = Some(script.clone());
+    cfg.dns_propagation_secs = 0;
+    cfg.dns_hook_timeout_secs = 5;
+
+    run_dns_hook(
+      &cfg,
+      "present",
+      "_acme-challenge.example.com",
+      "*.example.com",
+      "tok-1",
+      "txt-value-1",
+    )
+    .await
+    .unwrap();
+    run_dns_hook(
+      &cfg,
+      "cleanup",
+      "_acme-challenge.example.com",
+      "*.example.com",
+      "tok-1",
+      "txt-value-1",
+    )
+    .await
+    .unwrap();
+    let text = std::fs::read_to_string(&record).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+      lines[0],
+      "present|_acme-challenge.example.com|txt-value-1|present|*.example.com|tok-1|_acme-challenge.example.com"
+    );
+    assert!(lines[1].starts_with("cleanup|_acme-challenge.example.com|txt-value-1|cleanup|"));
+
+    // 非零退出报错（输出截断）
+    let bad = format!("{dir}/bad.sh");
+    std::fs::write(&bad, "#!/bin/sh\necho nope >&2\nexit 3\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.dns_hook = Some(bad);
+    let err = run_dns_hook(
+      &cfg,
+      "present",
+      "_acme-challenge.example.com",
+      "example.com",
+      "t",
+      "v",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("exited with 3"), "err={err}");
+
+    // 超时必须中止子进程
+    let slow = format!("{dir}/slow.sh");
+    std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.dns_hook = Some(slow);
+    cfg.dns_hook_timeout_secs = 1;
+    let started = std::time::Instant::now();
+    let err = run_dns_hook(
+      &cfg,
+      "present",
+      "_acme-challenge.example.com",
+      "example.com",
+      "t",
+      "v",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("timed out"), "err={err}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    // 无执行权限/不存在校验
+    assert!(validate_dns_hook_file(&script).is_ok());
+    let nonexec = format!("{dir}/nonexec.sh");
+    std::fs::write(&nonexec, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+      validate_dns_hook_file(&nonexec)
+        .unwrap_err()
+        .contains("not executable")
+    );
+    assert!(validate_dns_hook_file(&format!("{dir}/missing")).is_err());
+
+    // dns-01 运行时校验：相对/不存在/无权限 hook 在签发前失败
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.dns_hook = Some("relative-hook".into());
+    assert!(
+      issue_certificate(&bad_cfg, &AcmeChallengeStore::new())
+        .await
+        .is_err()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

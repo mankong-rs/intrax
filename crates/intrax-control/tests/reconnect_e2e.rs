@@ -101,6 +101,7 @@ async fn edited_startup_tunnels_stay_edited_after_reconnect() {
       public_port: Some(port),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }
   }

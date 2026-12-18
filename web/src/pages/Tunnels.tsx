@@ -3,6 +3,14 @@ import { type Column, DataTable, compare } from "@/components/DataTable";
 import { QuotaBar } from "@/components/QuotaBar";
 import { VersionSkewBadge } from "@/components/version-badge";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Input } from "@/components/ui/input";
 import { fetchServerTunnels, type ServerTunnelInfo, type TunnelView } from "@/lib/api";
 import { formatBps, formatBytes } from "@/lib/format";
@@ -17,6 +25,7 @@ export function Tunnels() {
   const meta = useAppStore((s) => s.meta);
   const { data: metaRows } = usePolling(fetchServerTunnels, 5000, true);
   const [filter, setFilter] = useState("");
+  const [membersOf, setMembersOf] = useState<TunnelRow | null>(null);
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" }>({
     key: "bytes_egress",
     dir: "desc",
@@ -57,9 +66,35 @@ export function Tunnels() {
     },
     { key: "type", header: "type", render: (t) => t.tunnel_type ?? "—" },
     {
+      key: "group",
+      header: "group",
+      render: (t) => (t.group ? <Badge variant="outline">{t.group}</Badge> : "—"),
+      sortValue: (t) => t.group ?? "",
+    },
+    {
       key: "route",
       header: "route",
       render: (t) => t.domain ?? t.public_port ?? "—",
+    },
+    {
+      key: "members",
+      header: "members",
+      render: (t) => {
+        if (!t.member_count) return "—";
+        const healthy = t.healthy_members ?? 0;
+        const label = `${healthy}/${t.member_count} healthy`;
+        return (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 font-mono text-xs"
+            onClick={() => setMembersOf(t)}
+          >
+            {label}
+          </Button>
+        );
+      },
+      sortValue: (t) => t.healthy_members ?? 0,
     },
     {
       key: "local",
@@ -144,7 +179,7 @@ export function Tunnels() {
 
   const rows = useMemo(() => {
     const filtered = rowsData.filter((t) =>
-      `${t.id} ${t.tunnel_type ?? ""} ${t.domain ?? ""} ${t.public_port ?? ""} ${t.client_id ?? ""} ${t.owner ?? ""}`
+      `${t.id} ${t.tunnel_type ?? ""} ${t.domain ?? ""} ${t.public_port ?? ""} ${t.group ?? ""} ${t.client_id ?? ""} ${t.owner ?? ""}`
         .toLowerCase()
         .includes(filter.toLowerCase()),
     );
@@ -166,6 +201,67 @@ export function Tunnels() {
         onChange={(e) => setFilter(e.target.value)}
       />
       <DataTable rows={rows} columns={columns} sort={sort} onSort={onSort} emptyTitle="暂无隧道" />
+      <Sheet open={!!membersOf} onOpenChange={(open) => (!open ? setMembersOf(null) : undefined)}>
+        <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+          <SheetHeader>
+            <SheetTitle>成员与健康状态</SheetTitle>
+            <SheetDescription>
+              {membersOf
+                ? `${membersOf.id}${membersOf.group ? ` · group ${membersOf.group}` : ""}`
+                : ""}
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex flex-col gap-2 p-4">
+            {(membersOf?.members ?? []).length === 0 ? (
+              <span className="text-sm text-muted-foreground">暂无成员数据</span>
+            ) : (
+              (membersOf?.members ?? []).map((m) => (
+                <div key={m.owner} className="flex flex-col gap-1 rounded-md border p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-medium">{m.client_id ?? m.owner}</span>
+                    <Badge
+                      variant="outline"
+                      className={
+                        m.health.status === "healthy"
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                          : "border-destructive/30 bg-destructive/10 text-destructive"
+                      }
+                    >
+                      {m.health.status}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 text-muted-foreground sm:grid-cols-3">
+                    <span>owner: {m.owner}</span>
+                    <span>active flows: {m.active_flows}</span>
+                    <span>failure streak: {m.health.consecutive_failures}</span>
+                    <span>
+                      last check:{" "}
+                      {m.health.last_check_at
+                        ? new Date(m.health.last_check_at * 1000).toLocaleTimeString()
+                        : "—"}
+                    </span>
+                    <span>
+                      last ok:{" "}
+                      {m.health.last_success_at
+                        ? new Date(m.health.last_success_at * 1000).toLocaleTimeString()
+                        : "—"}
+                    </span>
+                    <span>
+                      unhealthy until:{" "}
+                      {m.health.unhealthy_until
+                        ? new Date(m.health.unhealthy_until * 1000).toLocaleTimeString()
+                        : "—"}
+                    </span>
+                  </div>
+                  {m.health.last_error ? (
+                    <span className="break-all text-destructive">{m.health.last_error}</span>
+                  ) : null}
+                </div>
+              ))
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

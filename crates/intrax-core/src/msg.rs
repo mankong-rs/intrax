@@ -807,6 +807,7 @@ mod tests {
       public_port: Some(2222),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     let key = TunnelKey {

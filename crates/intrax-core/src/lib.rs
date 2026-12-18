@@ -20,7 +20,7 @@ pub use codec::{Codec, FrameEnvelope, StreamDecoder};
 pub use config::{ClientConfig, ServerConfig, validate_client_id};
 pub use error::{
   ERR_AUTH_RATE_LIMITED, ERR_CLIENT_REVOKED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_CLIENT_UNKNOWN,
-  ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID, ERR_TUNNEL_ACL, IntraxError,
+  ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID, ERR_TUNNEL_ACL, ERR_TUNNEL_GROUP, IntraxError,
 };
 pub use frame::FrameHeader;
 pub use msg::{FromTlvs, Message, ToTlvs};

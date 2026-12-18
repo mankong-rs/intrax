@@ -308,6 +308,8 @@ export interface AcmeStatus {
   check_interval_secs: number;
   timeout_secs: number;
   eab_enabled: boolean;
+  challenge?: string;
+  dns_hook_configured?: boolean;
   last_attempt_at?: number | null;
   last_success_at?: number | null;
   last_error_at?: number | null;
@@ -380,11 +382,29 @@ export function fetchSystem(): Promise<SystemInfo> {
   return getJson("/api/v1/system");
 }
 
+export interface ServerMemberInfo {
+  owner: string;
+  client_id?: string | null;
+  active_flows: number;
+  health: {
+    status: string;
+    consecutive_failures: number;
+    last_check_at?: number | null;
+    last_success_at?: number | null;
+    last_error?: string | null;
+    unhealthy_until?: number | null;
+  };
+}
+
 export interface ServerTunnelInfo {
   id: string;
   tunnel_type: string;
   public_port?: number | null;
   domain?: string | null;
+  group?: string | null;
+  member_count?: number;
+  healthy_members?: number;
+  members?: ServerMemberInfo[];
   local_host: string;
   local_port: number;
   tls_terminate: boolean;
@@ -426,6 +446,7 @@ export interface ClientTunnel {
   public_port: number | null;
   domain: string | null;
   tls_terminate: boolean;
+  group?: string | null;
   active_flows: number;
   total_flows: number;
   bytes_egress: number;
@@ -602,6 +623,7 @@ export interface TunnelInput {
   public_port?: number | null;
   domain?: string | null;
   tls_terminate: boolean;
+  group?: string | null;
 }
 
 export function addTunnel(t: TunnelInput): Promise<void> {
@@ -789,6 +811,8 @@ export interface InspectorEvent {
   request_headers?: Record<string, string> | null;
   response_headers?: Record<string, string> | null;
   error?: string | null;
+  protocol?: string | null;
+  trace_id?: string | null;
 }
 
 export interface InspectorEventsResult {
@@ -808,6 +832,7 @@ export interface InspectorQuery {
   status_class?: string;
   decision?: string;
   search?: string;
+  trace_id?: string;
 }
 
 export async function fetchInspectorEvents(q: InspectorQuery = {}): Promise<InspectorEventsResult> {

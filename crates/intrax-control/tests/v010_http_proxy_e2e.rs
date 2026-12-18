@@ -250,6 +250,7 @@ fn http_tunnel(domain: &str, local_port: u16) -> TunnelSpec {
     public_port: None,
     domain: Some(domain.into()),
     tls_terminate: false,
+    group: None,
     extra: vec![],
   }
 }

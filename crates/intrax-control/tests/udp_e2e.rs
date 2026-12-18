@@ -60,6 +60,7 @@ async fn e2e(
       public_port: Some(public_port),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()

@@ -127,6 +127,7 @@ async fn setup_and_echo(
       public_port: Some(public_port),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()

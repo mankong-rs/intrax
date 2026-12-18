@@ -2,6 +2,17 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.11.0（2026-12-18）
+
+HTTP/2/gRPC 终结、隧道分组高可用、ACME DNS-01 与实时观测自动化（协议升级 v1.4，兼容 v1.3）：
+
+- **HTTP/2/gRPC 终结（M1）**：新增 `[http2]` 配置（TLS ALPN `h2`+`http/1.1` 默认开启，`enable_h2c` 默认关闭、`max_concurrent_streams`/`max_header_list_size`/`upstream_handshake_timeout_secs`）；h2 流逐请求复用路由/策略/Share/OIDC/Header 改写/Inspector/流量计数与准入，默认翻译 HTTP/1.1 上游（chunked/CL/trailers/HEAD/204/101 映射）；按隧道 `[access.tunnels] upstream_http2=true` 走 h2c 上游支持 gRPC 双向流/trailers（`application/grpc` 且未开启返回 502）；不实现 HTTP/3/h2 WebSocket/CONNECT/上游 TLS h2。
+- **隧道分组与健康检查（M2）**：协议 v1.4 新增 `EXT_TUNNEL_GROUP` 能力位、`SPEC_GROUP` TLV（`TunnelSpec.group`）与 `ERR_TUNNEL_GROUP=15`；同键多客户端 `group` 成员注册/冲突/满员/离开生命周期，TCP 分组需显式 `public_port`、UDP 拒绝；`[lb] strategy=round_robin|least_connections`、被动失败阈值/冷却/half-open 单试探、可选主动 TCP 建流与 HTTP(S) health_path 探测（绕过策略/配额/账本/Inspector）；全不健康 fail-closed（HTTP 503/TCP 关闭，限频审计 `lb.no_healthy_member`）；成员加入/离开/健康状态审计、Prometheus `intrax_lb_*` 指标与 `/api/v1/tunnels` 成员健康快照；面板 Tunnels 页 group 徽标/健康摘要/成员 Sheet、ClientTunnels group 输入；v1.3 客户端/服务端非分组兼容且分组 fail-closed。
+- **ACME DNS-01（M3）**：`[acme] challenge="dns-01"` + 本地 `dns_hook` 可执行（固定 argv `present|cleanup <dns_name> <txt_value>` 与 `INTRAX_ACME_*` 环境变量、无 shell、单次超时 kill、传播等待、cleanup 兜底）、通配符域校验（仅 dns-01、无 http_port 要求）；状态快照新增 `challenge`/`dns_hook_configured`。
+- **Inspector/追踪/导出/CLI（M4）**：Inspector 完成后事件广播 SSE `GET /api/v1/inspector/stream`（过滤、Last-Event-ID 续传/resync、15s keepalive、并发上限 32、lagged 不阻塞热路径）；`GET /api/v1/inspector/export?format=csv|jsonl` 服务端导出；`[telemetry] trace_context=off|propagate|generate` 自实现 W3C traceparent/tracestate 校验与上游注入、Inspector `trace_id` 与 OTel span 关联；`intrax-server/client config validate --config ... [--check-files]`；前端 Inspector 实时流开关/trace_id 过滤/详情/服务端导出、System ACME challenge 展示。
+- **协议/兼容**：协议当前版本 v1.4（v1.3 及更早客户端协商降级，非分组功能行为不变）；`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`；`[http2] enable_h2c`、`upstream_http2`、`[lb] health_interval_secs`、`trace_context` 默认安全关闭/off；`[http2] enabled` 默认 true 仅影响 HTTPS ALPN 协商且自动回退 http/1.1。
+- **验证**：本地 fmt/clippy/test（411 项）、cargo-deny、cargo-dist plan/generate、前端 check/test/build、配置示例归档确定性；PVE x86_64 与 ARM64 Debian 13 全量 fmt/clippy/workspace tests 通过；详见 `docs/experiments/2026-12-18-v0.11-http2-tunnel-groups-validation.md`。
+
 ## v0.10.0（2026-12-18）
 
 身份感知访客认证与完整 HTTP/1.1 终结代理（协议仍为 v1.3，默认安全关闭 OIDC；HTTP 终结行为升级）：

@@ -99,6 +99,7 @@ async fn http_tunnel_routes_by_host() {
       public_port: None,
       domain: Some("a.example.com".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()
@@ -227,6 +228,7 @@ async fn https_pass_through_tunnel() {
       public_port: None,
       domain: Some("localhost".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()
@@ -329,6 +331,7 @@ async fn https_terminate_tunnel() {
       public_port: None,
       domain: Some("localhost".into()),
       tls_terminate: true,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()

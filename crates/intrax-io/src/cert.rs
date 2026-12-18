@@ -15,6 +15,9 @@ pub const ALPN_DATA: &[u8] = b"intrax-data";
 /// 数据面多路复用专用 ALPN（协议 v1.3）。
 pub const ALPN_MUX: &[u8] = b"intrax-mux";
 pub const ALPN_QUIC: &[u8] = b"intrax-quic";
+/// v0.11：HTTPS 访客终结 ALPN（HTTP/2 优先，保留 HTTP/1.1 fallback）。
+pub const ALPN_H2: &[u8] = b"h2";
+pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 /// 证书剩余有效期 <= 30 天时产生 warming 告警（不阻止启动/就绪，除非已过期）。
 pub const CERT_EXPIRY_WARN_DAYS: i64 = 30;
@@ -442,12 +445,26 @@ pub fn server_tls_config_visitor_from_pem(
   cert_path: &Path,
   key_path: &Path,
 ) -> Result<Arc<ServerConfig>, IoError> {
+  server_tls_config_visitor_from_pem_with_h2(cert_path, key_path, true)
+}
+
+/// v0.11：访客 HTTPS 终结 TLS 配置；`enable_h2=false` 时仅协商 HTTP/1.1 ALPN。
+pub fn server_tls_config_visitor_from_pem_with_h2(
+  cert_path: &Path,
+  key_path: &Path,
+  enable_h2: bool,
+) -> Result<Arc<ServerConfig>, IoError> {
   let certs = load_cert_chain(cert_path)?;
   let key = load_private_key(key_path)?;
-  let config = ServerConfig::builder_with_provider(crypto_provider())
+  let mut config = ServerConfig::builder_with_provider(crypto_provider())
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
+  config.alpn_protocols = if enable_h2 {
+    vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()]
+  } else {
+    vec![ALPN_HTTP11.to_vec()]
+  };
   Ok(Arc::new(config))
 }
 

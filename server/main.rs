@@ -40,6 +40,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_report(&report);
     return Ok(());
   }
+  if args.len() >= 2 && args[1] == "config" {
+    if args.get(2).map(String::as_str) != Some("validate") {
+      return Err(
+        "usage: intrax-server config validate --config <server.toml> [--check-files]".into(),
+      );
+    }
+    handle_config_validate(&args[3..])?;
+    return Ok(());
+  }
   if args.len() >= 2 && args[1] == "client" {
     handle_client_cli(&args[2..])?;
     return Ok(());
@@ -79,6 +88,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let config_path = args.get(1).cloned().unwrap_or_else(|| "server.toml".into());
   let rt = tokio::runtime::Runtime::new()?;
   rt.block_on(run(&config_path))
+}
+
+fn handle_config_validate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  let mut config_path: Option<String> = None;
+  let mut check_files = false;
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => {
+        i += 1;
+        config_path = Some(
+          args
+            .get(i)
+            .ok_or("usage: intrax-server config validate --config <server.toml> [--check-files]")?
+            .clone(),
+        );
+      }
+      "--check-files" => check_files = true,
+      other => return Err(format!("unknown config validate option {other}").into()),
+    }
+    i += 1;
+  }
+  let path = config_path
+    .ok_or("usage: intrax-server config validate --config <server.toml> [--check-files]")?;
+  let text = std::fs::read_to_string(&path).map_err(|e| format!("read config {path}: {e}"))?;
+  let (cfg, _transport) = intrax_control::config_file::parse_server_toml(&text)
+    .map_err(|e| format!("config invalid: {e}"))?;
+  if check_files {
+    let warnings = check_server_config_files(&cfg)?;
+    for w in warnings {
+      eprintln!("warning: {w}");
+    }
+  }
+  println!("ok");
+  Ok(())
+}
+
+fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<String>, String> {
+  #[cfg(unix)]
+  use std::os::unix::fs::PermissionsExt;
+  let mut warnings = Vec::new();
+  let mut errors: Vec<String> = Vec::new();
+  let https_cert = cfg.effective_https_cert_path();
+  let https_key = cfg.effective_https_key_path();
+  let mut cert_paths: Vec<(&str, String)> = vec![
+    ("tls", cfg.tls_cert_path.clone()),
+    ("ca", cfg.ca_cert_path.clone()),
+  ];
+  let acme_managed =
+    cfg.acme.enabled && Path::new(&https_cert) == Path::new(&cfg.acme.certificate_path());
+  if !acme_managed && (cfg.https_port.is_some() || https_cert != cfg.tls_cert_path) {
+    cert_paths.push(("https", https_cert));
+  }
+  for (kind, p) in cert_paths {
+    let info = intrax_io::cert::inspect_certificate(kind, Path::new(&p));
+    if let Some(err) = info.error {
+      errors.push(format!("{kind} certificate {p}: {err}"));
+    } else if info.expired {
+      warnings.push(format!(
+        "{kind} certificate {p} expired at {}",
+        info.not_after.unwrap_or(0)
+      ));
+    } else if info.expiring_soon {
+      warnings.push(format!(
+        "{kind} certificate {p} expires in {} days",
+        info.days_remaining.unwrap_or(0)
+      ));
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(&p)
+      && meta.permissions().mode() & 0o004 != 0
+    {
+      warnings.push(format!("{kind} certificate {p} is world-readable"));
+    }
+  }
+  let mut key_paths: Vec<(&str, String)> = vec![("tls", cfg.tls_key_path.clone())];
+  if !acme_managed && (cfg.https_port.is_some() || https_key != cfg.tls_key_path) {
+    key_paths.push(("https", https_key));
+  }
+  for (kind, p) in key_paths {
+    match intrax_io::cert::load_private_key(Path::new(&p)) {
+      Ok(_) => {}
+      Err(e) => errors.push(format!("{kind} private key {p}: {e}")),
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(&p) {
+      let mode = meta.permissions().mode() & 0o777;
+      if mode & 0o077 != 0 {
+        warnings.push(format!(
+          "{kind} private key {p} permissions are {:o} (recommended 0600)",
+          mode
+        ));
+      }
+    }
+  }
+  if cfg.acme.enabled {
+    let dir = Path::new(&cfg.acme.storage_dir);
+    if !dir.exists() {
+      errors.push(format!("acme.storage_dir {} does not exist", dir.display()));
+    } else if !dir.is_dir() {
+      errors.push(format!(
+        "acme.storage_dir {} is not a directory",
+        dir.display()
+      ));
+    } else if std::fs::read_dir(dir).is_err() {
+      errors.push(format!(
+        "acme.storage_dir {} is not readable",
+        dir.display()
+      ));
+    }
+    if cfg.acme.challenge == intrax_core::config::AcmeChallengeType::Dns01 {
+      let hook = cfg
+        .acme
+        .dns_hook
+        .as_deref()
+        .ok_or("acme.dns_hook is required for dns-01")?;
+      if let Err(e) = intrax_control::acme::validate_dns_hook_file(hook) {
+        errors.push(e);
+      }
+    }
+  }
+  if !errors.is_empty() {
+    return Err(errors.join("; "));
+  }
+  Ok(warnings)
 }
 
 fn handle_client_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -646,7 +780,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     intrax_control::acme::ensure_startup_certificate(
       &acme_config,
       &acme_bind,
-      acme_http_port.expect("validated acme requires http_port"),
+      acme_http_port.unwrap_or(0),
       &store,
       status,
       &acme_obs,
@@ -797,6 +931,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     Transport::Tcp => "tcp",
     Transport::Quic => "quic",
   };
+  let http2_enabled = config.http2.enabled;
   let mut server = intrax_control::server::Server::try_new(config)?
     .with_control_reload(control_reload.clone())
     .with_metrics(metrics.clone())
@@ -815,9 +950,10 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   // HTTPS 终结模式：面向公网访客的 TLS 接受器（不要求客户端证书）
   let (https_port, https_cert, https_key) = server.https_termination_params();
   if let Some(port) = https_port {
-    let cert = intrax_io::cert::server_tls_config_visitor_from_pem(
+    let cert = intrax_io::cert::server_tls_config_visitor_from_pem_with_h2(
       Path::new(&https_cert),
       Path::new(&https_key),
+      http2_enabled,
     )?;
     let acceptor = tokio_rustls::TlsAcceptor::from(cert);
     let reload = intrax_control::server::ReloadableTerminator::new(acceptor);
@@ -982,4 +1118,124 @@ fn build_linux_probe_detail(
   _cfg: intrax_core::config::LinuxConfig,
 ) -> intrax_control::state::LinuxProbeDetail {
   intrax_control::state::LinuxProbeDetail::not_applicable("not linux")
+}
+
+#[cfg(test)]
+mod cli_tests {
+  use super::*;
+
+  fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("intrax-server-cli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  #[test]
+  fn config_validate_cli_ok_invalid_and_check_files() {
+    let dir = temp_dir("validate");
+    let certs = dir.join("certs");
+    intrax_io::cert::gencert_files(&certs).unwrap();
+    let cfg_path = dir.join("server.toml");
+    let valid = format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n",
+      certs.join("server.crt").display(),
+      certs.join("server.key").display(),
+      certs.join("ca.crt").display()
+    );
+    std::fs::write(&cfg_path, &valid).unwrap();
+    assert!(
+      handle_config_validate(&["--config".into(), cfg_path.to_string_lossy().into_owned()]).is_ok()
+    );
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        cfg_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_ok()
+    );
+
+    // 非法配置与未知参数
+    let bad_path = dir.join("bad.toml");
+    std::fs::write(&bad_path, "bind = \"127.0.0.1\"\nunknown_key = 1\n").unwrap();
+    assert!(
+      handle_config_validate(&["--config".into(), bad_path.to_string_lossy().into_owned()])
+        .is_err()
+    );
+    assert!(handle_config_validate(&[]).is_err());
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        cfg_path.to_string_lossy().into_owned(),
+        "--nope".into()
+      ])
+      .is_err()
+    );
+
+    // check-files：缺失证书报错；DNS-01 hook 可执行性校验
+    let missing = format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n",
+      dir.join("missing.crt").display(),
+      certs.join("server.key").display(),
+      certs.join("ca.crt").display()
+    );
+    let missing_path = dir.join("missing.toml");
+    std::fs::write(&missing_path, missing).unwrap();
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        missing_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let hook = dir.join("hook.sh");
+      std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+      std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+      // 顶层键必须位于表之前；使用正确 DNS-01 配置验证 hook 存在时通过
+      let dns_cfg = format!(
+        "bind = \"127.0.0.1\"\ncontrol_port = 7000\nhttp_port = 8080\nhttps_port = 8443\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nstorage_dir = \"{}\"\nchallenge = \"dns-01\"\ndns_hook = \"{}\"\ndns_propagation_secs = 0\ndns_hook_timeout_secs = 5\n",
+        certs.join("server.crt").display(),
+        certs.join("server.key").display(),
+        certs.join("ca.crt").display(),
+        dir.join("acme-storage").display(),
+        hook.display()
+      );
+      std::fs::create_dir_all(dir.join("acme-storage")).unwrap();
+      let dns_path = dir.join("dns.toml");
+      std::fs::write(&dns_path, &dns_cfg).unwrap();
+      assert!(
+        handle_config_validate(&[
+          "--config".into(),
+          dns_path.to_string_lossy().into_owned(),
+          "--check-files".into()
+        ])
+        .is_ok()
+      );
+      let mut unexec = hook.clone();
+      unexec.set_extension("noexec");
+      std::fs::write(&unexec, "#!/bin/sh\n").unwrap();
+      std::fs::set_permissions(&unexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+      let bad_hook = dns_cfg.replace(
+        &hook.to_string_lossy().to_string(),
+        &unexec.to_string_lossy(),
+      );
+      let bad_hook_path = dir.join("dns-bad-hook.toml");
+      std::fs::write(&bad_hook_path, bad_hook).unwrap();
+      assert!(
+        handle_config_validate(&[
+          "--config".into(),
+          bad_hook_path.to_string_lossy().into_owned(),
+          "--check-files".into()
+        ])
+        .is_err()
+      );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

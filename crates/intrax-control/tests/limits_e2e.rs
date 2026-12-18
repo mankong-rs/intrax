@@ -83,6 +83,7 @@ async fn tcp_quota_rejects_after_exhausted() {
       public_port: Some(public_port),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()
@@ -195,6 +196,7 @@ async fn http_quota_returns_429() {
       public_port: None,
       domain: Some("a.example.com".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()

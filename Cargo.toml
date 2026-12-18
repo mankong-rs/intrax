@@ -13,7 +13,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -37,6 +37,9 @@ base64 = "0.23"
 bcrypt = "0.19"
 bytes = "1"
 criterion = "0.8"
+h2 = "0.4"
+http = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 io-uring = "0.7"

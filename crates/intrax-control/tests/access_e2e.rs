@@ -113,6 +113,7 @@ async fn http_visitor_basic_auth_gate() {
       public_port: None,
       domain: Some("app.example.com".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()
@@ -219,6 +220,7 @@ async fn tcp_visitor_ip_deny_closes_connection_and_counts() {
       public_port: Some(public_port),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()

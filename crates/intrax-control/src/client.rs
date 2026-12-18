@@ -457,6 +457,7 @@ impl Client {
         e.code, e.message
       ))));
     }
+    let supports_groups = resp.negotiated_version.minor >= 4;
     if let Some(st) = &self.state {
       st.set_mux_status(false, 0, 0, 0);
     }
@@ -512,6 +513,23 @@ impl Client {
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     let all_specs = self.desired_specs.lock().unwrap().clone();
     for spec in &all_specs {
+      if spec.group.is_some() && !supports_groups {
+        tracing::warn!(
+          "tunnel group {:?} skipped: server negotiated protocol v1.3 (requires v1.4 + EXT_TUNNEL_GROUP)",
+          spec.group
+        );
+        if let Some(s) = &self.state {
+          s.push_event(
+            "error",
+            "tunnel",
+            format!(
+              "tunnel group {:?} requires server protocol v1.4+; tunnel not registered",
+              spec.group
+            ),
+          );
+        }
+        continue;
+      }
       control
         .send(&Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
         .await?;
@@ -822,6 +840,20 @@ impl Client {
               return Ok(SessionExit::Switch(name));
             }
             Some(ClientCommand::AddTunnel(spec)) => {
+              if spec.group.is_some() && !supports_groups {
+                tracing::warn!("AddTunnel rejected: tunnel group requires protocol v1.4 server");
+                if let Some(s) = &self.state {
+                  s.push_event(
+                    "error",
+                    "tunnel",
+                    format!(
+                      "tunnel group {:?} requires server protocol v1.4+; tunnel not registered",
+                      spec.group
+                    ),
+                  );
+                }
+                continue;
+              }
               if let Some(k) = spec_id(&spec) {
                 pending_specs.insert(k.clone(), spec.clone());
                 let mut desired = self.desired_specs.lock().unwrap();
@@ -844,6 +876,20 @@ impl Client {
               }
             }
             Some(ClientCommand::UpdateTunnel(key, spec)) => {
+              if spec.group.is_some() && !supports_groups {
+                tracing::warn!("UpdateTunnel rejected: tunnel group requires protocol v1.4 server");
+                if let Some(s) = &self.state {
+                  s.push_event(
+                    "error",
+                    "tunnel",
+                    format!(
+                      "tunnel group {:?} requires server protocol v1.4+; tunnel not updated",
+                      spec.group
+                    ),
+                  );
+                }
+                continue;
+              }
               {
                 let mut desired = self.desired_specs.lock().unwrap();
                 desired.retain(|s| spec_id(s).as_ref() != Some(&key));
@@ -877,6 +923,7 @@ mod cmd_tests {
       public_port: None,
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     let first = automatic.clone();
@@ -898,6 +945,7 @@ mod cmd_tests {
       public_port: Some(2222),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     let k = spec_id(&tcp).unwrap();

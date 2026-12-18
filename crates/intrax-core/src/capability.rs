@@ -11,6 +11,8 @@ pub const TAG_CAP_EXTENSIONS: u16 = 3;
 
 /// 扩展能力 ID：TCP 数据面多路复用（协议 v1.3）。
 pub const EXT_DATA_MUX: u16 = 1;
+/// 扩展能力 ID：隧道分组/多成员负载均衡（协议 v1.4）。
+pub const EXT_TUNNEL_GROUP: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TunnelType {

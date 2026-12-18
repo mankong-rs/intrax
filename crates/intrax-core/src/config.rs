@@ -400,6 +400,34 @@ impl AlertsConfig {
 pub const DEFAULT_TELEMETRY_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_TELEMETRY_TIMEOUT_SECS: u64 = 5;
 
+/// v0.11：W3C Trace Context 传播模式（server HTTP/HTTPS 终结）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceContextMode {
+  #[default]
+  Off,
+  Propagate,
+  Generate,
+}
+
+impl TraceContextMode {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "off" => Some(Self::Off),
+      "propagate" => Some(Self::Propagate),
+      "generate" => Some(Self::Generate),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Off => "off",
+      Self::Propagate => "propagate",
+      Self::Generate => "generate",
+    }
+  }
+}
+
 fn is_valid_env_var_name(var: &str) -> bool {
   let mut bytes = var.bytes();
   let first_ok = bytes
@@ -418,6 +446,8 @@ pub struct TelemetryConfig {
   pub headers_env: Option<String>,
   pub interval_secs: u64,
   pub timeout_secs: u64,
+  /// v0.11：W3C traceparent/tracestate 传播模式（默认 off）。
+  pub trace_context: TraceContextMode,
 }
 
 impl Default for TelemetryConfig {
@@ -429,6 +459,7 @@ impl Default for TelemetryConfig {
       headers_env: None,
       interval_secs: DEFAULT_TELEMETRY_INTERVAL_SECS,
       timeout_secs: DEFAULT_TELEMETRY_TIMEOUT_SECS,
+      trace_context: TraceContextMode::Off,
     }
   }
 }
@@ -485,14 +516,44 @@ impl TelemetryConfig {
   }
 }
 
+/// v0.11：ACME 挑战类型（默认 http-01）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcmeChallengeType {
+  #[default]
+  Http01,
+  Dns01,
+}
+
+impl AcmeChallengeType {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "http-01" => Some(Self::Http01),
+      "dns-01" => Some(Self::Dns01),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Http01 => "http-01",
+      Self::Dns01 => "dns-01",
+    }
+  }
+}
+
 /// 默认 ACME directory（Let's Encrypt production）。
 pub const DEFAULT_ACME_DIRECTORY_URL: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const DEFAULT_ACME_STORAGE_DIR: &str = "acme";
 pub const DEFAULT_ACME_RENEW_BEFORE_DAYS: u32 = 30;
 pub const DEFAULT_ACME_CHECK_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_ACME_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_ACME_DNS_PROPAGATION_SECS: u64 = 15;
+pub const DEFAULT_ACME_DNS_HOOK_TIMEOUT_SECS: u64 = 30;
 
-fn validate_acme_domain(domain: &str) -> Result<(), IntraxError> {
+fn validate_acme_domain_with(
+  domain: &str,
+  challenge: AcmeChallengeType,
+) -> Result<(), IntraxError> {
   let bad = || {
     IntraxError::InvalidData(format!(
       "acme.domains contains invalid DNS hostname {domain:?}"
@@ -501,7 +562,20 @@ fn validate_acme_domain(domain: &str) -> Result<(), IntraxError> {
   if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
     return Err(bad());
   }
-  let labels: Vec<&str> = domain.split('.').collect();
+  let host = if let Some(base) = domain.strip_prefix("*.") {
+    if challenge != AcmeChallengeType::Dns01 {
+      return Err(IntraxError::InvalidData(format!(
+        "acme.domains wildcard {domain} requires challenge=dns-01"
+      )));
+    }
+    base
+  } else {
+    if domain.contains('*') {
+      return Err(bad());
+    }
+    domain
+  };
+  let labels: Vec<&str> = host.split('.').collect();
   if labels.len() < 2 {
     return Err(bad());
   }
@@ -535,6 +609,14 @@ pub struct AcmeConfig {
   pub eab_kid: Option<String>,
   /// 可选环境变量名，保存 EAB HMAC 密钥（base64url/标准 base64；不写入配置文件）。
   pub eab_hmac_env: Option<String>,
+  /// v0.11：挑战类型 `http-01`（默认）或 `dns-01`。
+  pub challenge: AcmeChallengeType,
+  /// dns-01 必填：本地 hook 可执行文件绝对路径（不经 shell）。
+  pub dns_hook: Option<String>,
+  /// dns-01 present 成功后等待传播的秒数。
+  pub dns_propagation_secs: u64,
+  /// 单次 dns hook 调用超时秒数。
+  pub dns_hook_timeout_secs: u64,
 }
 
 impl Default for AcmeConfig {
@@ -550,6 +632,10 @@ impl Default for AcmeConfig {
       timeout_secs: DEFAULT_ACME_TIMEOUT_SECS,
       eab_kid: None,
       eab_hmac_env: None,
+      challenge: AcmeChallengeType::Http01,
+      dns_hook: None,
+      dns_propagation_secs: DEFAULT_ACME_DNS_PROPAGATION_SECS,
+      dns_hook_timeout_secs: DEFAULT_ACME_DNS_HOOK_TIMEOUT_SECS,
     }
   }
 }
@@ -642,6 +728,46 @@ impl AcmeConfig {
         ));
       }
     }
+    if self.dns_propagation_secs > 600 {
+      return Err(IntraxError::InvalidData(
+        "acme.dns_propagation_secs must be 0..=600".into(),
+      ));
+    }
+    if self.dns_hook_timeout_secs == 0 || self.dns_hook_timeout_secs > 120 {
+      return Err(IntraxError::InvalidData(
+        "acme.dns_hook_timeout_secs must be 1..=120".into(),
+      ));
+    }
+    match self.challenge {
+      AcmeChallengeType::Http01 => {
+        if let Some(hook) = &self.dns_hook {
+          if hook.trim().is_empty() {
+            return Err(IntraxError::InvalidData(
+              "acme.dns_hook must not be empty".into(),
+            ));
+          }
+          return Err(IntraxError::InvalidData(
+            "acme.dns_hook is only valid when challenge=dns-01".into(),
+          ));
+        }
+      }
+      AcmeChallengeType::Dns01 => {
+        let Some(hook) = &self.dns_hook else {
+          return Err(IntraxError::InvalidData(
+            "acme.dns_hook is required when challenge=dns-01".into(),
+          ));
+        };
+        if hook.is_empty()
+          || hook.len() > 4096
+          || hook.chars().any(|c| c.is_control())
+          || !std::path::Path::new(hook).is_absolute()
+        {
+          return Err(IntraxError::InvalidData(
+            "acme.dns_hook must be an absolute path without control characters".into(),
+          ));
+        }
+      }
+    }
     if !self.enabled {
       return Ok(());
     }
@@ -652,7 +778,7 @@ impl AcmeConfig {
     }
     let mut seen = std::collections::BTreeSet::new();
     for domain in &self.domains {
-      validate_acme_domain(domain)?;
+      validate_acme_domain_with(domain, self.challenge)?;
       if !seen.insert(domain.as_str()) {
         return Err(IntraxError::InvalidData(format!(
           "acme.domains contains duplicate domain {domain}"
@@ -834,6 +960,215 @@ impl OidcConfig {
   }
 }
 
+pub const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 128;
+pub const DEFAULT_HTTP2_MAX_HEADER_LIST_SIZE: u32 = 32_768;
+pub const DEFAULT_HTTP2_UPSTREAM_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
+
+/// v0.11：HTTP/2 访客终结配置（server；默认启用 TLS h2，h2c 默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http2Config {
+  pub enabled: bool,
+  pub enable_h2c: bool,
+  pub max_concurrent_streams: u32,
+  pub max_header_list_size: u32,
+  pub upstream_handshake_timeout_secs: u64,
+}
+
+impl Default for Http2Config {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      enable_h2c: false,
+      max_concurrent_streams: DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+      max_header_list_size: DEFAULT_HTTP2_MAX_HEADER_LIST_SIZE,
+      upstream_handshake_timeout_secs: DEFAULT_HTTP2_UPSTREAM_HANDSHAKE_TIMEOUT_SECS,
+    }
+  }
+}
+
+impl Http2Config {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !(1..=1024).contains(&self.max_concurrent_streams) {
+      return Err(IntraxError::InvalidData(
+        "http2.max_concurrent_streams must be 1..=1024".into(),
+      ));
+    }
+    if !(4096..=131_072).contains(&self.max_header_list_size) {
+      return Err(IntraxError::InvalidData(
+        "http2.max_header_list_size must be 4096..=131072".into(),
+      ));
+    }
+    if !(1..=30).contains(&self.upstream_handshake_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "http2.upstream_handshake_timeout_secs must be 1..=30".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+/// v0.11：隧道组负载均衡策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LbStrategy {
+  #[default]
+  RoundRobin,
+  LeastConnections,
+}
+
+impl LbStrategy {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "round_robin" => Some(Self::RoundRobin),
+      "least_connections" => Some(Self::LeastConnections),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::RoundRobin => "round_robin",
+      Self::LeastConnections => "least_connections",
+    }
+  }
+}
+
+pub const DEFAULT_LB_MAX_MEMBERS: u32 = 16;
+pub const DEFAULT_LB_FAILURE_THRESHOLD: u32 = 3;
+pub const DEFAULT_LB_COOLDOWN_SECS: u64 = 30;
+pub const DEFAULT_LB_HEALTH_TIMEOUT_SECS: u64 = 2;
+pub const DEFAULT_LB_HEALTH_STATUS_MIN: u16 = 200;
+pub const DEFAULT_LB_HEALTH_STATUS_MAX: u16 = 299;
+
+/// v0.11：可选按隧道键的主动健康探测配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LbTunnelHealthConfig {
+  pub health_path: Option<String>,
+  pub health_expected_status_min: u16,
+  pub health_expected_status_max: u16,
+}
+
+impl Default for LbTunnelHealthConfig {
+  fn default() -> Self {
+    Self {
+      health_path: None,
+      health_expected_status_min: DEFAULT_LB_HEALTH_STATUS_MIN,
+      health_expected_status_max: DEFAULT_LB_HEALTH_STATUS_MAX,
+    }
+  }
+}
+
+/// v0.11：隧道组与健康检查配置（server；默认策略生效但仅配置 group 的隧道启用多成员）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LbConfig {
+  pub strategy: LbStrategy,
+  pub max_members: u32,
+  pub failure_threshold: u32,
+  pub cooldown_secs: u64,
+  pub health_interval_secs: u64,
+  pub health_timeout_secs: u64,
+  pub tunnels: BTreeMap<String, LbTunnelHealthConfig>,
+}
+
+impl Default for LbConfig {
+  fn default() -> Self {
+    Self {
+      strategy: LbStrategy::RoundRobin,
+      max_members: DEFAULT_LB_MAX_MEMBERS,
+      failure_threshold: DEFAULT_LB_FAILURE_THRESHOLD,
+      cooldown_secs: DEFAULT_LB_COOLDOWN_SECS,
+      health_interval_secs: 0,
+      health_timeout_secs: DEFAULT_LB_HEALTH_TIMEOUT_SECS,
+      tunnels: BTreeMap::new(),
+    }
+  }
+}
+
+fn valid_lb_tunnel_key(id: &str) -> Option<&str> {
+  let (scheme, rest) = id.split_once(':')?;
+  if rest.is_empty() {
+    return None;
+  }
+  match scheme {
+    "tcp" => Some("tcp"),
+    "http" => Some("http"),
+    "https" => Some("https"),
+    _ => None,
+  }
+}
+
+fn valid_health_path(path: &str) -> bool {
+  !path.is_empty()
+    && path.len() <= 1024
+    && path.starts_with('/')
+    && !path.starts_with("//")
+    && path
+      .chars()
+      .all(|c| !c.is_control() && !c.is_whitespace() && c != '\\' && c != '#')
+}
+
+impl LbConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !(1..=64).contains(&self.max_members) {
+      return Err(IntraxError::InvalidData(
+        "lb.max_members must be 1..=64".into(),
+      ));
+    }
+    if !(1..=20).contains(&self.failure_threshold) {
+      return Err(IntraxError::InvalidData(
+        "lb.failure_threshold must be 1..=20".into(),
+      ));
+    }
+    if !(1..=600).contains(&self.cooldown_secs) {
+      return Err(IntraxError::InvalidData(
+        "lb.cooldown_secs must be 1..=600".into(),
+      ));
+    }
+    if self.health_interval_secs > 3600 {
+      return Err(IntraxError::InvalidData(
+        "lb.health_interval_secs must be 0..=3600".into(),
+      ));
+    }
+    if !(1..=30).contains(&self.health_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "lb.health_timeout_secs must be 1..=30".into(),
+      ));
+    }
+    for (id, cfg) in &self.tunnels {
+      let Some(kind) = valid_lb_tunnel_key(id) else {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: invalid tunnel key (expected tcp:/http:/https:)"
+        )));
+      };
+      if cfg.health_path.is_none() && matches!(kind, "http" | "https") {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: health_path is required for http/https tunnels"
+        )));
+      }
+      if cfg.health_path.is_some() && kind == "tcp" {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: health_path is not valid for tcp tunnels"
+        )));
+      }
+      if let Some(path) = &cfg.health_path
+        && !valid_health_path(path)
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: health_path must be an absolute path without whitespace/fragment/control chars"
+        )));
+      }
+      if !(100..=599).contains(&cfg.health_expected_status_min)
+        || !(100..=599).contains(&cfg.health_expected_status_max)
+        || cfg.health_expected_status_min > cfg.health_expected_status_max
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "lb.tunnels.{id}: health_expected_status_min/max must be 100..=599 with min <= max"
+        )));
+      }
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
@@ -894,6 +1229,10 @@ pub struct ServerConfig {
   pub inspector: InspectorConfig,
   /// v0.10：访客 OIDC/SSO 认证（默认关闭）。
   pub oidc: OidcConfig,
+  /// v0.11：HTTP/2/gRPC 终结（默认启用 TLS h2，h2c 默认关闭）。
+  pub http2: Http2Config,
+  /// v0.11：隧道分组负载均衡与健康检查。
+  pub lb: LbConfig,
 }
 
 impl Default for ServerConfig {
@@ -935,6 +1274,8 @@ impl Default for ServerConfig {
       share: ShareConfig::default(),
       inspector: InspectorConfig::default(),
       oidc: OidcConfig::default(),
+      http2: Http2Config::default(),
+      lb: LbConfig::default(),
     }
   }
 }
@@ -969,6 +1310,13 @@ impl ServerConfig {
     self.share.validate()?;
     self.inspector.validate()?;
     self.oidc.validate()?;
+    self.http2.validate()?;
+    self.lb.validate()?;
+    if !self.http2.enabled && self.access.tunnels.values().any(|r| r.upstream_http2) {
+      return Err(IntraxError::InvalidData(
+        "server: access.upstream_http2 requires http2.enabled=true".into(),
+      ));
+    }
     if !self.share.enabled && self.access.tunnels.values().any(|rule| rule.require_share) {
       return Err(IntraxError::InvalidData(
         "server: access.require_share requires share.enabled=true".into(),
@@ -980,7 +1328,7 @@ impl ServerConfig {
       ));
     }
     if self.acme.enabled {
-      if self.http_port.is_none() {
+      if self.acme.challenge == AcmeChallengeType::Http01 && self.http_port.is_none() {
         return Err(IntraxError::InvalidData(
           "server: acme.enabled requires http_port for HTTP-01 challenge".into(),
         ));
@@ -1120,6 +1468,8 @@ pub struct TunnelAccessRule {
   pub set_response_headers: BTreeMap<String, String>,
   /// v0.10：写回访客前移除的响应头名称。
   pub remove_response_headers: Vec<String>,
+  /// v0.11：HTTP/2 访客流以 h2c prior knowledge 转发到本地服务（gRPC 需要；默认 false）。
+  pub upstream_http2: bool,
 }
 
 fn valid_http_method(method: &str) -> bool {
@@ -1323,7 +1673,7 @@ impl TunnelAccessRule {
     }
     if self.has_http_policy() && !(id.starts_with("http:") || id.starts_with("https:")) {
       return Err(IntraxError::InvalidData(format!(
-        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies are only valid for http/https tunnels"
+        "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies/upstream_http2 are only valid for http/https tunnels"
       )));
     }
     if self.require_share
@@ -1430,6 +1780,7 @@ impl TunnelAccessRule {
       || !self.remove_request_headers.is_empty()
       || !self.set_response_headers.is_empty()
       || !self.remove_response_headers.is_empty()
+      || self.upstream_http2
   }
 
   pub fn effective_rate_burst(&self) -> u32 {
@@ -1867,6 +2218,7 @@ mod tests {
       public_port: Some(2222),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }
   }
@@ -2045,6 +2397,7 @@ mod tests {
       public_port: None,
       domain: Some(domain.into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     let c = ClientConfig {
@@ -2064,5 +2417,205 @@ mod tests {
         domain: "a.example.com".into()
       })
     );
+  }
+
+  #[test]
+  fn v011_defaults_and_feature_validation() {
+    assert_eq!(TraceContextMode::default(), TraceContextMode::Off);
+    assert_eq!(LbStrategy::default(), LbStrategy::RoundRobin);
+    let http2 = Http2Config::default();
+    assert!(http2.enabled);
+    assert!(!http2.enable_h2c);
+    assert_eq!(http2.max_concurrent_streams, 128);
+    assert_eq!(http2.max_header_list_size, 32768);
+    let lb = LbConfig::default();
+    assert_eq!(lb.max_members, 16);
+    assert_eq!(lb.failure_threshold, 3);
+    assert_eq!(lb.health_interval_secs, 0);
+    assert!(lb.tunnels.is_empty());
+    let acme = AcmeConfig::default();
+    assert_eq!(acme.challenge, AcmeChallengeType::Http01);
+    assert!(acme.dns_hook.is_none());
+    assert!(acme.validate().is_ok());
+
+    let h = Http2Config {
+      enabled: false,
+      ..Default::default()
+    };
+    h.validate().unwrap();
+    let bad = Http2Config {
+      max_concurrent_streams: 0,
+      ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+    let bad = Http2Config {
+      max_header_list_size: 1024,
+      ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+    let bad = Http2Config {
+      upstream_handshake_timeout_secs: 31,
+      ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    let lb = LbConfig {
+      max_members: 0,
+      ..Default::default()
+    };
+    assert!(lb.validate().is_err());
+    let lb = LbConfig {
+      failure_threshold: 0,
+      ..Default::default()
+    };
+    assert!(lb.validate().is_err());
+    let lb = LbConfig {
+      cooldown_secs: 0,
+      ..Default::default()
+    };
+    assert!(lb.validate().is_err());
+    let lb = LbConfig {
+      health_interval_secs: 3601,
+      ..Default::default()
+    };
+    assert!(lb.validate().is_err());
+    let lb = LbConfig {
+      health_timeout_secs: 31,
+      ..Default::default()
+    };
+    assert!(lb.validate().is_err());
+    let mut lb = LbConfig::default();
+    lb.tunnels.insert(
+      "udp:53".into(),
+      LbTunnelHealthConfig {
+        health_path: None,
+        ..Default::default()
+      },
+    );
+    assert!(lb.validate().is_err());
+    let mut lb = LbConfig::default();
+    lb.tunnels.insert(
+      "http:app.example.com".into(),
+      LbTunnelHealthConfig {
+        health_path: Some("/healthz".into()),
+        health_expected_status_min: 200,
+        health_expected_status_max: 299,
+      },
+    );
+    assert!(lb.validate().is_ok());
+    let mut lb = LbConfig::default();
+    lb.tunnels.insert(
+      "tcp:2222".into(),
+      LbTunnelHealthConfig {
+        health_path: Some("/healthz".into()),
+        ..Default::default()
+      },
+    );
+    assert!(lb.validate().is_err());
+    let mut lb = LbConfig::default();
+    lb.tunnels.insert(
+      "http:app.example.com".into(),
+      LbTunnelHealthConfig {
+        health_path: Some("/h".into()),
+        health_expected_status_min: 300,
+        health_expected_status_max: 299,
+      },
+    );
+    assert!(lb.validate().is_err());
+
+    let dns = AcmeConfig {
+      enabled: true,
+      domains: vec!["example.com".into(), "*.example.com".into()],
+      challenge: AcmeChallengeType::Dns01,
+      dns_hook: Some("/usr/local/bin/hook".into()),
+      dns_propagation_secs: 10,
+      dns_hook_timeout_secs: 30,
+      ..Default::default()
+    };
+    dns.validate().unwrap();
+    let mut http_wild = AcmeConfig {
+      enabled: true,
+      domains: vec!["*.example.com".into()],
+      ..Default::default()
+    };
+    assert!(http_wild.validate().is_err());
+    http_wild.domains = vec!["example.com".into()];
+    http_wild.validate().unwrap();
+    let mut no_hook = dns.clone();
+    no_hook.dns_hook = None;
+    assert!(no_hook.validate().is_err());
+    let mut rel_hook = dns.clone();
+    rel_hook.dns_hook = Some("hook".into());
+    assert!(rel_hook.validate().is_err());
+    let mut http_hook = AcmeConfig {
+      enabled: true,
+      domains: vec!["example.com".into()],
+      dns_hook: Some("/usr/local/bin/hook".into()),
+      ..Default::default()
+    };
+    assert!(http_hook.validate().is_err());
+    http_hook.dns_hook = None;
+    let mut bad_prop = dns.clone();
+    bad_prop.dns_propagation_secs = 601;
+    assert!(bad_prop.validate().is_err());
+    let mut bad_timeout = dns.clone();
+    bad_timeout.dns_hook_timeout_secs = 0;
+    assert!(bad_timeout.validate().is_err());
+    let mut bad_step = dns.clone();
+    bad_step.domains = vec!["a.*.example.com".into()];
+    assert!(bad_step.validate().is_err());
+  }
+
+  #[test]
+  fn v011_group_and_trace_config_rules() {
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Tcp,
+      local_host: "127.0.0.1".into(),
+      local_port: 22,
+      public_port: Some(2222),
+      domain: None,
+      tls_terminate: false,
+      group: Some("pool-a".into()),
+      extra: vec![],
+    };
+    assert!(spec.validate().is_ok());
+    let mut bad = spec.clone();
+    bad.group = Some("bad group".into());
+    assert!(bad.validate().is_err());
+    let mut udp = spec.clone();
+    udp.tunnel_type = TunnelType::Udp;
+    assert!(udp.validate().is_err());
+
+    let mut cfg = server();
+    cfg.access.tunnels.insert(
+      "http:app.example.com".into(),
+      TunnelAccessRule {
+        upstream_http2: true,
+        ..Default::default()
+      },
+    );
+    cfg.validate().unwrap();
+    cfg.http2.enabled = false;
+    assert!(cfg.validate().is_err());
+
+    let mut cfg = server();
+    cfg.telemetry.trace_context = TraceContextMode::Propagate;
+    cfg.validate().unwrap();
+    cfg.telemetry.trace_context = TraceContextMode::Generate;
+    cfg.validate().unwrap();
+    assert_eq!(TraceContextMode::parse("off"), Some(TraceContextMode::Off));
+    assert_eq!(TraceContextMode::parse("bogus"), None);
+
+    let header_cfg = TunnelAccessRule {
+      set_request_headers: [("X-Intrax-Oidc-Subject".to_string(), "x".to_string())]
+        .into_iter()
+        .collect(),
+      ..Default::default()
+    };
+    cfg
+      .access
+      .tunnels
+      .insert("http:a.example.com".into(), header_cfg);
+    assert!(cfg.validate().is_err());
   }
 }

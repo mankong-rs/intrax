@@ -137,6 +137,7 @@ fn client_config(token: &str, local_port: u16) -> ClientConfig {
       public_port: None,
       domain: Some("app.example.com".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()
@@ -499,6 +500,7 @@ async fn https_termination_method_policy_and_inspector_capture() {
       public_port: None,
       domain: Some("localhost".into()),
       tls_terminate: true,
+      group: None,
       extra: vec![],
     }],
     ..Default::default()

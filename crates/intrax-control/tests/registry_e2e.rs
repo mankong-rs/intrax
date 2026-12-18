@@ -121,6 +121,7 @@ async fn registry_auth_tofu_tunnel_acl_and_revoke() {
         public_port: Some(allowed_port),
         domain: None,
         tls_terminate: false,
+        group: None,
         extra: vec![],
       },
       TunnelSpec {
@@ -130,6 +131,7 @@ async fn registry_auth_tofu_tunnel_acl_and_revoke() {
         public_port: Some(denied_port),
         domain: None,
         tls_terminate: false,
+        group: None,
         extra: vec![],
       },
     ],

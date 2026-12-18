@@ -78,6 +78,8 @@ struct TunnelBody {
   domain: Option<String>,
   #[serde(default)]
   tls_terminate: bool,
+  #[serde(default)]
+  group: Option<String>,
 }
 
 impl TunnelBody {
@@ -96,6 +98,7 @@ impl TunnelBody {
       public_port: self.public_port,
       domain: self.domain.clone(),
       tls_terminate: self.tls_terminate,
+      group: self.group.clone(),
       extra: vec![],
     })
   }
@@ -476,6 +479,7 @@ async fn tunnels_handler(State(s): State<AppState>) -> Json<Vec<TunnelStatus>> {
           public_port: spec.public_port,
           domain: spec.domain.clone(),
           tls_terminate: spec.tls_terminate,
+          group: spec.group.clone(),
           active_flows: met.map(|x| x.active_flows).unwrap_or(0),
           total_flows: met.map(|x| x.total_flows).unwrap_or(0),
           bytes_egress: met.map(|x| x.bytes_egress).unwrap_or(0),
@@ -685,7 +689,7 @@ mod tests {
     let m = meta_payload(100, 5);
     assert_eq!(m.role, "client");
     assert_eq!(m.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(m.protocol_version, "1.3");
+    assert_eq!(m.protocol_version, "1.4");
     assert_eq!(m.started_at, 100);
     assert_eq!(m.uptime_secs, 5);
   }

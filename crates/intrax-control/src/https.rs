@@ -54,7 +54,12 @@ pub async fn https_router(port: u16, bind: String, core: ServerCore) {
             return;
           }
         };
-        serve_http_connection(core, tls, "https", peer.ip()).await;
+        let h2_alpn = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+        if h2_alpn && core.http2_config().enabled {
+          crate::http2::serve_h2_connection(core, tls, "https", peer.ip(), "h2").await;
+        } else {
+          serve_http_connection(core, tls, "https", peer.ip()).await;
+        }
       } else {
         // 透传模式：整段 TLS 字节原样转发；IP ACL 生效，HTTP-only 策略拒绝/不生效。
         if core.access_rule(&key).has_http_policy() {

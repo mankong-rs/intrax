@@ -2,8 +2,8 @@
 //!
 //! 不捕获请求/响应正文；默认不记录 query 与 Header，Header 捕获时强制脱敏并截断。
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -175,6 +175,12 @@ pub struct RequestMeta {
   pub path: String,
   pub query_stripped: bool,
   pub client_ip: String,
+  /// v0.11：`http/1.1` / `h2` / `h2c`（可选）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protocol: Option<String>,
+  /// v0.11：W3C trace-id（可选）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -199,6 +205,12 @@ pub struct RequestEvent {
   pub request_headers: Option<BTreeMap<String, String>>,
   pub response_headers: Option<BTreeMap<String, String>>,
   pub error: Option<String>,
+  /// v0.11：`http/1.1` / `h2` / `h2c`（可选）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protocol: Option<String>,
+  /// v0.11：W3C trace-id（可选）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -211,6 +223,8 @@ pub struct InspectorQuery {
   pub status_class: Option<String>,
   pub decision: Option<String>,
   pub search: Option<String>,
+  /// v0.11：按 trace-id 精确过滤（可选）。
+  pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -230,10 +244,25 @@ pub struct InspectorStatusSnapshot {
   pub evicted_total: u64,
 }
 
+const SSE_BROADCAST_CAPACITY: usize = 256;
+const MAX_SSE_SUBSCRIBERS: usize = 32;
+
 struct InspectorState {
   events: VecDeque<RequestEvent>,
+  completed: BTreeSet<u64>,
   evicted: u64,
   next_id: u64,
+}
+
+/// SSE 订阅名额守卫（Drop 释放并发计数）。
+pub struct SsePermit {
+  active: Arc<AtomicUsize>,
+}
+
+impl Drop for SsePermit {
+  fn drop(&mut self) {
+    self.active.fetch_sub(1, Ordering::Relaxed);
+  }
 }
 
 /// 轻量 HTTP 请求计数（无论 Inspector 开关均记录）。
@@ -301,22 +330,131 @@ fn escape_label(s: &str) -> String {
     .replace('\n', "\\n")
 }
 
+pub fn event_matches_query(q: &InspectorQuery, ev: &RequestEvent) -> bool {
+  if q.before_id.is_some_and(|b| ev.id >= b) {
+    return false;
+  }
+  if q.tunnel.as_deref().is_some_and(|t| ev.tunnel != t) {
+    return false;
+  }
+  if q
+    .method
+    .as_deref()
+    .is_some_and(|m| !ev.method.eq_ignore_ascii_case(m))
+  {
+    return false;
+  }
+  if q.status.is_some_and(|s| ev.status != Some(s)) {
+    return false;
+  }
+  if q
+    .status_class
+    .as_deref()
+    .is_some_and(|c| ev.status_class.as_deref() != Some(c))
+  {
+    return false;
+  }
+  if q.decision.as_deref().is_some_and(|d| ev.decision != d) {
+    return false;
+  }
+  if q
+    .trace_id
+    .as_deref()
+    .is_some_and(|t| ev.trace_id.as_deref() != Some(t))
+  {
+    return false;
+  }
+  if let Some(s) = q.search.as_deref()
+    && !ev
+      .path
+      .to_ascii_lowercase()
+      .contains(&s.to_ascii_lowercase())
+    && !ev
+      .host
+      .to_ascii_lowercase()
+      .contains(&s.to_ascii_lowercase())
+  {
+    return false;
+  }
+  true
+}
+
 pub struct Inspector {
   cfg: InspectorConfig,
   state: Mutex<InspectorState>,
+  broadcast: tokio::sync::broadcast::Sender<RequestEvent>,
+  sse_active: Arc<AtomicUsize>,
   pub http: HttpMetrics,
 }
 
 impl Inspector {
   pub fn new(cfg: InspectorConfig) -> Self {
+    let (broadcast, _) = tokio::sync::broadcast::channel(SSE_BROADCAST_CAPACITY);
     Self {
       cfg,
       state: Mutex::new(InspectorState {
         events: VecDeque::new(),
+        completed: BTreeSet::new(),
         evicted: 0,
         next_id: 1,
       }),
+      broadcast,
+      sse_active: Arc::new(AtomicUsize::new(0)),
       http: HttpMetrics::default(),
+    }
+  }
+
+  /// 订阅已完成事件广播；超过并发上限返回 None。
+  pub fn subscribe_sse(
+    &self,
+  ) -> Option<(tokio::sync::broadcast::Receiver<RequestEvent>, SsePermit)> {
+    if !self.cfg.enabled {
+      return None;
+    }
+    loop {
+      let cur = self.sse_active.load(Ordering::Relaxed);
+      if cur >= MAX_SSE_SUBSCRIBERS {
+        return None;
+      }
+      if self
+        .sse_active
+        .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+      {
+        break;
+      }
+    }
+    let rx = self.broadcast.subscribe();
+    Some((
+      rx,
+      SsePermit {
+        active: self.sse_active.clone(),
+      },
+    ))
+  }
+
+  pub fn sse_subscribers(&self) -> usize {
+    self.sse_active.load(Ordering::Relaxed)
+  }
+
+  /// 断线续传：返回 (last_id 之后已完成事件, 是否需要 resync)。
+  pub fn replay_after(&self, last_id: u64) -> (Vec<RequestEvent>, bool) {
+    if last_id == 0 {
+      return (Vec::new(), false);
+    }
+    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.events.iter().position(|e| e.id == last_id) {
+      Some(idx) => {
+        let events = st
+          .events
+          .iter()
+          .skip(idx + 1)
+          .filter(|e| st.completed.contains(&e.id))
+          .cloned()
+          .collect();
+        (events, false)
+      }
+      None => (Vec::new(), true),
     }
   }
 
@@ -328,20 +466,32 @@ impl Inspector {
     &self.cfg
   }
 
-  fn push_event(&self, mut event: RequestEvent) -> Option<u64> {
+  fn push_event(&self, mut event: RequestEvent, completed: bool) -> Option<u64> {
     if !self.cfg.enabled {
       return None;
     }
-    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    let id = st.next_id;
-    st.next_id = st.next_id.saturating_add(1);
-    event.id = id;
-    event.ts = now_unix_f64();
-    if st.events.len() >= self.cfg.max_events {
-      st.events.pop_front();
-      st.evicted = st.evicted.saturating_add(1);
+    let (id, published) = {
+      let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      let id = st.next_id;
+      st.next_id = st.next_id.saturating_add(1);
+      event.id = id;
+      event.ts = now_unix_f64();
+      if st.events.len() >= self.cfg.max_events {
+        if let Some(old) = st.events.pop_front() {
+          st.completed.remove(&old.id);
+        }
+        st.evicted = st.evicted.saturating_add(1);
+      }
+      if completed {
+        st.completed.insert(id);
+      }
+      let published = completed.then(|| event.clone());
+      st.events.push_back(event);
+      (id, published)
+    };
+    if let Some(ev) = published {
+      let _ = self.broadcast.send(ev);
     }
-    st.events.push_back(event);
     Some(id)
   }
 
@@ -365,28 +515,33 @@ impl Inspector {
     let user_agent = request_headers
       .as_ref()
       .and_then(|h| h.get("user-agent").cloned());
-    self.push_event(RequestEvent {
-      id: 0,
-      ts: 0.0,
-      request_id,
-      tunnel: meta.tunnel,
-      scheme: meta.scheme,
-      method: meta.method,
-      host: meta.host,
-      path: meta.path,
-      query_stripped: meta.query_stripped,
-      status,
-      status_class: status.map(status_class).map(str::to_string),
-      decision: decision.to_string(),
-      client_ip: meta.client_ip,
-      latency_ms,
-      request_bytes,
-      response_bytes,
-      user_agent,
-      request_headers,
-      response_headers,
-      error,
-    })
+    self.push_event(
+      RequestEvent {
+        id: 0,
+        ts: 0.0,
+        request_id,
+        tunnel: meta.tunnel,
+        scheme: meta.scheme,
+        method: meta.method,
+        host: meta.host,
+        path: meta.path,
+        query_stripped: meta.query_stripped,
+        status,
+        status_class: status.map(status_class).map(str::to_string),
+        decision: decision.to_string(),
+        client_ip: meta.client_ip,
+        latency_ms,
+        request_bytes,
+        response_bytes,
+        user_agent,
+        request_headers,
+        response_headers,
+        error,
+        protocol: meta.protocol,
+        trace_id: meta.trace_id,
+      },
+      true,
+    )
   }
 
   pub fn start_event(
@@ -401,28 +556,33 @@ impl Inspector {
     let user_agent = request_headers
       .as_ref()
       .and_then(|h| h.get("user-agent").cloned());
-    self.push_event(RequestEvent {
-      id: 0,
-      ts: 0.0,
-      request_id,
-      tunnel: meta.tunnel,
-      scheme: meta.scheme,
-      method: meta.method,
-      host: meta.host,
-      path: meta.path,
-      query_stripped: meta.query_stripped,
-      status: None,
-      status_class: None,
-      decision: "allow".into(),
-      client_ip: meta.client_ip,
-      latency_ms: None,
-      request_bytes: 0,
-      response_bytes: 0,
-      user_agent,
-      request_headers,
-      response_headers: None,
-      error: None,
-    })
+    self.push_event(
+      RequestEvent {
+        id: 0,
+        ts: 0.0,
+        request_id,
+        tunnel: meta.tunnel,
+        scheme: meta.scheme,
+        method: meta.method,
+        host: meta.host,
+        path: meta.path,
+        query_stripped: meta.query_stripped,
+        status: None,
+        status_class: None,
+        decision: "allow".into(),
+        client_ip: meta.client_ip,
+        latency_ms: None,
+        request_bytes: 0,
+        response_bytes: 0,
+        user_agent,
+        request_headers,
+        response_headers: None,
+        error: None,
+        protocol: meta.protocol,
+        trace_id: meta.trace_id,
+      },
+      false,
+    )
   }
 
   pub fn set_response(
@@ -449,12 +609,23 @@ impl Inspector {
     response_bytes: u64,
     error: Option<String>,
   ) {
-    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ev) = st.events.iter_mut().rev().find(|e| e.id == id) {
-      ev.latency_ms = Some(latency_ms);
-      ev.request_bytes = request_bytes;
-      ev.response_bytes = response_bytes;
-      ev.error = error;
+    let published = {
+      let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      let mut published = None;
+      if let Some(idx) = st.events.iter().rposition(|e| e.id == id) {
+        let ev = &mut st.events[idx];
+        ev.latency_ms = Some(latency_ms);
+        ev.request_bytes = request_bytes;
+        ev.response_bytes = response_bytes;
+        ev.error = error;
+        let cloned = ev.clone();
+        st.completed.insert(id);
+        published = Some(cloned);
+      }
+      published
+    };
+    if let Some(ev) = published {
+      let _ = self.broadcast.send(ev);
     }
   }
 
@@ -462,6 +633,7 @@ impl Inspector {
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     let removed = st.events.len();
     st.events.clear();
+    st.completed.clear();
     removed
   }
 
@@ -476,45 +648,24 @@ impl Inspector {
   }
 
   pub fn query(&self, q: &InspectorQuery) -> InspectorEventsView {
+    self.query_limited(q, 500)
+  }
+
+  /// 与 `query` 相同但允许自定义最大返回条数（服务端导出使用，调用方自行校验上限）。
+  pub fn query_limited(&self, q: &InspectorQuery, max_limit: usize) -> InspectorEventsView {
     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    let limit = if q.limit == 0 { 100 } else { q.limit.min(500) };
-    let search = q.search.as_deref().map(str::to_ascii_lowercase);
+    let limit = if q.limit == 0 {
+      100
+    } else {
+      q.limit.min(max_limit.max(1))
+    };
     let mut events = Vec::new();
     if self.cfg.enabled {
       for ev in st.events.iter().rev() {
         if events.len() >= limit {
           break;
         }
-        if q.before_id.is_some_and(|b| ev.id >= b) {
-          continue;
-        }
-        if q.tunnel.as_deref().is_some_and(|t| ev.tunnel != t) {
-          continue;
-        }
-        if q
-          .method
-          .as_deref()
-          .is_some_and(|m| !ev.method.eq_ignore_ascii_case(m))
-        {
-          continue;
-        }
-        if q.status.is_some_and(|s| ev.status != Some(s)) {
-          continue;
-        }
-        if q
-          .status_class
-          .as_deref()
-          .is_some_and(|c| ev.status_class.as_deref() != Some(c))
-        {
-          continue;
-        }
-        if q.decision.as_deref().is_some_and(|d| ev.decision != d) {
-          continue;
-        }
-        if let Some(s) = &search
-          && !ev.path.to_ascii_lowercase().contains(s)
-          && !ev.host.to_ascii_lowercase().contains(s)
-        {
+        if !event_matches_query(q, ev) {
           continue;
         }
         events.push(ev.clone());
@@ -792,6 +943,8 @@ mod tests {
       path: path.into(),
       query_stripped: true,
       client_ip: "203.0.113.7".into(),
+      protocol: None,
+      trace_id: None,
     }
   }
 

@@ -1,10 +1,11 @@
 use intrax_core::config::{
-  AccessConfig, AcmeConfig, AlertsConfig, AuthConfig, AuthMode, CookieSecureMode,
-  DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
+  AccessConfig, AcmeChallengeType, AcmeConfig, AlertsConfig, AuthConfig, AuthMode,
+  CookieSecureMode, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
-  DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig,
-  InspectorConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig,
-  TelemetryConfig, TunnelAccessRule,
+  DashboardRole, DashboardTokenConfig, DataMuxMode, FailbackMode, Http2Config, IdentityBind,
+  IdentityConfig, InspectorConfig, LbConfig, LbStrategy, LbTunnelHealthConfig, LimitsConfig,
+  LinuxConfig, LinuxToggle, OidcConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
+  TraceContextMode, TunnelAccessRule,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -188,10 +189,23 @@ pub struct AcmeToml {
   pub eab_kid: Option<String>,
   #[serde(default)]
   pub eab_hmac_env: Option<String>,
+  #[serde(default)]
+  pub challenge: Option<String>,
+  #[serde(default)]
+  pub dns_hook: Option<String>,
+  #[serde(default)]
+  pub dns_propagation_secs: Option<u64>,
+  #[serde(default)]
+  pub dns_hook_timeout_secs: Option<u64>,
 }
 
 fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
   let d = AcmeConfig::default();
+  let challenge = match t.challenge.as_deref() {
+    None => d.challenge,
+    Some(v) => AcmeChallengeType::parse(v)
+      .ok_or_else(|| format!("unknown acme.challenge {v} (expected http-01|dns-01)"))?,
+  };
   let cfg = AcmeConfig {
     enabled: t.enabled.unwrap_or(d.enabled),
     domains: t.domains,
@@ -203,6 +217,10 @@ fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
     timeout_secs: t.timeout_secs.unwrap_or(d.timeout_secs),
     eab_kid: t.eab_kid,
     eab_hmac_env: t.eab_hmac_env,
+    challenge,
+    dns_hook: t.dns_hook,
+    dns_propagation_secs: t.dns_propagation_secs.unwrap_or(d.dns_propagation_secs),
+    dns_hook_timeout_secs: t.dns_hook_timeout_secs.unwrap_or(d.dns_hook_timeout_secs),
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -223,10 +241,18 @@ pub struct TelemetryToml {
   pub interval_secs: Option<u64>,
   #[serde(default)]
   pub timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub trace_context: Option<String>,
 }
 
 fn parse_telemetry(t: TelemetryToml) -> Result<TelemetryConfig, String> {
   let d = TelemetryConfig::default();
+  let trace_context = match t.trace_context.as_deref() {
+    None => d.trace_context,
+    Some(v) => TraceContextMode::parse(v).ok_or_else(|| {
+      format!("unknown telemetry.trace_context {v} (expected off|propagate|generate)")
+    })?,
+  };
   let cfg = TelemetryConfig {
     enabled: t.enabled.unwrap_or(d.enabled),
     otlp_endpoint: t.otlp_endpoint,
@@ -234,6 +260,106 @@ fn parse_telemetry(t: TelemetryToml) -> Result<TelemetryConfig, String> {
     headers_env: t.headers_env,
     interval_secs: t.interval_secs.unwrap_or(d.interval_secs),
     timeout_secs: t.timeout_secs.unwrap_or(d.timeout_secs),
+    trace_context,
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Http2Toml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub enable_h2c: Option<bool>,
+  #[serde(default)]
+  pub max_concurrent_streams: Option<u32>,
+  #[serde(default)]
+  pub max_header_list_size: Option<u32>,
+  #[serde(default)]
+  pub upstream_handshake_timeout_secs: Option<u64>,
+}
+
+fn parse_http2(t: Http2Toml) -> Result<Http2Config, String> {
+  let d = Http2Config::default();
+  let cfg = Http2Config {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    enable_h2c: t.enable_h2c.unwrap_or(d.enable_h2c),
+    max_concurrent_streams: t.max_concurrent_streams.unwrap_or(d.max_concurrent_streams),
+    max_header_list_size: t.max_header_list_size.unwrap_or(d.max_header_list_size),
+    upstream_handshake_timeout_secs: t
+      .upstream_handshake_timeout_secs
+      .unwrap_or(d.upstream_handshake_timeout_secs),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LbTunnelHealthToml {
+  #[serde(default)]
+  pub health_path: Option<String>,
+  #[serde(default)]
+  pub health_expected_status_min: Option<u16>,
+  #[serde(default)]
+  pub health_expected_status_max: Option<u16>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LbToml {
+  #[serde(default)]
+  pub strategy: Option<String>,
+  #[serde(default)]
+  pub max_members: Option<u32>,
+  #[serde(default)]
+  pub failure_threshold: Option<u32>,
+  #[serde(default)]
+  pub cooldown_secs: Option<u64>,
+  #[serde(default)]
+  pub health_interval_secs: Option<u64>,
+  #[serde(default)]
+  pub health_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub tunnels: std::collections::BTreeMap<String, LbTunnelHealthToml>,
+}
+
+fn parse_lb(t: LbToml) -> Result<LbConfig, String> {
+  let d = LbConfig::default();
+  let strategy = match t.strategy.as_deref() {
+    None => d.strategy,
+    Some(v) => LbStrategy::parse(v)
+      .ok_or_else(|| format!("unknown lb.strategy {v} (expected round_robin|least_connections)"))?,
+  };
+  let tunnels = t
+    .tunnels
+    .into_iter()
+    .map(|(id, h)| {
+      let hd = LbTunnelHealthConfig::default();
+      (
+        id,
+        LbTunnelHealthConfig {
+          health_path: h.health_path,
+          health_expected_status_min: h
+            .health_expected_status_min
+            .unwrap_or(hd.health_expected_status_min),
+          health_expected_status_max: h
+            .health_expected_status_max
+            .unwrap_or(hd.health_expected_status_max),
+        },
+      )
+    })
+    .collect();
+  let cfg = LbConfig {
+    strategy,
+    max_members: t.max_members.unwrap_or(d.max_members),
+    failure_threshold: t.failure_threshold.unwrap_or(d.failure_threshold),
+    cooldown_secs: t.cooldown_secs.unwrap_or(d.cooldown_secs),
+    health_interval_secs: t.health_interval_secs.unwrap_or(d.health_interval_secs),
+    health_timeout_secs: t.health_timeout_secs.unwrap_or(d.health_timeout_secs),
+    tunnels,
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -412,6 +538,8 @@ pub struct TunnelAccessToml {
   pub set_response_headers: std::collections::BTreeMap<String, String>,
   #[serde(default)]
   pub remove_response_headers: Vec<String>,
+  #[serde(default)]
+  pub upstream_http2: bool,
 }
 
 fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
@@ -436,6 +564,7 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
             remove_request_headers: r.remove_request_headers,
             set_response_headers: r.set_response_headers,
             remove_response_headers: r.remove_response_headers,
+            upstream_http2: r.upstream_http2,
           },
         )
       })
@@ -514,6 +643,10 @@ pub struct ServerToml {
   pub inspector: InspectorToml,
   #[serde(default)]
   pub oidc: OidcToml,
+  #[serde(default)]
+  pub http2: Http2Toml,
+  #[serde(default)]
+  pub lb: LbToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -621,6 +754,8 @@ pub struct TunnelToml {
   pub domain: Option<String>,
   #[serde(default)]
   pub tls_terminate: bool,
+  #[serde(default)]
+  pub group: Option<String>,
 }
 
 impl TunnelToml {
@@ -643,6 +778,7 @@ impl TunnelToml {
       public_port: self.public_port,
       domain: self.domain.clone(),
       tls_terminate: self.tls_terminate,
+      group: self.group.clone(),
       extra: vec![],
     })
   }
@@ -700,6 +836,8 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     share: parse_share(t.share)?,
     inspector: parse_inspector(t.inspector)?,
     oidc: parse_oidc(t.oidc)?,
+    http2: parse_http2(t.http2)?,
+    lb: parse_lb(t.lb)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -916,6 +1054,9 @@ pub fn write_client_tunnels(path: &std::path::Path, tunnels: &[TunnelSpec]) -> R
       t.insert("domain", toml_edit::value(d.as_str()));
     }
     t.insert("tls_terminate", toml_edit::value(spec.tls_terminate));
+    if let Some(group) = &spec.group {
+      t.insert("group", toml_edit::value(group.as_str()));
+    }
     aot.push(t);
   }
   doc.remove("tunnels");
@@ -1296,6 +1437,7 @@ burst_bytes = 1000
       public_port: Some(2222),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     write_client_tunnels(&path, &[spec]).unwrap();
@@ -1770,5 +1912,73 @@ public_port = 2222
         "expected error for {case}"
       );
     }
+  }
+
+  #[test]
+  fn v011_parse_http2_lb_dns01_trace_and_group_and_writeback() {
+    let toml = format!(
+      "{SERVER_TOML}\n[http2]\nenabled = true\nenable_h2c = true\nmax_concurrent_streams = 256\nmax_header_list_size = 65536\nupstream_handshake_timeout_secs = 7\n[lb]\nstrategy = \"least_connections\"\nmax_members = 8\nfailure_threshold = 2\ncooldown_secs = 15\nhealth_interval_secs = 10\nhealth_timeout_secs = 3\n[lb.tunnels.\"http:app.example.com\"]\nhealth_path = \"/healthz\"\nhealth_expected_status_min = 200\nhealth_expected_status_max = 204\n[telemetry]\nenabled = true\notlp_endpoint = \"http://127.0.0.1:4318\"\ntrace_context = \"propagate\"\n[acme]\nenabled = true\ndomains = [\"example.com\", \"*.example.com\"]\nemail = \"ops@example.com\"\nchallenge = \"dns-01\"\ndns_hook = \"/usr/local/bin/hook\"\ndns_propagation_secs = 5\ndns_hook_timeout_secs = 12\n[access.tunnels.\"http:app.example.com\"]\nupstream_http2 = true\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert!(cfg.http2.enabled && cfg.http2.enable_h2c);
+    assert_eq!(cfg.http2.max_concurrent_streams, 256);
+    assert_eq!(cfg.http2.max_header_list_size, 65536);
+    assert_eq!(cfg.http2.upstream_handshake_timeout_secs, 7);
+    assert_eq!(cfg.lb.strategy, LbStrategy::LeastConnections);
+    assert_eq!(cfg.lb.max_members, 8);
+    assert_eq!(cfg.lb.failure_threshold, 2);
+    assert_eq!(cfg.lb.cooldown_secs, 15);
+    assert_eq!(cfg.lb.health_interval_secs, 10);
+    assert_eq!(cfg.lb.health_timeout_secs, 3);
+    let health = &cfg.lb.tunnels["http:app.example.com"];
+    assert_eq!(health.health_path.as_deref(), Some("/healthz"));
+    assert_eq!(health.health_expected_status_max, 204);
+    assert_eq!(cfg.telemetry.trace_context, TraceContextMode::Propagate);
+    assert!(cfg.acme.enabled);
+    assert_eq!(cfg.acme.challenge, AcmeChallengeType::Dns01);
+    assert_eq!(cfg.acme.dns_hook.as_deref(), Some("/usr/local/bin/hook"));
+    assert_eq!(cfg.acme.dns_propagation_secs, 5);
+    assert_eq!(cfg.acme.dns_hook_timeout_secs, 12);
+    assert!(cfg.access.tunnels["http:app.example.com"].upstream_http2);
+
+    let bad = [
+      "[http2]\nmax_concurrent_streams = 0\n",
+      "[http2]\nenable_h2c = true\nmax_header_list_size = 1024\n",
+      "[lb]\nstrategy = \"random\"\n",
+      "[lb]\nmax_members = 65\n",
+      "[lb.tunnels.\"tcp:2222\"]\nhealth_path = \"/h\"\n",
+      "[lb.tunnels.\"udp:53\"]\n",
+      "[telemetry]\ntrace_context = \"bogus\"\n",
+      "[http2]\nenabled = false\n[access.tunnels.\"http:app.example.com\"]\nupstream_http2 = true\n",
+    ];
+    for case in bad {
+      let toml = format!("{SERVER_TOML}\n{case}");
+      assert!(
+        parse_server_toml(&toml).is_err(),
+        "expected error for {case}"
+      );
+    }
+    let (base, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(base.http2.enabled);
+    assert!(!base.http2.enable_h2c);
+    assert_eq!(base.telemetry.trace_context, TraceContextMode::Off);
+    assert_eq!(base.acme.challenge, AcmeChallengeType::Http01);
+    assert_eq!(base.lb.strategy, LbStrategy::RoundRobin);
+
+    // client tunnel group 解析与写回
+    let client = "server_addr = \"127.0.0.1\"\nserver_port = 7000\ntoken = \"t\"\nclient_cert_path = \"c\"\nclient_key_path = \"k\"\nca_cert_path = \"ca\"\n[[tunnels]]\ntype = \"tcp\"\nlocal_host = \"127.0.0.1\"\nlocal_port = 8080\npublic_port = 18080\ngroup = \"web\"\n";
+    let (ccfg, _) = parse_client_toml(client).unwrap();
+    assert_eq!(ccfg.tunnels[0].group.as_deref(), Some("web"));
+    let tmp = std::env::temp_dir().join(format!(
+      "intrax-v011-group-writeback-{}.toml",
+      std::process::id()
+    ));
+    std::fs::write(&tmp, client).unwrap();
+    write_client_tunnels(&tmp, &ccfg.tunnels).unwrap();
+    let written = std::fs::read_to_string(&tmp).unwrap();
+    assert!(written.contains("group = \"web\""), "written={written}");
+    let (again, _) = parse_client_toml(&written).unwrap();
+    assert_eq!(again.tunnels[0].group.as_deref(), Some("web"));
+    let _ = std::fs::remove_file(&tmp);
   }
 }

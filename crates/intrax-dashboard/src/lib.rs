@@ -7,10 +7,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
 use axum::extract::{Extension, Query, State, WebSocketUpgrade};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -18,7 +18,8 @@ use intrax_control::acme::{AcmeStatus, AcmeStatusSnapshot};
 use intrax_control::alerts::AlertDispatcher;
 use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
 use intrax_control::inspector::{
-  Inspector, InspectorEventsView, InspectorQuery, InspectorStatusSnapshot,
+  Inspector, InspectorEventsView, InspectorQuery, InspectorStatusSnapshot, RequestEvent,
+  event_matches_query,
 };
 use intrax_control::oidc::{OidcService, OidcStatusSnapshot};
 use intrax_control::share::{CreateShareInput, ShareService};
@@ -210,6 +211,8 @@ pub async fn serve(
         "/api/v1/inspector/events",
         get(inspector_events_handler).delete(clear_inspector_handler),
       )
+      .route("/api/v1/inspector/stream", get(inspector_stream_handler))
+      .route("/api/v1/inspector/export", get(inspector_export_handler))
       .route("/api/v1/sessions", get(sessions_handler))
       .route(
         "/api/v1/sessions/{owner}/disconnect",
@@ -285,6 +288,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(oidc) = &state.oidc {
     text.push_str(&oidc.metrics_prometheus());
+  }
+  if let Some(core) = &state.core {
+    text.push_str(&core.lb_prometheus());
   }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
@@ -1004,11 +1010,23 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
 }
 
 #[derive(Serialize)]
+struct ServerMemberView {
+  owner: String,
+  client_id: Option<String>,
+  active_flows: u64,
+  health: intrax_control::lb::MemberHealthView,
+}
+
+#[derive(Serialize)]
 struct ServerTunnelView {
   id: String,
   tunnel_type: String,
   public_port: Option<u16>,
   domain: Option<String>,
+  group: Option<String>,
+  member_count: usize,
+  healthy_members: usize,
+  members: Vec<ServerMemberView>,
   local_host: String,
   local_port: u16,
   tls_terminate: bool,
@@ -1060,11 +1078,35 @@ async fn tunnels_handler(State(state): State<AppState>) -> Json<Vec<ServerTunnel
       intrax_core::TunnelSelector::Port(p) => (Some(*p), None),
       intrax_core::TunnelSelector::Domain(d) => (None, Some(d.clone())),
     };
+    let members = core.tunnel_members(&t.key).await;
+    let health_map: std::collections::HashMap<String, intrax_control::lb::MemberHealthView> =
+      core.lb_health_views(&t.key).into_iter().collect();
+    let member_views: Vec<ServerMemberView> = members
+      .iter()
+      .map(|m| ServerMemberView {
+        owner: m.owner.clone(),
+        client_id: m.client_id.clone(),
+        active_flows: core.member_active_flows(&m.owner),
+        health: health_map
+          .get(&m.owner)
+          .cloned()
+          .unwrap_or_else(intrax_control::lb::MemberHealthView::healthy),
+      })
+      .collect();
+    let healthy_members = member_views
+      .iter()
+      .filter(|m| m.health.status == "healthy")
+      .count();
+    let member_count = member_views.len();
     out.push(ServerTunnelView {
       id,
       tunnel_type: tunnel_type_str(t.spec.tunnel_type).to_string(),
       public_port,
       domain,
+      group: t.spec.group.clone(),
+      member_count,
+      healthy_members,
+      members: member_views,
       local_host: t.spec.local_host.clone(),
       local_port: t.spec.local_port,
       tls_terminate: t.spec.tls_terminate,
@@ -1352,6 +1394,28 @@ struct InspectorQueryParams {
   status_class: Option<String>,
   decision: Option<String>,
   search: Option<String>,
+  trace_id: Option<String>,
+  #[serde(default)]
+  format: Option<String>,
+  #[serde(default)]
+  last_event_id: Option<u64>,
+}
+
+fn inspector_query_from_params(
+  params: &InspectorQueryParams,
+  default_limit: usize,
+) -> InspectorQuery {
+  InspectorQuery {
+    limit: params.limit.unwrap_or(default_limit),
+    before_id: params.before_id,
+    tunnel: params.tunnel.clone(),
+    method: params.method.clone(),
+    status: params.status,
+    status_class: params.status_class.clone(),
+    decision: params.decision.clone(),
+    search: params.search.clone(),
+    trace_id: params.trace_id.clone(),
+  }
 }
 
 async fn inspector_events_handler(
@@ -1373,17 +1437,264 @@ async fn inspector_events_handler(
   {
     return (StatusCode::BAD_REQUEST, "limit must be 1..=500").into_response();
   }
-  let query = InspectorQuery {
-    limit: params.limit.unwrap_or(100),
-    before_id: params.before_id,
-    tunnel: params.tunnel,
-    method: params.method,
-    status: params.status,
-    status_class: params.status_class,
-    decision: params.decision,
-    search: params.search,
-  };
+  let query = inspector_query_from_params(&params, 100);
   Json(inspector.query(&query)).into_response()
+}
+
+fn sse_request_frame(ev: &RequestEvent) -> String {
+  let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".into());
+  format!("id: {}\nevent: request\ndata: {data}\n\n", ev.id)
+}
+
+struct SseStreamState {
+  rx: tokio::sync::broadcast::Receiver<RequestEvent>,
+  query: InspectorQuery,
+  replay: std::collections::VecDeque<String>,
+  heartbeat: tokio::time::Interval,
+  last_sent_id: u64,
+  _permit: intrax_control::inspector::SsePermit,
+}
+
+async fn inspector_stream_handler(
+  State(state): State<AppState>,
+  Query(params): Query<InspectorQueryParams>,
+  headers: HeaderMap,
+) -> Response {
+  let Some(inspector) = &state.inspector else {
+    return (StatusCode::NOT_IMPLEMENTED, "inspector not enabled").into_response();
+  };
+  if !inspector.enabled() {
+    return (StatusCode::NOT_IMPLEMENTED, "inspector not enabled").into_response();
+  }
+  let query = inspector_query_from_params(&params, 500);
+  let last_event_id = params.last_event_id.or_else(|| {
+    headers
+      .get("last-event-id")
+      .and_then(|v| v.to_str().ok())
+      .and_then(|v| v.trim().parse::<u64>().ok())
+  });
+  let Some((rx, permit)) = inspector.subscribe_sse() else {
+    return (
+      StatusCode::SERVICE_UNAVAILABLE,
+      "too many inspector SSE sessions",
+    )
+      .into_response();
+  };
+  let mut replay = std::collections::VecDeque::new();
+  let mut last_sent_id = 0u64;
+  if let Some(last_id) = last_event_id {
+    let (events, resync) = inspector.replay_after(last_id);
+    if resync {
+      replay.push_back("event: resync\ndata: {}\n\n".to_string());
+    } else {
+      for ev in events {
+        last_sent_id = last_sent_id.max(ev.id);
+        if event_matches_query(&query, &ev) {
+          replay.push_back(sse_request_frame(&ev));
+        }
+      }
+    }
+  }
+  let heartbeat = tokio::time::interval_at(
+    tokio::time::Instant::now() + Duration::from_secs(15),
+    Duration::from_secs(15),
+  );
+  let stream_state = SseStreamState {
+    rx,
+    query,
+    replay,
+    heartbeat,
+    last_sent_id,
+    _permit: permit,
+  };
+  let stream = futures_util::stream::unfold(stream_state, |mut st| async move {
+    loop {
+      if let Some(frame) = st.replay.pop_front() {
+        return Some((
+          Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
+          st,
+        ));
+      }
+      tokio::select! {
+        _ = st.heartbeat.tick() => {
+          return Some((
+            Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(b": keepalive\n\n")),
+            st,
+          ));
+        }
+        msg = st.rx.recv() => {
+          match msg {
+            Ok(ev) => {
+              if ev.id <= st.last_sent_id {
+                continue;
+              }
+              st.last_sent_id = ev.id;
+              if event_matches_query(&st.query, &ev) {
+                let frame = sse_request_frame(&ev);
+                return Some((
+                  Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
+                  st,
+                ));
+              }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+              st.last_sent_id = 0;
+              return Some((
+                Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
+                  b"event: resync\ndata: {}\n\n",
+                )),
+                st,
+              ));
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+          }
+        }
+      }
+    }
+  });
+  let mut resp = Response::new(Body::from_stream(stream));
+  *resp.status_mut() = StatusCode::OK;
+  let h = resp.headers_mut();
+  h.insert(
+    header::CONTENT_TYPE,
+    header::HeaderValue::from_static("text/event-stream"),
+  );
+  h.insert(
+    header::CACHE_CONTROL,
+    header::HeaderValue::from_static("no-cache"),
+  );
+  h.insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+  resp
+}
+
+async fn inspector_export_handler(
+  State(state): State<AppState>,
+  Query(params): Query<InspectorQueryParams>,
+) -> Response {
+  let Some(inspector) = &state.inspector else {
+    return (StatusCode::NOT_IMPLEMENTED, "inspector not enabled").into_response();
+  };
+  if !inspector.enabled() {
+    return (StatusCode::NOT_IMPLEMENTED, "inspector not enabled").into_response();
+  }
+  let format = match params.format.as_deref() {
+    Some("csv") => "csv",
+    Some("jsonl") => "jsonl",
+    _ => {
+      return (StatusCode::BAD_REQUEST, "format must be csv or jsonl").into_response();
+    }
+  };
+  let limit = params.limit.unwrap_or(1000);
+  if limit == 0 || limit > 5000 {
+    return (StatusCode::BAD_REQUEST, "limit must be 1..=5000").into_response();
+  }
+  let query = InspectorQuery {
+    limit,
+    before_id: params.before_id,
+    tunnel: params.tunnel.clone(),
+    method: params.method.clone(),
+    status: params.status,
+    status_class: params.status_class.clone(),
+    decision: params.decision.clone(),
+    search: params.search.clone(),
+    trace_id: params.trace_id.clone(),
+  };
+  let view = inspector.query_limited(&query, 5000);
+  let mut events = view.events;
+  events.sort_by_key(|e| e.id);
+  let ts = now_ts();
+  if format == "csv" {
+    let columns = [
+      "id",
+      "ts",
+      "request_id",
+      "tunnel",
+      "scheme",
+      "method",
+      "host",
+      "path",
+      "status",
+      "status_class",
+      "decision",
+      "client_ip",
+      "latency_ms",
+      "request_bytes",
+      "response_bytes",
+      "user_agent",
+      "protocol",
+      "trace_id",
+      "error",
+    ];
+    let mut body = String::new();
+    body.push_str(&columns.join(","));
+    body.push('\n');
+    for ev in &events {
+      let mut cells = Vec::with_capacity(columns.len());
+      for col in columns {
+        let v = match col {
+          "id" => ev.id.to_string(),
+          "ts" => ev.ts.to_string(),
+          "request_id" => ev.request_id.clone(),
+          "tunnel" => ev.tunnel.clone(),
+          "scheme" => ev.scheme.clone(),
+          "method" => ev.method.clone(),
+          "host" => ev.host.clone(),
+          "path" => ev.path.clone(),
+          "status" => ev.status.map(|s| s.to_string()).unwrap_or_default(),
+          "status_class" => ev.status_class.clone().unwrap_or_default(),
+          "decision" => ev.decision.clone(),
+          "client_ip" => ev.client_ip.clone(),
+          "latency_ms" => ev.latency_ms.map(|v| v.to_string()).unwrap_or_default(),
+          "request_bytes" => ev.request_bytes.to_string(),
+          "response_bytes" => ev.response_bytes.to_string(),
+          "user_agent" => ev.user_agent.clone().unwrap_or_default(),
+          "protocol" => ev.protocol.clone().unwrap_or_default(),
+          "trace_id" => ev.trace_id.clone().unwrap_or_default(),
+          "error" => ev.error.clone().unwrap_or_default(),
+          _ => String::new(),
+        };
+        cells.push(csv_escape(&v));
+      }
+      body.push_str(&cells.join(","));
+      body.push('\n');
+    }
+    let mut resp = Response::new(Body::from(body));
+    let h = resp.headers_mut();
+    h.insert(
+      header::CONTENT_TYPE,
+      header::HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    h.insert(
+      header::CONTENT_DISPOSITION,
+      header::HeaderValue::from_str(&format!(
+        "attachment; filename=\"intrax-inspector-{ts}.csv\""
+      ))
+      .unwrap_or_else(|_| header::HeaderValue::from_static("attachment")),
+    );
+    resp
+  } else {
+    let mut body = String::new();
+    for ev in &events {
+      if let Ok(line) = serde_json::to_string(ev) {
+        body.push_str(&line);
+        body.push('\n');
+      }
+    }
+    let mut resp = Response::new(Body::from(body));
+    let h = resp.headers_mut();
+    h.insert(
+      header::CONTENT_TYPE,
+      header::HeaderValue::from_static("application/x-ndjson"),
+    );
+    h.insert(
+      header::CONTENT_DISPOSITION,
+      header::HeaderValue::from_str(&format!(
+        "attachment; filename=\"intrax-inspector-{ts}.jsonl\""
+      ))
+      .unwrap_or_else(|_| header::HeaderValue::from_static("attachment")),
+    );
+    resp
+  }
 }
 
 async fn clear_inspector_handler(
@@ -1804,7 +2115,7 @@ mod tests {
     let meta = meta_payload(s.started_at);
     assert_eq!(meta.role, "server");
     assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(meta.protocol_version, "1.3");
+    assert_eq!(meta.protocol_version, "1.4");
     assert!(!meta.build.target.is_empty());
     assert!(meta.build.features.contains(&"quic".to_string()));
 
@@ -1814,7 +2125,7 @@ mod tests {
       .unwrap();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(text.contains("\"build\""));
-    assert!(text.contains("\"protocol_version\":\"1.3\""));
+    assert!(text.contains("\"protocol_version\":\"1.4\""));
     assert!(text.contains("\"probe\""));
     assert!(text.contains("\"config_path\":\"/tmp/server.toml\""));
     assert!(text.contains("\"certificates\""));
@@ -2389,6 +2700,8 @@ mod tests {
         path: "/x".into(),
         query_stripped: true,
         client_ip: "203.0.113.1".into(),
+        protocol: None,
+        trace_id: None,
       },
       "rid123".into(),
       "allow",
@@ -2454,5 +2767,261 @@ mod tests {
       .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["enabled"], false);
+  }
+
+  fn inspector_test_meta(
+    tunnel: &str,
+    protocol: Option<&str>,
+    trace_id: Option<&str>,
+  ) -> intrax_control::inspector::RequestMeta {
+    intrax_control::inspector::RequestMeta {
+      tunnel: tunnel.into(),
+      scheme: "https".into(),
+      method: "GET".into(),
+      host: "app.example.com".into(),
+      path: "/x,test".into(),
+      query_stripped: true,
+      client_ip: "127.0.0.1".into(),
+      protocol: protocol.map(str::to_string),
+      trace_id: trace_id.map(str::to_string),
+    }
+  }
+
+  #[tokio::test]
+  async fn inspector_export_handlers_csv_jsonl_and_validation() {
+    let inspector = Arc::new(Inspector::new(intrax_core::config::InspectorConfig {
+      enabled: true,
+      max_events: 10,
+      capture_headers: false,
+      strip_query: true,
+    }));
+    let id1 = inspector
+      .record_completed(
+        inspector_test_meta("https:app.example.com", Some("h2"), Some("trace-a")),
+        "req-1".into(),
+        "allow",
+        Some(200),
+        None,
+        None,
+        Some(5),
+        10,
+        20,
+        None,
+      )
+      .unwrap();
+    let id2 = inspector
+      .record_completed(
+        inspector_test_meta("https:b.example.com", Some("http/1.1"), Some("trace-b")),
+        "req-2".into(),
+        "deny_method",
+        Some(405),
+        None,
+        None,
+        Some(0),
+        5,
+        0,
+        Some("method denied".into()),
+      )
+      .unwrap();
+    assert_eq!((id1, id2), (1, 2));
+    let mut s = state(None, None);
+    s.inspector = Some(inspector.clone());
+
+    let resp = inspector_export_handler(
+      State(s.clone()),
+      Query(InspectorQueryParams {
+        format: Some("csv".into()),
+        trace_id: Some("trace-a".into()),
+        ..Default::default()
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "text/csv; charset=utf-8"
+    );
+    let disposition = resp
+      .headers()
+      .get(header::CONTENT_DISPOSITION)
+      .unwrap()
+      .to_str()
+      .unwrap();
+    assert!(disposition.contains("intrax-inspector-"));
+    assert!(disposition.ends_with(".csv\""));
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("protocol"));
+    assert!(lines[0].contains("trace_id"));
+    assert!(lines[1].contains("trace-a"));
+    assert!(lines[1].contains("\"/x,test\""));
+    assert!(!text.contains("trace-b"));
+
+    let resp = inspector_export_handler(
+      State(s.clone()),
+      Query(InspectorQueryParams {
+        format: Some("jsonl".into()),
+        ..Default::default()
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "application/x-ndjson"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(first["id"], 1);
+    assert_eq!(first["protocol"], "h2");
+    assert_eq!(first["trace_id"], "trace-a");
+    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(second["id"], 2);
+
+    for bad in [
+      InspectorQueryParams {
+        format: None,
+        ..Default::default()
+      },
+      InspectorQueryParams {
+        format: Some("xml".into()),
+        ..Default::default()
+      },
+      InspectorQueryParams {
+        format: Some("csv".into()),
+        limit: Some(0),
+        ..Default::default()
+      },
+      InspectorQueryParams {
+        format: Some("csv".into()),
+        limit: Some(5001),
+        ..Default::default()
+      },
+    ] {
+      let resp = inspector_export_handler(State(s.clone()), Query(bad)).await;
+      assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let mut disabled = state(None, None);
+    disabled.inspector = Some(Arc::new(Inspector::new(
+      intrax_core::config::InspectorConfig::default(),
+    )));
+    let resp = inspector_export_handler(
+      State(disabled),
+      Query(InspectorQueryParams {
+        format: Some("csv".into()),
+        ..Default::default()
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn inspector_stream_replays_after_last_event_id_and_releases_permit() {
+    use futures_util::StreamExt as _;
+    let inspector = Arc::new(Inspector::new(intrax_core::config::InspectorConfig {
+      enabled: true,
+      max_events: 10,
+      capture_headers: false,
+      strip_query: true,
+    }));
+    let id1 = inspector
+      .record_completed(
+        inspector_test_meta("https:app.example.com", Some("h2"), None),
+        "r1".into(),
+        "allow",
+        Some(200),
+        None,
+        None,
+        Some(1),
+        1,
+        1,
+        None,
+      )
+      .unwrap();
+    let id2 = inspector
+      .record_completed(
+        inspector_test_meta("https:app.example.com", Some("h2"), None),
+        "r2".into(),
+        "allow",
+        Some(201),
+        None,
+        None,
+        Some(2),
+        2,
+        2,
+        None,
+      )
+      .unwrap();
+    let mut s = state(None, None);
+    s.inspector = Some(inspector.clone());
+    let resp = inspector_stream_handler(
+      State(s.clone()),
+      Query(InspectorQueryParams {
+        last_event_id: Some(id1),
+        ..Default::default()
+      }),
+      HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "text/event-stream"
+    );
+    assert_eq!(resp.headers().get("x-accel-buffering").unwrap(), "no");
+    assert_eq!(inspector.sse_subscribers(), 1);
+    let mut stream = resp.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("event: request"), "chunk={text}");
+    assert!(text.contains(&format!("id: {id2}")), "chunk={text}");
+    assert!(text.contains("\"id\":2"), "chunk={text}");
+
+    // 未知 Last-Event-ID -> resync
+    let resp = inspector_stream_handler(
+      State(s.clone()),
+      Query(InspectorQueryParams {
+        last_event_id: Some(999),
+        ..Default::default()
+      }),
+      HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert!(String::from_utf8_lossy(&chunk).contains("event: resync"));
+    drop(stream);
+
+    let mut disabled = state(None, None);
+    disabled.inspector = Some(Arc::new(Inspector::new(
+      intrax_core::config::InspectorConfig::default(),
+    )));
+    let resp = inspector_stream_handler(
+      State(disabled),
+      Query(InspectorQueryParams::default()),
+      HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

@@ -581,7 +581,9 @@ export function AcmeCard({
     <Card>
       <CardHeader>
         <CardTitle>ACME 自动证书</CardTitle>
-        <CardDescription>HTTP-01 自动签发/续期，续期成功后热替换 HTTPS 终结证书。</CardDescription>
+        <CardDescription>
+          HTTP-01 / DNS-01（本地 hook）自动签发/续期，续期成功后热替换 HTTPS 终结证书。
+        </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
@@ -594,6 +596,14 @@ export function AcmeCard({
           <Badge variant="outline" className="font-mono">
             check={acme.check_interval_secs}s timeout={acme.timeout_secs}s
           </Badge>
+          <Badge variant="outline" className="font-mono">
+            {acme.challenge ?? "http-01"}
+          </Badge>
+          {acme.dns_hook_configured ? (
+            <Badge variant="outline" className="font-mono">
+              dns hook
+            </Badge>
+          ) : null}
           {acme.eab_enabled ? (
             <Badge variant="outline" className="font-mono">
               EAB
@@ -613,6 +623,10 @@ export function AcmeCard({
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
           <Field label="domains" value={acme.domains.join(", ") || "—"} />
           <Field label="directory" value={acme.directory_url} />
+          <Field
+            label="challenge"
+            value={`${acme.challenge ?? "http-01"}${acme.dns_hook_configured ? " (dns hook configured)" : ""}`}
+          />
           <Field
             label="renewals"
             value={`${acme.renewals_success_total} ok / ${acme.renewals_failure_total} failed`}

@@ -1,8 +1,8 @@
 use crate::capability::TunnelType;
 use crate::error::IntraxError;
 use crate::tags::{
-  KEY_DOMAIN, KEY_PORT, KEY_TYPE, SPEC_DOMAIN, SPEC_LOCAL_HOST, SPEC_LOCAL_PORT, SPEC_PUBLIC_PORT,
-  SPEC_TLS_TERMINATE, SPEC_TYPE,
+  KEY_DOMAIN, KEY_PORT, KEY_TYPE, SPEC_DOMAIN, SPEC_GROUP, SPEC_LOCAL_HOST, SPEC_LOCAL_PORT,
+  SPEC_PUBLIC_PORT, SPEC_TLS_TERMINATE, SPEC_TYPE,
 };
 use crate::tlv::{Tlv, decode_tlvs, encode_tlvs, find_tlv};
 use crate::wire::{Reader, vec_bool, vec_str, vec_u16};
@@ -238,6 +238,8 @@ pub struct TunnelSpec {
   pub public_port: Option<u16>,
   pub domain: Option<String>,
   pub tls_terminate: bool,
+  /// v0.11（协议 v1.4）：隧道组名；同键多成员加入同一组时启用负载均衡（UDP 不支持）。
+  pub group: Option<String>,
   pub extra: Vec<Tlv>,
 }
 
@@ -250,6 +252,23 @@ impl TunnelSpec {
       return Err(IntraxError::InvalidPort {
         port: self.local_port,
       });
+    }
+    if let Some(group) = &self.group {
+      if group.is_empty()
+        || group.len() > 64
+        || !group
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+      {
+        return Err(IntraxError::InvalidData(
+          "tunnel group must be 1..=64 [A-Za-z0-9._-]".into(),
+        ));
+      }
+      if self.tunnel_type == TunnelType::Udp {
+        return Err(IntraxError::InvalidData(
+          "udp tunnel does not support group load balancing".into(),
+        ));
+      }
     }
     match self.tunnel_type {
       TunnelType::Http | TunnelType::Https => {
@@ -296,6 +315,9 @@ impl TunnelSpec {
       out.push(Tlv::new(SPEC_DOMAIN, vec_str(d)));
     }
     out.push(Tlv::new(SPEC_TLS_TERMINATE, vec_bool(self.tls_terminate)));
+    if let Some(group) = &self.group {
+      out.push(Tlv::new(SPEC_GROUP, vec_str(group)));
+    }
     out.extend(self.extra.iter().cloned());
     let mut v = Vec::new();
     encode_tlvs(&out, &mut v);
@@ -312,6 +334,7 @@ impl TunnelSpec {
       public_port: None,
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: Vec::new(),
     };
     for tlv in &tlvs {
@@ -322,6 +345,7 @@ impl TunnelSpec {
         SPEC_PUBLIC_PORT => spec.public_port = Some(Reader::new(&tlv.value).read_u16()?),
         SPEC_DOMAIN => spec.domain = Some(Reader::new(&tlv.value).read_str()?.to_string()),
         SPEC_TLS_TERMINATE => spec.tls_terminate = Reader::new(&tlv.value).read_bool()?,
+        SPEC_GROUP => spec.group = Some(Reader::new(&tlv.value).read_str()?.to_string()),
         _ if tlv.critical => return Err(IntraxError::UnsupportedField { tag: tlv.tag }),
         _ => spec.extra.push(tlv.clone()),
       }
@@ -364,6 +388,7 @@ mod tests {
       public_port: None,
       domain: Some("a.example.com".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![Tlv::new(0x0100, vec![1])],
     };
     let t = s.to_tlv(1);
@@ -379,6 +404,7 @@ mod tests {
       public_port: None,
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     assert_eq!(s.validate(), Err(IntraxError::MissingDomain));
@@ -393,6 +419,7 @@ mod tests {
       public_port: Some(443),
       domain: Some("a.example.com".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     assert!(s.validate().is_err());
@@ -407,6 +434,7 @@ mod tests {
       public_port: Some(2222),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     assert!(s.validate().is_ok());
@@ -468,14 +496,40 @@ mod tests {
       public_port: None,
       domain: Some("app.example.com/docs".into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     };
     assert!(s.validate().is_err());
     let term = TunnelSpec {
       tunnel_type: TunnelType::Https,
       tls_terminate: true,
+      group: None,
       ..s
     };
     assert!(term.validate().is_ok());
+  }
+  #[test]
+  fn tunnel_group_tlv_round_trip_and_validation() {
+    let s = TunnelSpec {
+      tunnel_type: TunnelType::Tcp,
+      local_host: "127.0.0.1".into(),
+      local_port: 22,
+      public_port: Some(2222),
+      domain: None,
+      tls_terminate: false,
+      group: Some("web-prod".into()),
+      extra: vec![],
+    };
+    let t = s.to_tlv(1);
+    assert_eq!(TunnelSpec::from_tlv(&t).unwrap(), s);
+    for bad in ["", "has space", "a/b", &"a".repeat(65)] {
+      let mut b = s.clone();
+      b.group = Some(bad.into());
+      assert!(b.validate().is_err(), "bad group {bad:?}");
+    }
+    let mut udp = s.clone();
+    udp.tunnel_type = TunnelType::Udp;
+    udp.public_port = Some(5353);
+    assert!(udp.validate().is_err());
   }
 }

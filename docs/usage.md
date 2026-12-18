@@ -263,6 +263,86 @@ require_oidc = true                           # 需 oidc.enabled=true；支持�
 - 面板/API/观测：`/api/v1/system.oidc` 返回 `{enabled,issuer_url,client_id,client_secret_configured,scopes,allowed_emails,allowed_domains,allowed_groups,groups_claim,active_sessions,max_sessions,session_ttl_secs,cookie_secure}`（不返回 secret）；System 页「访客 OIDC/SSO」卡片；Prometheus `intrax_oidc_enabled`、`intrax_oidc_sessions_active`、`intrax_oidc_logins_total{result="ok|denied|error|rate_limited"}` 并同步 OTLP `intrax.oidc.*`；审计 `oidc.login`（ok/denied，detail 含 client_ip/email/sub 或 reason，不含 token/code/secret）、`oidc.logout`、`oidc.metadata_error`（Discovery/JWKS/Token 拉取失败，同时触发告警）。会话仅存内存，重启后需重新登录；不请求 refresh token，会话有效期仅由 `session_ttl_secs` 控制（不随 ID Token exp 自动失效）；仅支持单 IdP；不实现 RP-initiated end_session 跳转。
 - 部署提示：在 IdP 为每个访问主机/路径登记回调地址 `<scheme>://<tunnel-host><tunnel-prefix>/.well-known/intrax/oidc/callback`（路径前缀隧道含前缀，如 `https://app.example.com/docs/.well-known/intrax/oidc/callback`；通配符隧道需登记通配符/对应子域回调）；`issuer_url` 使用 HTTPS（`http://` 仅允许 loopback 用于本地测试）；`client_secret_env` 仅存环境变量名，避免把密钥写入配置文件/仓库；公共 PKCE 客户端可不配 secret。
 
+### HTTP/2/gRPC 终结（v0.11）
+
+```toml
+[http2]
+enabled = true                      # HTTPS ALPN 同时提供 h2 与 http/1.1；false 时仅 http/1.1（需重启）
+enable_h2c = false                  # HTTP 端口明文 h2c prior knowledge（默认关闭）
+max_concurrent_streams = 128        # 1..=1024
+max_header_list_size = 32768        # 4096..=131072
+upstream_handshake_timeout_secs = 5 # 1..=30
+```
+
+- HTTPS 终结（`https_port`、`tls_terminate=true` 或 ACME）默认协商 ALPN `h2`/`http/1.1`；`enable_h2c=true` 时 `http_port` 同端口识别 `PRI * HTTP/2.0` 前言（默认关闭）。h2 请求逐流复用路由/IP/方法/限速/Basic/Share/OIDC/准入/Header 策略/Inspector/流量指标；Host 由 `:authority` 生成，剥离连接相关头与伪造 `X-Forwarded-*`/`X-Request-Id`/`X-Intrax-Oidc-*`，注入可信值与 `X-Request-Id`。
+- 默认（`upstream_http2=false`）将 h2 请求翻译为 HTTP/1.1 上游（无 Content-Length 的 body 使用 chunked；响应 chunked/trailers 映射回 h2）；`content-type: application/grpc*` 且未开启 `upstream_http2` 返回 502。
+- 按隧道开启 h2c 上游（gRPC/双向流/trailers）：
+
+```toml
+[access.tunnels."http:grpc.example.com"]
+upstream_http2 = true   # 需 [http2] enabled=true；上游本地服务需支持 h2c prior knowledge
+```
+
+- 已知限制：不支持 HTTP/3、h2 WebSocket（RFC 8441）、CONNECT 隧道、上游 TLS h2；HTTP/1.1 访客访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游。
+
+### 隧道分组与健康检查（v0.11，协议 v1.4）
+
+```toml
+[lb]
+strategy = "round_robin"          # round_robin | least_connections
+max_members = 16                  # 1..=64，每隧道键成员上限
+failure_threshold = 3             # 连续失败阈值 1..=20
+cooldown_secs = 30                # 不健康冷却 1..=600，之后 half-open 单试探
+health_interval_secs = 0          # 0=关闭主动探测；>0 周期探测 1..=3600
+health_timeout_secs = 2           # 单次探测超时 1..=30
+[lb.tunnels."http:app.example.com"]
+health_path = "/healthz"          # HTTP/HTTPS 主动探测（仅 http/https，需 / 开头）
+health_expected_status_min = 200
+health_expected_status_max = 299
+```
+
+- 客户端在 `[[tunnels]]` 增加 `group = "web"`；多个客户端以相同隧道键（同域名/端口）与同组名注册即加入同一组（同组 `tls_terminate` 必须一致；UDP 不支持分组；TCP 分组必须显式 `public_port`）。未配置 `group` 的隧道保持原有单成员冲突语义。
+- 协议 v1.4 新增能力位 `EXT_TUNNEL_GROUP`；带 `group` 的隧道在协商版本 <1.4 或服务端不支持时拒绝（`ERR_TUNNEL_GROUP=15`），非分组隧道仍兼容 v1.3。
+- 选中成员后按该成员客户端配额检查并归属流量/流计数/Inspector；全不健康 HTTP/2 返回 503（Retry-After: 1）、HTTP/1 返回 503、TCP 关闭连接。被动失败来源含建流错误、流等待超时、上游连接/响应头失败、h2c 握手失败、relay 错误（正常 4xx/5xx 与访客策略拒绝不计）。
+- `health_interval_secs>0` 时后台主动探测：TCP 建流探测、HTTP/HTTPS `health_path` 探测（GET HTTP/1.1，校验状态区间，不读取正文；本地服务仅支持 h2c 时请用 TCP 建流/仅被动），探测 flow 绕过策略/配额/限速/账本/Inspector/连接指标。状态转换写审计 `lb.member_unhealthy`/`lb.member_recovered`；成员加入/离开写 `lb.member_join`/`lb.member_leave`；指标 `intrax_lb_members{key}`、`intrax_lb_members_healthy{key}`、`intrax_lb_health_checks_total{key,result}`、`intrax_lb_selections_total{key,member_result}`。
+- 面板 `/api/v1/tunnels` 返回 `group`/`member_count`/`healthy_members`/`members`（含 owner/client_id/active_flows/health）；Tunnels 页显示 group 徽标与健康摘要，点击成员摘要打开 Sheet 查看健康/最近错误/活跃流。
+
+### ACME DNS-01 与通配符证书（v0.11）
+
+```toml
+[acme]
+enabled = true
+domains = ["example.com", "*.example.com"]   # 通配符仅 dns-01；根域与通配符需分别列出
+email = "ops@example.com"
+https_port = 8443                            # 仍需要（或服务端顶层 https_port）
+challenge = "dns-01"                         # http-01（默认）| dns-01
+dns_hook = "/usr/local/libexec/intrax-acme-dns-hook" # dns-01 必填：可执行绝对路径
+dns_propagation_secs = 15                    # 0..=600：present 后等待传播
+dns_hook_timeout_secs = 30                   # 1..=120：单次 hook 超时
+```
+
+- dns-01 不需要 `http_port`；每个待验证授权计算 TXT 值 `base64url(SHA256(key_authorization))`，调用 `dns_hook present <dns_name> <txt_value>`（例如 `_acme-challenge.example.com`；通配符 `*.example.com` 去掉 `*.` 前缀），环境变量提供 `INTRAX_ACME_ACTION`/`INTRAX_ACME_DOMAIN`/`INTRAX_ACME_TOKEN`/`INTRAX_ACME_TXT_VALUE`/`INTRAX_ACME_DNS_NAME`；不使用 shell。present 成功后等待 `dns_propagation_secs` 再触发验证；无论成功/失败/超时都会对所有已 present 挑战尽力执行 `dns_hook cleanup <dns_name> <txt_value>`（失败只记日志/告警）。hook 非零退出/超时/不可执行在签发前/失败审计中明确报告，不影响现有证书；续期/热替换/账本/指标沿用 v0.8。`/api/v1/system.acme` 新增 `challenge` 与 `dns_hook_configured`。
+
+### Inspector 实时流、服务端导出与 Trace Context（v0.11）
+
+- `GET /api/v1/inspector/stream`：SSE 实时流（viewer 可读；未启用 501；并发上限 32 超限 503）。支持与 events 相同过滤参数、`Last-Event-ID` 头或 `last_event_id` query 断线续传；仅推送已完成事件（`id: <id>\nevent: request\ndata: <json>\n\n`），15 秒发送 `: keepalive`，慢客户端 lagged 发送 `event: resync`。前端 Inspector 页「实时流」开关使用 `fetch` + `ReadableStream`（Authorization 头）解析 SSE，`resync` 自动重新拉取列表。
+- `GET /api/v1/inspector/export?format=csv|jsonl`：导出有界缓冲中匹配的事件（过滤参数同 events；`limit` 1..=5000 默认 1000，按 id 升序；CSV 列包含 UI 导出列 + `protocol`/`trace_id`/`error`；`Content-Disposition` 附件文件名 `intrax-inspector-<ts>.<ext>`），不返回正文。
+- `[telemetry] trace_context = "off" | "propagate" | "generate"`（默认 off）：
+  - `off`：不解析/不注入 traceparent/tracestate。
+  - `propagate`：仅当访客 `traceparent` 合法（`00-<32 hex trace-id>-<16 hex parent-id>-<2 hex flags>`，小写、非全零）时生成新 child span-id 并注入上游 `traceparent: 00-<trace-id>-<child>-<flags>`；`tracestate` 仅透传合法可打印 ASCII ≤512 字节；缺失/非法/重复则剥离访客 trace 头且不注入。
+  - `generate`：有合法父上下文按 propagate 处理，否则生成新 trace-id/span-id 并设 sampled(`01`) 注入，同时剥离访客非法 trace 头。
+  - HTTP/1.1 与 h2 统一生效；Inspector 事件记录 `trace_id` 并支持过滤；`flow.relay` OTel span 使用该 trace-id。
+
+### 配置校验 CLI（v0.11）
+
+```bash
+intrax-server config validate --config server.toml [--check-files]
+intrax-client config validate --config client.toml [--check-files]
+```
+
+- 严格解析 + `ServerConfig/ClientConfig::validate`，成功输出 `ok`，失败输出原因并以非 0 退出；不启动监听、不联网、不写配置、不输出 token/secret。
+- `--check-files` 检查证书/私钥/CA 可读与可解析、过期/临期警告、私钥权限非 0600 警告；`[acme]` 启用时检查 `storage_dir` 与（dns-01）`dns_hook` 可执行性；不创建文件或目录。
+
 ### 数据面多路复用（v0.7，可选，默认关闭）
 
 TCP 传输下可在两端同时配置（两端均为 `auto`、协商协议 v1.3 且双方支持 `EXT_DATA_MUX` 才启用）：

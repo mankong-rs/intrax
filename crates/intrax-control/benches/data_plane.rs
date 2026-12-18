@@ -21,6 +21,7 @@ fn spec(port: u16) -> TunnelSpec {
     public_port: Some(port),
     domain: None,
     tls_terminate: false,
+    group: None,
     extra: vec![],
   }
 }

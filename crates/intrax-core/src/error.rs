@@ -8,6 +8,8 @@ pub const ERR_IDENTITY_MISMATCH: u16 = 11;
 pub const ERR_CLIENT_UNKNOWN: u16 = 12;
 pub const ERR_CLIENT_REVOKED: u16 = 13;
 pub const ERR_TUNNEL_ACL: u16 = 14;
+/// v0.11：隧道分组冲突/能力不支持/成员已满（协议 v1.4）。
+pub const ERR_TUNNEL_GROUP: u16 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntraxError {
@@ -22,6 +24,7 @@ pub enum IntraxError {
   StreamClosed { stream_id: u32 },
   MissingDomain,
   InvalidPort { port: u16 },
+  TunnelGroup(String),
   InvalidData(String),
   Truncated,
 }
@@ -36,6 +39,7 @@ impl IntraxError {
       IntraxError::DomainConflict { .. } => 5,
       IntraxError::UnsupportedMessage { .. } => 6,
       IntraxError::UnsupportedField { .. } => 7,
+      IntraxError::TunnelGroup(_) => ERR_TUNNEL_GROUP,
       _ => 100,
     }
   }
@@ -59,6 +63,7 @@ impl fmt::Display for IntraxError {
       IntraxError::StreamClosed { stream_id } => format!("stream {stream_id} closed"),
       IntraxError::MissingDomain => "http/https tunnel requires a domain".to_string(),
       IntraxError::InvalidPort { port } => format!("invalid port {port}"),
+      IntraxError::TunnelGroup(msg) => msg.clone(),
       IntraxError::InvalidData(msg) => format!("invalid data: {msg}"),
       IntraxError::Truncated => "truncated input".to_string(),
     };

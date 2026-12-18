@@ -19,6 +19,7 @@ use crate::share::{
   RedeemError, SHARE_COOKIE_NAME, ShareService, cookie_value, is_share_reserved_path,
   parse_next_path, path_within_prefix, share_token_from_path, tunnel_path_prefix,
 };
+use crate::trace_context::{TracePlan, plan_trace_context};
 
 pub(crate) struct ForwardPlan {
   pub upstream_head: Vec<u8>,
@@ -32,6 +33,8 @@ pub(crate) struct ForwardPlan {
   pub upgrade_requested: bool,
   pub expect_continue: bool,
   pub method_is_head: bool,
+  /// v0.11：W3C trace 上下文上游注入/剥离计划。
+  pub trace: TracePlan,
 }
 
 pub(crate) enum HttpEvalOutcome {
@@ -57,7 +60,7 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
     };
     let core = core.clone();
     tokio::spawn(async move {
-      crate::http_proxy::serve_http_connection(core, socket, "http", peer.ip()).await;
+      crate::http2::serve_plain_http_connection(core, socket, peer.ip()).await;
     });
   }
 }
@@ -232,6 +235,7 @@ fn safe_identity_header(raw: &str) -> Option<String> {
   Some(trimmed.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_meta(
   tunnel: &str,
   scheme: &str,
@@ -240,6 +244,8 @@ fn request_meta(
   method: &str,
   path: String,
   query_stripped: bool,
+  protocol: Option<&str>,
+  trace_id: Option<&str>,
 ) -> RequestMeta {
   RequestMeta {
     tunnel: tunnel.to_string(),
@@ -249,6 +255,8 @@ fn request_meta(
     path,
     query_stripped,
     client_ip: peer.to_string(),
+    protocol: protocol.map(str::to_string),
+    trace_id: trace_id.map(str::to_string),
   }
 }
 
@@ -276,6 +284,7 @@ pub(crate) fn record_route_not_found(
   host: &str,
   peer: IpAddr,
   head: &[u8],
+  protocol: Option<&str>,
 ) -> Vec<u8> {
   let visitor_ip = core.resolve_visitor_ip(peer, head);
   let inspector = core.inspector_handle();
@@ -294,7 +303,9 @@ pub(crate) fn record_route_not_found(
     }
     None => ("-".to_string(), "-".to_string(), true),
   };
-  let meta = request_meta("unknown", scheme, host, visitor_ip, &method, path, stripped);
+  let meta = request_meta(
+    "unknown", scheme, host, visitor_ip, &method, path, stripped, protocol, None,
+  );
   inspector.http.record_request("unknown", Some(404));
   if enabled {
     inspector.record_completed(
@@ -313,6 +324,7 @@ pub(crate) fn record_route_not_found(
   access::error_response(404, "Not Found", &[], request_id.as_deref())
 }
 
+#[cfg(test)]
 fn build_upstream_head(
   parsed: &ParsedRequest,
   rule: &TunnelAccessRule,
@@ -320,6 +332,27 @@ fn build_upstream_head(
   proto: &str,
   request_id: Option<&str>,
   identity: Option<&SessionIdentity>,
+) -> Vec<u8> {
+  build_upstream_head_with_trace(
+    parsed,
+    rule,
+    client_ip,
+    proto,
+    request_id,
+    identity,
+    &TracePlan::default(),
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_head_with_trace(
+  parsed: &ParsedRequest,
+  rule: &TunnelAccessRule,
+  client_ip: &str,
+  proto: &str,
+  request_id: Option<&str>,
+  identity: Option<&SessionIdentity>,
+  trace: &TracePlan,
 ) -> Vec<u8> {
   let remove_lower: Vec<String> = rule
     .remove_request_headers
@@ -357,6 +390,9 @@ fn build_upstream_head(
     if lower.starts_with("x-intrax-oidc-") {
       continue;
     }
+    if trace.strip && matches!(lower.as_str(), "traceparent" | "tracestate") {
+      continue;
+    }
     if remove_lower.contains(&lower) || set_lower.contains(&lower) {
       continue;
     }
@@ -370,6 +406,18 @@ fn build_upstream_head(
   out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
   if let Some(id) = request_id {
     out.push_str(&format!("X-Request-Id: {id}\r\n"));
+  }
+  if let Some(tp) = &trace.traceparent
+    && !remove_lower.contains(&"traceparent".to_string())
+    && !set_lower.contains(&"traceparent".to_string())
+  {
+    out.push_str(&format!("traceparent: {tp}\r\n"));
+  }
+  if let Some(ts) = &trace.tracestate
+    && !remove_lower.contains(&"tracestate".to_string())
+    && !set_lower.contains(&"tracestate".to_string())
+  {
+    out.push_str(&format!("tracestate: {ts}\r\n"));
   }
   if let Some(identity) = identity {
     if let Some(subject) = safe_identity_header(&identity.subject) {
@@ -411,6 +459,7 @@ pub(crate) async fn evaluate_terminated_request(
   peer: IpAddr,
   parsed: &ParsedRequest,
   head: &[u8],
+  protocol: Option<&str>,
 ) -> HttpEvalOutcome {
   let tunnel = metrics_id(key);
   let visitor_ip = core.resolve_visitor_ip(peer, head);
@@ -430,6 +479,7 @@ pub(crate) async fn evaluate_terminated_request(
   let mut oidc_identity: Option<SessionIdentity> = None;
   let (recorded_path, query_stripped) =
     recorded_path_and_query(&parsed.path, &parsed.target, inspector.config().strip_query);
+  let trace_plan = plan_trace_context(core.trace_context(), &parsed.headers);
   let meta = request_meta(
     &tunnel,
     scheme,
@@ -438,6 +488,8 @@ pub(crate) async fn evaluate_terminated_request(
     &parsed.method,
     recorded_path,
     query_stripped,
+    protocol,
+    trace_plan.trace_id.as_deref(),
   );
   let ctx = EvalContext {
     core,
@@ -694,13 +746,14 @@ pub(crate) async fn evaluate_terminated_request(
     return ctx.deny("deny_admission", 429, "Too Many Requests", &[], None);
   }
 
-  let upstream_head = build_upstream_head(
+  let upstream_head = build_upstream_head_with_trace(
     parsed,
     &rule,
     &visitor_ip.to_string(),
     scheme,
     request_id.as_deref(),
     oidc_identity.as_ref(),
+    &trace_plan,
   );
   let event_id = if inspector_enabled {
     inspector.start_event(
@@ -723,6 +776,7 @@ pub(crate) async fn evaluate_terminated_request(
     upgrade_requested: parsed.upgrade,
     expect_continue: parsed.expect_continue,
     method_is_head: parsed.is_head(),
+    trace: trace_plan,
   }))
 }
 

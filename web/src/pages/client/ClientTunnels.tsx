@@ -31,6 +31,7 @@ const emptyForm: TunnelInput = {
   public_port: null,
   domain: null,
   tls_terminate: false,
+  group: null,
 };
 
 function TunnelForm({
@@ -131,6 +132,18 @@ function TunnelForm({
             />
           </div>
         )}
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="tunnel-group" className="text-xs">
+            group
+          </Label>
+          <Input
+            id="tunnel-group"
+            className="w-32"
+            placeholder="可选"
+            value={form.group ?? ""}
+            onChange={(e) => setForm({ ...form, group: e.target.value.trim() || null })}
+          />
+        </div>
         <div className="flex items-center gap-2 pb-2">
           <Checkbox
             id="tunnel-tls-terminate"
@@ -174,6 +187,7 @@ export function ClientTunnels() {
     public_port: t.public_port,
     domain: t.domain,
     tls_terminate: t.tls_terminate,
+    group: t.group ?? null,
   });
 
   const columns: Column<ClientTunnel>[] = [
@@ -193,6 +207,7 @@ export function ClientTunnels() {
           {t.tunnel_type === "https" && t.tls_terminate ? (
             <span className="text-xs text-muted-foreground">server TLS terminate</span>
           ) : null}
+          {t.group ? <span className="text-xs text-muted-foreground">group {t.group}</span> : null}
         </div>
       ),
     },

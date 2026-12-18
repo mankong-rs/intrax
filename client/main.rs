@@ -9,6 +9,15 @@ use intrax_io::transport::Dialer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let args: Vec<String> = std::env::args().collect();
+  if args.get(1).map(String::as_str) == Some("config") {
+    if args.get(2).map(String::as_str) != Some("validate") {
+      return Err(
+        "usage: intrax-client config validate --config <client.toml> [--check-files]".into(),
+      );
+    }
+    handle_config_validate(&args[3..])?;
+    return Ok(());
+  }
   let config_path = args.get(1).cloned().unwrap_or_else(|| "client.toml".into());
   let input = std::fs::read_to_string(&config_path)?;
   let (config, _) = intrax_control::config_file::parse_client_toml(&input)?;
@@ -31,6 +40,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let rt = tokio::runtime::Runtime::new()?;
   rt.block_on(run(config, state, config_path))
+}
+
+fn handle_config_validate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  let mut config_path: Option<String> = None;
+  let mut check_files = false;
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => {
+        i += 1;
+        config_path = Some(
+          args
+            .get(i)
+            .ok_or("usage: intrax-client config validate --config <client.toml> [--check-files]")?
+            .clone(),
+        );
+      }
+      "--check-files" => check_files = true,
+      other => return Err(format!("unknown config validate option {other}").into()),
+    }
+    i += 1;
+  }
+  let path = config_path
+    .ok_or("usage: intrax-client config validate --config <client.toml> [--check-files]")?;
+  let text = std::fs::read_to_string(&path).map_err(|e| format!("read config {path}: {e}"))?;
+  let (cfg, _transport) = intrax_control::config_file::parse_client_toml(&text)
+    .map_err(|e| format!("config invalid: {e}"))?;
+  if check_files {
+    let warnings = check_client_config_files(&cfg)?;
+    for w in warnings {
+      eprintln!("warning: {w}");
+    }
+  }
+  println!("ok");
+  Ok(())
+}
+
+fn check_client_config_files(cfg: &intrax_core::ClientConfig) -> Result<Vec<String>, String> {
+  #[cfg(unix)]
+  use std::os::unix::fs::PermissionsExt;
+  let mut warnings = Vec::new();
+  let mut errors: Vec<String> = Vec::new();
+  for (kind, p) in [
+    ("client", cfg.client_cert_path.as_str()),
+    ("ca", cfg.ca_cert_path.as_str()),
+  ] {
+    let info = intrax_io::cert::inspect_certificate(kind, Path::new(p));
+    if let Some(err) = info.error {
+      errors.push(format!("{kind} certificate {p}: {err}"));
+    } else if info.expired {
+      warnings.push(format!(
+        "{kind} certificate {p} expired at {}",
+        info.not_after.unwrap_or(0)
+      ));
+    } else if info.expiring_soon {
+      warnings.push(format!(
+        "{kind} certificate {p} expires in {} days",
+        info.days_remaining.unwrap_or(0)
+      ));
+    }
+  }
+  let key = cfg.client_key_path.as_str();
+  if let Err(e) = intrax_io::cert::load_private_key(Path::new(key)) {
+    errors.push(format!("client private key {key}: {e}"));
+  }
+  #[cfg(unix)]
+  if let Ok(meta) = std::fs::metadata(key) {
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+      warnings.push(format!(
+        "client private key {key} permissions are {:o} (recommended 0600)",
+        mode
+      ));
+    }
+  }
+  if !errors.is_empty() {
+    return Err(errors.join("; "));
+  }
+  Ok(warnings)
 }
 
 fn transport_str(t: &Transport) -> &'static str {
@@ -464,4 +552,63 @@ fn build_linux_probe_detail(
   _cfg: intrax_core::config::LinuxConfig,
 ) -> intrax_control::state::LinuxProbeDetail {
   intrax_control::state::LinuxProbeDetail::not_applicable("not linux")
+}
+
+#[cfg(test)]
+mod cli_tests {
+  use super::*;
+
+  #[test]
+  fn config_validate_cli_ok_invalid_and_check_files() {
+    let dir = std::env::temp_dir().join(format!("intrax-client-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let certs = dir.join("certs");
+    intrax_io::cert::gencert_files(&certs).unwrap();
+    let cfg_path = dir.join("client.toml");
+    let valid = format!(
+      "server_addr = \"127.0.0.1\"\nserver_port = 7000\ntoken = \"secret\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\nca_cert_path = \"{}\"\n[[tunnels]]\ntype = \"tcp\"\nlocal_host = \"127.0.0.1\"\nlocal_port = 8080\npublic_port = 18080\ngroup = \"web\"\n",
+      certs.join("client.crt").display(),
+      certs.join("client.key").display(),
+      certs.join("ca.crt").display()
+    );
+    std::fs::write(&cfg_path, valid).unwrap();
+    assert!(
+      handle_config_validate(&["--config".into(), cfg_path.to_string_lossy().into_owned()]).is_ok()
+    );
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        cfg_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_ok()
+    );
+    let bad = dir.join("bad.toml");
+    std::fs::write(&bad, "server_addr = \"127.0.0.1\"\nunknown = true\n").unwrap();
+    assert!(
+      handle_config_validate(&["--config".into(), bad.to_string_lossy().into_owned()]).is_err()
+    );
+    assert!(handle_config_validate(&[]).is_err());
+    let missing = dir.join("missing.toml");
+    std::fs::write(
+      &missing,
+      format!(
+        "server_addr = \"127.0.0.1\"\nserver_port = 7000\ntoken = \"secret\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\nca_cert_path = \"{}\"\n",
+        dir.join("nope.crt").display(),
+        certs.join("client.key").display(),
+        certs.join("ca.crt").display()
+      ),
+    )
+    .unwrap();
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        missing.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

@@ -245,9 +245,10 @@ impl RuntimeConfig {
       if handles.https.is_some() {
         let https_cert = new.effective_https_cert_path();
         let https_key = new.effective_https_key_path();
-        let cfg = intrax_io::cert::server_tls_config_visitor_from_pem(
+        let cfg = intrax_io::cert::server_tls_config_visitor_from_pem_with_h2(
           Path::new(&https_cert),
           Path::new(&https_key),
+          new.http2.enabled,
         )
         .map_err(|e| format!("load https certificate: {e}"))?;
         new_https = Some(TlsAcceptor::from(cfg));

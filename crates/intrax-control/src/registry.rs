@@ -5,6 +5,7 @@ use intrax_core::{IntraxError, TunnelKey, TunnelSelector, TunnelSpec, TunnelType
 
 pub const AUTO_PORT_START: u16 = 20000;
 pub const AUTO_PORT_END: u16 = 65535;
+pub const DEFAULT_REGISTRY_MAX_MEMBERS: u32 = 64;
 
 #[derive(Debug, Clone)]
 pub struct TunnelState {
@@ -18,8 +19,23 @@ pub struct TunnelState {
   pub active_flows: u64,
 }
 
+#[derive(Debug)]
+struct TunnelGroup {
+  key: TunnelKey,
+  spec: TunnelSpec,
+  members: Vec<TunnelState>,
+}
+
+/// 注册结果：区分新组（需创建监听/路由）与组内新成员。
+#[derive(Debug, Clone)]
+pub struct RegisterOutcome {
+  pub key: TunnelKey,
+  pub group_created: bool,
+  pub member_count: usize,
+}
+
 pub struct TunnelRegistry {
-  tunnels: HashMap<TunnelKey, TunnelState>,
+  groups: HashMap<TunnelKey, TunnelGroup>,
   ports: BTreeSet<(TunnelType, u16)>,
   alloc_cursor: u16,
 }
@@ -27,7 +43,7 @@ pub struct TunnelRegistry {
 impl TunnelRegistry {
   pub fn new() -> Self {
     Self {
-      tunnels: HashMap::new(),
+      groups: HashMap::new(),
       ports: BTreeSet::new(),
       alloc_cursor: AUTO_PORT_START,
     }
@@ -45,39 +61,107 @@ impl TunnelRegistry {
     client_key: &str,
     client_id: Option<&str>,
   ) -> Result<TunnelKey, IntraxError> {
+    self
+      .register_managed(
+        spec,
+        owner,
+        client_key,
+        client_id,
+        DEFAULT_REGISTRY_MAX_MEMBERS,
+      )
+      .map(|o| o.key)
+  }
+
+  /// v0.11：带成员上限与创建标记的注册入口（服务端使用 `[lb] max_members`）。
+  pub fn register_managed(
+    &mut self,
+    spec: &TunnelSpec,
+    owner: &str,
+    client_key: &str,
+    client_id: Option<&str>,
+    max_members: u32,
+  ) -> Result<RegisterOutcome, IntraxError> {
     spec.validate()?;
+    if max_members == 0 {
+      return Err(IntraxError::InvalidData("max_members must be >= 1".into()));
+    }
     match spec.tunnel_type {
       TunnelType::Tcp | TunnelType::Udp => {
         let tt = spec.tunnel_type;
-        let port = match spec.public_port {
-          Some(p) => {
-            if p == 0 {
-              return Err(IntraxError::InvalidPort { port: p });
-            }
-            if self.ports.contains(&(tt, p)) {
-              return Err(IntraxError::PortConflict { port: p });
-            }
-            p
+        let port = if let Some(p) = spec.public_port {
+          if p == 0 {
+            return Err(IntraxError::InvalidPort { port: p });
           }
-          None => self.alloc_port(tt)?,
+          let candidate = TunnelKey {
+            tunnel_type: tt,
+            selector: TunnelSelector::Port(p),
+          };
+          if self.groups.contains_key(&candidate) {
+            return self.join_group(
+              &candidate,
+              spec,
+              owner,
+              client_key,
+              client_id,
+              max_members,
+              None,
+            );
+          }
+          if spec.group.is_some() && spec.tunnel_type == TunnelType::Udp {
+            return Err(IntraxError::InvalidData(
+              "udp tunnel does not support group load balancing".into(),
+            ));
+          }
+          if self.ports.contains(&(tt, p)) {
+            return Err(IntraxError::PortConflict { port: p });
+          }
+          p
+        } else {
+          if spec.group.is_some() {
+            return Err(IntraxError::InvalidData(
+              "tcp tunnel group requires explicit public_port".into(),
+            ));
+          }
+          self.alloc_port(tt)?
         };
         let key = TunnelKey {
-          tunnel_type: spec.tunnel_type,
+          tunnel_type: tt,
           selector: TunnelSelector::Port(port),
         };
+        if let Some(existing) = self.groups.get_mut(&key) {
+          // 自动分配端口理论上不会命中已有组；按 join 规则处理以防竞态。
+          return Self::join_existing(
+            existing,
+            spec,
+            owner,
+            client_key,
+            client_id,
+            max_members,
+            None,
+          );
+        }
         self.ports.insert((tt, port));
-        self.tunnels.insert(
+        let state = TunnelState {
+          key: key.clone(),
+          spec: spec.clone(),
+          owner: owner.into(),
+          client_key: client_key.into(),
+          client_id: client_id.map(str::to_string),
+          active_flows: 0,
+        };
+        self.groups.insert(
           key.clone(),
-          TunnelState {
+          TunnelGroup {
             key: key.clone(),
             spec: spec.clone(),
-            owner: owner.into(),
-            client_key: client_key.into(),
-            client_id: client_id.map(str::to_string),
-            active_flows: 0,
+            members: vec![state],
           },
         );
-        Ok(key)
+        Ok(RegisterOutcome {
+          key,
+          group_created: true,
+          member_count: 1,
+        })
       }
       TunnelType::Http | TunnelType::Https => {
         let raw_domain = spec.domain.clone().ok_or(IntraxError::MissingDomain)?;
@@ -86,21 +170,38 @@ impl TunnelRegistry {
           tunnel_type: spec.tunnel_type,
           selector: TunnelSelector::Domain(domain.clone()),
         };
-        if self.tunnels.contains_key(&key) {
-          return Err(IntraxError::DomainConflict { domain });
+        if self.groups.contains_key(&key) {
+          return self.join_group(
+            &key,
+            spec,
+            owner,
+            client_key,
+            client_id,
+            max_members,
+            Some(&domain),
+          );
         }
-        self.tunnels.insert(
+        let state = TunnelState {
+          key: key.clone(),
+          spec: spec.clone(),
+          owner: owner.into(),
+          client_key: client_key.into(),
+          client_id: client_id.map(str::to_string),
+          active_flows: 0,
+        };
+        self.groups.insert(
           key.clone(),
-          TunnelState {
+          TunnelGroup {
             key: key.clone(),
             spec: spec.clone(),
-            owner: owner.into(),
-            client_key: client_key.into(),
-            client_id: client_id.map(str::to_string),
-            active_flows: 0,
+            members: vec![state],
           },
         );
-        Ok(key)
+        Ok(RegisterOutcome {
+          key,
+          group_created: true,
+          member_count: 1,
+        })
       }
       TunnelType::Ext(_) => Err(IntraxError::InvalidData(
         "extension tunnel types not supported".into(),
@@ -108,20 +209,168 @@ impl TunnelRegistry {
     }
   }
 
+  #[allow(clippy::too_many_arguments)]
+  fn join_group(
+    &mut self,
+    key: &TunnelKey,
+    spec: &TunnelSpec,
+    owner: &str,
+    client_key: &str,
+    client_id: Option<&str>,
+    max_members: u32,
+    domain: Option<&str>,
+  ) -> Result<RegisterOutcome, IntraxError> {
+    let Some(existing) = self.groups.get_mut(key) else {
+      return Err(IntraxError::InvalidData("tunnel group missing".into()));
+    };
+    Self::join_existing(
+      existing,
+      spec,
+      owner,
+      client_key,
+      client_id,
+      max_members,
+      domain,
+    )
+  }
+
+  fn join_existing(
+    existing: &mut TunnelGroup,
+    spec: &TunnelSpec,
+    owner: &str,
+    client_key: &str,
+    client_id: Option<&str>,
+    max_members: u32,
+    domain: Option<&str>,
+  ) -> Result<RegisterOutcome, IntraxError> {
+    let existing_group = existing.spec.group.as_deref();
+    match (existing_group, spec.group.as_deref()) {
+      (None, _) => {
+        // 未开启 group 的既有隧道保持冲突语义（向后兼容）。
+        return Err(match domain {
+          Some(d) => IntraxError::DomainConflict {
+            domain: d.to_string(),
+          },
+          None => match &existing.key.selector {
+            TunnelSelector::Port(port) => IntraxError::PortConflict { port: *port },
+            TunnelSelector::Domain(d) => IntraxError::DomainConflict { domain: d.clone() },
+          },
+        });
+      }
+      (Some(_), None) => {
+        return Err(match domain {
+          Some(d) => IntraxError::DomainConflict {
+            domain: d.to_string(),
+          },
+          None => match &existing.key.selector {
+            TunnelSelector::Port(port) => IntraxError::PortConflict { port: *port },
+            TunnelSelector::Domain(d) => IntraxError::DomainConflict { domain: d.clone() },
+          },
+        });
+      }
+      (Some(old), Some(new)) if old != new => {
+        return Err(IntraxError::TunnelGroup(format!(
+          "tunnel group mismatch: existing group {old:?}, requested {new:?}"
+        )));
+      }
+      _ => {}
+    }
+    if existing.spec.tls_terminate != spec.tls_terminate {
+      return Err(IntraxError::TunnelGroup(
+        "tunnel group members must use the same tls_terminate".into(),
+      ));
+    }
+    if existing.members.iter().any(|m| m.owner == owner) {
+      return Err(IntraxError::TunnelGroup(
+        "session already registered in this tunnel group".into(),
+      ));
+    }
+    if existing.members.len() as u32 >= max_members {
+      return Err(IntraxError::TunnelGroup(format!(
+        "tunnel group is full (max_members={max_members})"
+      )));
+    }
+    let state = TunnelState {
+      key: existing.key.clone(),
+      spec: spec.clone(),
+      owner: owner.into(),
+      client_key: client_key.into(),
+      client_id: client_id.map(str::to_string),
+      active_flows: 0,
+    };
+    existing.members.push(state);
+    Ok(RegisterOutcome {
+      key: existing.key.clone(),
+      group_created: false,
+      member_count: existing.members.len(),
+    })
+  }
+
   pub fn unregister(&mut self, key: &TunnelKey) -> Option<TunnelState> {
+    let group = self.groups.remove(key)?;
     if let TunnelSelector::Port(p) = &key.selector {
       self.ports.remove(&(key.tunnel_type, *p));
     }
-    self.tunnels.remove(key)
+    group.members.into_iter().next()
   }
 
+  /// v0.11：移除组内单个成员；返回 (被移除成员, 组是否已空)。
+  pub fn unregister_member(&mut self, key: &TunnelKey, owner: &str) -> Option<(TunnelState, bool)> {
+    let group = self.groups.get_mut(key)?;
+    let idx = group.members.iter().position(|m| m.owner == owner)?;
+    let member = group.members.remove(idx);
+    let empty = group.members.is_empty();
+    if empty {
+      self.groups.remove(key);
+      if let TunnelSelector::Port(p) = &key.selector {
+        self.ports.remove(&(key.tunnel_type, *p));
+      }
+    }
+    Some((member, empty))
+  }
+
+  /// compat wrapper: first member.
   pub fn get(&self, key: &TunnelKey) -> Option<&TunnelState> {
-    self.tunnels.get(key)
+    self.groups.get(key).and_then(|g| g.members.first())
   }
 
-  /// 当前所有已注册隧道（按 id 排序，供面板元数据展示）。
+  pub fn member(&self, key: &TunnelKey, owner: &str) -> Option<TunnelState> {
+    self
+      .groups
+      .get(key)
+      .and_then(|g| g.members.iter().find(|m| m.owner == owner).cloned())
+  }
+
+  /// 当前所有成员（克隆）。
+  pub fn members(&self, key: &TunnelKey) -> Vec<TunnelState> {
+    self
+      .groups
+      .get(key)
+      .map(|g| g.members.clone())
+      .unwrap_or_default()
+  }
+
+  pub fn groups_snapshot(&self) -> Vec<(TunnelKey, Vec<TunnelState>)> {
+    let mut out: Vec<(TunnelKey, Vec<TunnelState>)> = self
+      .groups
+      .iter()
+      .map(|(k, g)| (k.clone(), g.members.clone()))
+      .collect();
+    out.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+    out
+  }
+
+  pub fn is_group(&self, key: &TunnelKey) -> bool {
+    self.groups.get(key).is_some_and(|g| g.spec.group.is_some())
+  }
+
+  /// 当前所有已注册隧道（每组一个代表状态，供面板元数据展示）。
   pub fn states(&self) -> Vec<TunnelState> {
-    let mut v: Vec<TunnelState> = self.tunnels.values().cloned().collect();
+    let mut v: Vec<TunnelState> = self
+      .groups
+      .values()
+      .filter_map(|g| g.members.first().cloned())
+      .collect();
     v.sort_by(|a, b| {
       let ka = format!("{:?}", a.key);
       let kb = format!("{:?}", b.key);
@@ -133,28 +382,41 @@ impl TunnelRegistry {
   /// 某 owner 当前注册的隧道键。
   pub fn tunnels_of(&self, owner: &str) -> Vec<TunnelKey> {
     self
-      .tunnels
+      .groups
       .values()
-      .filter(|s| s.owner == owner)
-      .map(|s| s.key.clone())
+      .filter(|g| g.members.iter().any(|m| m.owner == owner))
+      .map(|g| g.key.clone())
       .collect()
   }
 
-  /// 移除某 owner 的全部隧道，返回被移除的键。
+  /// 移除某 owner 的全部成员，返回组因此变空的隧道键（供服务端清理路由/监听）。
   pub fn unregister_owner(&mut self, owner: &str) -> Vec<TunnelKey> {
-    let keys: Vec<TunnelKey> = self
-      .tunnels
-      .values()
-      .filter(|s| s.owner == owner)
-      .map(|s| s.key.clone())
-      .collect();
-    let mut removed = Vec::new();
+    let mut emptied = Vec::new();
+    let keys: Vec<TunnelKey> = self.groups.keys().cloned().collect();
     for key in keys {
-      if let Some(s) = self.unregister(&key) {
-        removed.push(s.key);
+      while let Some((_, empty)) = self.unregister_member(&key, owner) {
+        if empty {
+          emptied.push(key.clone());
+          break;
+        }
       }
     }
-    removed
+    emptied
+  }
+
+  /// v0.11：移除 owner 全部成员并返回被移除成员列表（含组是否变空）用于审计/健康清理。
+  pub fn unregister_owner_members(&mut self, owner: &str) -> Vec<(TunnelKey, TunnelState, bool)> {
+    let mut out = Vec::new();
+    let keys: Vec<TunnelKey> = self.groups.keys().cloned().collect();
+    for key in keys {
+      while let Some((member, empty)) = self.unregister_member(&key, owner) {
+        out.push((key.clone(), member, empty));
+        if empty {
+          break;
+        }
+      }
+    }
+    out
   }
 
   fn alloc_port(&mut self, tt: TunnelType) -> Result<u16, IntraxError> {
@@ -192,6 +454,7 @@ mod tests {
       public_port,
       domain: domain.map(|s| s.into()),
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }
   }
@@ -330,6 +593,89 @@ mod tests {
     assert_eq!(
       r.register(&spec(TunnelType::Tcp, Some(2223), None), "c3"),
       Err(IntraxError::PortConflict { port: 2223 })
+    );
+  }
+
+  fn group_spec(t: TunnelType, port: Option<u16>, domain: Option<&str>, group: &str) -> TunnelSpec {
+    let mut s = spec(t, port, domain);
+    s.group = Some(group.into());
+    s
+  }
+
+  #[test]
+  fn group_join_mismatch_full_and_member_unregister() {
+    let mut r = TunnelRegistry::new();
+    let s = group_spec(TunnelType::Http, None, Some("app.example.com"), "web");
+    let o1 = r.register_managed(&s, "s1", "c1", Some("c1"), 2).unwrap();
+    assert!(o1.group_created);
+    assert_eq!(o1.member_count, 1);
+    let o2 = r.register_managed(&s, "s2", "c2", Some("c2"), 2).unwrap();
+    assert!(!o2.group_created);
+    assert_eq!(o2.member_count, 2);
+    assert_eq!(o2.key, o1.key);
+    assert_eq!(r.members(&o1.key).len(), 2);
+    // 满员拒绝
+    let full = r
+      .register_managed(&s, "s3", "c3", Some("c3"), 2)
+      .unwrap_err();
+    assert_eq!(full.code(), 15);
+    // 组名不一致拒绝
+    let other = group_spec(TunnelType::Http, None, Some("app.example.com"), "other");
+    let mismatch = r
+      .register_managed(&other, "s3", "c3", Some("c3"), 4)
+      .unwrap_err();
+    assert_eq!(mismatch.code(), 15);
+    // 同组 tls_terminate 不一致拒绝
+    let mut tls = s.clone();
+    tls.tls_terminate = true;
+    assert!(r.register_managed(&tls, "s3", "c3", Some("c3"), 4).is_err());
+    // 逐个移除成员；组空后才释放路由键
+    let (m1, empty) = r.unregister_member(&o1.key, "s1").unwrap();
+    assert_eq!(m1.owner, "s1");
+    assert!(!empty);
+    assert_eq!(r.members(&o1.key).len(), 1);
+    let (_, empty2) = r.unregister_member(&o1.key, "s2").unwrap();
+    assert!(empty2);
+    assert!(r.get(&o1.key).is_none());
+    assert!(!r.is_group(&o1.key));
+  }
+
+  #[test]
+  fn non_group_originals_keep_conflict_semantics() {
+    let mut r = TunnelRegistry::new();
+    let s = spec(TunnelType::Http, None, Some("plain.example.com"));
+    r.register(&s, "c1").unwrap();
+    assert_eq!(
+      r.register(&s, "c2"),
+      Err(IntraxError::DomainConflict {
+        domain: "plain.example.com".into()
+      })
+    );
+    let g = group_spec(TunnelType::Http, None, Some("plain.example.com"), "web");
+    assert_eq!(
+      r.register(&g, "c3"),
+      Err(IntraxError::DomainConflict {
+        domain: "plain.example.com".into()
+      })
+    );
+  }
+
+  #[test]
+  fn tcp_group_requires_explicit_port_and_joins_members() {
+    let mut r = TunnelRegistry::new();
+    let auto = group_spec(TunnelType::Tcp, None, None, "ssh");
+    assert!(r.register(&auto, "c1").is_err());
+    let s = group_spec(TunnelType::Tcp, Some(2222), None, "ssh");
+    let a = r.register_managed(&s, "c1", "c1", Some("c1"), 4).unwrap();
+    let b = r.register_managed(&s, "c2", "c2", Some("c2"), 4).unwrap();
+    assert_eq!(a.key, b.key);
+    assert!(!b.group_created);
+    // 组空后端口释放
+    r.unregister_member(&a.key, "c1");
+    r.unregister_member(&a.key, "c2");
+    assert!(
+      r.register(&spec(TunnelType::Tcp, Some(2222), None), "c3")
+        .is_ok()
     );
   }
 }

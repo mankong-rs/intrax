@@ -17,9 +17,9 @@ use crate::http::{
 use crate::inspector::{Inspector, parse_headers_from_head};
 use crate::server::{FlowCleanup, FlowExchange, ServerCore};
 
-const MAX_HEAD_SIZE: usize = 16 * 1024;
+pub(crate) const MAX_HEAD_SIZE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
-const MAX_LINE_SIZE: usize = 8 * 1024;
+pub(crate) const MAX_LINE_SIZE: usize = 8 * 1024;
 const INITIAL_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -84,7 +84,7 @@ fn valid_header_name_str(s: &str) -> bool {
   !s.is_empty() && s.len() <= 128 && s.bytes().all(header_token_char)
 }
 
-fn parse_host_header(raw: &str) -> Option<String> {
+pub(crate) fn parse_host_header(raw: &str) -> Option<String> {
   let v = raw.trim();
   if v.is_empty() || v.len() > 255 {
     return None;
@@ -484,13 +484,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
   }
 }
 
-struct FlowBuf {
+pub(crate) struct FlowBuf {
   data: Vec<u8>,
   pos: usize,
 }
 
 impl FlowBuf {
-  fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       data: Vec::with_capacity(8192),
       pos: 0,
@@ -515,7 +515,7 @@ impl FlowBuf {
     out
   }
 
-  async fn fill(&mut self, flow: &mut FlowExchange) -> Result<usize, String> {
+  pub(crate) async fn fill(&mut self, flow: &mut FlowExchange) -> Result<usize, String> {
     self.compact();
     let mut tmp = [0u8; 16 * 1024];
     let n = match tokio::time::timeout(UPSTREAM_READ_TIMEOUT, flow.read(&mut tmp)).await {
@@ -535,7 +535,10 @@ impl FlowBuf {
     Ok(n)
   }
 
-  async fn read_head(&mut self, flow: &mut FlowExchange) -> Result<Option<Vec<u8>>, String> {
+  pub(crate) async fn read_head(
+    &mut self,
+    flow: &mut FlowExchange,
+  ) -> Result<Option<Vec<u8>>, String> {
     loop {
       if let Some(rel) = self.data[self.pos..]
         .windows(4)
@@ -561,7 +564,11 @@ impl FlowBuf {
     }
   }
 
-  async fn read_line(&mut self, flow: &mut FlowExchange, max: usize) -> Result<Vec<u8>, String> {
+  pub(crate) async fn read_line(
+    &mut self,
+    flow: &mut FlowExchange,
+    max: usize,
+  ) -> Result<Vec<u8>, String> {
     loop {
       if let Some(rel) = self.data[self.pos..].windows(2).position(|w| w == b"\r\n") {
         let end = self.pos + rel + 2;
@@ -579,6 +586,46 @@ impl FlowBuf {
         return Err("unexpected eof reading response line".into());
       }
     }
+  }
+
+  /// v0.11：读取下一段可用响应体字节（优先缓冲，最多 `max` 字节）；EOF 返回 None。
+  pub(crate) async fn read_up_to(
+    &mut self,
+    flow: &mut FlowExchange,
+    max: usize,
+  ) -> Result<Option<Vec<u8>>, String> {
+    if self.available() == 0 {
+      let n = self.fill(flow).await?;
+      if n == 0 {
+        return Ok(None);
+      }
+    }
+    let take = self.available().min(max.max(1)).min(64 * 1024);
+    let chunk = self.data[self.pos..self.pos + take].to_vec();
+    self.pos += take;
+    Ok(Some(chunk))
+  }
+
+  /// v0.11：精确读取响应体字节；不足则报错并标记成员失败。
+  pub(crate) async fn read_exact_bytes(
+    &mut self,
+    flow: &mut FlowExchange,
+    n: usize,
+  ) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(n.min(64 * 1024));
+    while out.len() < n {
+      if self.available() == 0 {
+        let got = self.fill(flow).await?;
+        if got == 0 {
+          flow.mark_failed();
+          return Err("unexpected eof in response body".into());
+        }
+      }
+      let take = (n - out.len()).min(self.available());
+      out.extend_from_slice(&self.data[self.pos..self.pos + take]);
+      self.pos += take;
+    }
+    Ok(out)
   }
 
   async fn forward_exact_to_visitor<S>(
@@ -702,20 +749,20 @@ impl FlowBuf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResponseFraming {
+pub(crate) enum ResponseFraming {
   NoBody,
   Fixed(u64),
   Chunked,
   UntilEof,
 }
 
-struct ResponseHead {
-  status: u16,
-  reason: String,
-  headers: Vec<(String, String)>,
+pub(crate) struct ResponseHead {
+  pub(crate) status: u16,
+  pub(crate) reason: String,
+  pub(crate) headers: Vec<(String, String)>,
 }
 
-fn parse_response_head(
+pub(crate) fn parse_response_head(
   raw: &[u8],
   request_is_head: bool,
 ) -> Result<(ResponseHead, ResponseFraming), String> {
@@ -808,7 +855,7 @@ fn parse_response_head(
   Ok((head, ResponseFraming::UntilEof))
 }
 
-fn rewrite_response_head(
+pub(crate) fn rewrite_response_head(
   head: &ResponseHead,
   request_id: Option<&str>,
   rule: &TunnelAccessRule,
@@ -870,8 +917,56 @@ fn rewrite_response_head(
   out.into_bytes()
 }
 
+/// v0.11：生成 HTTP/2 安全响应头列表（应用响应头策略/注入 request-id；剔除逐跳头与 framing 头）。
+pub(crate) fn transform_response_headers(
+  head: &ResponseHead,
+  request_id: Option<&str>,
+  rule: &TunnelAccessRule,
+) -> Vec<(String, String)> {
+  let remove_lower: Vec<String> = rule
+    .remove_response_headers
+    .iter()
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+  let set_lower: Vec<String> = rule
+    .set_response_headers
+    .keys()
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+  let mut out = Vec::new();
+  for (name, value) in &head.headers {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+      lower.as_str(),
+      "connection"
+        | "keep-alive"
+        | "proxy-connection"
+        | "te"
+        | "trailer"
+        | "transfer-encoding"
+        | "upgrade"
+    ) {
+      continue;
+    }
+    if request_id.is_some() && lower == "x-request-id" {
+      continue;
+    }
+    if remove_lower.contains(&lower) || set_lower.contains(&lower) {
+      continue;
+    }
+    out.push((name.clone(), value.clone()));
+  }
+  for (name, value) in &rule.set_response_headers {
+    out.push((name.clone(), value.clone()));
+  }
+  if let Some(id) = request_id {
+    out.push(("X-Request-Id".to_string(), id.to_string()));
+  }
+  out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn finish_http_event(
+pub(crate) fn finish_http_event(
   inspector: &Inspector,
   event_id: Option<u64>,
   tunnel: &str,
@@ -1014,14 +1109,28 @@ where
   let mut req_bytes = 0u64;
   let mut resp_bytes = 0u64;
 
-  let mut flow = match core.open_http_flow(key, plan.request_id.as_deref()).await {
+  let mut flow = match core
+    .open_http_flow(
+      key,
+      plan.request_id.as_deref(),
+      plan.trace.trace_id.as_deref(),
+    )
+    .await
+  {
     Ok(f) => f,
     Err(e) => {
+      let (status, reason, extra): (u16, &str, Vec<(&str, &str)>) = if e == "no healthy member" {
+        (503, "Service Unavailable", vec![("Retry-After", "1")])
+      } else if e == "client quota exceeded" {
+        (429, "Too Many Requests", vec![])
+      } else {
+        (502, "Bad Gateway", vec![])
+      };
       let _ = conn
         .write_all(&access::error_response(
-          502,
-          "Bad Gateway",
-          &[],
+          status,
+          reason,
+          &extra,
           plan.request_id.as_deref(),
         ))
         .await;
@@ -1031,7 +1140,7 @@ where
         &tunnel,
         started,
         None,
-        0,
+        status as u64,
         0,
         Some(format!("flow open failed: {e}")),
       );
@@ -1426,7 +1535,7 @@ pub(crate) async fn serve_http_connection<S>(
       break;
     };
     let Some((key, terminate)) = core.route_for_request(scheme, &host, &parsed.path).await else {
-      let resp = record_route_not_found(&core, scheme, &host, peer_ip, &head);
+      let resp = record_route_not_found(&core, scheme, &host, peer_ip, &head, Some("http/1.1"));
       let _ = conn.write_all(&resp).await;
       break;
     };
@@ -1441,8 +1550,17 @@ pub(crate) async fn serve_http_connection<S>(
         .await;
       break;
     }
-    let outcome =
-      evaluate_terminated_request(&core, &key, scheme, &host, peer_ip, &parsed, &head).await;
+    let outcome = evaluate_terminated_request(
+      &core,
+      &key,
+      scheme,
+      &host,
+      peer_ip,
+      &parsed,
+      &head,
+      Some("http/1.1"),
+    )
+    .await;
     match outcome {
       HttpEvalOutcome::Respond(resp) => {
         let _ = conn.write_all(&resp).await;

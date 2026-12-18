@@ -173,6 +173,7 @@ pub struct TunnelStatus {
   pub public_port: Option<u16>,
   pub domain: Option<String>,
   pub tls_terminate: bool,
+  pub group: Option<String>,
   pub active_flows: u64,
   pub total_flows: u64,
   pub bytes_egress: u64,
@@ -695,6 +696,7 @@ impl ClientState {
           public_port: spec.public_port,
           domain: spec.domain.clone(),
           tls_terminate: spec.tls_terminate,
+          group: spec.group.clone(),
           active_flows: m.map(|t| t.active_flows).unwrap_or(0),
           total_flows: m.map(|t| t.total_flows).unwrap_or(0),
           bytes_egress: m.map(|t| t.bytes_egress).unwrap_or(0),
@@ -803,6 +805,7 @@ mod tests {
       public_port: Some(2222),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }
   }

@@ -136,6 +136,7 @@ mod tests {
       public_port: Some(port),
       domain: None,
       tls_terminate: false,
+      group: None,
       extra: vec![],
     }
   }

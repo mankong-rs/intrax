@@ -4,6 +4,7 @@ import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -30,10 +31,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
+  authHeaders,
   clearInspectorEvents,
   fetchInspectorEvents,
   type InspectorEvent,
   type InspectorEventsResult,
+  type InspectorQuery,
 } from "@/lib/api";
 import { useAppStore } from "@/store/app";
 
@@ -139,6 +142,8 @@ function exportEventsCsv(events: InspectorEvent[]) {
     "request_bytes",
     "response_bytes",
     "user_agent",
+    "protocol",
+    "trace_id",
     "error",
   ];
   const lines = [
@@ -177,6 +182,8 @@ export function Inspector() {
   const [statusCode, setStatusCode] = useState("");
   const [decision, setDecision] = useState(ALL);
   const [search, setSearch] = useState("");
+  const [traceId, setTraceId] = useState("");
+  const [live, setLive] = useState(false);
   const [paused, setPaused] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [data, setData] = useState<InspectorEventsResult | null>(null);
@@ -185,19 +192,35 @@ export function Inspector() {
   const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<InspectorEvent | null>(null);
 
+  const currentQuery = (): InspectorQuery => ({
+    limit: 100,
+    tunnel: tunnel.trim() || undefined,
+    method: method === ALL ? undefined : method,
+    status_class: statusClass === ALL ? undefined : statusClass,
+    status: /^\d{3}$/.test(statusCode.trim()) ? Number(statusCode.trim()) : undefined,
+    decision: decision === ALL ? undefined : decision,
+    search: search.trim() || undefined,
+    trace_id: traceId.trim() || undefined,
+  });
+
+  const refreshNow = async () => {
+    try {
+      const result = await fetchInspectorEvents(currentQuery());
+      setData(result);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   useEffect(() => {
+    if (live) {
+      return;
+    }
     let cancelled = false;
     const run = async () => {
       try {
-        const result = await fetchInspectorEvents({
-          limit: 100,
-          tunnel: tunnel.trim() || undefined,
-          method: method === ALL ? undefined : method,
-          status_class: statusClass === ALL ? undefined : statusClass,
-          status: /^\d{3}$/.test(statusCode.trim()) ? Number(statusCode.trim()) : undefined,
-          decision: decision === ALL ? undefined : decision,
-          search: search.trim() || undefined,
-        });
+        const result = await fetchInspectorEvents(currentQuery());
         if (!cancelled) {
           setData(result);
           setError(null);
@@ -221,7 +244,130 @@ export function Inspector() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [tunnel, method, statusClass, statusCode, decision, search, paused, refreshTick]);
+  }, [
+    tunnel,
+    method,
+    statusClass,
+    statusCode,
+    decision,
+    search,
+    traceId,
+    paused,
+    live,
+    refreshTick,
+  ]);
+
+  useEffect(() => {
+    if (!live || paused) return;
+    const controller = new AbortController();
+    let closed = false;
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(currentQuery())) {
+      if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+    }
+    const run = async () => {
+      try {
+        await refreshNow();
+        const res = await fetch(`/api/v1/inspector/stream?${params.toString()}`, {
+          headers: { ...authHeaders(), Accept: "text/event-stream" },
+          signal: controller.signal,
+        });
+        if (res.status === 501) throw new Error("inspector not enabled");
+        if (!res.ok) throw new Error(`GET /api/v1/inspector/stream -> ${res.status}`);
+        if (!res.body) throw new Error("streaming not supported");
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            let event = "message";
+            let payload = "";
+            for (const line of frame.split(/\r?\n/)) {
+              if (line.startsWith("event:")) event = line.slice(6).trim();
+              else if (line.startsWith("data:"))
+                payload += (payload ? "\n" : "") + line.slice(5).trimStart();
+            }
+            if (event === "resync") {
+              await refreshNow();
+              continue;
+            }
+            if (event !== "request" || !payload) continue;
+            try {
+              const ev = JSON.parse(payload) as InspectorEvent;
+              setData((prev) => {
+                const base =
+                  prev ??
+                  ({
+                    enabled: true,
+                    max_events: 0,
+                    stored_events: 0,
+                    evicted_total: 0,
+                    events: [],
+                  } satisfies InspectorEventsResult);
+                const rest = base.events.filter((x) => x.id !== ev.id);
+                return {
+                  ...base,
+                  stored_events: Math.max(base.stored_events, rest.length + 1),
+                  events: [ev, ...rest].sort((a, b) => b.id - a.id).slice(0, 100),
+                };
+              });
+              setError(null);
+            } catch {
+              // ignore malformed frame
+            }
+          }
+        }
+      } catch (e) {
+        if (!closed && (e as Error).name !== "AbortError") {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }
+    };
+    void run();
+    return () => {
+      closed = true;
+      controller.abort();
+    };
+  }, [
+    live,
+    paused,
+    tunnel,
+    method,
+    statusClass,
+    statusCode,
+    decision,
+    search,
+    traceId,
+    refreshTick,
+  ]);
+
+  const downloadServerExport = async (format: "csv" | "jsonl") => {
+    const params = new URLSearchParams({ format, limit: "1000" });
+    for (const [key, value] of Object.entries(currentQuery())) {
+      if (key === "limit") continue;
+      if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+    }
+    try {
+      const res = await fetch(`/api/v1/inspector/export?${params.toString()}`, {
+        headers: authHeaders(),
+      });
+      if (!res.ok) throw new Error(`export -> ${res.status}`);
+      const text = await res.text();
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      downloadDataUri(
+        `intrax-inspector-${stamp}.${format}`,
+        format === "csv" ? "text/csv" : "application/x-ndjson",
+        text,
+      );
+    } catch (e) {
+      toast.error(`导出失败: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
 
   const clearEvents = async () => {
     if (clearing || !canWrite) return;
@@ -367,6 +513,28 @@ export function Inspector() {
                 onChange={(e) => setSearch(e.target.value)}
               />
             </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="inspector-trace" className="text-xs">
+                trace_id
+              </Label>
+              <Input
+                id="inspector-trace"
+                className="w-64 font-mono"
+                placeholder="32 hex trace id"
+                value={traceId}
+                onChange={(e) => setTraceId(e.target.value)}
+              />
+            </div>
+            <div className="flex items-center gap-2 pb-1">
+              <Checkbox
+                id="inspector-live"
+                checked={live}
+                onCheckedChange={(checked) => setLive(checked === true)}
+              />
+              <Label htmlFor="inspector-live" className="text-xs">
+                实时流
+              </Label>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" size="sm" onClick={() => setRefreshTick((n) => n + 1)}>
                 刷新
@@ -389,6 +557,16 @@ export function Inspector() {
                 onClick={() => exportEventsCsv(events)}
               >
                 导出 CSV
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => void downloadServerExport("csv")}>
+                服务端导出 CSV
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void downloadServerExport("jsonl")}
+              >
+                服务端导出 JSONL
               </Button>
               <Button
                 variant="destructive"
@@ -495,6 +673,8 @@ export function Inspector() {
                 <DetailField label="response_bytes" value={selected.response_bytes} />
                 <DetailField label="time" value={formatTs(selected.ts)} />
                 <DetailField label="user_agent" value={selected.user_agent ?? "—"} />
+                <DetailField label="protocol" value={selected.protocol ?? "—"} />
+                <DetailField label="trace_id" value={selected.trace_id ?? "—"} />
               </div>
               {selected.error ? (
                 <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 font-mono text-xs text-destructive">

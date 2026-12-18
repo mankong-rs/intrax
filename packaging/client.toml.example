@@ -53,6 +53,7 @@ transport = "tcp"            # tcp 或 quic
 # headers_env = "OTEL_EXPORTER_OTLP_HEADERS" # 可选；env 内为 key=value,key2=value2（值支持 %XX）
 # interval_secs = 15                      # 1..=3600
 # timeout_secs = 5                        # 1..=30
+# trace_context = "off"                   # 服务端生效：off | propagate | generate
 
 # 本地面板（可选；阶段 2 支持增删改隧道）。
 # dashboard_port = 7600
@@ -69,6 +70,7 @@ type = "tcp"                 # tcp | udp | http | https
 local_host = "127.0.0.1"
 local_port = 22
 public_port = 2222
+# group = "web"              # v0.11：同键多客户端分组（TCP/HTTP/HTTPS；TCP 需显式 public_port；需服务端协议 v1.4+）
 
 # [[tunnels]]
 # type = "udp"

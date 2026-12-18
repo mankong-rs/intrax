@@ -138,12 +138,21 @@ impl TelemetrySpan {
   pub fn new(
     name: impl Into<String>,
     elapsed: Duration,
+    attributes: Vec<(String, String)>,
+  ) -> Self {
+    Self::new_with_trace(name, elapsed, attributes, None)
+  }
+
+  pub fn new_with_trace(
+    name: impl Into<String>,
+    elapsed: Duration,
     mut attributes: Vec<(String, String)>,
+    trace_id: Option<String>,
   ) -> Self {
     let end_unix_nano = now_unix_nanos();
     let elapsed_nano = elapsed.as_nanos();
     let start_unix_nano = end_unix_nano.saturating_sub(elapsed_nano);
-    let trace_id = next_trace_id();
+    let trace_id = trace_id.unwrap_or_else(next_trace_id);
     let span_id = next_span_id();
     if attributes.len() < MAX_ATTRS && !attributes.iter().any(|(k, _)| k == "request.id") {
       attributes.push(("request.id".into(), trace_id.clone()));
@@ -279,10 +288,22 @@ impl TelemetryHandle {
     elapsed: Duration,
     attributes: Vec<(String, String)>,
   ) {
+    self.record_span_with_trace(name, elapsed, attributes, None);
+  }
+
+  pub fn record_span_with_trace(
+    &self,
+    name: impl Into<String>,
+    elapsed: Duration,
+    attributes: Vec<(String, String)>,
+    trace_id: Option<String>,
+  ) {
     if !self.enabled() {
       return;
     }
-    self.record_span_raw(TelemetrySpan::new(name, elapsed, attributes));
+    self.record_span_raw(TelemetrySpan::new_with_trace(
+      name, elapsed, attributes, trace_id,
+    ));
   }
 
   /// 仅在启用时创建 span 守卫；Drop 时记录耗时与属性。
@@ -296,6 +317,7 @@ impl TelemetryHandle {
       start: Instant::now(),
       attributes: Vec::new(),
       failed: false,
+      trace_id: None,
     })
   }
 
@@ -367,6 +389,7 @@ pub struct TelemetrySpanGuard {
   start: Instant,
   attributes: Vec<(String, String)>,
   failed: bool,
+  trace_id: Option<String>,
 }
 
 impl TelemetrySpanGuard {
@@ -379,6 +402,11 @@ impl TelemetrySpanGuard {
   pub fn set_failed(&mut self, failed: bool) {
     self.failed = failed;
   }
+
+  /// v0.11：使用外部 W3C trace-id 关联该 span（否则沿用内部随机 trace-id）。
+  pub fn set_trace_id(&mut self, trace_id: impl Into<String>) {
+    self.trace_id = Some(trace_id.into());
+  }
 }
 
 impl Drop for TelemetrySpanGuard {
@@ -386,10 +414,11 @@ impl Drop for TelemetrySpanGuard {
     if self.failed && self.attributes.len() < MAX_ATTRS {
       self.attributes.push(("error".into(), "true".into()));
     }
-    self.handle.record_span(
+    self.handle.record_span_with_trace(
       self.name,
       self.start.elapsed(),
       std::mem::take(&mut self.attributes),
+      self.trace_id.take(),
     );
   }
 }
@@ -1379,6 +1408,7 @@ mod tests {
       headers_env: None,
       interval_secs: 1,
       timeout_secs: 2,
+      trace_context: Default::default(),
     };
     let (tx, rx) = watch::channel(false);
     let handle = spawn_telemetry_exporter(
@@ -1508,6 +1538,7 @@ mod tests {
       headers_env: Some(env_name.clone()),
       interval_secs: 3600,
       timeout_secs: 2,
+      trace_context: Default::default(),
     };
     let (tx, rx) = watch::channel(false);
     let handle = spawn_telemetry_exporter(cfg, "intrax-test", Arc::new(|_| Vec::new()), rx).await;
@@ -1564,6 +1595,7 @@ mod tests {
       headers_env: None,
       interval_secs: 1,
       timeout_secs: 1,
+      trace_context: Default::default(),
     };
     let (tx, rx) = watch::channel(false);
     let handle = spawn_telemetry_exporter(cfg, "intrax-server", Arc::new(|_| Vec::new()), rx).await;
