@@ -4,7 +4,7 @@ use tokio::net::TcpStream;
 use crate::error::IoError;
 use crate::transport::{DataRead, DataStream, DataWrite};
 
-pub const BUF_SIZE: usize = 16 * 1024;
+pub const BUF_SIZE: usize = 64 * 1024;
 
 /// 双向转发：DataStream ↔ TcpStream。任一端关闭即结束（另一侧被丢弃）。
 /// 无共享锁：split 出读/写半部分后两方向独立 pump，杜绝互锁。

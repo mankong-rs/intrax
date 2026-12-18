@@ -26,7 +26,11 @@ use crate::transport::{DataRead, DataStream, DataWrite};
 const FRAME_QUEUE_CAPACITY: usize = 256;
 const INCOMING_QUEUE_CAPACITY: usize = 64;
 /// 单次 write 拆分的目标大小（字节），同时受窗口与 64 KiB 帧上限约束。
-const WRITE_CHUNK_TARGET: usize = 16 * 1024;
+const WRITE_CHUNK_TARGET: usize = 64 * 1024;
+/// writer 批量写上限（减少 TLS/TCP 小写入与 flush 次数）。
+const WRITE_BATCH_MAX_BYTES: usize = 256 * 1024;
+const STREAM_UPDATE_THRESHOLD_CAP: u32 = 64 * 1024;
+const CONN_UPDATE_THRESHOLD_CAP: u32 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxOptions {
@@ -47,9 +51,41 @@ impl Default for MuxOptions {
 
 #[derive(Default)]
 struct Inbound {
-  data: VecDeque<u8>,
+  /// 按 DATA 帧分块保存，避免逐字节搬运；读端直接 slice copy 到目标缓冲。
+  chunks: VecDeque<Vec<u8>>,
+  front_off: usize,
+  queued: usize,
   eof: bool,
   reset: Option<u32>,
+}
+
+impl Inbound {
+  fn push_chunk(&mut self, data: Vec<u8>) {
+    if !data.is_empty() {
+      self.queued += data.len();
+      self.chunks.push_back(data);
+    }
+  }
+
+  fn read_into(&mut self, buf: &mut [u8]) -> usize {
+    let mut total = 0usize;
+    while total < buf.len() {
+      let Some(front) = self.chunks.front() else {
+        break;
+      };
+      if self.front_off >= front.len() {
+        self.chunks.pop_front();
+        self.front_off = 0;
+        continue;
+      }
+      let n = (buf.len() - total).min(front.len() - self.front_off);
+      buf[total..total + n].copy_from_slice(&front[self.front_off..self.front_off + n]);
+      total += n;
+      self.front_off += n;
+    }
+    self.queued -= total;
+    total
+  }
 }
 
 struct StreamShared {
@@ -57,6 +93,8 @@ struct StreamShared {
   shared: Weak<MuxShared>,
   send: Arc<Semaphore>,
   recv_available: AtomicU32,
+  pending_window_update: AtomicU32,
+  update_threshold: u32,
   inbound: Mutex<Inbound>,
   events: watch::Sender<u64>,
   local_fin: AtomicBool,
@@ -120,6 +158,8 @@ struct MuxShared {
   pending_opens: Mutex<HashMap<u32, oneshot::Sender<Result<(), u32>>>>,
   conn_send: Arc<Semaphore>,
   conn_recv_available: AtomicU32,
+  pending_conn_update: AtomicU32,
+  conn_update_threshold: u32,
   options: MuxOptions,
   closed: AtomicBool,
 }
@@ -158,11 +198,16 @@ impl MuxShared {
       .min(opts.initial_stream_window.max(1) as usize)
       .min(opts.initial_connection_window.max(1) as usize)
       .clamp(1, MUX_MAX_FRAME_PAYLOAD);
+    let update_threshold = (opts.initial_stream_window / 4)
+      .clamp(1, STREAM_UPDATE_THRESHOLD_CAP)
+      .max(1);
     Arc::new(StreamShared {
       id,
       shared: Arc::downgrade(self),
       send: Arc::new(Semaphore::new(opts.initial_stream_window as usize)),
       recv_available: AtomicU32::new(opts.initial_stream_window),
+      pending_window_update: AtomicU32::new(0),
+      update_threshold,
       inbound: Mutex::new(Inbound::default()),
       events: watch::channel(0u64).0,
       local_fin: AtomicBool::new(false),
@@ -348,6 +393,9 @@ impl MuxConnection {
       pending_opens: Mutex::new(HashMap::new()),
       conn_send: Arc::new(Semaphore::new(options.initial_connection_window as usize)),
       conn_recv_available: AtomicU32::new(options.initial_connection_window),
+      pending_conn_update: AtomicU32::new(0),
+      conn_update_threshold: (options.initial_connection_window / 4)
+        .clamp(1, CONN_UPDATE_THRESHOLD_CAP),
       options,
       closed: AtomicBool::new(false),
     });
@@ -505,18 +553,48 @@ async fn run_writer<S: AsyncWrite + Unpin>(
   mut rx: mpsc::Receiver<MuxFrame>,
   shared: Arc<MuxShared>,
 ) {
-  while let Some(frame) = rx.recv().await {
-    let Ok(bytes) = frame.encode() else {
-      shared.close_all();
-      return;
+  let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES.min(64 * 1024));
+  loop {
+    let Some(frame) = rx.recv().await else {
+      break;
     };
-    if write.write_all(&bytes).await.is_err() {
+    batch.clear();
+    let mut current = Some(frame);
+    let mut disconnected = false;
+    while let Some(frame) = current.take() {
+      let Ok(bytes) = frame.encode() else {
+        shared.close_all();
+        return;
+      };
+      if !batch.is_empty() && batch.len() + bytes.len() > WRITE_BATCH_MAX_BYTES {
+        if write.write_all(&batch).await.is_err() {
+          shared.close_all();
+          return;
+        }
+        batch.clear();
+      }
+      batch.extend_from_slice(&bytes);
+      if batch.len() < WRITE_BATCH_MAX_BYTES {
+        match rx.try_recv() {
+          Ok(next) => current = Some(next),
+          Err(mpsc::error::TryRecvError::Empty) => break,
+          Err(mpsc::error::TryRecvError::Disconnected) => {
+            disconnected = true;
+            break;
+          }
+        }
+      }
+    }
+    if write.write_all(&batch).await.is_err() {
       shared.close_all();
       return;
     }
-    if rx.is_empty() && write.flush().await.is_err() {
+    if write.flush().await.is_err() {
       shared.close_all();
       return;
+    }
+    if disconnected {
+      break;
     }
   }
 }
@@ -652,7 +730,9 @@ async fn handle_frame(
       }
     }
     MuxFrameType::Data => {
-      let len = frame.payload.len() as u32;
+      let sid = frame.stream_id;
+      let payload = frame.payload;
+      let len = payload.len() as u32;
       if len == 0 {
         return true;
       }
@@ -660,12 +740,12 @@ async fn handle_frame(
         .streams
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&frame.stream_id)
+        .get(&sid)
         .cloned()
       else {
         let _ = shared
           .send_frame(MuxFrame::new(
-            frame.stream_id,
+            sid,
             MuxFrameType::Reset,
             0,
             encode_u32(MUX_ERR_CANCELLED),
@@ -689,7 +769,7 @@ async fn handle_frame(
               .conn_recv_available
               .store(conn - len, Ordering::Release);
             let mut q = stream.inbound.lock().unwrap_or_else(|e| e.into_inner());
-            q.data.extend(frame.payload.iter());
+            q.push_chunk(payload);
             true
           }
         }
@@ -698,7 +778,7 @@ async fn handle_frame(
         stream.mark_reset(MUX_ERR_FLOW_CONTROL);
         let _ = shared
           .send_frame(MuxFrame::new(
-            frame.stream_id,
+            sid,
             MuxFrameType::Reset,
             0,
             encode_u32(MUX_ERR_FLOW_CONTROL),
@@ -807,11 +887,8 @@ impl StreamShared {
             stream_id: code,
           }));
         }
-        if !q.data.is_empty() {
-          let n = q.data.len().min(buf.len());
-          for (i, b) in q.data.drain(..n).enumerate() {
-            buf[i] = b;
-          }
+        if q.queued > 0 {
+          let n = q.read_into(buf);
           (Some(n), false)
         } else {
           (None, q.eof)
@@ -819,26 +896,44 @@ impl StreamShared {
       };
       if let Some(n) = chunk_len {
         let n32 = n as u32;
-        // 归还本地接收窗口并通知对端
+        // 归还本地接收窗口；合并 WINDOW_UPDATE，避免每次 16K 读发送两帧。
         self.recv_available.fetch_add(n32, Ordering::AcqRel);
+        let pending = self.pending_window_update.fetch_add(n32, Ordering::AcqRel) + n32;
+        let stream_update = if pending >= self.update_threshold {
+          let inc = self.pending_window_update.swap(0, Ordering::AcqRel);
+          (inc > 0).then_some(inc)
+        } else {
+          None
+        };
         if let Some(shared) = self.shared.upgrade() {
           shared.conn_recv_available.fetch_add(n32, Ordering::AcqRel);
-          let _ = self
-            .send_frame(MuxFrame::new(
-              self.id,
-              MuxFrameType::WindowUpdate,
-              0,
-              encode_u32(n32),
-            ))
-            .await;
-          let _ = shared
-            .send_frame(MuxFrame::new(
-              0,
-              MuxFrameType::WindowUpdate,
-              0,
-              encode_u32(n32),
-            ))
-            .await;
+          let conn_pending = shared.pending_conn_update.fetch_add(n32, Ordering::AcqRel) + n32;
+          let conn_update = if conn_pending >= shared.conn_update_threshold {
+            let inc = shared.pending_conn_update.swap(0, Ordering::AcqRel);
+            (inc > 0).then_some(inc)
+          } else {
+            None
+          };
+          if let Some(inc) = stream_update {
+            let _ = self
+              .send_frame(MuxFrame::new(
+                self.id,
+                MuxFrameType::WindowUpdate,
+                0,
+                encode_u32(inc),
+              ))
+              .await;
+          }
+          if let Some(inc) = conn_update {
+            let _ = shared
+              .send_frame(MuxFrame::new(
+                0,
+                MuxFrameType::WindowUpdate,
+                0,
+                encode_u32(inc),
+              ))
+              .await;
+          }
         }
         return Ok(n);
       }
@@ -945,8 +1040,7 @@ impl MuxStream {
       .inbound
       .lock()
       .unwrap_or_else(|e| e.into_inner())
-      .data
-      .len()
+      .queued
   }
 }
 
