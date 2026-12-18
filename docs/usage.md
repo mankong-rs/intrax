@@ -341,9 +341,9 @@ zone = "example.com"
 
 - dns-01 不需要 `http_port`；每个待验证授权计算 TXT 值 `base64url(SHA256(key_authorization))`，按 `dns_provider` 对 `_acme-challenge.<domain>`（通配符 `*.example.com` 去掉 `*.` 前缀）执行 present/cleanup：
   - `hook`（默认，v0.11）：调用 `dns_hook present|cleanup <dns_name> <txt_value>`，环境变量提供 `INTRAX_ACME_ACTION`/`INTRAX_ACME_DOMAIN`/`INTRAX_ACME_TOKEN`/`INTRAX_ACME_TXT_VALUE`/`INTRAX_ACME_DNS_NAME`；不使用 shell，单次 `dns_hook_timeout_secs` 超时 kill。
-  - `cloudflare`（v0.12）：Cloudflare API v4（`CLOUDFLARE_API_TOKEN`，Zone:Read + DNS:Edit 权限），按 `[acme.dns] zone` 或域名后缀推断 zone。
-  - `alidns`（v0.12）：阿里云 DNSPod/Alidns RPC（`ALICLOUD_ACCESS_KEY_ID`/`ALICLOUD_ACCESS_KEY_SECRET`，HMAC-SHA1 签名，`AddDomainRecord`/`DeleteDomainRecord`）。
-  - `dnspod`（v0.12）：腾讯云 DNSPod API（`TENCENTCLOUD_SECRET_ID`/`TENCENTCLOUD_SECRET_KEY`，TC3-HMAC-SHA256 签名，`CreateRecord`/`DeleteRecord`）。
+  - `cloudflare`（v0.12）：Cloudflare API v4（`INTRAX_CF_API_TOKEN`，Zone:Read + DNS:Edit 权限），按 `[acme.dns] zone` 或域名后缀推断 zone。
+  - `alidns`（v0.12）：阿里云 DNSPod/Alidns RPC（`INTRAX_ALICLOUD_ACCESS_KEY_ID`/`INTRAX_ALICLOUD_ACCESS_KEY_SECRET`，HMAC-SHA1 签名，`AddDomainRecord`/`DeleteDomainRecord`）。
+  - `dnspod`（v0.12）：腾讯云 DNSPod API（`INTRAX_TENCENTCLOUD_SECRET_ID`/`INTRAX_TENCENTCLOUD_SECRET_KEY`，TC3-HMAC-SHA256 签名，`CreateRecord`/`DeleteRecord`）。
   - 内置 provider 仅支持 `challenge="dns-01"`，不读取 `dns_hook`；凭据只从环境变量读取（不写入配置/日志/审计），缺变量时启动/检查失败并列出变量名。API 请求走统一出站客户端（超时 `dns_timeout_secs` 1..=300、有限重试含 `Retry-After`）；所有已创建记录在成功/失败/超时后都会尽力 cleanup（失败记录告警 `acme.dns_cleanup_failed`）。
 - 所有 provider 在 present 成功后等待 `dns_propagation_secs` 再触发验证；hook 非零退出/超时/不可执行、内置 provider 鉴权/API 错误/超时在签发前/失败审计中明确报告，不影响现有证书；续期/热替换/账本/指标沿用 v0.8。
 - 观测：`/api/v1/system.acme` 新增 `challenge`/`dns_hook_configured`/`dns_provider`；Prometheus `intrax_acme_dns_operations_total{provider,result}`；审计 `acme.dns_present`/`acme.dns_cleanup`（记录 provider/domain/dns_name/结果，不含凭据与 TXT 值）。`--check-files` 对内置 provider 在缺少环境变量时输出警告。

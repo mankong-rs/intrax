@@ -1051,15 +1051,18 @@ dependencies = [
  "criterion",
  "h2",
  "http",
+ "http-body-util",
  "instant-acme",
  "intrax-core",
  "intrax-io",
  "intrax-metrics",
  "ipnet",
+ "rcgen",
  "ring",
  "rustls",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -1067,6 +1070,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-root-certs",
+ "x509-parser",
 ]
 
 [[package]]

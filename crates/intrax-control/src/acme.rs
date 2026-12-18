@@ -27,6 +27,68 @@ const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 const MAX_CHALLENGE_TOKEN_LEN: usize = 256;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// v0.12：`instant_acme::HttpClient` 适配器（经统一 `outbound_http`，支持明文 HTTP mock CA 注入）。
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct OutboundAcmeHttpClient {
+  pub timeout: Duration,
+}
+
+impl instant_acme::HttpClient for OutboundAcmeHttpClient {
+  fn request(
+    &self,
+    req: http::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+  ) -> std::pin::Pin<
+    Box<
+      dyn std::future::Future<Output = Result<instant_acme::BytesResponse, instant_acme::Error>>
+        + Send,
+    >,
+  > {
+    let timeout = self.timeout;
+    Box::pin(async move {
+      use http_body_util::BodyExt as _;
+      let (parts, body) = req.into_parts();
+      let collected = match body.collect().await {
+        Ok(collected) => collected,
+        Err(e) => match e {},
+      };
+      let body_bytes = collected.to_bytes();
+      let method = parts.method.as_str();
+      let url = parts.uri.to_string();
+      let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter_map(|(k, v)| {
+          v.to_str()
+            .ok()
+            .map(|v| (k.as_str().to_string(), v.to_string()))
+        })
+        .collect();
+      let send_body: Option<&[u8]> = if method == "GET" || method == "HEAD" {
+        None
+      } else {
+        Some(body_bytes.as_ref())
+      };
+      let resp =
+        crate::outbound_http::request(method, &url, &headers, send_body, timeout, 1024 * 1024)
+          .await
+          .map_err(|e| instant_acme::Error::Other(Box::new(std::io::Error::other(e))))?;
+      let mut builder = http::Response::builder().status(resp.status);
+      for (k, v) in &resp.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+      }
+      let (resp_parts, _) = builder
+        .body(())
+        .map_err(instant_acme::Error::Http)?
+        .into_parts();
+      Ok(instant_acme::BytesResponse {
+        parts: resp_parts,
+        body: Box::new(bytes::Bytes::from(resp.body)),
+      })
+    })
+  }
+}
+
 fn now_unix() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -589,6 +651,19 @@ where
   issue_certificate_observed(cfg, store, factory, None, None).await
 }
 
+/// v0.12：测试/嵌入用签发入口（注入 `AccountBuilder` 工厂，不经 HTTPS-only 默认客户端）。
+#[doc(hidden)]
+pub async fn issue_certificate_with_factory<F>(
+  cfg: &AcmeConfig,
+  store: &AcmeChallengeStore,
+  factory: F,
+) -> Result<AcmeIssueResult, String>
+where
+  F: FnMut() -> Result<AccountBuilder, String>,
+{
+  issue_certificate_observed(cfg, store, factory, None, None).await
+}
+
 /// v0.12：签发流程（可携带状态与观测句柄，用于 DNS provider 指标/审计/告警）。
 async fn issue_certificate_observed<F>(
   cfg: &AcmeConfig,
@@ -667,7 +742,13 @@ where
                   acme_status,
                   obs,
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                  format!(
+                    "ACME dns-01 present {} ({dns_name}) failed: {e}",
+                    rec.identifier
+                  )
+                })?;
                 dns_presented.push(DnsPresented {
                   rec,
                   dns_name: dns_name.clone(),
@@ -957,6 +1038,27 @@ pub async fn ensure_startup_certificate(
   status: &AcmeStatus,
   obs: &AcmeObservability,
 ) -> Result<(), String> {
+  ensure_startup_certificate_with_factory(cfg, bind, http_port, store, status, obs, || {
+    Account::builder().map_err(|e| format!("ACME client init: {e}"))
+  })
+  .await
+}
+
+/// v0.12：可注入 `AccountBuilder` 工厂的启动签发入口（测试/嵌入）。
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_startup_certificate_with_factory<F>(
+  cfg: &AcmeConfig,
+  bind: &str,
+  http_port: u16,
+  store: &AcmeChallengeStore,
+  status: &AcmeStatus,
+  obs: &AcmeObservability,
+  factory: F,
+) -> Result<(), String>
+where
+  F: FnMut() -> Result<AccountBuilder, String>,
+{
   let cert = inspect_certificate("acme", &cfg.certificate_path());
   let has_valid_cert = cert.error.is_none() && !cert.expired && cert.not_after.is_some();
   if has_valid_cert {
@@ -979,14 +1081,7 @@ pub async fn ensure_startup_certificate(
     span.add_attr("operation", "initial");
     span.add_attr("domains", cfg.domains.join(","));
   }
-  let result = issue_certificate_observed(
-    cfg,
-    store,
-    || Account::builder().map_err(|e| format!("ACME client init: {e}")),
-    Some(status),
-    Some(obs),
-  )
-  .await;
+  let result = issue_certificate_observed(cfg, store, factory, Some(status), Some(obs)).await;
   if let Some(stop_tx) = stop_tx {
     let _ = stop_tx.send(true);
   }
@@ -1035,8 +1130,27 @@ pub fn spawn_renewal_task(
   status: Arc<AcmeStatus>,
   obs: AcmeObservability,
   on_renewed: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-  mut shutdown_rx: watch::Receiver<bool>,
+  shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+  spawn_renewal_task_with_factory(cfg, store, status, obs, on_renewed, shutdown_rx, || {
+    Account::builder().map_err(|e| format!("ACME client init: {e}"))
+  })
+}
+
+/// v0.12：可注入 `AccountBuilder` 工厂的续期任务（测试/嵌入）。
+#[doc(hidden)]
+pub fn spawn_renewal_task_with_factory<F>(
+  cfg: AcmeConfig,
+  store: AcmeChallengeStore,
+  status: Arc<AcmeStatus>,
+  obs: AcmeObservability,
+  on_renewed: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+  mut shutdown_rx: watch::Receiver<bool>,
+  mut factory: F,
+) -> tokio::task::JoinHandle<()>
+where
+  F: FnMut() -> Result<AccountBuilder, String> + Send + 'static,
+{
   tokio::spawn(async move {
     let base_interval = cfg.check_interval_secs.max(1);
     let mut retry_delay = base_interval;
@@ -1055,7 +1169,7 @@ pub fn spawn_renewal_task(
         match issue_certificate_observed(
           &cfg,
           &store,
-          || Account::builder().map_err(|e| format!("ACME client init: {e}")),
+          &mut factory,
           Some(status.as_ref()),
           Some(&obs),
         )
