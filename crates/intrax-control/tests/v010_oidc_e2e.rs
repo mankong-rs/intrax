@@ -344,6 +344,18 @@ async fn spawn_backend() -> Backend {
   Backend { addr, requests }
 }
 
+fn http_tunnel(domain: &str, local_port: u16) -> TunnelSpec {
+  TunnelSpec {
+    tunnel_type: TunnelType::Http,
+    local_host: "127.0.0.1".into(),
+    local_port,
+    public_port: None,
+    domain: Some(domain.into()),
+    tls_terminate: false,
+    extra: vec![],
+  }
+}
+
 struct OidcEnv {
   port: u16,
   service: OidcService,
@@ -354,9 +366,8 @@ struct OidcEnv {
 async fn spawn_oidc_env(
   issuer: &str,
   cfg: OidcConfig,
-  rule: TunnelAccessRule,
+  tunnels: Vec<(TunnelSpec, TunnelAccessRule)>,
   inspector_enabled: bool,
-  backend: &Backend,
   tag: &str,
   share: Option<Arc<ShareService>>,
 ) -> OidcEnv {
@@ -377,13 +388,19 @@ async fn spawn_oidc_env(
     .await
     .unwrap();
   let port = free_port().await;
-  let mut tunnels = BTreeMap::new();
-  tunnels.insert("http:app.example.com".to_string(), rule);
+  let mut access_tunnels = BTreeMap::new();
+  let mut specs = Vec::new();
+  for (spec, rule) in tunnels {
+    let domain = spec.domain.clone().unwrap_or_default();
+    access_tunnels.insert(format!("http:{domain}"), rule);
+    specs.push(spec);
+  }
+  let expected_tunnels = specs.len();
   let server_cfg = ServerConfig {
     token: "oidc-token".into(),
     http_port: Some(port),
     access: AccessConfig {
-      tunnels,
+      tunnels: access_tunnels,
       ..Default::default()
     },
     inspector: InspectorConfig {
@@ -417,20 +434,12 @@ async fn spawn_oidc_env(
     client_key_path: "k.pem".into(),
     ca_cert_path: "ca.pem".into(),
     transport: Transport::Tcp,
-    tunnels: vec![TunnelSpec {
-      tunnel_type: TunnelType::Http,
-      local_host: "127.0.0.1".into(),
-      local_port: backend.addr.port(),
-      public_port: None,
-      domain: Some("app.example.com".into()),
-      tls_terminate: false,
-      extra: vec![],
-    }],
+    tunnels: specs,
     ..Default::default()
   };
   tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
   for _ in 0..300 {
-    if !core.tunnels().await.is_empty() {
+    if core.tunnels().await.len() >= expected_tunnels {
       break;
     }
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -505,7 +514,15 @@ async fn oidc_login_callback_session_logout_e2e() {
     require_oidc: true,
     ..Default::default()
   };
-  let env = spawn_oidc_env(&issuer, cfg, rule, true, &backend, "login", None).await;
+  let env = spawn_oidc_env(
+    &issuer,
+    cfg,
+    vec![(http_tunnel("app.example.com", backend.addr.port()), rule)],
+    true,
+    "login",
+    None,
+  )
+  .await;
 
   let r = get(env.port, "/private", "app.example.com", &[]).await;
   assert_eq!(r.status, 302);
@@ -597,6 +614,23 @@ async fn oidc_login_callback_session_logout_e2e() {
   let backend_req = backend.requests.lock().unwrap().last().cloned().unwrap();
   assert!(backend_req.contains("X-Forwarded-For: 127.0.0.1\r\n"));
   assert!(backend_req.contains("X-Forwarded-Proto: http\r\n"));
+  assert!(backend_req.contains("X-Intrax-Oidc-Subject: user-123\r\n"));
+  assert!(backend_req.contains("X-Intrax-Oidc-Email: alice@example.com\r\n"));
+  assert!(backend_req.contains("X-Intrax-Oidc-Groups: devs\r\n"));
+
+  // 访客伪造身份头被剥离并替换为可信身份
+  let spoof_req = format!(
+    "GET /private HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\nCookie: intrax_oidc={sid}\r\nX-Intrax-Oidc-Email: attacker@evil.com\r\nX-Intrax-Oidc-Groups: admin\r\nX-Intrax-Oidc-Subject: root\r\n\r\n"
+  );
+  let spoof = http_call(env.port, spoof_req.as_bytes()).await;
+  assert_eq!(spoof.status, 200);
+  let spoof_backend = backend.requests.lock().unwrap().last().cloned().unwrap();
+  assert!(spoof_backend.contains("X-Intrax-Oidc-Subject: user-123\r\n"));
+  assert!(spoof_backend.contains("X-Intrax-Oidc-Email: alice@example.com\r\n"));
+  assert!(spoof_backend.contains("X-Intrax-Oidc-Groups: devs\r\n"));
+  assert!(!spoof_backend.contains("attacker@evil.com"));
+  assert!(!spoof_backend.contains("X-Intrax-Oidc-Subject: root"));
+  assert!(!spoof_backend.contains("X-Intrax-Oidc-Groups: admin"));
 
   let snap = env.service.status_snapshot();
   assert!(snap.enabled);
@@ -699,7 +733,15 @@ async fn oidc_whitelist_and_invalid_token_are_rejected() {
     require_oidc: true,
     ..Default::default()
   };
-  let env = spawn_oidc_env(&issuer, cfg, rule, false, &backend, "deny", None).await;
+  let env = spawn_oidc_env(
+    &issuer,
+    cfg,
+    vec![(http_tunnel("app.example.com", backend.addr.port()), rule)],
+    false,
+    "deny",
+    None,
+  )
+  .await;
 
   // 1) 域名不允许
   let (state, _) =
@@ -837,9 +879,8 @@ async fn share_redemption_and_oidc_combine_per_rule() {
   let env = spawn_oidc_env(
     &issuer,
     cfg,
-    rule,
+    vec![(http_tunnel("app.example.com", backend.addr.port()), rule)],
     false,
-    &backend,
     "combo",
     Some(share_svc.clone()),
   )
@@ -946,6 +987,228 @@ async fn share_redemption_and_oidc_combine_per_rule() {
   )
   .await;
   assert_eq!(only_oidc.status, 401);
+
+  let _ = std::fs::remove_file(&env.audit_path);
+  let _ = std::fs::remove_file(&shares_path);
+  idp_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_prefix_tunnel_share_and_oidc_reserved_endpoints() {
+  let base_backend = spawn_backend().await;
+  let docs_backend = spawn_backend().await;
+  let (issuer, idp, idp_task) = spawn_mock_idp().await;
+  let stamp = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_nanos();
+  let shares_path = std::env::temp_dir().join(format!(
+    "intrax-path-share-{}-{}.json",
+    std::process::id(),
+    stamp
+  ));
+  let _ = std::fs::remove_file(&shares_path);
+  let share_cfg = ShareConfig {
+    enabled: true,
+    registry_file: shares_path.to_string_lossy().to_string(),
+    max_ttl_secs: 2_592_000,
+    session_ttl_secs: 86_400,
+    max_sessions: 100,
+    public_http_port: Some(18082),
+    ..ShareConfig::default()
+  };
+  let share_svc = Arc::new(
+    ShareService::open(share_cfg)
+      .unwrap()
+      .with_observability(None, None),
+  );
+  let oidc_cfg = OidcConfig {
+    enabled: true,
+    issuer_url: issuer.clone(),
+    client_id: "client-1".into(),
+    scopes: vec!["openid".into(), "email".into()],
+    session_ttl_secs: 600,
+    max_sessions: 100,
+    ..OidcConfig::default()
+  };
+  let rule = TunnelAccessRule {
+    require_share: true,
+    require_oidc: true,
+    ..Default::default()
+  };
+  let env = spawn_oidc_env(
+    &issuer,
+    oidc_cfg,
+    vec![
+      (
+        http_tunnel("app.example.com", base_backend.addr.port()),
+        TunnelAccessRule::default(),
+      ),
+      (
+        http_tunnel("app.example.com/docs", docs_backend.addr.port()),
+        rule,
+      ),
+    ],
+    true,
+    "pathcombo",
+    Some(share_svc.clone()),
+  )
+  .await;
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs();
+  let created = share_svc
+    .create(
+      CreateShareInput {
+        tunnel: "http:app.example.com/docs".into(),
+        label: Some("docs".into()),
+        path_prefix: None,
+        ttl_secs: 600,
+        max_uses: None,
+        created_by: "admin".into(),
+      },
+      now,
+    )
+    .unwrap();
+  assert!(
+    created
+      .url
+      .starts_with("http://app.example.com:18082/docs/.well-known/intrax/share/"),
+    "url={}",
+    created.url
+  );
+  let token = created.url.rsplit('/').next().unwrap().to_string();
+
+  // next 越出隧道路径前缀时 400（不消耗次数）
+  let bad_next = get(
+    env.port,
+    &format!("/docs/.well-known/intrax/share/{token}?next=%2Fother"),
+    "app.example.com",
+    &[],
+  )
+  .await;
+  assert_eq!(bad_next.status, 400);
+
+  let redeem = get(
+    env.port,
+    &format!("/docs/.well-known/intrax/share/{token}?next=%2Fdocs%2Fprivate"),
+    "app.example.com",
+    &[],
+  )
+  .await;
+  assert_eq!(redeem.status, 302, "redeem={redeem:?}");
+  assert_eq!(redeem.header("location").as_deref(), Some("/docs/private"));
+  let (_, share_sid) = cookie_pair(&redeem.set_cookie().unwrap());
+
+  let r = get(
+    env.port,
+    "/docs/private",
+    "app.example.com",
+    &[("intrax_share", share_sid.as_str())],
+  )
+  .await;
+  assert_eq!(r.status, 302, "r={r:?}");
+  let login_loc = r.header("location").unwrap();
+  assert!(
+    login_loc.starts_with("/docs/.well-known/intrax/oidc/login?next="),
+    "loc={login_loc}"
+  );
+  let login = get(
+    env.port,
+    &login_loc,
+    "app.example.com",
+    &[("intrax_share", share_sid.as_str())],
+  )
+  .await;
+  assert_eq!(login.status, 302);
+  let auth_url = login.header("location").unwrap();
+  let params = parse_query_map(auth_url.split_once('?').map(|(_, q)| q));
+  assert_eq!(
+    params.get("redirect_uri").map(String::as_str),
+    Some("http://app.example.com/docs/.well-known/intrax/oidc/callback")
+  );
+  let state = params.get("state").cloned().unwrap();
+  {
+    let mut s = idp.lock().unwrap();
+    s.challenge = params.get("code_challenge").cloned();
+    s.nonce = params.get("nonce").cloned().unwrap();
+    s.email = "alice@example.com".into();
+    s.groups = vec!["devs".into()];
+  }
+  let cb = get(
+    env.port,
+    &format!("/docs/.well-known/intrax/oidc/callback?code=test-code&state={state}"),
+    "app.example.com",
+    &[("intrax_share", share_sid.as_str())],
+  )
+  .await;
+  assert_eq!(cb.status, 302, "cb={cb:?}");
+  assert_eq!(cb.header("location").as_deref(), Some("/docs/private"));
+  let (oidc_name, oidc_sid) = cookie_pair(&cb.set_cookie().unwrap());
+  assert_eq!(oidc_name, "intrax_oidc");
+
+  let ok = get(
+    env.port,
+    "/docs/private",
+    "app.example.com",
+    &[
+      ("intrax_share", share_sid.as_str()),
+      ("intrax_oidc", oidc_sid.as_str()),
+    ],
+  )
+  .await;
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.body, b"ok");
+  let docs_req = docs_backend
+    .requests
+    .lock()
+    .unwrap()
+    .last()
+    .cloned()
+    .unwrap();
+  assert!(docs_req.contains("X-Intrax-Oidc-Subject: user-123\r\n"));
+  assert!(docs_req.contains("X-Intrax-Oidc-Email: alice@example.com\r\n"));
+  assert!(docs_req.contains("X-Intrax-Oidc-Groups: devs\r\n"));
+
+  // 仅 OIDC 会话缺分享 → 401
+  let only_oidc = get(
+    env.port,
+    "/docs/private",
+    "app.example.com",
+    &[("intrax_oidc", oidc_sid.as_str())],
+  )
+  .await;
+  assert_eq!(only_oidc.status, 401);
+
+  // 前缀外的路径仍由基础隧道处理
+  let other = get(
+    env.port,
+    "/other",
+    "app.example.com",
+    &[
+      ("intrax_share", share_sid.as_str()),
+      ("intrax_oidc", oidc_sid.as_str()),
+    ],
+  )
+  .await;
+  assert_eq!(other.status, 200);
+  assert_eq!(base_backend.requests.lock().unwrap().len(), 1);
+
+  // Inspector 对带前缀的保留路径脱敏，不泄露 token/state/code
+  let view = env.inspector.query(&InspectorQuery {
+    limit: 50,
+    ..Default::default()
+  });
+  assert!(view.events.iter().any(|e| {
+    e.path == "/docs/.well-known/intrax/share/<redacted>"
+      || e.path == "/docs/.well-known/intrax/oidc/<redacted>"
+  }));
+  for e in &view.events {
+    assert!(!e.path.contains(&token));
+    assert!(!e.path.contains("test-code"));
+    assert!(!e.path.contains(&state));
+  }
 
   let _ = std::fs::remove_file(&env.audit_path);
   let _ = std::fs::remove_file(&shares_path);

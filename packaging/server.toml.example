@@ -60,8 +60,8 @@ dashboard_bind = "127.0.0.1"
 # allow_methods = ["GET", "HEAD", "POST"] # 空=不限；必须为合法大写 HTTP method token
 # rate_limit_rps = 20                     # 每访客 IP 每隧道请求令牌速率，0=关闭（上限 10000）
 # rate_limit_burst = 40                   # 令牌桶突发；0 时默认等于 rate_limit_rps
-# require_share = true                    # 需要有效分享链接会话；需同时启用 [share] enabled=true；仅根精确 host 隧道（不支持 path 前缀/通配符）
-# require_oidc = true                     # v0.10 需要有效 OIDC 访客会话；需同时启用 [oidc] enabled=true；不支持 path 前缀隧道
+# require_share = true                    # 需要有效分享链接会话；需同时启用 [share] enabled=true；支持根/路径前缀隧道（不支持通配符）
+# require_oidc = true                     # v0.10 需要有效 OIDC 访客会话；需同时启用 [oidc] enabled=true；支持根/路径前缀/通配符隧道
 # v0.10 请求/响应 Header 策略（可选；仅 HTTP/HTTPS 终结生效）：
 # set_request_headers = { "X-Env" = "prod" }
 # remove_request_headers = ["X-Internal"]
@@ -147,6 +147,8 @@ dashboard_bind = "127.0.0.1"
 # session_ttl_secs = 86400                      # 访客会话 Cookie 上限 60..=604800
 # max_sessions = 10000                          # 内存活跃会话上限 100..=100000
 # cookie_secure = "auto"                        # auto（HTTPS 终结加 Secure）| always | never
+# public_http_port = 8080                       # 可选：链接中展示的公开 HTTP 端口（80 则省略；解决非标准端口/反代访问）
+# public_https_port = 8443                      # 可选：链接中展示的公开 HTTPS 端口（443 则省略）
 
 # v0.9：HTTP 请求观测 Inspector（可选，默认关闭；有界内存环形缓冲，不落盘、不捕获正文）
 # 面板 Inspector 页与 GET/DELETE /api/v1/inspector/events；默认剥离 query、不捕获 Header。
@@ -158,8 +160,9 @@ dashboard_bind = "127.0.0.1"
 
 # v0.10：访客 OIDC/SSO 认证（可选，默认关闭；变更需重启）。Authorization Code + PKCE(S256)、Discovery/JWKS、
 # ID Token 验签（RS256/384/512、ES256/384、EdDSA）与 iss/aud/exp/nbf/nonce 校验；会话 Cookie 内存有界。
-# IdP 需登记回调地址：<scheme>://<tunnel-host>/.well-known/intrax/oidc/callback
-# 按隧道启用：[access.tunnels."https:app.example.com"] require_oidc = true（不支持 path 前缀隧道）
+# IdP 需登记回调地址：<scheme>://<tunnel-host><tunnel-prefix>/.well-known/intrax/oidc/callback
+# 按隧道启用：[access.tunnels."https:app.example.com"] require_oidc = true（支持 path 前缀/通配符隧道）
+# 已认证请求注入可信身份头 X-Intrax-Oidc-Subject/Email/Groups（剥离访客伪造；Header 策略不可覆盖）
 # [oidc]
 # enabled = false
 # issuer_url = "https://idp.example.com"          # Discovery: <issuer>/.well-known/openid-configuration（http 仅允许 loopback 测试）

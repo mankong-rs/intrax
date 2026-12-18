@@ -1187,23 +1187,24 @@ fn valid_header_value(value: &str) -> bool {
 }
 
 fn header_forbidden_request(name_lower: &str) -> bool {
-  matches!(
-    name_lower,
-    "host"
-      | "content-length"
-      | "transfer-encoding"
-      | "connection"
-      | "keep-alive"
-      | "proxy-connection"
-      | "upgrade"
-      | "te"
-      | "trailer"
-      | "expect"
-      | "x-forwarded-for"
-      | "x-real-ip"
-      | "x-forwarded-proto"
-      | "x-request-id"
-  )
+  name_lower.starts_with("x-intrax-oidc-")
+    || matches!(
+      name_lower,
+      "host"
+        | "content-length"
+        | "transfer-encoding"
+        | "connection"
+        | "keep-alive"
+        | "proxy-connection"
+        | "upgrade"
+        | "te"
+        | "trailer"
+        | "expect"
+        | "x-forwarded-for"
+        | "x-real-ip"
+        | "x-forwarded-proto"
+        | "x-request-id"
+    )
 }
 
 fn header_forbidden_response(name_lower: &str) -> bool {
@@ -1325,22 +1326,16 @@ impl TunnelAccessRule {
         "access.tunnels.{id}: allow_methods/rate_limit_*/require_share/require_oidc/header policies are only valid for http/https tunnels"
       )));
     }
-    if (self.require_share || self.require_oidc)
+    if self.require_share
       && let Some(rest) = id
         .strip_prefix("http:")
         .or_else(|| id.strip_prefix("https:"))
       && let Ok(route) = crate::tunnel::parse_domain_route(rest)
+      && route.is_wildcard()
     {
-      if route.path_prefix.is_some() {
-        return Err(IntraxError::InvalidData(format!(
-          "access.tunnels.{id}: require_share/require_oidc are not supported on path-prefix tunnels (use a root exact host tunnel)"
-        )));
-      }
-      if self.require_share && route.is_wildcard() {
-        return Err(IntraxError::InvalidData(format!(
-          "access.tunnels.{id}: require_share is not supported on wildcard-domain tunnels"
-        )));
-      }
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: require_share is not supported on wildcard-domain tunnels (share links require a concrete host)"
+      )));
     }
     validate_header_policy(
       id,
@@ -1513,6 +1508,10 @@ pub struct ShareConfig {
   pub session_ttl_secs: u64,
   pub max_sessions: usize,
   pub cookie_secure: CookieSecureMode,
+  /// v0.10：分享链接中展示的公开 HTTP 端口（非 80；None 省略端口）。
+  pub public_http_port: Option<u16>,
+  /// v0.10：分享链接中展示的公开 HTTPS 端口（非 443；None 省略端口）。
+  pub public_https_port: Option<u16>,
 }
 
 impl Default for ShareConfig {
@@ -1524,6 +1523,8 @@ impl Default for ShareConfig {
       session_ttl_secs: DEFAULT_SHARE_SESSION_TTL_SECS,
       max_sessions: DEFAULT_SHARE_MAX_SESSIONS,
       cookie_secure: CookieSecureMode::Auto,
+      public_http_port: None,
+      public_https_port: None,
     }
   }
 }
@@ -1549,6 +1550,12 @@ impl ShareConfig {
       return Err(IntraxError::InvalidData(
         "share.max_sessions must be 100..=100000".into(),
       ));
+    }
+    if self.public_http_port == Some(0) {
+      return Err(IntraxError::InvalidPort { port: 0 });
+    }
+    if self.public_https_port == Some(0) {
+      return Err(IntraxError::InvalidPort { port: 0 });
     }
     Ok(())
   }

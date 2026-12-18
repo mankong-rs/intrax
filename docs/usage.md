@@ -169,9 +169,11 @@ max_ttl_secs = 2592000                  # 创建链接最大有效期 1..=259200
 session_ttl_secs = 86400                # 访客会话 Cookie 上限 60..=604800
 max_sessions = 10000                    # 内存活跃会话上限 100..=100000
 cookie_secure = "auto"                  # auto（HTTPS 终结加 Secure）| always（TLS 卸载在前）| never（仅测试）
+public_http_port = 18081                # v0.10 可选：链接中展示的公开 HTTP 端口（80 则省略）
+public_https_port = 8443                # v0.10 可选：链接中展示的公开 HTTPS 端口（443 则省略）
 ```
 
-- 目标隧道必须在 `[access.tunnels]` 配置 `require_share = true`；未配置 `require_share` 的隧道访问行为不变（分享链接不会生效）。`require_share` 仅支持根精确 host 隧道（`http:app.example.com` / `https:app.example.com`），路径前缀与通配符隧道在配置校验时拒绝（保留命名空间与链接 host 生成限制）。
+- 目标隧道必须在 `[access.tunnels]` 配置 `require_share = true`；未配置 `require_share` 的隧道访问行为不变（分享链接不会生效）。`require_share` 支持根精确 host 与路径前缀隧道（`http:app.example.com`、`http:app.example.com/docs`），不支持通配符隧道（分享链接需要具体主机，配置校验拒绝）。
 - CLI（服务端主机执行，服务端进程可同时运行；CLI 修改 `shares.json` 后服务端按 mtime 热加载）：
   ```bash
   intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 --max-uses 3 --label "客户预览" [--path-prefix /docs]
@@ -179,8 +181,8 @@ cookie_secure = "auto"                  # auto（HTTPS 终结加 Secure）| alwa
   intrax-server share --config server.toml revoke <id>
   ```
   创建时 stdout 打印完整链接（仅显示一次）与 id；`list` 只展示元数据（不显示 token/哈希）。
-- 链接格式：`https://app.example.com/.well-known/intrax/share/<token>`（HTTP 隧道为 `http://...`）；可附加 `?next=/相对路径`（仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/反斜杠/`#`，且若配置了 `path_prefix` 必须位于该前缀内）。访问该路径成功兑换后返回 `302` + `Set-Cookie: intrax_share=<sid>; Path=/; HttpOnly; SameSite=Lax[; Secure]`，随后跳转 `next`（未提供时默认 `path_prefix` 或 `/`）；普通请求无有效会话或访问范围超出 `path_prefix` 返回 `401`（不销毁会话）。
-- `path_prefix`（可选，规范化如 `/docs`，不允许 `..`/query/fragment/控制字符，根 `/` 视为全路径）：把链接限定为只访问该路径前缀（边界匹配 `/docs` 或 `/docs/...`，不匹配 `/docs2`）；`next` 超出前缀返回 400 且不消耗次数。
+- 链接格式：`https://app.example.com/.well-known/intrax/share/<token>`（HTTP 隧道为 `http://...`；路径前缀隧道为 `https://app.example.com/docs/.well-known/intrax/share/<token>`，保留命名空间相对隧道路径前缀执行）；配置 `public_http_port`/`public_https_port` 且非默认端口时链接为 `http://host:18081/...`；可附加 `?next=/相对路径`（仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/反斜杠/`#`，且必须同时位于隧道路径前缀与分享 `path_prefix` 内）。访问该路径成功兑换后返回 `302` + `Set-Cookie: intrax_share=<sid>; Path=/; HttpOnly; SameSite=Lax[; Secure]`，随后跳转 `next`（未提供时默认分享 `path_prefix`，其次隧道路径前缀，最后 `/`）；普通请求无有效会话或访问范围超出 `path_prefix`/隧道前缀返回 `401`（不销毁会话）。Inspector 对 `<tunnel-prefix>/.well-known/intrax/share/<token>` 统一脱敏为 `<tunnel-prefix>/.well-known/intrax/share/<redacted>`。
+- `path_prefix`（可选，规范化如 `/docs`，不允许 `..`/query/fragment/控制字符，根 `/` 视为全路径；对路径前缀隧道必须位于隧道路径前缀内，如隧道 `/docs` 时可用 `/docs/private`，`/private` 拒绝）：把链接限定为只访问该路径前缀（边界匹配 `/docs` 或 `/docs/...`，不匹配 `/docs2`）；`next` 越出隧道前缀或分享前缀返回 400 且不消耗次数。
 - Token：32 字节 CSPRNG base64url，仅创建时显示一次，`shares.json` 仅存 SHA-256；`max_uses` 仅限制兑换次数（达到上限后再次兑换 410，已发放会话仍有效直到过期/撤销）；过期/撤销/达上限/不存在分别返回 410/410/410/404；兑换失败按来源 IP 限速（60s 内 10 次失败封禁 60s，429）。
 - 文件与并发：`shares.json` 0600 原子写；格式损坏时保留旧表并写 `share.registry_reload_failed` 审计/告警；`[share]` 字段变更需重启。重启后内存会话清空（访客需重新打开链接，未超 max_uses 时可用同一链接再次兑换）。
 - 管理 API：`GET /api/v1/shares`（返回 `{enabled, shares}`，无 token/哈希；viewer 可读）、`POST /api/v1/shares`（admin，body `{tunnel,label?,path_prefix?,ttl_secs,max_uses?}`，返回 `{share,url}`，url 仅此一次）、`POST /api/v1/shares/{id}/revoke`（admin）；viewer 写操作 403，未启用返回 501。审计 `share.create`/`share.revoke`/`share.redeem`（不记录 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。面板 **Shares** 页支持创建/复制一次性链接/列表/撤销。
@@ -201,7 +203,7 @@ strip_query = true        # 默认剥离 query string，仅记录 path
 - 启用时每个请求生成 16 hex `request_id`，覆盖/注入上游 `X-Request-Id` 并把同一值写入响应头（拒绝响应同样带）；`flow.relay` span 附带 `request_id` 属性；响应状态/Header 通过观察器解析（最多缓存 16 KiB 响应头，不改变转发字节），若 Inspector 开启则 HTTP/HTTPS 终结流走用户态 relay（跳过 splice 快路径，Linux kTLS 为 ktls_copy）。
 - API：`GET /api/v1/inspector/events?limit=100&before_id=&tunnel=&method=&status=&status_class=&decision=&search=`（viewer/admin 可读；limit 1..=500，默认 100；返回 `{enabled,max_events,stored_events,evicted_total,events}`，按 id 倒序，`search` 仅匹配 host/path）；`DELETE /api/v1/inspector/events`（admin 清空并写 `inspector.clear` 审计，viewer 403，未启用 501）。
 - 状态/指标：`/api/v1/system.inspector`（enabled/max_events/stored_events/evicted_total）与 System 页「请求观测 Inspector」卡片；Prometheus `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`、`intrax_inspector_enabled`、`intrax_inspector_stored_events`、`intrax_inspector_events_evicted_total`；OTLP 同步导出 `intrax.inspector.*`/`intrax.http.*`/`intrax.share.*` 指标与 `flow.relay` `request_id` 属性。面板 **Inspector** 页支持过滤/搜索/暂停刷新/详情 Sheet（脱敏 Header、字节、耗时、request_id）与 admin 清空。
-- 安全提示：Inspector 事件可能包含 URL path 与客户端 IP；生产环境请限制面板访问并仅在需要时开启。分享 token 仅出现在兑换 URL 中，Inspector 对 `/.well-known/intrax/share/` 路径统一记录为 `<redacted>`，不会把 token 写入事件/日志/指标。
+- 安全提示：Inspector 事件可能包含 URL path 与客户端 IP；生产环境请限制面板访问并仅在需要时开启。分享 token 仅出现在兑换 URL 中，Inspector 对 `/.well-known/intrax/share/`（含 `<tunnel-prefix>` 下的相对保留路径）统一记录为 `<redacted>`，OIDC 保留路径同理，不会把 token/code/state 写入事件/日志/指标。
 
 ### 完整 HTTP/1.1 终结代理、路径/通配符路由与 Header 策略（v0.10，默认生效于终结路径）
 
@@ -246,20 +248,20 @@ max_sessions = 10000                          # 100..=100000
 cookie_secure = "auto"                        # auto | always | never
 
 [access.tunnels."https:app.example.com"]
-require_oidc = true                           # 需 oidc.enabled=true；不支持路径前缀隧道
+require_oidc = true                           # 需 oidc.enabled=true；支持根/路径前缀/通配符隧道
 ```
 
-- 登录流程（保留命名空间 `/.well-known/intrax/oidc/`，仅对 `require_oidc=true` 隧道拦截；Inspector 中路径脱敏为 `/.well-known/intrax/oidc/<redacted>`，永不记录 code/state/token）：
-  1. 未认证的普通请求（无有效 `intrax_oidc` Cookie）→ `302` 跳转 `/.well-known/intrax/oidc/login?next=<原相对路径+query>`（`Cache-Control: no-store`；`next` 仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/`#`）。
-  2. `GET /.well-known/intrax/oidc/login`：懒加载并缓存 Discovery（1 小时），生成一次性随机 `state`/`nonce`/PKCE `verifier`（S256），302 跳转 IdP `authorization_endpoint`（`response_type=code`、`client_id`、`redirect_uri={scheme}://{Host}/.well-known/intrax/oidc/callback`、`scope`、`state`、`nonce`、`code_challenge`/`code_challenge_method=S256`）。pending state 仅内存、TTL 300 秒、容量 4096、一次性使用。
-  3. `GET /.well-known/intrax/oidc/callback?code=&state=`：校验 state/nonce；向 `token_endpoint` 以 `application/x-www-form-urlencoded` + PKCE `code_verifier` 交换（配置 `client_secret_env` 时使用 HTTP Basic `client_id:secret`；`client_secret_env` 必须在服务端进程环境变量中存在）；校验 `id_token` JWT 签名（JWKS 缓存 1 小时，未知 kid 强制刷新一次）与 claims：`iss`（去尾斜杠等于配置）、`aud` 包含 `client_id`、`exp` 未过期（60s 时钟偏差）、`nbf` 未到未来、`nonce` 等于本次、`sub` 非空；算法白名单 `RS256/RS384/RS512/ES256/ES384/EdDSA`（拒绝 `none`/`HS*`）。
+- 登录流程（保留命名空间 `<tunnel-prefix>/.well-known/intrax/oidc/`，仅对 `require_oidc=true` 隧道拦截；根隧道前缀为空即 `/.well-known/intrax/oidc/`；Inspector 中路径脱敏为 `<tunnel-prefix>/.well-known/intrax/oidc/<redacted>`，永不记录 code/state/token）：
+  1. 未认证的普通请求（无有效 `intrax_oidc` Cookie）→ `302` 跳转 `<tunnel-prefix>/.well-known/intrax/oidc/login?next=<原相对路径+query>`（`Cache-Control: no-store`；`next` 仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/`#`，且必须位于隧道路径前缀内；未提供时默认跳转隧道前缀或 `/`）。
+  2. `GET <tunnel-prefix>/.well-known/intrax/oidc/login`：懒加载并缓存 Discovery（1 小时），生成一次性随机 `state`/`nonce`/PKCE `verifier`（S256），302 跳转 IdP `authorization_endpoint`（`response_type=code`、`client_id`、`redirect_uri={scheme}://{Host}<tunnel-prefix>/.well-known/intrax/oidc/callback`、`scope`、`state`、`nonce`、`code_challenge`/`code_challenge_method=S256`）。pending state 仅内存、TTL 300 秒、容量 4096、一次性使用。
+  3. `GET <tunnel-prefix>/.well-known/intrax/oidc/callback?code=&state=`：校验 state/nonce 与回调所属隧道；向 `token_endpoint` 以 `application/x-www-form-urlencoded` + PKCE `code_verifier` 交换（配置 `client_secret_env` 时使用 HTTP Basic `client_id:secret`；`client_secret_env` 必须在服务端进程环境变量中存在）；校验 `id_token` JWT 签名（JWKS 缓存 1 小时，未知 kid 强制刷新一次）与 claims：`iss`（去尾斜杠等于配置）、`aud` 包含 `client_id`、`exp` 未过期（60s 时钟偏差）、`nbf` 未到未来、`nonce` 等于本次、`sub` 非空；算法白名单 `RS256/RS384/RS512/ES256/ES384/EdDSA`（拒绝 `none`/`HS*`）。
   4. 白名单：`allowed_emails`/`allowed_domains`/`allowed_groups` 各自非空时均须匹配（多白名单之间为 AND；同列表内任一匹配）；`email` 缺失时邮箱/域名白名单判定失败。组来自 `groups_claim`（字符串或字符串数组，支持点路径）。
-  5. 成功创建随机 256-bit 内存会话（上限 `max_sessions`，过期清理；满返回 503），`302` 跳回 `next` 并 `Set-Cookie: intrax_oidc=<sid>; Path=/; HttpOnly; SameSite=Lax; Max-Age=<ttl>[; Secure]`（`cookie_secure` 同分享策略）。
+  5. 成功创建随机 256-bit 内存会话（上限 `max_sessions`，过期清理；满返回 503），`302` 跳回 `next` 并 `Set-Cookie: intrax_oidc=<sid>; Path=/; HttpOnly; SameSite=Lax; Max-Age=<ttl>[; Secure]`（`cookie_secure` 同分享策略）。已认证请求向上游注入可信身份头 `X-Intrax-Oidc-Subject`、`X-Intrax-Oidc-Email`（有邮箱时）、`X-Intrax-Oidc-Groups`（逗号连接，有组时）：访客传入的同名/任意 `X-Intrax-Oidc-*` 头始终剥离，Header 策略禁止设置或移除这些头；仅注入可打印 ASCII 且非空值（非法/非 ASCII 值对应头跳过，不产生非法 Header）。
   6. 失败返回通用状态（400 state/code/参数错误；401 token 无效/验签失败；403 白名单拒绝；429 失败限速；502 IdP Discovery/JWKS/Token 失败；503 容量满）；不向访客回显 IdP/令牌细节。回调按来源 IP 限速：60 秒内 20 次失败封禁 60 秒。
-- `GET /.well-known/intrax/oidc/logout`：删除当前 Cookie 对应会话并下发 `intrax_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax[; Secure]`，返回 200。
-- 检查顺序：Share 在 OIDC 之前；同时配置 `require_share` 与 `require_oidc` 时两个会话都必须具备，但 `/.well-known/intrax/share/*` 与 `/.well-known/intrax/oidc/*` 彼此豁免（先兑换分享链接、再完成 OIDC 登录）；`require_oidc` 支持根精确 host 与通配符 host 隧道（回调按请求 Host 生成），不支持路径前缀隧道（配置校验拒绝）；HTTPS 透传不支持 OIDC。
+- `GET <tunnel-prefix>/.well-known/intrax/oidc/logout`：删除当前 Cookie 对应会话并下发 `intrax_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax[; Secure]`，返回 200。
+- 检查顺序：Share 在 OIDC 之前；同时配置 `require_share` 与 `require_oidc` 时两个会话都必须具备，但 `<tunnel-prefix>/.well-known/intrax/share/*` 与 `<tunnel-prefix>/.well-known/intrax/oidc/*` 彼此豁免（先兑换分享链接、再完成 OIDC 登录）；`require_oidc` 支持根精确、路径前缀与通配符 host 隧道（回调按请求 Host 与隧道路径前缀生成）；HTTPS 透传不支持 OIDC。
 - 面板/API/观测：`/api/v1/system.oidc` 返回 `{enabled,issuer_url,client_id,client_secret_configured,scopes,allowed_emails,allowed_domains,allowed_groups,groups_claim,active_sessions,max_sessions,session_ttl_secs,cookie_secure}`（不返回 secret）；System 页「访客 OIDC/SSO」卡片；Prometheus `intrax_oidc_enabled`、`intrax_oidc_sessions_active`、`intrax_oidc_logins_total{result="ok|denied|error|rate_limited"}` 并同步 OTLP `intrax.oidc.*`；审计 `oidc.login`（ok/denied，detail 含 client_ip/email/sub 或 reason，不含 token/code/secret）、`oidc.logout`、`oidc.metadata_error`（Discovery/JWKS/Token 拉取失败，同时触发告警）。会话仅存内存，重启后需重新登录；不请求 refresh token，会话有效期仅由 `session_ttl_secs` 控制（不随 ID Token exp 自动失效）；仅支持单 IdP；不实现 RP-initiated end_session 跳转。
-- 部署提示：在 IdP 为每个访问主机登记回调地址 `<scheme>://<tunnel-host>/.well-known/intrax/oidc/callback`（通配符隧道需登记通配符/对应子域回调）；`issuer_url` 使用 HTTPS（`http://` 仅允许 loopback 用于本地测试）；`client_secret_env` 仅存环境变量名，避免把密钥写入配置文件/仓库；公共 PKCE 客户端可不配 secret。
+- 部署提示：在 IdP 为每个访问主机/路径登记回调地址 `<scheme>://<tunnel-host><tunnel-prefix>/.well-known/intrax/oidc/callback`（路径前缀隧道含前缀，如 `https://app.example.com/docs/.well-known/intrax/oidc/callback`；通配符隧道需登记通配符/对应子域回调）；`issuer_url` 使用 HTTPS（`http://` 仅允许 loopback 用于本地测试）；`client_secret_env` 仅存环境变量名，避免把密钥写入配置文件/仓库；公共 PKCE 客户端可不配 secret。
 
 ### 数据面多路复用（v0.7，可选，默认关闭）
 
@@ -701,7 +703,9 @@ curl -s -H "Authorization: Bearer <token>" \
 | 路径/通配符路由 404 或命中错误隧道 | 精确 host 优先于通配符，精确 host 存在但路径不匹配不会回退通配符；路径前缀按段边界且区分大小写（`/docs` 不匹配 `/docs2`）；通配符 `*.example.com` 不匹配裸域；HTTP/HTTPS 路由按端口隔离；访问规则/分享键需使用完整 metrics id（如 `http:app.example.com/docs`） |
 | OIDC 登录 400/401/403/502/429 | 400：state 过期/重放、`next` 非法、缺少 code/state 或 IdP 返回 error；401：ID Token 验签/iss/aud/exp/nonce 失败或 token endpoint 拒绝（检查 `client_secret_env` 环境变量、client_id 与 PKCE）；403：邮箱/域名/组白名单不匹配；502：Discovery/JWKS/Token 拉取失败（查看 `oidc.metadata_error` 审计/告警与 `/api/v1/system.oidc`）；429：失败过多等待 `Retry-After`；确认 IdP 登记了 `<scheme>://<host>/.well-known/intrax/oidc/callback` |
 | OIDC 始终跳转登录/会话失效 | 会话仅存内存：服务端重启后需重新登录；超过 `session_ttl_secs` 或点击 logout 后失效；Cookie 为 host-only，访问不同域名需分别登录；ID Token 校验通过后不再逐请求回源 IdP |
-| 分享/OIDC 配置校验失败 | `require_share` 仅支持根精确 host 隧道（路径前缀/通配符拒绝）；`require_oidc` 不支持路径前缀隧道（支持根精确/通配符）；两者同时启用时两个 Cookie 都需具备，保留路径彼此豁免 |
+| 分享/OIDC 配置校验失败 | `require_share` 支持根精确与路径前缀隧道（通配符拒绝，需具体主机）；`require_oidc` 支持根精确/路径前缀/通配符；两者同时启用时两个 Cookie 都需具备，带隧道前缀的保留路径彼此豁免；`path_prefix` 输入必须位于隧道路径前缀内 |
+| 分享链接端口/路径不对 | 确认隧道 domain 是否含路径前缀（保留路径为 `<prefix>/.well-known/intrax/share/<token>`）；非 80/443 端口请配置 `[share] public_http_port`/`public_https_port`；反向代理场景同时核对公开主机/端口与 Host 头 |
+| 上游看不到 OIDC 用户信息 | 确认隧道启用 `require_oidc=true` 且访问带有效 `intrax_oidc` 会话；注入头为 `X-Intrax-Oidc-Subject/Email/Groups`，访客伪造值会被剥离；subject/email/groups 仅可打印 ASCII 值注入（非 ASCII 跳过）；Header 策略不能设置/移除这些头 |
 
 ## 7. 安全建议
 
@@ -712,7 +716,8 @@ curl -s -H "Authorization: Bearer <token>" \
 - 启用 `[telemetry]` 时仅向受信任的 collector 发送数据（HTTPS endpoint 校验系统根证书，不提供跳过验证选项）；导出仅包含脱敏指标/属性，不包含 token、证书或私钥。
 - 分享链接 Token 相当于临时访问凭据：仅在创建时显示一次，按需设置较短 TTL 与 `max_uses`，通过 HTTPS 发送并避免在不可信日志/聊天中留存；泄露或不再需要时立即在面板/CLI 撤销。`shares.json` 权限 0600，仅保存 token 哈希。
 - Inspector 默认不捕获 Header、不捕获 query、永不保存正文；如开启 `capture_headers=true` 或 `strip_query=false`，请确认面板访问者可信并适配隐私要求。事件仅存内存，清空操作由 admin 执行并审计。
-- 启用 OIDC 时保持 `issuer_url` 为 HTTPS（仅 loopback 测试允许 `http://`），在 IdP 严格登记回调地址；client secret 只通过 `client_secret_env` 指向环境变量提供，不写入配置/仓库/日志；白名单遵循最小权限；会话 Cookie 为 HttpOnly/SameSite=Lax，HTTPS 终结请使用 `cookie_secure="auto"` 或 `"always"`；logout 仅清理本服务会话，如需同时退出 IdP 请在 IdP 侧配置。
+- 启用 OIDC 时保持 `issuer_url` 为 HTTPS（仅 loopback 测试允许 `http://`），在 IdP 严格登记回调地址；client secret 只通过 `client_secret_env` 指向环境变量提供，不写入配置/仓库/日志；白名单遵循最小权限；会话 Cookie 为 HttpOnly/SameSite=Lax，HTTPS 终结请使用 `cookie_secure="auto"` 或 `"always"`；logout 仅清理本服务会话，如需同时退出 IdP 请在 IdP 侧配置。上游只应通过 `X-Intrax-Oidc-*` 头信任经服务端校验的身份，且要求上游不可被访客直连；Header 值仅注入可打印 ASCII，其他字符跳过以避免头注入。
+- 使用 `[share] public_http_port/public_https_port` 时请确认对外真实端口与防火墙/反代一致，避免生成指向错误端口的凭据链接；分享 `path_prefix` 越窄越安全。
 - HTTP 终结复用访客连接时每个请求都会重新验证会话/策略；不要依赖上游连接复用传递认证状态（上游每请求独立连接且 `Connection: close`）。Header 策略可能影响缓存/安全策略，请避免注入不可信值并在变更后重载/验证。
 - 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换；证书内容替换后 SIGHUP/reload 即可热更新（TCP/HTTPS/QUIC 均支持，旧连接保持），证书路径变更需重启。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。

@@ -332,6 +332,7 @@ async fn share_link_redemption_session_and_revoke_e2e() {
     session_ttl_secs: 300,
     max_sessions: 100,
     cookie_secure: intrax_core::config::CookieSecureMode::Auto,
+    ..ShareConfig::default()
   };
   let service = Arc::new(ShareService::open(share_cfg.clone()).unwrap());
   let created = service

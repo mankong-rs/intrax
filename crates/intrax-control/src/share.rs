@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use intrax_core::config::ShareConfig;
 use intrax_core::constant_time_eq;
+use intrax_core::tunnel::{DomainRoute, parse_domain_route};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -69,23 +70,38 @@ fn now_system_unix() -> u64 {
     .unwrap_or(0)
 }
 
-/// 校验隧道 metrics id 属于 HTTP/HTTPS（分享仅支持可解析 HTTP 的终结隧道）。
-pub fn validate_share_tunnel(tunnel: &str) -> Result<(), String> {
-  let Some((scheme, host)) = tunnel.split_once(':') else {
+fn parse_share_tunnel(tunnel: &str) -> Result<(&str, DomainRoute), String> {
+  let Some((scheme, rest)) = tunnel.split_once(':') else {
     return Err("share tunnel must be http:<domain> or https:<domain>".into());
   };
   if scheme != "http" && scheme != "https" {
     return Err("share tunnel must be http:<domain> or https:<domain>".into());
   }
-  if host.is_empty()
-    || host.len() > 253
-    || host
-      .chars()
-      .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '*')
-  {
-    return Err("share tunnel must be an exact host root route (no wildcard/path prefix)".into());
+  if rest.is_empty() || rest.len() > 512 {
+    return Err("share tunnel has invalid domain".into());
   }
-  Ok(())
+  let route =
+    parse_domain_route(rest).map_err(|_| "share tunnel has invalid domain".to_string())?;
+  if route.is_wildcard() {
+    return Err(
+      "share tunnel must not use wildcard domain (share links require a concrete host)".into(),
+    );
+  }
+  Ok((scheme, route))
+}
+
+/// 校验隧道 metrics id 属于 HTTP/HTTPS 终结精确 host 隧道（可选路径前缀；不支持通配符）。
+pub fn validate_share_tunnel(tunnel: &str) -> Result<(), String> {
+  parse_share_tunnel(tunnel).map(|_| ())
+}
+
+/// 从 HTTP/HTTPS metrics id 提取路径前缀（如 `http:app.example.com/docs` → `/docs`）。
+pub(crate) fn tunnel_path_prefix(tunnel: &str) -> Option<String> {
+  let (scheme, rest) = tunnel.split_once(':')?;
+  if scheme != "http" && scheme != "https" {
+    return None;
+  }
+  parse_domain_route(rest).ok().and_then(|r| r.path_prefix)
 }
 
 /// 分享链接触发路径（保留命名空间 `/.well-known/intrax/share/<token>`）。
@@ -359,17 +375,20 @@ fn read_shares_file(path: &Path) -> Result<SharesFile, String> {
 
 fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
   use std::io::Write;
+  static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
   let dir = path.parent().unwrap_or_else(|| Path::new("."));
   if !dir.as_os_str().is_empty() {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
   }
+  let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
   let tmp = dir.join(format!(
-    ".shares.json.{}.{}.tmp",
+    ".shares.json.{}.{}.{}.tmp",
     std::process::id(),
     SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map(|d| d.as_nanos())
-      .unwrap_or(0)
+      .unwrap_or(0),
+    seq
   ));
   {
     let mut opts = std::fs::OpenOptions::new();
@@ -598,7 +617,8 @@ impl ShareService {
     if !self.cfg.enabled {
       return Err("share not enabled".into());
     }
-    validate_share_tunnel(&input.tunnel)?;
+    let (scheme, route) = parse_share_tunnel(&input.tunnel)?;
+    let normalized_tunnel = format!("{scheme}:{}", route.route_domain());
     if input.ttl_secs == 0 || input.ttl_secs > self.cfg.max_ttl_secs {
       return Err(format!(
         "ttl_secs must be 1..={} (share.max_ttl_secs)",
@@ -615,6 +635,14 @@ impl ShareService {
       return Err("label must be <=128 chars without control characters".into());
     }
     let path_prefix = normalize_share_path_prefix(input.path_prefix.as_deref())?;
+    if let Some(prefix) = &path_prefix
+      && !path_within_prefix(route.path_prefix.as_deref(), prefix)
+    {
+      return Err(format!(
+        "path_prefix must be within tunnel path prefix {}",
+        route.path_prefix.as_deref().unwrap_or("/")
+      ));
+    }
     if input.created_by.is_empty() || input.created_by.len() > 128 {
       return Err("created_by must be 1..=128 chars".into());
     }
@@ -631,21 +659,24 @@ impl ShareService {
         break candidate;
       }
     };
-    let host = input
-      .tunnel
-      .split_once(':')
-      .map(|(_, h)| h)
-      .unwrap_or_default();
-    let scheme = if input.tunnel.starts_with("https:") {
-      "https"
+    let public_port = if scheme == "https" {
+      self.cfg.public_https_port
     } else {
-      "http"
+      self.cfg.public_http_port
     };
-    let base = format!("{scheme}://{host}{SHARE_PATH_PREFIX}{token}");
-    let url = base;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port_suffix = match public_port {
+      Some(port) if port != default_port => format!(":{port}"),
+      _ => String::new(),
+    };
+    let tunnel_prefix = route.path_prefix.as_deref().unwrap_or("");
+    let url = format!(
+      "{scheme}://{}{port_suffix}{tunnel_prefix}{SHARE_PATH_PREFIX}{token}",
+      route.host
+    );
     let record = ShareRecord {
       id: id.clone(),
-      tunnel: input.tunnel.clone(),
+      tunnel: normalized_tunnel,
       label: label.clone(),
       path_prefix: path_prefix.clone(),
       token_sha256: token_hash,
@@ -800,15 +831,23 @@ impl ShareService {
       self.record_failure();
       return Err(RedeemError::Gone);
     }
+    let tunnel_prefix = tunnel_path_prefix(tunnel);
     let redirect_to = match requested_next {
       Some(next) => {
         let path = next.split('?').next().unwrap_or(next);
-        if !next.starts_with('/') || !path_within_prefix(rec.path_prefix.as_deref(), path) {
+        if !next.starts_with('/')
+          || !path_within_prefix(rec.path_prefix.as_deref(), path)
+          || !path_within_prefix(tunnel_prefix.as_deref(), path)
+        {
           return Err(RedeemError::InvalidTarget);
         }
         next.to_string()
       }
-      None => rec.path_prefix.clone().unwrap_or_else(|| "/".into()),
+      None => rec
+        .path_prefix
+        .clone()
+        .or_else(|| tunnel_prefix.clone())
+        .unwrap_or_else(|| "/".into()),
     };
     Self::purge_expired_sessions(&mut st, now);
     if st.sessions.len() >= self.cfg.max_sessions {
@@ -884,7 +923,9 @@ impl ShareService {
       st.sessions.remove(session_id);
       return false;
     };
-    path_within_prefix(share.path_prefix.as_deref(), path)
+    let tunnel_prefix = tunnel_path_prefix(tunnel);
+    path_within_prefix(tunnel_prefix.as_deref(), path)
+      && path_within_prefix(share.path_prefix.as_deref(), path)
   }
 
   pub fn session_count(&self, now: u64) -> usize {
@@ -1028,6 +1069,7 @@ mod tests {
       session_ttl_secs: 300,
       max_sessions: 100,
       cookie_secure: intrax_core::config::CookieSecureMode::Auto,
+      ..ShareConfig::default()
     }
   }
 
@@ -1140,14 +1182,151 @@ mod tests {
     assert!(svc.create(input("tcp:2222"), 100).is_err());
     assert!(svc.create(input("https:"), 100).is_err());
     assert!(svc.create(input("https:*.example.com"), 100).is_err());
+    let docs = svc
+      .create(input("https:app.example.com/docs"), 100)
+      .unwrap();
     assert!(
-      svc
-        .create(input("https:app.example.com/docs"), 100)
-        .is_err()
+      docs
+        .url
+        .starts_with("https://app.example.com/docs/.well-known/intrax/share/")
     );
     let mut too_long = input("https:app.example.com");
     too_long.ttl_secs = 3601;
     assert!(svc.create(too_long, 100).is_err());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn path_prefix_tunnel_share_url_and_redirect() {
+    let path = tmp_path("tunnel-prefix").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let mut unlimited = input("https:app.example.com/docs");
+    unlimited.max_uses = None;
+    let created = svc.create(unlimited, 100).unwrap();
+    assert!(
+      created
+        .url
+        .starts_with("https://app.example.com/docs/.well-known/intrax/share/")
+    );
+    let token = created.url.rsplit('/').next().unwrap().to_string();
+    let out = svc
+      .redeem(&token, "https:app.example.com/docs", None, 101)
+      .unwrap();
+    assert_eq!(out.redirect_to, "/docs");
+    assert!(svc.validate_session(&out.session_id, "https:app.example.com/docs", "/docs", 102));
+    assert!(svc.validate_session(
+      &out.session_id,
+      "https:app.example.com/docs",
+      "/docs/a",
+      102
+    ));
+    assert!(!svc.validate_session(&out.session_id, "https:app.example.com/docs", "/other", 102));
+    assert!(!svc.validate_session(&out.session_id, "https:app.example.com/docs", "/docs2", 102));
+    let out2 = svc
+      .redeem(
+        &token,
+        "https:app.example.com/docs",
+        Some("/docs/a?q=1"),
+        103,
+      )
+      .unwrap();
+    assert_eq!(out2.redirect_to, "/docs/a?q=1");
+    assert_eq!(
+      svc
+        .redeem(&token, "https:app.example.com/docs", Some("/other"), 104)
+        .unwrap_err(),
+      RedeemError::InvalidTarget
+    );
+
+    let mut scoped = input("https:app.example.com/docs");
+    scoped.max_uses = None;
+    scoped.path_prefix = Some("/docs/private".into());
+    let created2 = svc.create(scoped, 105).unwrap();
+    assert!(
+      created2
+        .url
+        .starts_with("https://app.example.com/docs/.well-known/intrax/share/")
+    );
+    let token2 = created2.url.rsplit('/').next().unwrap().to_string();
+    let out3 = svc
+      .redeem(&token2, "https:app.example.com/docs", None, 106)
+      .unwrap();
+    assert_eq!(out3.redirect_to, "/docs/private");
+    assert_eq!(
+      svc
+        .redeem(
+          &token2,
+          "https:app.example.com/docs",
+          Some("/docs/other"),
+          107
+        )
+        .unwrap_err(),
+      RedeemError::InvalidTarget
+    );
+    let out4 = svc
+      .redeem(
+        &token2,
+        "https:app.example.com/docs",
+        Some("/docs/private/x"),
+        108,
+      )
+      .unwrap();
+    assert!(svc.validate_session(
+      &out4.session_id,
+      "https:app.example.com/docs",
+      "/docs/private/x",
+      109
+    ));
+    assert!(!svc.validate_session(
+      &out4.session_id,
+      "https:app.example.com/docs",
+      "/docs/public",
+      109
+    ));
+
+    let mut outside = input("https:app.example.com/docs");
+    outside.path_prefix = Some("/other".into());
+    assert!(svc.create(outside, 110).is_err());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn share_url_uses_configured_public_ports() {
+    let path = tmp_path("public-port").join("shares.json");
+    let mut c = cfg(&path);
+    c.public_http_port = Some(18081);
+    c.public_https_port = Some(8443);
+    let svc = ShareService::open(c).unwrap();
+    let http = svc.create(input("http:app.example.com"), 100).unwrap();
+    assert!(
+      http
+        .url
+        .starts_with("http://app.example.com:18081/.well-known/intrax/share/")
+    );
+    let https = svc.create(input("https:app.example.com"), 101).unwrap();
+    assert!(
+      https
+        .url
+        .starts_with("https://app.example.com:8443/.well-known/intrax/share/")
+    );
+    drop(svc);
+
+    let mut defaults = cfg(&path);
+    defaults.public_http_port = Some(80);
+    defaults.public_https_port = Some(443);
+    let svc = ShareService::open(defaults).unwrap();
+    let http = svc.create(input("http:app.example.com"), 102).unwrap();
+    assert!(
+      http
+        .url
+        .starts_with("http://app.example.com/.well-known/intrax/share/")
+    );
+    let https = svc.create(input("https:app.example.com"), 103).unwrap();
+    assert!(
+      https
+        .url
+        .starts_with("https://app.example.com/.well-known/intrax/share/")
+    );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
   }
 

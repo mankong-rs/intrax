@@ -254,6 +254,10 @@ pub struct ShareToml {
   pub max_sessions: Option<usize>,
   #[serde(default)]
   pub cookie_secure: Option<String>,
+  #[serde(default)]
+  pub public_http_port: Option<u16>,
+  #[serde(default)]
+  pub public_https_port: Option<u16>,
 }
 
 fn parse_share(t: ShareToml) -> Result<ShareConfig, String> {
@@ -270,6 +274,8 @@ fn parse_share(t: ShareToml) -> Result<ShareConfig, String> {
     session_ttl_secs: t.session_ttl_secs.unwrap_or(d.session_ttl_secs),
     max_sessions: t.max_sessions.unwrap_or(d.max_sessions),
     cookie_secure,
+    public_http_port: t.public_http_port.or(d.public_http_port),
+    public_https_port: t.public_https_port.or(d.public_https_port),
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -1627,6 +1633,8 @@ public_port = 2222
       "[share]\nenabled = true\nsession_ttl_secs = 59\n",
       "[share]\nenabled = true\nmax_sessions = 99\n",
       "[share]\nenabled = true\ncookie_secure = \"bad\"\n",
+      "[share]\nenabled = true\npublic_http_port = 0\n",
+      "[share]\nenabled = true\npublic_https_port = 0\n",
       "[inspector]\nmax_events = 9\n",
       "[inspector]\nmax_events = 5001\n",
       "[access]\ntrusted_proxies = [\"not-a-cidr\"]\n",
@@ -1702,15 +1710,15 @@ public_port = 2222
         "expected error for {case}"
       );
     }
-    // require_oidc/require_share 不支持路径前缀隧道；require_share 不支持通配符隧道
+    // 路径前缀隧道支持 require_oidc/require_share；require_share 不支持通配符隧道
     let path_oidc = format!(
       "{SERVER_TOML}\n{oidc_block}[access.tunnels.\"http:app.example.com/docs\"]\nrequire_oidc = true\n"
     );
-    assert!(parse_server_toml(&path_oidc).is_err());
-    let share_prefix = format!(
-      "{SERVER_TOML}\n[share]\nenabled = true\n[access.tunnels.\"http:app.example.com/docs\"]\nrequire_share = true\n"
+    assert!(parse_server_toml(&path_oidc).is_ok());
+    let path_share_oidc = format!(
+      "{SERVER_TOML}\n{oidc_block}[share]\nenabled = true\n[access.tunnels.\"http:app.example.com/docs\"]\nrequire_share = true\nrequire_oidc = true\n"
     );
-    assert!(parse_server_toml(&share_prefix).is_err());
+    assert!(parse_server_toml(&path_share_oidc).is_ok());
     let share_wild = format!(
       "{SERVER_TOML}\n[share]\nenabled = true\n[access.tunnels.\"http:*.example.com\"]\nrequire_share = true\n"
     );
@@ -1719,6 +1727,12 @@ public_port = 2222
       "{SERVER_TOML}\n{oidc_block}[access.tunnels.\"http:*.example.com\"]\nrequire_oidc = true\n"
     );
     assert!(parse_server_toml(&oidc_wild).is_ok());
+    let share_path_public = format!(
+      "{SERVER_TOML}\n[share]\nenabled = true\npublic_http_port = 18081\npublic_https_port = 8443\n"
+    );
+    let (pcfg, _) = parse_server_toml(&share_path_public).unwrap();
+    assert_eq!(pcfg.share.public_http_port, Some(18081));
+    assert_eq!(pcfg.share.public_https_port, Some(8443));
   }
 
   #[test]
@@ -1741,6 +1755,7 @@ public_port = 2222
       "[access.tunnels.\"http:a\"]\nset_request_headers = { \"Host\" = \"evil\" }\n",
       "[access.tunnels.\"http:a\"]\nset_request_headers = { \"X-Forwarded-For\" = \"1.2.3.4\" }\n",
       "[access.tunnels.\"http:a\"]\nset_request_headers = { \"Connection\" = \"keep-alive\" }\n",
+      "[access.tunnels.\"http:a\"]\nset_request_headers = { \"X-Intrax-Oidc-Subject\" = \"admin\" }\n",
       "[access.tunnels.\"http:a\"]\nremove_request_headers = [\"x-request-id\"]\n",
       "[access.tunnels.\"http:a\"]\nset_response_headers = { \"Content-Length\" = \"0\" }\n",
       "[access.tunnels.\"http:a\"]\nset_response_headers = { \"X-Test\" = \"a\\nb\" }\n",

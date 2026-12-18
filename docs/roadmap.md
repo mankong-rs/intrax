@@ -140,7 +140,7 @@
 - **v0.10.0（已实现与验证）**：身份感知访客认证与完整 HTTP/1.1 终结代理，详见 [v0.10.0 设计](superpowers/specs/2026-12-18-v0.10-oidc-http-proxy-design.md) 与 [验证记录](experiments/2026-12-18-v0.10-oidc-http-proxy-validation.md)
   1. 完整 HTTP/1.1 keep-alive 终结代理：逐请求路由/鉴权/限速/分享/OIDC/Inspector，流式 CL/chunked 请求/响应体、`Expect: 100-continue`、`101`/WebSocket 透传；每上游请求独立 flow + `Connection: close`；HTTP/HTTPS 终结统一用户态转发；
   2. 路径前缀/通配符路由：`app.example.com/docs`、`*.example.com`，精确 host/最长前缀/最长后缀优先级，http/https 端口隔离；`[access.tunnels]` 请求/响应 Header 增删策略与严格校验；`require_share` 根精确 host、`require_oidc` 不支持路径前缀的限制写入校验；
-  3. 访客 OIDC/SSO：`[oidc]` Authorization Code + PKCE、Discovery/JWKS 缓存、RS/ES/EdDSA ID Token 验签、邮箱/域名/组白名单、内存会话 Cookie、保留端点/审计/指标/System 卡片；协议保持 v1.3；
+  3. 访客 OIDC/SSO：`[oidc]` Authorization Code + PKCE、Discovery/JWKS 缓存、RS/ES/EdDSA ID Token 验签、邮箱/域名/组白名单、内存会话 Cookie、上游可信身份头（`X-Intrax-Oidc-*`）、保留端点/审计/指标/System 卡片；协议保持 v1.3；分享/OIDC 保留端点支持路径前缀隧道，分享链接支持公开端口配置；
   4. 面板 Inspector 精确状态码过滤/JSON-CSV 导出、System OIDC 卡片与客户端 Tunnels 路由提示。
 - **v0.11+ 候选**：HTTP/2/gRPC 终结与上游连接复用、隧道 `group` 多客户端负载均衡/健康检查、客户端 enrollment/证书自动轮换、管理员 OIDC/RBAC/作用域 token、分享 passcode/二维码与路径前缀隧道支持、Inspector 实时流/正文 opt-in/重放、ACME DNS-01 通配符、多边缘与远程客户管理；完整差距矩阵与优先级见 [v0.10 竞品差距分析与规划参考](superpowers/specs/2026-12-18-v0.10-competitor-gap-analysis.md)。
 

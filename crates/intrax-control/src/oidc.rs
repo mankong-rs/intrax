@@ -19,7 +19,7 @@ use crate::alerts::{Alert, AlertDispatcher};
 use crate::audit::{AuditEvent, AuditLog};
 use crate::jwt::{self, Jwks, JwtError};
 use crate::outbound_http;
-use crate::share::validate_next_path;
+use crate::share::{path_within_prefix, tunnel_path_prefix, validate_next_path};
 
 pub const OIDC_COOKIE_NAME: &str = "intrax_oidc";
 pub const OIDC_PATH_PREFIX: &str = "/.well-known/intrax/oidc";
@@ -155,7 +155,16 @@ struct PendingLogin {
 struct OidcSession {
   subject: String,
   email: Option<String>,
+  groups: Vec<String>,
   expires_at: u64,
+}
+
+/// 已认证访客身份（用于注入上游可信身份头）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIdentity {
+  pub subject: String,
+  pub email: Option<String>,
+  pub groups: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -502,6 +511,7 @@ impl OidcService {
       OidcSession {
         subject: subject.to_string(),
         email: None,
+        groups: Vec::new(),
         expires_at,
       },
     );
@@ -723,13 +733,17 @@ impl OidcService {
     if !self.enabled() {
       return Err(OidcError::Disabled);
     }
-    let default_next = tunnel
-      .split_once(':')
-      .map(|(_, h)| h)
-      .and_then(|h| h.split_once('/').map(|(_, p)| format!("/{p}")))
-      .unwrap_or_else(|| "/".to_string());
+    let tunnel_prefix = tunnel_path_prefix(tunnel);
+    let default_next = tunnel_prefix.clone().unwrap_or_else(|| "/".to_string());
     let next = match next {
-      Some(n) => validate_next_path(n).map_err(|_| OidcError::BadRequest("invalid_next"))?,
+      Some(n) => {
+        let valid = validate_next_path(n).map_err(|_| OidcError::BadRequest("invalid_next"))?;
+        let path = valid.split('?').next().unwrap_or(&valid);
+        if !path_within_prefix(tunnel_prefix.as_deref(), path) {
+          return Err(OidcError::BadRequest("invalid_next"));
+        }
+        valid
+      }
       None => default_next,
     };
     let redirect_host =
@@ -748,7 +762,10 @@ impl OidcService {
     let nonce = random_token(32).map_err(|_| OidcError::Capacity)?;
     let verifier = random_token(64).map_err(|_| OidcError::Capacity)?;
     let challenge = sha256_b64(verifier.as_bytes());
-    let redirect_uri = format!("{scheme}://{redirect_host}{OIDC_CALLBACK_PATH}");
+    let redirect_uri = format!(
+      "{scheme}://{redirect_host}{}{OIDC_CALLBACK_PATH}",
+      tunnel_prefix.as_deref().unwrap_or("")
+    );
     self.insert_pending(
       state_token.clone(),
       PendingLogin {
@@ -921,7 +938,7 @@ impl OidcService {
       validate_claims(&self.cfg, &verified.claims, &pending.nonce, now).map_err(&fail)?;
     let subject = verified_claims.subject;
     let email = verified_claims.email;
-    let _groups = verified_claims.groups;
+    let groups = verified_claims.groups;
 
     // 创建会话（有界，清理过期）。
     let session_id = random_token(SESSION_ID_LEN).map_err(|_| fail(OidcError::Capacity))?;
@@ -935,6 +952,7 @@ impl OidcService {
       OidcSession {
         subject: subject.clone(),
         email: email.clone(),
+        groups,
         expires_at: now.saturating_add(self.cfg.session_ttl_secs),
       },
     );
@@ -1011,19 +1029,28 @@ impl OidcService {
     }
   }
 
-  pub fn validate_session(&self, session_id: &str, now: u64) -> bool {
+  pub fn session_identity(&self, session_id: &str, now: u64) -> Option<SessionIdentity> {
     if session_id.is_empty() {
-      return false;
+      return None;
     }
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
     let valid = st
       .sessions
       .get(session_id)
-      .is_some_and(|s| s.expires_at > now);
-    if !valid {
+      .filter(|s| s.expires_at > now)
+      .map(|s| SessionIdentity {
+        subject: s.subject.clone(),
+        email: s.email.clone(),
+        groups: s.groups.clone(),
+      });
+    if valid.is_none() {
       st.sessions.remove(session_id);
     }
     valid
+  }
+
+  pub fn validate_session(&self, session_id: &str, now: u64) -> bool {
+    self.session_identity(session_id, now).is_some()
   }
 
   pub fn logout(&self, session_id: &str, peer_ip: IpAddr, now: u64) -> bool {
@@ -1217,6 +1244,10 @@ mod tests {
     svc.insert_test_session("s1", "alice", 1_000);
     assert_eq!(svc.status_snapshot().active_sessions, 1);
     assert!(svc.validate_session("s1", 999));
+    let ident = svc.session_identity("s1", 999).unwrap();
+    assert_eq!(ident.subject, "alice");
+    assert_eq!(ident.email, None);
+    assert!(ident.groups.is_empty());
     assert!(!svc.validate_session("s1", 1_000));
     assert_eq!(svc.status_snapshot().active_sessions, 0);
 
@@ -1294,7 +1325,7 @@ mod tests {
         .await,
       Err(OidcError::BadRequest("invalid_host"))
     ));
-    // 默认 next 对路径隧道回到其前缀
+    // 路径前缀隧道：回调 URI 含前缀、默认 next 回到前缀、next 不得越出前缀
     let url = svc
       .begin_login(
         "http:app.example.com/docs",
@@ -1307,6 +1338,35 @@ mod tests {
       .unwrap();
     let parsed = parse_query_map(url.split_once('?').map(|(_, q)| q));
     assert_eq!(parsed.get("state").map(|s| !s.is_empty()), Some(true));
+    assert_eq!(
+      parsed.get("redirect_uri").map(String::as_str),
+      Some("http://app.example.com/docs/.well-known/intrax/oidc/callback")
+    );
+    assert!(
+      svc
+        .begin_login(
+          "http:app.example.com/docs",
+          "http",
+          "app.example.com",
+          Some("/docs/private?x=1"),
+          now,
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(
+      svc
+        .begin_login(
+          "http:app.example.com/docs",
+          "http",
+          "app.example.com",
+          Some("/other"),
+          now,
+        )
+        .await
+        .unwrap_err(),
+      OidcError::BadRequest("invalid_next")
+    );
     task.abort();
   }
 }

@@ -12,12 +12,12 @@ use crate::http_proxy::ParsedRequest;
 use crate::inspector::{Inspector, RequestMeta, generate_request_id, parse_headers_from_head};
 use crate::oidc::{
   self, OIDC_CALLBACK_PATH, OIDC_COOKIE_NAME, OIDC_LOGIN_PATH, OIDC_LOGOUT_PATH, OidcError,
-  is_oidc_reserved_path, redact_oidc_path,
+  SessionIdentity, is_oidc_reserved_path,
 };
 use crate::server::{ServerCore, metrics_id};
 use crate::share::{
   RedeemError, SHARE_COOKIE_NAME, ShareService, cookie_value, is_share_reserved_path,
-  parse_next_path, redact_share_path, share_token_from_path,
+  parse_next_path, path_within_prefix, share_token_from_path, tunnel_path_prefix,
 };
 
 pub(crate) struct ForwardPlan {
@@ -177,16 +177,59 @@ impl EvalContext<'_> {
   }
 }
 
+fn redact_reserved_in_path(path: &str) -> Option<String> {
+  if let Some(idx) = path.find("/.well-known/intrax/share/") {
+    return Some(format!(
+      "{}/.well-known/intrax/share/<redacted>",
+      &path[..idx]
+    ));
+  }
+  if let Some(idx) = path.find("/.well-known/intrax/oidc") {
+    let end = idx + "/.well-known/intrax/oidc".len();
+    if path.len() == end || path.as_bytes().get(end) == Some(&b'/') {
+      return Some(format!(
+        "{}/.well-known/intrax/oidc/<redacted>",
+        &path[..idx]
+      ));
+    }
+  }
+  None
+}
+
 fn recorded_path_and_query(path: &str, target: &str, strip_query: bool) -> (String, bool) {
-  if is_share_reserved_path(path) {
-    (redact_share_path(path), true)
-  } else if is_oidc_reserved_path(path) {
-    (redact_oidc_path(path), true)
+  if let Some(redacted) = redact_reserved_in_path(path) {
+    (redacted, true)
   } else if strip_query {
     (path.to_string(), true)
   } else {
     (target.to_string(), false)
   }
+}
+
+fn relative_tunnel_path<'a>(prefix: Option<&str>, path: &'a str) -> Option<&'a str> {
+  match prefix {
+    None => Some(path),
+    Some(prefix) => {
+      if path == prefix {
+        Some("/")
+      } else {
+        path
+          .strip_prefix(prefix)
+          .filter(|rest| rest.starts_with('/'))
+      }
+    }
+  }
+}
+
+fn safe_identity_header(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty()
+    || trimmed.len() > 1024
+    || !trimmed.bytes().all(|b| (0x20..0x7f).contains(&b))
+  {
+    return None;
+  }
+  Some(trimmed.to_string())
 }
 
 fn request_meta(
@@ -276,6 +319,7 @@ fn build_upstream_head(
   client_ip: &str,
   proto: &str,
   request_id: Option<&str>,
+  identity: Option<&SessionIdentity>,
 ) -> Vec<u8> {
   let remove_lower: Vec<String> = rule
     .remove_request_headers
@@ -310,6 +354,9 @@ fn build_upstream_head(
       }
       continue;
     }
+    if lower.starts_with("x-intrax-oidc-") {
+      continue;
+    }
     if remove_lower.contains(&lower) || set_lower.contains(&lower) {
       continue;
     }
@@ -323,6 +370,20 @@ fn build_upstream_head(
   out.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
   if let Some(id) = request_id {
     out.push_str(&format!("X-Request-Id: {id}\r\n"));
+  }
+  if let Some(identity) = identity {
+    if let Some(subject) = safe_identity_header(&identity.subject) {
+      out.push_str(&format!("X-Intrax-Oidc-Subject: {subject}\r\n"));
+    }
+    if let Some(email) = identity.email.as_deref().and_then(safe_identity_header) {
+      out.push_str(&format!("X-Intrax-Oidc-Email: {email}\r\n"));
+    }
+    if !identity.groups.is_empty() {
+      let joined = identity.groups.join(",");
+      if let Some(groups) = safe_identity_header(&joined) {
+        out.push_str(&format!("X-Intrax-Oidc-Groups: {groups}\r\n"));
+      }
+    }
   }
   if parsed.upgrade {
     out.push_str("Connection: Upgrade\r\n");
@@ -362,6 +423,11 @@ pub(crate) async fn evaluate_terminated_request(
     None
   };
   let rule = core.access_rule(key);
+  let route_prefix = tunnel_path_prefix(&tunnel);
+  let relative_path = relative_tunnel_path(route_prefix.as_deref(), &parsed.path);
+  let share_reserved = relative_path.filter(|rel| is_share_reserved_path(rel));
+  let oidc_reserved = relative_path.filter(|rel| is_oidc_reserved_path(rel));
+  let mut oidc_identity: Option<SessionIdentity> = None;
   let (recorded_path, query_stripped) =
     recorded_path_and_query(&parsed.path, &parsed.target, inspector.config().strip_query);
   let meta = request_meta(
@@ -425,7 +491,7 @@ pub(crate) async fn evaluate_terminated_request(
     );
   }
 
-  let share_exempt = rule.require_oidc && is_oidc_reserved_path(&parsed.path);
+  let share_exempt = rule.require_oidc && oidc_reserved.is_some();
   if rule.require_share && !share_exempt {
     let Some(shares): Option<Arc<ShareService>> =
       core.share_service_handle().filter(|s| s.enabled())
@@ -433,7 +499,7 @@ pub(crate) async fn evaluate_terminated_request(
       return ctx.deny("deny_share", 503, "Service Unavailable", &[], Some("share"));
     };
     let now = crate::state::now_unix();
-    if is_share_reserved_path(&parsed.path) {
+    if let Some(reserved_rel) = share_reserved {
       if parsed.method != "GET" {
         return ctx.deny(
           "deny_method",
@@ -443,13 +509,19 @@ pub(crate) async fn evaluate_terminated_request(
           None,
         );
       }
-      let Some(token) = share_token_from_path(&parsed.path) else {
+      let Some(token) = share_token_from_path(reserved_rel) else {
         return ctx.deny("deny_share", 404, "Not Found", &[], None);
       };
       let next = match parse_next_path(parsed.query.as_deref()) {
         Ok(next) => next,
         Err(_) => return ctx.deny("bad_request", 400, "Bad Request", &[], None),
       };
+      if let Some(next) = &next {
+        let path = next.split('?').next().unwrap_or(next);
+        if !path_within_prefix(route_prefix.as_deref(), path) {
+          return ctx.deny("bad_request", 400, "Bad Request", &[], None);
+        }
+      }
       if let Some(remaining) = shares.blocked_for(visitor_ip) {
         let retry = remaining.as_secs().max(1).to_string();
         return ctx.deny(
@@ -516,13 +588,13 @@ pub(crate) async fn evaluate_terminated_request(
     }
   }
 
-  let oidc_exempt_share = rule.require_share && is_share_reserved_path(&parsed.path);
+  let oidc_exempt_share = rule.require_share && share_reserved.is_some();
   if rule.require_oidc && !oidc_exempt_share {
     let Some(oidc) = core.oidc_service_handle().filter(|s| s.enabled()) else {
       return ctx.deny("deny_oidc", 503, "Service Unavailable", &[], Some("oidc"));
     };
     let now = crate::state::now_unix();
-    if is_oidc_reserved_path(&parsed.path) {
+    if let Some(reserved_rel) = oidc_reserved {
       if parsed.method != "GET" {
         return ctx.deny(
           "deny_method",
@@ -532,7 +604,7 @@ pub(crate) async fn evaluate_terminated_request(
           None,
         );
       }
-      if parsed.path == OIDC_LOGIN_PATH {
+      if reserved_rel == OIDC_LOGIN_PATH {
         let params = oidc::parse_query_map(parsed.query.as_deref());
         let next = params.get("next").map(String::as_str);
         let host_header = parsed.host_header.as_deref().unwrap_or(host);
@@ -551,7 +623,7 @@ pub(crate) async fn evaluate_terminated_request(
           Err(e) => ctx.oidc_error(e),
         };
       }
-      if parsed.path == OIDC_CALLBACK_PATH {
+      if reserved_rel == OIDC_CALLBACK_PATH {
         return match oidc
           .complete_callback(&tunnel, parsed.query.as_deref(), visitor_ip, now)
           .await
@@ -575,7 +647,7 @@ pub(crate) async fn evaluate_terminated_request(
           Err(e) => ctx.oidc_error(e),
         };
       }
-      if parsed.path == OIDC_LOGOUT_PATH {
+      if reserved_rel == OIDC_LOGOUT_PATH {
         let cookie = cookie_from_headers(&parsed.headers, OIDC_COOKIE_NAME);
         let _ = oidc.logout(cookie.as_deref().unwrap_or(""), visitor_ip, now);
         let secure = cookie_secure_for(oidc.config().cookie_secure, scheme);
@@ -592,22 +664,29 @@ pub(crate) async fn evaluate_terminated_request(
       return ctx.deny("deny_oidc", 404, "Not Found", &[], None);
     }
     let cookie = cookie_from_headers(&parsed.headers, OIDC_COOKIE_NAME);
-    let ok = cookie
+    let identity = cookie
       .as_deref()
-      .is_some_and(|sid| oidc.validate_session(sid, now));
-    if !ok {
-      let target = if parsed.target.len() <= 2048 {
-        parsed.target.as_str()
-      } else {
-        parsed.path.as_str()
-      };
-      let loc = format!("{OIDC_LOGIN_PATH}?next={}", oidc::url_encode(target));
-      let extra = [
-        ("Location", loc.as_str()),
-        ("Cache-Control", "no-store"),
-        ("Referrer-Policy", "no-referrer"),
-      ];
-      return ctx.respond("oidc_redirect", 302, "Found", &extra, Some("oidc"));
+      .and_then(|sid| oidc.session_identity(sid, now));
+    match identity {
+      Some(identity) => oidc_identity = Some(identity),
+      None => {
+        let target = if parsed.target.len() <= 2048 {
+          parsed.target.as_str()
+        } else {
+          parsed.path.as_str()
+        };
+        let prefix = route_prefix.as_deref().unwrap_or("");
+        let loc = format!(
+          "{prefix}{OIDC_LOGIN_PATH}?next={}",
+          oidc::url_encode(target)
+        );
+        let extra = [
+          ("Location", loc.as_str()),
+          ("Cache-Control", "no-store"),
+          ("Referrer-Policy", "no-referrer"),
+        ];
+        return ctx.respond("oidc_redirect", 302, "Found", &extra, Some("oidc"));
+      }
     }
   }
 
@@ -621,6 +700,7 @@ pub(crate) async fn evaluate_terminated_request(
     &visitor_ip.to_string(),
     scheme,
     request_id.as_deref(),
+    oidc_identity.as_ref(),
   );
   let event_id = if inspector_enabled {
     inspector.start_event(
@@ -689,6 +769,25 @@ mod tests {
       ("/.well-known/intrax/oidc/<redacted>".to_string(), true)
     );
     assert_eq!(
+      recorded_path_and_query(
+        "/docs/.well-known/intrax/share/tok?next=/docs/a",
+        "/docs/.well-known/intrax/share/tok?next=/docs/a",
+        false
+      ),
+      (
+        "/docs/.well-known/intrax/share/<redacted>".to_string(),
+        true
+      )
+    );
+    assert_eq!(
+      recorded_path_and_query(
+        "/docs/.well-known/intrax/oidc/login",
+        "/docs/.well-known/intrax/oidc/login?next=/x",
+        false
+      ),
+      ("/docs/.well-known/intrax/oidc/<redacted>".to_string(), true)
+    );
+    assert_eq!(
       recorded_path_and_query("/x", "/x?y=1", false),
       ("/x?y=1".to_string(), false)
     );
@@ -723,6 +822,7 @@ mod tests {
       "1.2.3.4",
       "https",
       Some("rid123"),
+      None,
     ))
     .unwrap();
     assert!(out.starts_with("GET /x?y=1 HTTP/1.1\r\n"));
@@ -755,11 +855,59 @@ mod tests {
       "1.2.3.4",
       "http",
       None,
+      None,
     ))
     .unwrap();
     assert!(out.contains("Upgrade: websocket\r\n"));
     assert!(out.contains("Connection: Upgrade\r\n"));
     assert!(!out.contains("keep-alive"));
+  }
+
+  #[test]
+  fn upstream_head_injects_oidc_identity_and_strips_spoofing() {
+    let req = parsed(vec![
+      ("Host", "app.example.com"),
+      ("X-Intrax-Oidc-Subject", "spoof"),
+      ("X-Intrax-Oidc-Email", "spoof@evil"),
+      ("X-Intrax-Oidc-Groups", "admin"),
+      ("X-Forwarded-User", "keep"),
+    ]);
+    let identity = SessionIdentity {
+      subject: "user-123".into(),
+      email: Some("alice@example.com".into()),
+      groups: vec!["devs".into(), "ops".into()],
+    };
+    let out = String::from_utf8(build_upstream_head(
+      &req,
+      &TunnelAccessRule::default(),
+      "1.2.3.4",
+      "https",
+      None,
+      Some(&identity),
+    ))
+    .unwrap();
+    assert!(out.contains("X-Intrax-Oidc-Subject: user-123\r\n"));
+    assert!(out.contains("X-Intrax-Oidc-Email: alice@example.com\r\n"));
+    assert!(out.contains("X-Intrax-Oidc-Groups: devs,ops\r\n"));
+    assert!(!out.contains("spoof"));
+    assert!(!out.contains("admin"));
+    assert!(out.contains("X-Forwarded-User: keep\r\n"));
+    // 无可打印 ASCII 值时跳过该身份头，不产生非法 Header
+    let weird = SessionIdentity {
+      subject: "bad\nsubject".into(),
+      email: Some("非ASCII@example.com".into()),
+      groups: vec![],
+    };
+    let out = String::from_utf8(build_upstream_head(
+      &req,
+      &TunnelAccessRule::default(),
+      "1.2.3.4",
+      "https",
+      None,
+      Some(&weird),
+    ))
+    .unwrap();
+    assert!(!out.contains("X-Intrax-Oidc-"));
   }
 
   #[test]
