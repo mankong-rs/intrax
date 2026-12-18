@@ -26,6 +26,14 @@
   - 新增 `SECURITY.md`、`CONTRIBUTING.md`；README/docs/packaging 配置示例同步 `[acme]`/`[telemetry]`、GPG Secrets 配置与 attestation 校验说明；设计文档 `docs/superpowers/specs/2026-12-18-v0.8-production-acme-design.md`。
 - **验证与已知限制**：本地/PVE x86_64/ARM64 的门禁与性能测量记录见 `docs/experiments/2026-12-18-v0.8-production-acme-validation.md`。`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`（完整 §7.2 矩阵/30 分钟 soak 与 ARM online_rekey 对照仍未全部完成）；ACME 首版仅支持 HTTP-01（不支持 TLS-ALPN-01/DNS-01/通配符），要求 `http_port`/`https_port` 且首次签发需能绑定 `http_port`，EAB 仅在新账号创建时使用；Telemetry 为 OTLP HTTP JSON 轻量实现，配置变更需重启、队列满会丢弃 span，退出 flush 为单批 best-effort。
 
+## v0.7.1（2026-12-18）
+
+v0.7.0 的前向补丁版本：
+
+- **修复**：客户端面板 `/tunnels` 页（`ClientTunnels.tsx`）缺少 `useAppStore` 导入，导致页面加载时报 `useAppStore is not defined`；补充 viewer 只读与管理员渲染回归测试。
+- **维护**：包含 v0.7.0 后 `main` 上的依赖升级（`argon2 0.6`、`base64 0.23`、`sysinfo 0.38` 与前端依赖更新）、Windows 测试 TOML 路径转义修复与文档维护。
+- 默认值与兼容性不变：`data_mux` 与 `[linux] ktls/zero_copy` 默认仍为 `off`；完整 §7.2 性能门禁仍未完成。
+
 ## v0.7.0（2026-12-18）
 
 高速多路复用、零信任多租户与完整热轮换：
