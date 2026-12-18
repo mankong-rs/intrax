@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bin-dir", default="target/release", help="含 intrax-server / intrax-client 的目录")
     p.add_argument("--fastpath", choices=["userspace", "ktls_copy", "splice"], default="userspace")
-    p.add_argument("--workload", choices=["download", "upload", "latency"], default="download")
+    p.add_argument("--workload", choices=["download", "upload", "latency", "shortconn"], default="download")
     p.add_argument("--seconds", type=float, default=10.0, help="测量时长（秒）")
     p.add_argument("--warmup", type=float, default=2.0, help="预热时长（秒）")
     p.add_argument("--connections", type=int, default=1, help="并发连接数")
@@ -159,6 +159,13 @@ class TargetServer:
                         break
                     with self.lock:
                         self.received += len(data)
+            elif self.workload == "shortconn":
+                try:
+                    data = conn.recv(self.chunk)
+                    if data:
+                        conn.sendall(data)
+                except OSError:
+                    pass
             else:  # latency echo
                 while not self.stop.is_set():
                     try:
@@ -233,6 +240,28 @@ def run_workers(workload: str, port: int, connections: int, seconds: float, chun
                         continue
                     except OSError:
                         break
+            elif workload == "shortconn":
+                payload = b"s" * min(chunk, 64)
+                while time.perf_counter() < end_at:
+                    t0 = time.perf_counter()
+                    try:
+                        sc = socket.create_connection(("127.0.0.1", port), timeout=5)
+                        sc.settimeout(1.0)
+                        sc.sendall(payload)
+                        got = 0
+                        while got < len(payload):
+                            part = sc.recv(len(payload) - got)
+                            if not part:
+                                raise ConnectionError("eof")
+                            got += len(part)
+                        sc.close()
+                    except OSError:
+                        entry["errors"] += 1
+                        break
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    entry["requests"] += 1
+                    entry["bytes"] += len(payload) * 2
+                    entry["latencies_ms"].append(dt_ms)
             else:
                 payload = b"l" * min(chunk, 64)
                 while time.perf_counter() < end_at:
@@ -448,7 +477,7 @@ public_port = {public_port}
                         "p50": round(percentile(latencies, 50), 4),
                         "p99": round(percentile(latencies, 99), 4),
                     }
-                    if args.workload == "latency"
+                    if args.workload in ("latency", "shortconn")
                     else None
                 ),
                 "cpu": cpu_s,
