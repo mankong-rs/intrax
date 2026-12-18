@@ -41,7 +41,7 @@ from pathlib import Path
 
 TCP_WORKLOADS = ["download", "upload", "bidirectional", "latency", "shortconn"]
 # 经 intrax HTTPS 终结入口的访客负载（HTTP 负载需要 TLS，因此走 https 隧道）。
-HTTP_WORKLOADS = ["http1", "h2", "grpc-unary", "grpc-bidi"]
+HTTP_WORKLOADS = ["http1", "h2", "h3", "grpc-unary", "grpc-bidi"]
 WORKLOADS = TCP_WORKLOADS + HTTP_WORKLOADS
 LATENCY_WORKLOADS = ("latency", "shortconn") + tuple(HTTP_WORKLOADS)
 REQ_BYTES = 64
@@ -295,6 +295,7 @@ def main() -> int:
         # HTTP 负载走 HTTPS 终结入口：服务端开 https_port，gRPC 负载以 h2c 转发到目标端。
         # 根表的标量键必须排在 [linux] 之前，[access.tunnels.*] 表放在其后。
         server_https_sec = ""
+        server_h3_sec = ""
         server_access_sec = ""
         if http:
             server_https_sec = (
@@ -302,6 +303,10 @@ def main() -> int:
                 'https_cert_path = "certs/server.crt"\n'
                 'https_key_path = "certs/server.key"\n'
             )
+            if args.workload == "h3":
+                server_h3_sec = (
+                    f"\n[http3]\nenabled = true\nport = {https_port}\n"
+                )
             server_access_sec = (
                 f'\n[access.tunnels."https:{BENCH_DOMAIN}"]\n'
                 f'upstream_http2 = {"true" if grpc else "false"}\n'
@@ -336,7 +341,7 @@ dashboard_bind = "127.0.0.1"
 data_mux = "{args.mux}"
 data_mux_connections = {args.mux_connections}
 data_mux_streams = {args.mux_streams}
-{server_https_sec}{linux_sec}{server_access_sec}'''
+{server_https_sec}{linux_sec}{server_h3_sec}{server_access_sec}'''
         )
         client_cfg.write_text(
             f'''server_addr = "{server_ip}"

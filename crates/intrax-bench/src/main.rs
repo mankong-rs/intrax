@@ -2,6 +2,8 @@
 //! （`gencert`）。仅用于 §7.2 性能/长稳门禁与 nightly 基准，不进入发布产物。
 
 mod certs;
+mod h3_load;
+mod h3_target;
 mod histogram;
 mod http_load;
 mod http_target;
@@ -20,7 +22,7 @@ intrax-bench —— intrax 性能门禁工具
   intrax-bench target --port <P> [--bind 127.0.0.1] [--stats-port <P>]
   intrax-bench load --workload <W> --port <P> [--host 127.0.0.1]
               [--connections N] [--warmup S] [--seconds S] [--chunk B]
-    W: download | upload | bidirectional | latency | shortconn
+    W: download | upload | bidirectional | latency | shortconn | http1 | h2 | h3 | grpc-unary | grpc-bidi
 
 load 与 target 的结果输出为 stdout 上的单行 JSON。"
     .to_string()

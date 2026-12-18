@@ -20,11 +20,11 @@ use crate::pattern;
 const BLOCK: usize = 64 * 1024;
 
 #[derive(Default)]
-struct Stats {
-  connections: AtomicU64,
-  bytes_in: AtomicU64,
-  bytes_out: AtomicU64,
-  verify_errors: AtomicU64,
+pub(crate) struct Stats {
+  pub(crate) connections: AtomicU64,
+  pub(crate) bytes_in: AtomicU64,
+  pub(crate) bytes_out: AtomicU64,
+  pub(crate) verify_errors: AtomicU64,
 }
 
 fn fail(msg: &str) -> ExitCode {
@@ -40,6 +40,8 @@ pub async fn run(args: &[String]) -> ExitCode {
   let mut bind = "127.0.0.1".to_string();
   let mut proto = "tcp".to_string();
   let mut body_size: usize = 16 * 1024;
+  let mut cert = "server.crt".to_string();
+  let mut key = "server.key".to_string();
   let mut iter = args.iter();
   while let Some(a) = iter.next() {
     match a.as_str() {
@@ -53,6 +55,8 @@ pub async fn run(args: &[String]) -> ExitCode {
       "--port" => port = iter.next().and_then(|v| v.parse().ok()),
       "--stats-port" => stats_port = iter.next().and_then(|v| v.parse().ok()),
       "--bind" => bind = iter.next().cloned().unwrap_or_default(),
+      "--cert" => cert = iter.next().cloned().unwrap_or_default(),
+      "--key" => key = iter.next().cloned().unwrap_or_default(),
       _ => {}
     }
   }
@@ -61,14 +65,26 @@ pub async fn run(args: &[String]) -> ExitCode {
       "usage: intrax-bench target --port P [--bind ADDR] [--stats-port P] [--proto tcp|http] [--body-size N]",
     );
   };
-  if proto != "tcp" && proto != "http" {
-    return fail("--proto must be tcp or http");
+  if proto != "tcp" && proto != "http" && proto != "h3" {
+    return fail("--proto must be tcp, http or h3");
+  }
+  let stats = Arc::new(Stats::default());
+  if proto == "h3" {
+    return crate::h3_target::run(
+      &bind,
+      port,
+      body_size,
+      std::path::Path::new(&cert),
+      std::path::Path::new(&key),
+      stats_port,
+      stats,
+    )
+    .await;
   }
   let listener = match TcpListener::bind((bind.as_str(), port)).await {
     Ok(l) => l,
     Err(e) => return fail(&format!("bind {bind}:{port}: {e}")),
   };
-  let stats = Arc::new(Stats::default());
   if let Some(sp) = stats_port {
     let stats = stats.clone();
     tokio::spawn(async move {
@@ -121,7 +137,7 @@ pub async fn run(args: &[String]) -> ExitCode {
   }
 }
 
-fn stats_json(stats: &Stats) -> String {
+pub(crate) fn stats_json(stats: &Stats) -> String {
   format!(
     "{{\"connections\":{},\"bytes_in\":{},\"bytes_out\":{},\"verify_errors\":{}}}",
     stats.connections.load(Ordering::Relaxed),

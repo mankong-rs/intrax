@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+use crate::h3_load::{H3Cfg, H3Sizes};
 use crate::histogram::Histogram;
 use crate::http_load::{self, HTTP_WORKLOADS, HttpCfg, HttpSizes};
 use crate::pattern;
@@ -130,20 +131,41 @@ pub async fn run(args: &[String]) -> ExitCode {
     }
   }
   let is_http = HTTP_WORKLOADS.contains(&workload.as_str());
-  if !is_http && !TCP_WORKLOADS.contains(&workload.as_str()) {
+  let is_h3 = workload == "h3";
+  if !is_http && !is_h3 && !TCP_WORKLOADS.contains(&workload.as_str()) {
     return fail(&format!(
       "--workload must be one of {}",
-      [TCP_WORKLOADS, HTTP_WORKLOADS].concat().join(",")
+      [TCP_WORKLOADS, HTTP_WORKLOADS, &["h3"][..]]
+        .concat()
+        .join(",")
     ));
   }
+  let sni_eff = if sni.is_empty() { host.clone() } else { sni };
+  let ca_path = ca.unwrap_or_else(|| std::path::PathBuf::from("ca.crt"));
+  let h3_cfg = if is_h3 {
+    match H3Cfg::new(
+      &host,
+      port.unwrap_or(0),
+      &sni_eff,
+      &ca_path,
+      H3Sizes {
+        streams_per_conn,
+        body_size,
+      },
+    ) {
+      Ok(c) => Some(Arc::new(c)),
+      Err(e) => return fail(&e),
+    }
+  } else {
+    None
+  };
   let http_cfg = if is_http {
-    let sni = if sni.is_empty() { host.clone() } else { sni };
     match HttpCfg::new(
       &workload,
       &host,
       port.unwrap_or(0),
-      &sni,
-      &ca.unwrap_or_else(|| std::path::PathBuf::from("ca.crt")),
+      &sni_eff,
+      &ca_path,
       HttpSizes {
         message_size,
         streams_per_conn,
@@ -176,7 +198,9 @@ pub async fn run(args: &[String]) -> ExitCode {
   for _ in 0..connections {
     let rx = phase_rx.clone();
     let ready = ready.clone();
-    if let Some(http) = http_cfg.clone() {
+    if let Some(h3) = h3_cfg.clone() {
+      set.spawn(async move { crate::h3_load::conn_task(h3, rx, ready).await });
+    } else if let Some(http) = http_cfg.clone() {
       set.spawn(async move { http_load::conn_task(http, rx, ready).await });
     } else {
       let cfg = cfg.clone();
@@ -224,7 +248,7 @@ pub async fn run(args: &[String]) -> ExitCode {
     total.latency.merge(&r.latency);
     total.connect_latency.merge(&r.connect_latency);
   }
-  let has_latency = is_http || matches!(cfg.workload.as_str(), "latency" | "shortconn");
+  let has_latency = is_http || is_h3 || matches!(cfg.workload.as_str(), "latency" | "shortconn");
   let bytes = total.bytes_rx + total.bytes_tx;
   let out = serde_json::json!({
     "tool": "intrax-bench",
@@ -249,8 +273,8 @@ pub async fn run(args: &[String]) -> ExitCode {
     "status_errors": total.status_errors,
     "latency": if has_latency { total.latency.summary() } else { serde_json::Value::Null },
     "connect_latency": total.connect_latency.summary(),
-    "streams_per_conn": if is_http { Some(streams_per_conn) } else { None },
-    "body_size": if is_http { Some(body_size) } else { None },
+    "streams_per_conn": if is_http || is_h3 { Some(streams_per_conn) } else { None },
+    "body_size": if is_http || is_h3 { Some(body_size) } else { None },
     "message_size": if is_http && cfg.workload.starts_with("grpc") {
       Some(message_size)
     } else {

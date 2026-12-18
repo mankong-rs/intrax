@@ -25,6 +25,9 @@ tokio = { workspace = true, features = [
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 h2 = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+quinn = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 rcgen = { workspace = true }

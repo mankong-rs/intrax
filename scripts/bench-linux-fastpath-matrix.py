@@ -13,7 +13,7 @@
 - 30 分钟 128 并发 soak 可单独传入 --seconds 1800 （或使用 --soak 追加一个
   connections=128, workload=download, seconds=1800 的条目）；
 - 只产出测量报告，不自动修改 `[linux]` 默认值；默认 auto 决策仍需完整 §7.2 门禁；
-- `--workloads` 也可选 HTTP 负载 http1/h2/grpc-unary/grpc-bidi（经 HTTPS 终结入口，
+- `--workloads` 也可选 HTTP 负载 http1/h2/h3/grpc-unary/grpc-bidi（经 HTTPS 终结入口，
   需要 --runner rust；fastpath 对其不适用，只有 mux 会计入 inconclusive）。
 """
 
@@ -28,7 +28,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-HTTP_WORKLOADS = ("http1", "h2", "grpc-unary", "grpc-bidi")
+HTTP_WORKLOADS = ("http1", "h2", "h3", "grpc-unary", "grpc-bidi")
 RATE_WORKLOADS = ("shortconn", "latency") + HTTP_WORKLOADS
 
 
