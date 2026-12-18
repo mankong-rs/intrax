@@ -153,6 +153,7 @@ impl MuxFrame {
 /// 增量帧解码器（用于 TLS/QUIC 字节流）。
 pub struct MuxStreamDecoder {
   buf: Vec<u8>,
+  start: usize,
 }
 
 impl Default for MuxStreamDecoder {
@@ -163,38 +164,56 @@ impl Default for MuxStreamDecoder {
 
 impl MuxStreamDecoder {
   pub fn new() -> Self {
-    Self { buf: Vec::new() }
+    Self {
+      buf: Vec::new(),
+      start: 0,
+    }
   }
 
   pub fn push(&mut self, chunk: &[u8]) {
+    if self.start > 0 && self.start == self.buf.len() {
+      self.buf.clear();
+      self.start = 0;
+    }
     self.buf.extend_from_slice(chunk);
   }
 
   pub fn try_next(&mut self) -> Result<Option<MuxFrame>, IntraxError> {
-    if self.buf.len() < MUX_HEADER_LEN {
+    let avail = &self.buf[self.start..];
+    if avail.len() < MUX_HEADER_LEN {
       return Ok(None);
     }
-    let len = u32::from_be_bytes([self.buf[6], self.buf[7], self.buf[8], self.buf[9]]) as usize;
+    let len = u32::from_be_bytes([avail[6], avail[7], avail[8], avail[9]]) as usize;
     if len > MUX_MAX_FRAME_PAYLOAD {
       return Err(IntraxError::InvalidData(format!(
         "mux frame payload too large: {len} > {MUX_MAX_FRAME_PAYLOAD}"
       )));
     }
     let total = MUX_HEADER_LEN + len;
-    if self.buf.len() < total {
+    if avail.len() < total {
       return Ok(None);
     }
-    let (frame, consumed) = MuxFrame::decode(&self.buf[..total])?;
-    self.buf.drain(..consumed);
+    let (frame, consumed) = MuxFrame::decode(&avail[..total])?;
+    self.start += consumed;
+    if self.start >= self.buf.len() {
+      self.buf.clear();
+      self.start = 0;
+    } else if self.start >= 32 * 1024 {
+      self.buf.drain(..self.start);
+      self.start = 0;
+    }
     Ok(Some(frame))
   }
 
   pub fn drain_buffered(&mut self) -> Vec<u8> {
-    std::mem::take(&mut self.buf)
+    let out = self.buf[self.start..].to_vec();
+    self.buf.clear();
+    self.start = 0;
+    out
   }
 
   pub fn buffered_len(&self) -> usize {
-    self.buf.len()
+    self.buf.len() - self.start
   }
 }
 

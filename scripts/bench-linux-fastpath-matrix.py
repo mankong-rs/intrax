@@ -40,6 +40,8 @@ def main() -> int:
     p.add_argument("--warmup", type=float, default=10.0)
     p.add_argument("--chunk", type=int, default=65536)
     p.add_argument("--mux", choices=["off", "auto"], default="off")
+    p.add_argument("--mux-connections", type=int, default=4)
+    p.add_argument("--mux-streams", type=int, default=512)
     p.add_argument("--port-base", type=int, default=8100)
     p.add_argument("--soak", action="store_true", help="追加 1800s/128 并发 download soak 条目")
     p.add_argument("--soak-seconds", type=float, default=1800.0)
@@ -73,6 +75,8 @@ def main() -> int:
                 "--warmup", str(args.warmup),
                 "--chunk", str(args.chunk),
                 "--mux", args.mux,
+                "--mux-connections", str(args.mux_connections),
+                "--mux-streams", str(args.mux_streams),
                 "--port-base", str(port),
             ]
             port = args.port_base + ((port - args.port_base + 10) % 1000)

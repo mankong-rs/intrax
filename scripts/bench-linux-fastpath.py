@@ -45,6 +45,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk", type=int, default=65536, help="传输块大小（字节）")
     p.add_argument("--port-base", type=int, default=8100, help="端口基址（占用 base..base+4）")
     p.add_argument("--mux", choices=["off", "auto"], default="off", help="TCP 数据面多路复用配置（双方同一值）")
+    p.add_argument("--mux-connections", type=int, default=4, help="data_mux_connections（1..=16）")
+    p.add_argument("--mux-streams", type=int, default=512, help="data_mux_streams（1..=4096）")
     p.add_argument("--sample-interval", type=float, default=0.0, help="资源时间线采样周期（秒；0=关闭，soak 建议 5）")
     p.add_argument("--strict-fastpath", action="store_true", help="请求的 fastpath/mux 未实际生效时返回非 0（JSON 仍输出）")
     p.add_argument("--out", default="", help="可选：JSON 结果输出路径")
@@ -406,6 +408,8 @@ token = "{token}"
 dashboard_port = {server_dash}
 dashboard_bind = "127.0.0.1"
 data_mux = "{args.mux}"
+data_mux_connections = {args.mux_connections}
+data_mux_streams = {args.mux_streams}
 {linux_sec}'''
         )
         client_cfg.write_text(
@@ -420,6 +424,8 @@ client_id = "bench-client"
 dashboard_port = {client_dash}
 dashboard_bind = "127.0.0.1"
 data_mux = "{args.mux}"
+data_mux_connections = {args.mux_connections}
+data_mux_streams = {args.mux_streams}
 {linux_sec}
 [[tunnels]]
 type = "tcp"
@@ -548,6 +554,8 @@ public_port = {public_port}
                 "config": {
                     "fastpath": args.fastpath,
                     "mux": args.mux,
+                    "mux_connections": args.mux_connections,
+                    "mux_streams": args.mux_streams,
                     "workload": args.workload,
                     "seconds": args.seconds,
                     "warmup": args.warmup,

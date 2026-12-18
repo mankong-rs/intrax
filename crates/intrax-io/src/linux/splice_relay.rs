@@ -377,42 +377,71 @@ async fn copy_socket_to_tunnel(
   }
 }
 
-async fn relay_copy_fallback(
+async fn pump_tunnel_to_socket(
   tunnel: &KtlsTcpStream,
   socket: &TcpStream,
   ext_fd: RawFd,
   meters: &SpliceMeters,
-  mut t2s: T2SState,
-  mut s2t: S2TState,
-) -> Result<(), IoError> {
-  let t2s_eof = t2s.eof;
-  let s2t_eof = s2t.eof;
-  let t2s_pending = t2s.pipe.drain_pending()?;
-  let s2t_pending = s2t.pipe.drain_pending()?;
-  // pipe 中已计量的字节按原顺序排空，不再重复计数或扣额度；若限额热更新启用了
-  // 速率限制，先按新 pacer 施加背压再送达。
-  if !t2s_pending.is_empty() {
-    pace_egress(&meters.egress_handles, t2s_pending.len() as u64).await;
-    socket_write_all(socket, &t2s_pending).await?;
+) -> Result<bool, IoError> {
+  let mut st = T2SState {
+    pipe: PipeState::new()?,
+    eof: false,
+    done: false,
+  };
+  loop {
+    if st.done {
+      return Ok(false);
+    }
+    match step_tunnel_to_socket(&mut st, tunnel, socket, ext_fd, meters).await? {
+      Step::Continue | Step::Done => {}
+      Step::Fallback => {
+        let pending = st.pipe.drain_pending()?;
+        if !pending.is_empty() {
+          // 已计量的 pipe 数据按原顺序送达；若限额热更新启用了速率限制则先施加背压。
+          pace_egress(&meters.egress_handles, pending.len() as u64).await;
+          socket_write_all(socket, &pending).await?;
+        }
+        if st.eof {
+          shutdown_write(ext_fd);
+          return Ok(true);
+        }
+        copy_tunnel_to_socket(tunnel, socket, ext_fd, meters).await?;
+        return Ok(true);
+      }
+    }
   }
-  if !s2t_pending.is_empty() {
-    tunnel.write_all(&s2t_pending).await?;
-  }
-  if t2s_eof {
-    shutdown_write(ext_fd);
-  }
-  if s2t_eof {
-    tunnel.shutdown().await?;
-  }
-  match (t2s_eof, s2t_eof) {
-    (true, true) => Ok(()),
-    (false, true) => copy_tunnel_to_socket(tunnel, socket, ext_fd, meters).await,
-    (true, false) => copy_socket_to_tunnel(tunnel, socket, meters).await,
-    (false, false) => tokio::try_join!(
-      copy_tunnel_to_socket(tunnel, socket, ext_fd, meters),
-      copy_socket_to_tunnel(tunnel, socket, meters)
-    )
-    .map(|_| ()),
+}
+
+async fn pump_socket_to_tunnel(
+  tunnel: &KtlsTcpStream,
+  socket: &TcpStream,
+  ext_fd: RawFd,
+  meters: &SpliceMeters,
+) -> Result<bool, IoError> {
+  let mut st = S2TState {
+    pipe: PipeState::new()?,
+    eof: false,
+    done: false,
+  };
+  loop {
+    if st.done {
+      return Ok(false);
+    }
+    match step_socket_to_tunnel(&mut st, tunnel, socket, ext_fd, meters).await? {
+      Step::Continue | Step::Done => {}
+      Step::Fallback => {
+        let pending = st.pipe.drain_pending()?;
+        if !pending.is_empty() {
+          tunnel.write_all(&pending).await?;
+        }
+        if st.eof {
+          tunnel.shutdown().await?;
+          return Ok(true);
+        }
+        copy_socket_to_tunnel(tunnel, socket, meters).await?;
+        return Ok(true);
+      }
+    }
   }
 }
 
@@ -444,45 +473,11 @@ pub async fn relay_splice(
   }
 
   let ext_fd = socket.as_raw_fd();
-  let mut t2s = T2SState {
-    pipe: PipeState::new()?,
-    eof: false,
-    done: false,
-  };
-  let mut s2t = S2TState {
-    pipe: PipeState::new()?,
-    eof: false,
-    done: false,
-  };
-
-  let mut fallback = false;
-  loop {
-    if t2s.done && s2t.done {
-      break;
-    }
-    let step = if !t2s.done && !s2t.done {
-      tokio::select! {
-        r = step_tunnel_to_socket(&mut t2s, tunnel, &socket, ext_fd, &meters) => r,
-        r = step_socket_to_tunnel(&mut s2t, tunnel, &socket, ext_fd, &meters) => r,
-      }
-    } else if !t2s.done {
-      step_tunnel_to_socket(&mut t2s, tunnel, &socket, ext_fd, &meters).await
-    } else {
-      step_socket_to_tunnel(&mut s2t, tunnel, &socket, ext_fd, &meters).await
-    };
-    match step? {
-      Step::Continue => {}
-      Step::Done => {}
-      Step::Fallback => {
-        fallback = true;
-        break;
-      }
-    }
-  }
-
-  if fallback {
-    relay_copy_fallback(tunnel, &socket, ext_fd, &meters, t2s, s2t).await?;
-    return Ok(SpliceOutcome { fell_back: true });
-  }
-  Ok(SpliceOutcome { fell_back: false })
+  let (t2s_fell_back, s2t_fell_back) = tokio::try_join!(
+    pump_tunnel_to_socket(tunnel, &socket, ext_fd, &meters),
+    pump_socket_to_tunnel(tunnel, &socket, ext_fd, &meters)
+  )?;
+  Ok(SpliceOutcome {
+    fell_back: t2s_fell_back || s2t_fell_back,
+  })
 }

@@ -28,7 +28,7 @@ const INCOMING_QUEUE_CAPACITY: usize = 64;
 /// 单次 write 拆分的目标大小（字节），同时受窗口与 64 KiB 帧上限约束。
 const WRITE_CHUNK_TARGET: usize = 64 * 1024;
 /// writer 批量写上限（减少 TLS/TCP 小写入与 flush 次数）。
-const WRITE_BATCH_MAX_BYTES: usize = 256 * 1024;
+const WRITE_BATCH_MAX_BYTES: usize = 512 * 1024;
 const STREAM_UPDATE_THRESHOLD_CAP: u32 = 64 * 1024;
 const CONN_UPDATE_THRESHOLD_CAP: u32 = 512 * 1024;
 
@@ -605,7 +605,7 @@ async fn run_writer<S: AsyncWrite + Unpin>(
   mut rx: mpsc::Receiver<MuxFrame>,
   shared: Arc<MuxShared>,
 ) {
-  let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES.min(64 * 1024));
+  let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES.min(128 * 1024));
   loop {
     let Some(frame) = rx.recv().await else {
       break;
@@ -686,7 +686,8 @@ async fn run_reader<S: AsyncRead + Unpin>(
       return;
     }
   }
-  let mut buf = [0u8; 16 * 1024];
+  // 每次最多读 64 KiB 帧 + 帧头，减少 TLS/任务唤醒次数。
+  let mut buf = vec![0u8; MUX_MAX_FRAME_PAYLOAD + MUX_HEADER_LEN];
   loop {
     let n = match read.read(&mut buf).await {
       Ok(0) | Err(_) => break,
