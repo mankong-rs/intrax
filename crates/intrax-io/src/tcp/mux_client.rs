@@ -1,0 +1,196 @@
+//! 客户端数据面 mux 连接池：按需建立持久 mux TLS 连接并按轮询分配逻辑流。
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use intrax_core::TunnelKey;
+use intrax_core::mux::{MUX_INITIAL_CONNECTION_WINDOW, MUX_INITIAL_STREAM_WINDOW, MuxBind};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+use crate::error::IoError;
+use crate::mux::{MuxConnection, MuxOptions, MuxStream, connect_mux};
+use crate::transport::MuxClientSnapshot;
+
+const MUX_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MUX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn timeout_err(what: &str) -> IoError {
+  IoError::Io(std::io::Error::new(
+    std::io::ErrorKind::TimedOut,
+    format!("{what} timeout"),
+  ))
+}
+
+struct PoolInner {
+  conns: Vec<Arc<MuxConnection>>,
+}
+
+pub(crate) struct MuxClientPool {
+  server_addr: SocketAddr,
+  config: Arc<rustls::ClientConfig>,
+  session_id: u64,
+  token: [u8; 16],
+  max_connections: usize,
+  max_streams: u32,
+  inner: Mutex<PoolInner>,
+  rr: AtomicUsize,
+  connections: AtomicUsize,
+  streams_opened: AtomicU64,
+  fallback_total: AtomicU64,
+}
+
+impl MuxClientPool {
+  pub(crate) fn new(
+    server_addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    session_id: u64,
+    token: [u8; 16],
+    connections: u32,
+    max_streams: u32,
+  ) -> Self {
+    Self {
+      server_addr,
+      config,
+      session_id,
+      token,
+      max_connections: connections.clamp(1, 16) as usize,
+      max_streams: max_streams.clamp(1, 4096),
+      inner: Mutex::new(PoolInner { conns: Vec::new() }),
+      rr: AtomicUsize::new(0),
+      connections: AtomicUsize::new(0),
+      streams_opened: AtomicU64::new(0),
+      fallback_total: AtomicU64::new(0),
+    }
+  }
+
+  pub(crate) fn snapshot(&self) -> MuxClientSnapshot {
+    MuxClientSnapshot {
+      enabled: true,
+      connections: self.connections.load(Ordering::Relaxed),
+      streams_opened: self.streams_opened.load(Ordering::Relaxed),
+      fallback_total: self.fallback_total.load(Ordering::Relaxed),
+    }
+  }
+
+  async fn connect_one(&self) -> Result<MuxConnection, IoError> {
+    let tcp = timeout(MUX_CONNECT_TIMEOUT, TcpStream::connect(self.server_addr))
+      .await
+      .map_err(|_| timeout_err("mux connect"))??;
+    let _ = tcp.set_nodelay(true);
+    let connector = TlsConnector::from(self.config.clone());
+    let name = ServerName::try_from("localhost").map_err(|e| IoError::Tls(e.to_string()))?;
+    let tls = timeout(MUX_HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
+      .await
+      .map_err(|_| timeout_err("mux TLS handshake"))?
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+    let bind = MuxBind {
+      session_id: self.session_id,
+      token: self.token,
+      max_streams: self.max_streams,
+      initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+    };
+    let options = MuxOptions {
+      max_streams: self.max_streams,
+      initial_stream_window: MUX_INITIAL_STREAM_WINDOW,
+      initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+    };
+    let (conn, _ack) = timeout(MUX_HANDSHAKE_TIMEOUT, connect_mux(tls, bind, options))
+      .await
+      .map_err(|_| timeout_err("mux bind handshake"))??;
+    Ok(conn)
+  }
+
+  async fn open_stream_inner(&self, stream_id: u32, key: &TunnelKey) -> Result<MuxStream, IoError> {
+    let mut inner = self.inner.lock().await;
+    inner.conns.retain(|c| !c.is_closed());
+
+    if inner.conns.len() < self.max_connections {
+      match self.connect_one().await {
+        Ok(conn) => {
+          inner.conns.push(Arc::new(conn));
+          self.connections.store(inner.conns.len(), Ordering::Relaxed);
+        }
+        Err(e) => {
+          if inner.conns.is_empty() {
+            self.connections.store(0, Ordering::Relaxed);
+            return Err(e);
+          }
+          tracing::debug!("mux connect failed, reusing existing connection: {e}");
+        }
+      }
+    }
+    if inner.conns.is_empty() {
+      return Err(IoError::Closed);
+    }
+    let attempts = inner.conns.len();
+    let start = self.rr.fetch_add(1, Ordering::Relaxed) % attempts;
+    let mut last_err = IoError::Closed;
+    for offset in 0..attempts {
+      let idx = (start + offset) % inner.conns.len();
+      let conn = inner.conns[idx].clone();
+      match conn.open_stream(stream_id, key.clone()).await {
+        Ok(stream) => {
+          self.connections.store(inner.conns.len(), Ordering::Relaxed);
+          self.streams_opened.fetch_add(1, Ordering::Relaxed);
+          return Ok(stream);
+        }
+        Err(e) => {
+          last_err = e;
+          if conn.is_closed() {
+            inner.conns.retain(|c| !Arc::ptr_eq(c, &conn));
+          }
+        }
+      }
+    }
+    self.connections.store(inner.conns.len(), Ordering::Relaxed);
+    Err(last_err)
+  }
+
+  pub(crate) async fn open_stream(
+    &self,
+    stream_id: u32,
+    key: &TunnelKey,
+  ) -> Result<MuxStream, IoError> {
+    match self.open_stream_inner(stream_id, key).await {
+      Ok(stream) => Ok(stream),
+      Err(e) => {
+        self.fallback_total.fetch_add(1, Ordering::Relaxed);
+        Err(e)
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::cert::{ALPN_MUX, client_tls_config, generate_test_certs};
+  use intrax_core::{TunnelSelector, TunnelType};
+  use tokio::net::TcpListener;
+
+  #[tokio::test]
+  async fn pool_counts_connect_failure_as_fallback() {
+    let certs = generate_test_certs();
+    let cfg = client_tls_config(&certs, ALPN_MUX).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let pool = MuxClientPool::new(addr, cfg, 1, [0u8; 16], 2, 8);
+    let key = TunnelKey {
+      tunnel_type: TunnelType::Tcp,
+      selector: TunnelSelector::Port(12345),
+    };
+    assert!(pool.open_stream(1, &key).await.is_err());
+    let snap = pool.snapshot();
+    assert!(snap.enabled);
+    assert_eq!(snap.connections, 0);
+    assert_eq!(snap.streams_opened, 0);
+    assert_eq!(snap.fallback_total, 1);
+  }
+}

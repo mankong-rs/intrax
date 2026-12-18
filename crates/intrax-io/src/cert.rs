@@ -12,6 +12,8 @@ use crate::error::IoError;
 
 pub const ALPN_CONTROL: &[u8] = b"intrax-ctl";
 pub const ALPN_DATA: &[u8] = b"intrax-data";
+/// 数据面多路复用专用 ALPN（协议 v1.3）。
+pub const ALPN_MUX: &[u8] = b"intrax-mux";
 pub const ALPN_QUIC: &[u8] = b"intrax-quic";
 
 /// 证书剩余有效期 <= 30 天时产生 warming 告警（不阻止启动/就绪，除非已过期）。
@@ -227,7 +229,7 @@ pub fn server_tls_config(certs: &TestCerts) -> Result<Arc<ServerConfig>, IoError
       vec![certs.server_cert.clone()],
       certs.server_key.clone_key(),
     )?;
-  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec(), ALPN_MUX.to_vec()];
   Ok(Arc::new(config))
 }
 
@@ -263,7 +265,7 @@ pub fn server_data_tls_config(certs: &TestCerts) -> Result<Arc<ServerConfig>, Io
       vec![certs.server_cert.clone()],
       certs.server_key.clone_key(),
     )?;
-  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec(), ALPN_MUX.to_vec()];
   config.enable_secret_extraction = true;
   config.send_tls13_tickets = 0;
   Ok(Arc::new(config))
@@ -370,7 +372,7 @@ pub fn server_tls_config_from_pem(
     .with_safe_default_protocol_versions()?
     .with_client_cert_verifier(verifier)
     .with_single_cert(certs, key)?;
-  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec(), ALPN_MUX.to_vec()];
   Ok(Arc::new(config))
 }
 
@@ -409,7 +411,7 @@ pub fn server_data_tls_config_from_pem(
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_client_cert_verifier(verifier)
     .with_single_cert(certs, key)?;
-  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
+  config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec(), ALPN_MUX.to_vec()];
   config.enable_secret_extraction = true;
   config.send_tls13_tickets = 0;
   Ok(Arc::new(config))

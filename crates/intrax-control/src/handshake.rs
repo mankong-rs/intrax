@@ -1,4 +1,4 @@
-use intrax_core::capability::{Capabilities, Transport, TunnelType, negotiate};
+use intrax_core::capability::{Capabilities, EXT_DATA_MUX, Transport, TunnelType, negotiate};
 use intrax_core::msg::Hello;
 use intrax_core::{IntraxError, ProtocolVersion, constant_time_eq};
 
@@ -14,6 +14,7 @@ pub fn server_capabilities() -> Capabilities {
   ] {
     caps.tunnel_types.insert(t);
   }
+  caps.extensions.insert(EXT_DATA_MUX);
   caps
 }
 

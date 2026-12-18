@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use intrax_core::capability::EXT_DATA_MUX;
+use intrax_core::config::DataMuxMode;
 use intrax_core::msg::{Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
 use intrax_core::{
   ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelSpec,
@@ -181,10 +183,16 @@ impl Client {
     let mut control = dialer.connect_control().await?;
     let build = intrax_core::build_info::build_info();
     let token = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut capabilities = client_capabilities();
+    if self.config.data_mux == DataMuxMode::Auto
+      && matches!(self.config.transport, intrax_core::Transport::Tcp)
+    {
+      capabilities.extensions.insert(EXT_DATA_MUX);
+    }
     let hello = Message::Hello(Hello {
       version: ProtocolVersion::CURRENT,
       token,
-      capabilities: client_capabilities(),
+      capabilities,
       client_id: self.config.client_id.clone(),
       client_version: Some(build.version.to_string()),
       client_platform: Some(build.platform()),
@@ -211,6 +219,38 @@ impl Client {
         "handshake rejected: code={} msg={}",
         e.code, e.message
       ))));
+    }
+    if let Some(st) = &self.state {
+      st.set_mux_status(false, 0, 0, 0);
+    }
+    if let Some(token) = resp.mux_token
+      && self.config.data_mux == DataMuxMode::Auto
+      && matches!(self.config.transport, intrax_core::Transport::Tcp)
+    {
+      match control
+        .enable_data_mux(
+          session_id,
+          token,
+          self.config.data_mux_connections,
+          self.config.data_mux_streams,
+        )
+        .await
+      {
+        Ok(()) => tracing::info!("TCP data mux enabled for session {session_id}"),
+        Err(e) => {
+          tracing::warn!("enable data mux failed: {e}; falling back to per-flow data connections")
+        }
+      }
+    }
+    if let Some(st) = &self.state
+      && let Some(m) = control.mux_snapshot()
+    {
+      st.set_mux_status(
+        m.enabled,
+        m.connections as u64,
+        m.streams_opened,
+        m.fallback_total,
+      );
     }
     tracing::info!("session established");
     connected.store(true, Ordering::Relaxed);
@@ -311,10 +351,20 @@ impl Client {
                   .state
                   .as_ref()
                   .and_then(|s| s.metrics().tunnel(&metrics_id(&tunnel_key)));
-                match control
+                let open_result = control
                   .open_data(stream_id, &tunnel_key, spec.tunnel_type)
-                  .await
+                  .await;
+                if let Some(st) = &self.state
+                  && let Some(m) = control.mux_snapshot()
                 {
+                  st.set_mux_status(
+                    m.enabled,
+                    m.connections as u64,
+                    m.streams_opened,
+                    m.fallback_total,
+                  );
+                }
+                match open_result {
                   Ok(stream) => {
                     #[allow(unused_mut)]
                     let mut stream = stream;

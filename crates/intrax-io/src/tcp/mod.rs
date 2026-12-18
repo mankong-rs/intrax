@@ -15,19 +15,23 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::cert::{ALPN_CONTROL, ALPN_DATA};
+use crate::cert::{ALPN_CONTROL, ALPN_DATA, ALPN_MUX};
 use crate::error::IoError;
 use crate::framed::{FramedReader, FramedWriter, PrefixReader};
 #[cfg(target_os = "linux")]
 use crate::linux::split::PrefixedStream;
 #[cfg(target_os = "linux")]
 use crate::linux::stream::{KtlsRead, KtlsTcpStream, KtlsWrite};
+use crate::mux::{MuxServerHandshake, read_mux_bind};
 use crate::tcp::handshake::read_data_open;
 use crate::transport::{
-  ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite, Dialer,
+  ControlAcceptor, ControlChannel, DataAcceptor, DataIncoming, DataRead, DataStream, DataWrite,
+  Dialer, MuxClientSnapshot,
 };
 
 pub mod handshake;
+mod mux_client;
+use mux_client::MuxClientPool;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,8 +52,7 @@ type ReadHalf = Pin<Box<dyn AsyncRead + Send + Unpin>>;
 type WriteHalf = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
 
 type ControlResult = Result<Box<dyn ControlChannel>, IoError>;
-type DataOffer = (u32, TunnelKey, Box<dyn DataStream>);
-type DataResult = Result<DataOffer, IoError>;
+type DataResult = Result<DataIncoming, IoError>;
 
 fn split_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(s: S) -> (ReadHalf, WriteHalf) {
   let (r, w) = tokio::io::split(s);
@@ -312,6 +315,7 @@ pub struct TcpControlChannel {
   peer_addr: Option<SocketAddr>,
   peer_fingerprint: Option<String>,
   data_config: Option<Arc<rustls::ClientConfig>>,
+  mux: Option<MuxClientPool>,
   #[cfg(target_os = "linux")]
   ktls_failures: u32,
   #[cfg(target_os = "linux")]
@@ -338,6 +342,7 @@ impl TcpControlChannel {
       peer_addr: None,
       peer_fingerprint: None,
       data_config: Some(data_config),
+      mux: None,
       #[cfg(target_os = "linux")]
       ktls_failures: 0,
       #[cfg(target_os = "linux")]
@@ -358,6 +363,7 @@ impl TcpControlChannel {
       peer_addr,
       peer_fingerprint,
       data_config: None,
+      mux: None,
       #[cfg(target_os = "linux")]
       ktls_failures: 0,
       #[cfg(target_os = "linux")]
@@ -385,6 +391,32 @@ impl ControlChannel for TcpControlChannel {
     self.peer_fingerprint.clone()
   }
 
+  async fn enable_data_mux(
+    &mut self,
+    session_id: u64,
+    token: [u8; 16],
+    connections: u32,
+    max_streams: u32,
+  ) -> Result<(), IoError> {
+    let addr = self.server_addr.ok_or(IoError::Unsupported)?;
+    let base = self.data_config.clone().ok_or(IoError::Unsupported)?;
+    let mut cfg = (*base).clone();
+    cfg.alpn_protocols = vec![ALPN_MUX.to_vec()];
+    self.mux = Some(MuxClientPool::new(
+      addr,
+      Arc::new(cfg),
+      session_id,
+      token,
+      connections,
+      max_streams,
+    ));
+    Ok(())
+  }
+
+  fn mux_snapshot(&self) -> Option<MuxClientSnapshot> {
+    self.mux.as_ref().map(|p| p.snapshot())
+  }
+
   async fn send(&mut self, msg: &Message) -> Result<(), IoError> {
     self.writer.send(msg).await
   }
@@ -401,6 +433,17 @@ impl ControlChannel for TcpControlChannel {
   ) -> Result<Box<dyn DataStream>, IoError> {
     let addr = self.server_addr.ok_or(IoError::Unsupported)?;
     let config = self.data_config.clone().ok_or(IoError::Unsupported)?;
+
+    if let Some(pool) = &self.mux {
+      match pool.open_stream(stream_id, key).await {
+        Ok(stream) => return Ok(Box::new(stream)),
+        Err(e) => {
+          tracing::warn!(
+            "mux stream {stream_id} open failed ({e}); falling back to per-flow data connection"
+          );
+        }
+      }
+    }
 
     #[cfg(target_os = "linux")]
     if config.enable_secret_extraction {
@@ -537,6 +580,17 @@ pub struct TcpDataAcceptor {
 #[async_trait]
 impl DataAcceptor for TcpDataAcceptor {
   async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError> {
+    match self.accept_incoming().await? {
+      DataIncoming::Stream {
+        stream_id,
+        tunnel_key,
+        stream,
+      } => Ok((stream_id, tunnel_key, stream)),
+      DataIncoming::Mux(_) => Err(IoError::Unsupported),
+    }
+  }
+
+  async fn accept_incoming(&mut self) -> Result<DataIncoming, IoError> {
     self.rx.recv().await.ok_or(IoError::Closed)?
   }
 }
@@ -640,11 +694,11 @@ async fn handle_linux_connection(
           return;
         }
         let ds = TcpDataStream::ktls(ktls);
-        let _ = data_tx.send(Ok((
-          open.stream_id,
-          open.tunnel_key,
-          Box::new(ds) as Box<dyn DataStream>,
-        )));
+        let _ = data_tx.send(Ok(DataIncoming::Stream {
+          stream_id: open.stream_id,
+          tunnel_key: open.tunnel_key,
+          stream: Box::new(ds) as Box<dyn DataStream>,
+        }));
       }
       crate::linux::handshake::ServerTls::Userspace(mut stream) => {
         let (open, leftover) =
@@ -668,11 +722,11 @@ async fn handle_linux_connection(
           })
         };
         let ds = TcpDataStream::unbuffered(stream);
-        let _ = data_tx.send(Ok((
-          open.stream_id,
-          open.tunnel_key,
-          Box::new(ds) as Box<dyn DataStream>,
-        )));
+        let _ = data_tx.send(Ok(DataIncoming::Stream {
+          stream_id: open.stream_id,
+          tunnel_key: open.tunnel_key,
+          stream: Box::new(ds) as Box<dyn DataStream>,
+        }));
       }
     }
     return;
@@ -705,6 +759,21 @@ async fn handle_linux_connection(
       let _ = data_tx.send(Err(IoError::Tls(
         "data connection fell through to control handshake".into(),
       )));
+    }
+    Some(a) if a == ALPN_MUX => {
+      let mut tls = tls;
+      match read_mux_bind(&mut tls).await {
+        Ok((bind, leftover)) => {
+          let _ = data_tx.send(Ok(DataIncoming::Mux(MuxServerHandshake {
+            bind,
+            transport: Box::new(tls),
+            leftover,
+          })));
+        }
+        Err(e) => {
+          let _ = data_tx.send(Err(e));
+        }
+      }
     }
     _ => {}
   }
@@ -802,11 +871,26 @@ impl TcpAcceptor {
                 Ok((open, leftover)) => {
                   let (r, w) = split_stream(tls);
                   let ds = TcpDataStream::userspace(PrefixReader::with_prefix(leftover, r), w);
-                  let _ = data_tx.send(Ok((
-                    open.stream_id,
-                    open.tunnel_key,
-                    Box::new(ds) as Box<dyn DataStream>,
-                  )));
+                  let _ = data_tx.send(Ok(DataIncoming::Stream {
+                    stream_id: open.stream_id,
+                    tunnel_key: open.tunnel_key,
+                    stream: Box::new(ds) as Box<dyn DataStream>,
+                  }));
+                }
+                Err(e) => {
+                  let _ = data_tx.send(Err(e));
+                }
+              }
+            }
+            Some(a) if a == ALPN_MUX => {
+              let mut tls = tls;
+              match read_mux_bind(&mut tls).await {
+                Ok((bind, leftover)) => {
+                  let _ = data_tx.send(Ok(DataIncoming::Mux(MuxServerHandshake {
+                    bind,
+                    transport: Box::new(tls),
+                    leftover,
+                  })));
                 }
                 Err(e) => {
                   let _ = data_tx.send(Err(e));

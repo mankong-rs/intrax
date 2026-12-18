@@ -861,6 +861,7 @@ dependencies = [
  "intrax-core",
  "intrax-io",
  "intrax-metrics",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

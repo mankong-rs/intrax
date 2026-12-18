@@ -101,7 +101,7 @@ TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 
 ## 9. 数据面多路复用（协议 v1.3）
 
 - 仅 TCP 传输启用（QUIC 原生每流 `bi` 流已复用连接）；双方 `data_mux = "auto"` 且协商 v1.3 时启用。
-- 持久数据连接 ALPN=`intrax-data` 的 TLS 1.3 mTLS 连接；连接首帧 `Bind` 携带
+- 持久数据连接 ALPN=`intrax-mux` 的 TLS 1.3 mTLS 连接；连接首帧 `Bind` 携带
   `session_id u64 + mux_token[16] + max_streams u32 + initial_connection_window u32`；服务端回 `BindAck`
   （`connection_id u32 + max_streams u32 + initial_connection_window u32`）。首帧/鉴权失败发 `Goaway(code)` 并关闭。
 - 帧格式（10 字节头 + payload ≤ 64 KiB）：

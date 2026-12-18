@@ -95,11 +95,15 @@ intrax-server gencert ./certs
 | `audit_log`          | string? | 审计日志 JSONL 路径；缺省关闭审计            |
 | `audit_max_bytes`    | u64?    | 审计单文件上限（字节），默认 64 MiB；`0` 关闭轮转 |
 | `audit_max_files`    | u32?    | 审计保留文件数（含当前，1..=100），默认 5；轮转为 `.1..N` |
+| `data_mux`           | string? | TCP 数据面多路复用 `off`（默认）/`auto`；双方 auto 且协议 v1.3 协商成功启用 |
+| `data_mux_connections` | u32?  | mux 持久连接数上限 1..=16，默认 4（服务端为每会话连接上限） |
+| `data_mux_streams`   | u32?    | 单条 mux 连接最大流数 1..=4096，默认 512（协商取双方较小值） |
 
 > `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6 起 SIGHUP/面板 reload 还会热更新证书（TLS/HTTPS/CA）、注册 token、`[identity]` 与 `[[dashboard_tokens]]`（新连接生效、旧连接保持；失败保留旧态）；客户端 SIGHUP 重新加载凭据并重连。
 > 面板支持多 token 角色（`viewer`/`admin`，legacy `dashboard_token` 视为 admin，viewer 写操作 403）；`[identity] bind="warn|enforce"` 可将 `client_id` 绑定到客户端叶子证书 SHA-256 指纹（错误码 11）。`[alerts]` 可选配置 Webhook JSON 与 SMTP 告警（默认关闭，支持热更新）。详见 `docs/usage.md` 与 `packaging/*.toml.example`。
 >
 > 可选 `[linux]` 表控制 Linux 平台加速：`ktls = "off" | "auto"`、`zero_copy = "off" | "auto"`（默认均为 `off`，需重启生效）；详见第 5 节。
+> TCP 数据面多路复用（v0.7）：两端设置 `data_mux = "auto"` 且协商协议 v1.3 后，数据面使用 ALPN=`intrax-mux` 持久 TLS 连接承载多条逻辑流（每流/连接窗口流控、半关闭与重置）；任一方关闭、能力不满足或 mux 握手失败时自动回退原有 v1.2 逐流数据连接。QUIC 传输不受影响。指标见 `intrax_mux_*`，System 页面展示 mux 配置与计数。
 
 示例：
 
@@ -143,6 +147,11 @@ transport = "tcp"
 # [limits.clients."office-nas"]
 # daily_egress_bytes = 1073741824
 # egress_bps = 10485760
+
+# 可选：TCP 数据面多路复用（v0.7，默认 off；需服务端与客户端同时 auto）
+# data_mux = "off"            # off | auto
+# data_mux_connections = 4    # 1..=16
+# data_mux_streams = 512      # 1..=4096
 
 # 可选：Linux 平台加速（v0.3，默认 off；需重启生效）
 # [linux]
@@ -202,6 +211,9 @@ intrax-server server.toml
 | `dashboard_port`   | u16?    | 本地面板端口（可选；见第 7 节）        |
 | `dashboard_bind`   | string? | 面板绑定地址，默认 `127.0.0.1`         |
 | `dashboard_token`  | string? | 面板鉴权 Token；非 loopback 绑定时必填 |
+| `data_mux`         | string? | TCP 数据面多路复用 `off`（默认）/`auto`；需服务端同时 auto |
+| `data_mux_connections` | u32? | 客户端持久 mux 连接池上限 1..=16，默认 4 |
+| `data_mux_streams` | u32?    | 单连接最大流数 1..=4096，默认 512 |
 | `[linux]`          | table?  | Linux 平台加速开关 `ktls`/`zero_copy`（`off`/`auto`，默认 `off`） |
 
 `tunnels[].` 字段：`type`(`tcp`/`udp`/`http`/`https`)、`local_host`、`local_port`、`public_port`(tcp/udp 必填)、`domain`(http/https 必填)、`tls_terminate`(默认 false)。
@@ -227,6 +239,8 @@ client_cert_path = "certs/client.crt"
 client_key_path  = "certs/client.key"
 ca_cert_path     = "certs/ca.crt"
 transport = "tcp"
+# 可选：与服务端同时配置 data_mux = "auto" 启用 TCP 数据面多路复用
+# data_mux = "auto"
 
 [[tunnels]]
 type = "tcp"
@@ -317,6 +331,7 @@ tls_terminate = true
 ## 5. Linux 部署要点
 
 - **防火墙**：开放 `control_port`（客户端↔服务端复用通道），以及所有对外 `public_port` / `http_port` / `https_port`。
+- **TCP 数据面多路复用（v0.7，默认关闭）**：两端配置 `data_mux = "auto"` 后，协议 v1.3 协商成功时经 ALPN=`intrax-mux` 的持久 mTLS 连接承载逻辑流（流控/半关闭/重置），任一方关闭或 mux 失败自动回退 v1.2 逐流连接；QUIC 不参与。指标 `intrax_mux_connections_active`、`intrax_mux_connections_total`、`intrax_mux_streams_total`、`intrax_mux_auth_failures_total`（客户端另有 `intrax_mux_enabled`/`intrax_mux_fallbacks_total`），System 页展示 mux 配置与计数。`data_mux*` 变更需重启。
 - **Linux 平台加速（v0.3，默认关闭）**：在两端配置中显式开启后才启用：
   ```toml
   [linux]

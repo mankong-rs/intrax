@@ -186,6 +186,9 @@ export interface ServerSystemConfig {
   limits_enabled: boolean;
   max_clients?: number;
   max_connections_per_client?: number;
+  data_mux?: string;
+  data_mux_connections?: number;
+  data_mux_streams?: number;
   linux: LinuxConfigView;
 }
 
@@ -198,6 +201,9 @@ export interface ClientSystemConfig {
   dashboard_bind: string;
   dashboard_port?: number | null;
   tunnels: number;
+  data_mux?: string;
+  data_mux_connections?: number;
+  data_mux_streams?: number;
   linux: LinuxConfigView;
 }
 
@@ -232,6 +238,17 @@ export interface SystemRuntime {
   config_reload_ok_total: number;
   config_reload_error_total: number;
   dashboard_auth_failures_total: number;
+  mux_connections_active?: number;
+  mux_connections_total?: number;
+  mux_streams_total?: number;
+  mux_auth_failures_total?: number;
+}
+
+export interface MuxInfo {
+  enabled: boolean;
+  connections: number;
+  streams_opened: number;
+  fallback_total: number;
 }
 
 export interface CertificateInfo {
@@ -270,6 +287,7 @@ export interface SystemInfo {
     fallbacks: FastpathFallbacks;
   } | null;
   runtime?: SystemRuntime | null;
+  mux?: MuxInfo | null;
   peers?: SystemPeers | null;
   peer?: SystemPeer | null;
   certificates?: CertificateInfo[] | null;
@@ -355,6 +373,7 @@ export interface ClientStatus {
   connected_since?: number | null;
   uptime_secs?: number;
   last_pong_at?: number | null;
+  mux?: MuxInfo;
   tunnels: ClientTunnel[];
   events: LogEntry[];
 }

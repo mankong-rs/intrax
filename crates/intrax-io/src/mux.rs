@@ -12,9 +12,10 @@ use async_trait::async_trait;
 use intrax_core::TunnelKey;
 use intrax_core::mux::{
   MUX_ERR_CANCELLED, MUX_ERR_FLOW_CONTROL, MUX_ERR_INTERNAL, MUX_ERR_PROTOCOL,
-  MUX_ERR_STREAM_LIMIT, MUX_FLAG_FIN, MUX_INITIAL_CONNECTION_WINDOW, MUX_INITIAL_STREAM_WINDOW,
-  MUX_MAX_FRAME_PAYLOAD, MUX_MAX_STREAMS_PER_CONNECTION, MuxFrame, MuxFrameType, MuxStreamDecoder,
-  decode_open_payload, decode_u32, encode_open_payload, encode_u32,
+  MUX_ERR_STREAM_LIMIT, MUX_FLAG_ERR, MUX_FLAG_FIN, MUX_INITIAL_CONNECTION_WINDOW,
+  MUX_INITIAL_STREAM_WINDOW, MUX_MAX_FRAME_PAYLOAD, MUX_MAX_STREAMS_PER_CONNECTION, MuxBind,
+  MuxBindAck, MuxFrame, MuxFrameType, MuxStreamDecoder, decode_open_payload, decode_u32,
+  encode_open_payload, encode_u32,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -172,6 +173,131 @@ impl MuxShared {
   }
 }
 
+/// 多路复用数据连接传输抽象（TLS 流或测试 duplex）。
+pub trait MuxIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> MuxIo for T {}
+
+/// 服务端已读出首帧 `MuxBind`、等待上层校验会话/token 的握手对象。
+pub struct MuxServerHandshake {
+  pub bind: MuxBind,
+  pub transport: Box<dyn MuxIo>,
+  pub leftover: Vec<u8>,
+}
+
+impl MuxServerHandshake {
+  /// 校验通过后回 `BindAck` 并启动连接引擎。
+  pub async fn accept(
+    mut self,
+    connection_id: u32,
+    options: MuxOptions,
+  ) -> Result<MuxConnection, IoError> {
+    let max_streams = options.max_streams.min(self.bind.max_streams).max(1);
+    let ack = MuxBindAck {
+      connection_id,
+      max_streams,
+      initial_connection_window: options.initial_connection_window,
+    };
+    let frame = MuxFrame::new(0, MuxFrameType::BindAck, 0, ack.encode());
+    let bytes = frame.encode().map_err(IoError::Protocol)?;
+    self.transport.write_all(&bytes).await?;
+    self.transport.flush().await?;
+    let opts = MuxOptions {
+      max_streams,
+      ..options
+    };
+    Ok(MuxConnection::start_with_leftover(
+      self.transport,
+      true,
+      opts,
+      self.leftover,
+    ))
+  }
+
+  /// 校验失败时尽力发送 `Goaway(code)` 并关闭底层连接。
+  pub async fn reject(mut self, code: u32) {
+    let frame = MuxFrame::new(0, MuxFrameType::Goaway, MUX_FLAG_ERR, encode_u32(code));
+    if let Ok(bytes) = frame.encode() {
+      let _ = self.transport.write_all(&bytes).await;
+      let _ = self.transport.flush().await;
+    }
+    let _ = self.transport.shutdown().await;
+  }
+}
+
+/// 客户端发起 `MuxBind`/`MuxBindAck` 握手并返回已绑定的连接引擎。
+pub async fn connect_mux<S>(
+  mut transport: S,
+  bind: MuxBind,
+  options: MuxOptions,
+) -> Result<(MuxConnection, MuxBindAck), IoError>
+where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  let frame = MuxFrame::new(0, MuxFrameType::Bind, 0, bind.encode());
+  let bytes = frame.encode().map_err(IoError::Protocol)?;
+  transport.write_all(&bytes).await?;
+  transport.flush().await?;
+  let mut decoder = MuxStreamDecoder::new();
+  let mut buf = [0u8; 4096];
+  let first = loop {
+    if let Some(frame) = decoder.try_next().map_err(IoError::Protocol)? {
+      break frame;
+    }
+    let n = transport.read(&mut buf).await?;
+    if n == 0 {
+      return Err(IoError::Closed);
+    }
+    decoder.push(&buf[..n]);
+  };
+  if first.kind != MuxFrameType::BindAck || first.stream_id != 0 {
+    return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
+      format!("expected MuxBindAck, got {:?}", first.kind),
+    )));
+  }
+  let ack = MuxBindAck::decode(&first.payload).map_err(IoError::Protocol)?;
+  if ack.max_streams == 0 || ack.max_streams > MUX_MAX_STREAMS_PER_CONNECTION {
+    return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
+      "mux bind_ack invalid max_streams".into(),
+    )));
+  }
+  let max_streams = options.max_streams.min(ack.max_streams).max(1);
+  let opts = MuxOptions {
+    max_streams,
+    ..options
+  };
+  let leftover = decoder.drain_buffered();
+  Ok((
+    MuxConnection::start_with_leftover(transport, false, opts, leftover),
+    ack,
+  ))
+}
+
+/// 服务端读取 mux 数据连接首帧（必须是 `MuxBind`），返回解析结果与预读余量。
+pub async fn read_mux_bind<S>(transport: &mut S) -> Result<(MuxBind, Vec<u8>), IoError>
+where
+  S: AsyncRead + Unpin,
+{
+  let mut decoder = MuxStreamDecoder::new();
+  let mut buf = [0u8; 4096];
+  let first = loop {
+    if let Some(frame) = decoder.try_next().map_err(IoError::Protocol)? {
+      break frame;
+    }
+    let n = transport.read(&mut buf).await?;
+    if n == 0 {
+      return Err(IoError::Closed);
+    }
+    decoder.push(&buf[..n]);
+  };
+  if first.kind != MuxFrameType::Bind || first.stream_id != 0 {
+    return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
+      "mux data connection first frame must be Bind".into(),
+    )));
+  }
+  let bind = MuxBind::decode(&first.payload).map_err(IoError::Protocol)?;
+  Ok((bind, decoder.drain_buffered()))
+}
+
 /// 服务端 accept 到的入站逻辑流。
 pub struct MuxIncoming {
   pub stream_id: u32,
@@ -201,6 +327,19 @@ impl MuxConnection {
   where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
+    Self::start_with_leftover(io, is_server, options, Vec::new())
+  }
+
+  /// 同 [`Self::start`]，但允许把握手阶段已预读的字节交给 reader 先处理。
+  pub fn start_with_leftover<S>(
+    io: S,
+    is_server: bool,
+    options: MuxOptions,
+    leftover: Vec<u8>,
+  ) -> Self
+  where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+  {
     let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
     let shared = Arc::new(MuxShared {
@@ -215,7 +354,7 @@ impl MuxConnection {
     let (read_half, write_half) = tokio::io::split(io);
     let shared_r = shared.clone();
     let reader = tokio::spawn(async move {
-      run_reader(read_half, shared_r, incoming_tx).await;
+      run_reader(read_half, shared_r, incoming_tx, leftover).await;
     });
     let shared_w = shared.clone();
     let writer = tokio::spawn(async move {
@@ -382,12 +521,41 @@ async fn run_writer<S: AsyncWrite + Unpin>(
   }
 }
 
+async fn process_decoder(
+  decoder: &mut MuxStreamDecoder,
+  shared: &Arc<MuxShared>,
+  incoming_tx: &mpsc::Sender<MuxIncoming>,
+) -> bool {
+  loop {
+    match decoder.try_next() {
+      Ok(Some(frame)) => {
+        if !handle_frame(shared, incoming_tx, frame).await {
+          return false;
+        }
+      }
+      Ok(None) => return true,
+      Err(e) => {
+        tracing::debug!("mux decode error: {e}");
+        return false;
+      }
+    }
+  }
+}
+
 async fn run_reader<S: AsyncRead + Unpin>(
   mut read: S,
   shared: Arc<MuxShared>,
   incoming_tx: mpsc::Sender<MuxIncoming>,
+  leftover: Vec<u8>,
 ) {
   let mut decoder = MuxStreamDecoder::new();
+  if !leftover.is_empty() {
+    decoder.push(&leftover);
+    if !process_decoder(&mut decoder, &shared, &incoming_tx).await {
+      shared.close_all();
+      return;
+    }
+  }
   let mut buf = [0u8; 16 * 1024];
   loop {
     let n = match read.read(&mut buf).await {
@@ -395,21 +563,9 @@ async fn run_reader<S: AsyncRead + Unpin>(
       Ok(n) => n,
     };
     decoder.push(&buf[..n]);
-    loop {
-      match decoder.try_next() {
-        Ok(Some(frame)) => {
-          if !handle_frame(&shared, &incoming_tx, frame).await {
-            shared.close_all();
-            return;
-          }
-        }
-        Ok(None) => break,
-        Err(e) => {
-          tracing::debug!("mux decode error: {e}");
-          shared.close_all();
-          return;
-        }
-      }
+    if !process_decoder(&mut decoder, &shared, &incoming_tx).await {
+      shared.close_all();
+      return;
     }
     if decoder.buffered_len() > MUX_MAX_FRAME_PAYLOAD * 2 {
       shared.close_all();

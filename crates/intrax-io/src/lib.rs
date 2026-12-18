@@ -16,7 +16,7 @@ pub mod splice;
 pub mod tcp;
 pub mod transport;
 
-pub use cert::{ALPN_CONTROL, ALPN_DATA};
+pub use cert::{ALPN_CONTROL, ALPN_DATA, ALPN_MUX};
 pub use error::IoError;
 pub use forward::{relay, relay_halves, relay_with_prefix};
 pub use quic::{QuicAcceptor, QuicControlAcceptor, QuicDataAcceptor, QuicDialer};

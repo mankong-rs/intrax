@@ -65,7 +65,8 @@ token = "change-me"
 按需追加：`transport = "quic"`、`http_port`/`https_port`（访客侧 HTTP/HTTPS 终结）、
 `dashboard_port`/`dashboard_bind`/`dashboard_token`（面板）、`ledger_*`（流量账本）、
 `audit_log`/`audit_max_bytes`/`audit_max_files`（审计 JSONL 与轮转）、`[limits.*]`（隧道/客户端配额与限速，含 `[limits.client_default]`、
-`[limits.clients."office-nas"]`）、`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
+`[limits.clients."office-nas"]`）、`data_mux`/`data_mux_connections`/`data_mux_streams`（TCP 数据面多路复用，默认关闭）、
+`[linux]`（Linux 平台加速，默认关闭，见第 5 节）。完整字段见
 [server.toml.example](../packaging/server.toml.example) 或
 [README 第 3 节](../README.md#3-服务端配置servertoml)。
 
@@ -95,6 +96,26 @@ bind = "enforce"  # off | warn | enforce；warn 仅审计/指标，enforce 拒�
 [identity.clients."office-nas"]
 fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
+
+### 数据面多路复用（v0.7，可选，默认关闭）
+
+TCP 传输下可在两端同时配置（两端均为 `auto`、协商协议 v1.3 且双方支持 `EXT_DATA_MUX` 才启用）：
+
+```toml
+data_mux = "auto"           # off（默认）| auto
+data_mux_connections = 4    # 客户端持久连接池上限 / 服务端每会话连接上限，1..=16
+data_mux_streams = 512      # 单连接最大流数，1..=4096（协商取双方较小值）
+```
+
+- 控制握手后服务端在 `HelloResponse` 下发与 session 绑定的 16 字节 `mux_token`；客户端按需经
+  ALPN=`intrax-mux` mTLS 连接发送 `Bind` 绑定，服务端校验会话/token/连接上限后回 `BindAck`。
+- 逻辑流仍由服务端通过控制通道 `OpenFlow` 分配 `stream_id`，客户端用 `Open` 携带 `TunnelKey` 打开；
+  数据帧 `DATA` 受每流 256 KiB / 连接 4 MiB 初始窗口流控，支持 `WINDOW_UPDATE`、半关闭 `FIN`、`RESET`/`GOAWAY`。
+- 任一方关闭、能力不满足、mux 连接失败或流打开失败时自动回退 v1.2 逐流 `DataOpen` 连接并保持原行为；QUIC 不使用 mux。
+- 指标：服务端 `intrax_mux_connections_active`、`intrax_mux_connections_total`、`intrax_mux_streams_total`、
+  `intrax_mux_auth_failures_total`；客户端 `/metrics` 另有 `intrax_mux_enabled`、`intrax_mux_connections_active`、
+  `intrax_mux_streams_total`、`intrax_mux_fallbacks_total`；`/api/v1/system` 与 System 页展示 mux 配置和计数。
+- 当前 `data_mux*` 变更需重启生效（热加载在后续里程碑完善）；首版 mux 数据连接走用户态 TLS。
 
 ### 主动告警（v0.6，可选，默认关闭）
 
@@ -191,7 +212,7 @@ public_port = 2222
 
 - `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。
 - 同一服务端上相同 `client_id` 的新连接会**接管**旧会话：旧会话被踢并完成账本落账/资源清理后新会话才注册；接管超时返回错误码 `9`（客户端按退避重试）。请勿在多台设备复用同一 `client_id`。
-- 可选 `[linux]` 表（`ktls`、`zero_copy` 取 `off`/`auto`，默认 `off`）需重启生效，说明见第 5 节「Linux 平台加速」。
+- 可选 `data_mux` / `data_mux_connections` / `data_mux_streams`（TCP 数据面多路复用，默认 `off`，需服务端同时 `auto`）与 `[linux]` 表（`ktls`、`zero_copy` 取 `off`/`auto`，默认 `off`）需重启生效；说明见第 2.1 节与第 5 节。
 
 ### 3.2 启动
 
@@ -358,6 +379,9 @@ zero_copy = "auto"  # off | auto，默认 off；需 ktls=auto 且需重启
 - 配额在 egress 分块前按隧道/客户端双作用域原子预留、读后提交，取消/错误释放未用预留。
 - 内核返回 `EKEYEXPIRED`（等待 RX KeyUpdate）时会主动派生并安装新 RX 密钥、保守回应 KeyUpdate 后恢复读取/splice。
 - 当前已知限制：性能基准与默认 auto 决策待完成；`[linux]` 不支持热加载；需要内核加载 `tls` 模块（`sudo modprobe tls`）。发行版默认值保持 `off`。
+- mux 指标：服务端输出 `intrax_mux_connections_active`、`intrax_mux_connections_total`、`intrax_mux_streams_total`、
+  `intrax_mux_auth_failures_total`；客户端输出 `intrax_mux_enabled`、`intrax_mux_connections_active`、
+  `intrax_mux_streams_total`、`intrax_mux_fallbacks_total`。
 - Prometheus 指标：两端均输出 `intrax_linux_fastpath_flows_total{mode="splice|ktls_copy|userspace"}` 与
   `intrax_linux_fastpath_fallbacks_total`（服务端 reason 为 `rate_limited|zero_copy_off|splice_unsupported`，
   客户端另含 `ktls_unavailable`）；客户端 `/metrics` 另含 `intrax_client_connected{state}`、`intrax_client_reconnects_total`、

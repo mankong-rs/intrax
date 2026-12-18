@@ -10,6 +10,7 @@ license.workspace = true
 intrax-core = { workspace = true }
 intrax-io = { workspace = true }
 intrax-metrics = { workspace = true }
+ring = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 webpki-root-certs = { workspace = true }

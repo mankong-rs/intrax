@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use intrax_core::{Message, TunnelKey, TunnelType};
 
 use crate::error::IoError;
+use crate::mux::MuxServerHandshake;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportName {
@@ -33,6 +34,31 @@ pub trait ControlChannel: Send {
   fn peer_cert_fingerprint(&self) -> Option<String> {
     None
   }
+
+  /// 控制握手成功后启用数据面多路复用（仅支持 mux 的 TCP 通道实现）。
+  async fn enable_data_mux(
+    &mut self,
+    _session_id: u64,
+    _token: [u8; 16],
+    _connections: u32,
+    _max_streams: u32,
+  ) -> Result<(), IoError> {
+    Ok(())
+  }
+
+  /// 多路复用客户端运行态快照（测试/面板用）。
+  fn mux_snapshot(&self) -> Option<MuxClientSnapshot> {
+    None
+  }
+}
+
+/// 客户端 mux 池统计快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxClientSnapshot {
+  pub enabled: bool,
+  pub connections: usize,
+  pub streams_opened: u64,
+  pub fallback_total: u64,
 }
 
 /// 数据流读半部分。
@@ -75,8 +101,28 @@ pub trait ControlAcceptor: Send {
   async fn accept_control(&mut self) -> Result<Box<dyn ControlChannel>, IoError>;
 }
 
-/// 服务端入口：接受数据流。
+/// 服务端数据面收到的连接：传统逐流 DataOpen，或已读出 Bind 首帧的 mux 连接握手。
+pub enum DataIncoming {
+  Stream {
+    stream_id: u32,
+    tunnel_key: TunnelKey,
+    stream: Box<dyn DataStream>,
+  },
+  Mux(MuxServerHandshake),
+}
+
+/// 服务端入口：接受数据流（及可选 mux 数据连接）。
 #[async_trait]
 pub trait DataAcceptor: Send {
   async fn accept_data(&mut self) -> Result<(u32, TunnelKey, Box<dyn DataStream>), IoError>;
+
+  /// 统一接入原语：支持 mux 的 acceptor 覆盖此方法；默认退化为逐流 DataOpen。
+  async fn accept_incoming(&mut self) -> Result<DataIncoming, IoError> {
+    let (stream_id, tunnel_key, stream) = self.accept_data().await?;
+    Ok(DataIncoming::Stream {
+      stream_id,
+      tunnel_key,
+      stream,
+    })
+  }
 }

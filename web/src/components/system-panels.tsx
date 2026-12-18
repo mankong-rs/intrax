@@ -199,6 +199,12 @@ export function ConfigSummaryCard({
             {server.max_clients != null ? (
               <Field label="max clients" value={String(server.max_clients)} />
             ) : null}
+            {server.data_mux ? (
+              <Field
+                label="data mux"
+                value={`${server.data_mux} (${server.data_mux_connections ?? "—"} conns × ${server.data_mux_streams ?? "—"} streams)`}
+              />
+            ) : null}
           </>
         ) : null}
         {client ? (
@@ -210,6 +216,12 @@ export function ConfigSummaryCard({
               value={`${client.dashboard_bind}:${client.dashboard_port ?? "—"}`}
             />
             <Field label="tunnels" value={String(client.tunnels)} />
+            {client.data_mux ? (
+              <Field
+                label="data mux"
+                value={`${client.data_mux} (${client.data_mux_connections ?? "—"} conns × ${client.data_mux_streams ?? "—"} streams)`}
+              />
+            ) : null}
           </>
         ) : null}
         <div className="flex flex-col gap-1">
@@ -479,6 +491,67 @@ export function StorageCard({ storage }: { storage?: StorageSnapshot | null }) {
             <Field label="backups" value={String(storage.audit.backups)} />
             <Field label="size" value={formatBytes(storage.audit.bytes)} />
           </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export interface MuxCardStatus {
+  enabled?: boolean;
+  connections?: number;
+  total_connections?: number;
+  streams_opened?: number;
+  fallback_total?: number;
+  auth_failures?: number;
+}
+
+export function MuxCard({
+  config,
+  status,
+}: {
+  config?: {
+    mode?: string;
+    connections?: number;
+    streams?: number;
+  } | null;
+  status?: MuxCardStatus | null;
+}) {
+  const enabled = status?.enabled;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>数据面多路复用 (TCP)</CardTitle>
+        <CardDescription>
+          协议 v1.3 持久 TLS 数据连接复用、流级/连接级流控与 v1.2 逐流回退。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className="font-mono">
+            data_mux={config?.mode ?? "off"}
+          </Badge>
+          <Badge variant="outline" className="font-mono">
+            pool={config?.connections ?? "—"} conns × {config?.streams ?? "—"} streams
+          </Badge>
+          {enabled !== undefined ? (
+            <Badge variant="outline" className={enabled ? OK : undefined}>
+              {enabled ? "enabled" : config?.mode === "auto" ? "idle" : "disabled"}
+            </Badge>
+          ) : null}
+        </div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+          <Field label="active connections" value={String(status?.connections ?? 0)} />
+          {status?.total_connections != null ? (
+            <Field label="total connections" value={String(status.total_connections)} />
+          ) : null}
+          <Field label="streams opened" value={String(status?.streams_opened ?? 0)} />
+          {status?.fallback_total != null ? (
+            <Field label="fallback total" value={String(status.fallback_total)} />
+          ) : null}
+          {status?.auth_failures != null ? (
+            <Field label="auth failures" value={String(status.auth_failures)} />
+          ) : null}
         </div>
       </CardContent>
     </Card>

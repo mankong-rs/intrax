@@ -62,6 +62,9 @@ describe("System page", () => {
           audit_max_bytes: 67108864,
           audit_max_files: 5,
           limits_enabled: true,
+          data_mux: "auto",
+          data_mux_connections: 4,
+          data_mux_streams: 512,
           linux: { ktls: "auto", zero_copy: "auto" },
         },
         fastpath: {
@@ -107,6 +110,10 @@ describe("System page", () => {
           config_reload_ok_total: 0,
           config_reload_error_total: 0,
           dashboard_auth_failures_total: 0,
+          mux_connections_active: 2,
+          mux_connections_total: 4,
+          mux_streams_total: 18,
+          mux_auth_failures_total: 1,
         },
         peers: {
           total: 1,
@@ -128,6 +135,10 @@ describe("System page", () => {
     expect(await screen.findByText("0.3.1")).toBeInTheDocument();
     expect(await screen.findByText("64 MiB × 5")).toBeInTheDocument();
     expect(await screen.findByText("fallback ktls_unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("数据面多路复用 (TCP)")).toBeInTheDocument();
+    expect(await screen.findByText("data_mux=auto")).toBeInTheDocument();
+    expect(await screen.findByText("pool=4 conns × 512 streams")).toBeInTheDocument();
+    expect(await screen.findByText("auth failures")).toBeInTheDocument();
     expect(await screen.findByText("CN=intrax-test-server")).toBeInTheDocument();
     expect(await screen.findByText("剩余 10 天")).toBeInTheDocument();
     expect(await screen.findByText("即将到期")).toBeInTheDocument();

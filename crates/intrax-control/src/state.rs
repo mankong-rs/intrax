@@ -1,7 +1,7 @@
 //! 客户端运行时状态：连接信息、计量、事件环。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use intrax_core::TunnelSpec;
@@ -119,6 +119,15 @@ pub struct ClientFastpathSnapshot {
   pub fallbacks: ClientFastpathFallbacks,
 }
 
+/// 客户端数据面多路复用状态快照。
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+pub struct MuxStatus {
+  pub enabled: bool,
+  pub connections: u64,
+  pub streams_opened: u64,
+  pub fallback_total: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
   pub ts: u64,
@@ -159,6 +168,7 @@ pub struct ClientStatus {
   pub connected_since: Option<u64>,
   pub uptime_secs: u64,
   pub last_pong_at: Option<u64>,
+  pub mux: MuxStatus,
   pub tunnels: Vec<TunnelStatus>,
   pub events: Vec<LogEntry>,
 }
@@ -195,6 +205,13 @@ pub struct ClientState {
   fastpath_zero_copy_off: AtomicU64,
   fastpath_splice_unsupported: AtomicU64,
   fastpath_ktls_unavailable: AtomicU64,
+  mux_enabled: AtomicBool,
+  mux_connections: AtomicU64,
+  mux_streams_opened: AtomicU64,
+  mux_fallback_total: AtomicU64,
+  mux_mode: RwLock<String>,
+  mux_connections_limit: AtomicU64,
+  mux_streams_limit: AtomicU64,
   specs: RwLock<BTreeMap<String, TunnelSpec>>,
   events: Mutex<VecDeque<LogEntry>>,
   metrics: Arc<MetricsRegistry>,
@@ -227,6 +244,13 @@ impl ClientState {
       fastpath_zero_copy_off: AtomicU64::new(0),
       fastpath_splice_unsupported: AtomicU64::new(0),
       fastpath_ktls_unavailable: AtomicU64::new(0),
+      mux_enabled: AtomicBool::new(false),
+      mux_connections: AtomicU64::new(0),
+      mux_streams_opened: AtomicU64::new(0),
+      mux_fallback_total: AtomicU64::new(0),
+      mux_mode: RwLock::new("off".into()),
+      mux_connections_limit: AtomicU64::new(4),
+      mux_streams_limit: AtomicU64::new(512),
       specs: RwLock::new(BTreeMap::new()),
       events: Mutex::new(VecDeque::new()),
       metrics: Arc::new(MetricsRegistry::new()),
@@ -315,6 +339,54 @@ impl ClientState {
         splice_unsupported: self.fastpath_splice_unsupported.load(Ordering::Relaxed),
         ktls_unavailable: self.fastpath_ktls_unavailable.load(Ordering::Relaxed),
       },
+    }
+  }
+
+  pub fn set_mux_status(
+    &self,
+    enabled: bool,
+    connections: u64,
+    streams_opened: u64,
+    fallback_total: u64,
+  ) {
+    self.mux_enabled.store(enabled, Ordering::Relaxed);
+    self.mux_connections.store(connections, Ordering::Relaxed);
+    self
+      .mux_streams_opened
+      .store(streams_opened, Ordering::Relaxed);
+    self
+      .mux_fallback_total
+      .store(fallback_total, Ordering::Relaxed);
+  }
+
+  pub fn set_mux_config(&self, mode: &str, connections: u32, streams: u32) {
+    *self.mux_mode.write().unwrap_or_else(|e| e.into_inner()) = mode.to_string();
+    self
+      .mux_connections_limit
+      .store(connections as u64, Ordering::Relaxed);
+    self
+      .mux_streams_limit
+      .store(streams as u64, Ordering::Relaxed);
+  }
+
+  pub fn mux_config(&self) -> (String, u32, u32) {
+    (
+      self
+        .mux_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      self.mux_connections_limit.load(Ordering::Relaxed) as u32,
+      self.mux_streams_limit.load(Ordering::Relaxed) as u32,
+    )
+  }
+
+  pub fn mux_status(&self) -> MuxStatus {
+    MuxStatus {
+      enabled: self.mux_enabled.load(Ordering::Relaxed),
+      connections: self.mux_connections.load(Ordering::Relaxed),
+      streams_opened: self.mux_streams_opened.load(Ordering::Relaxed),
+      fallback_total: self.mux_fallback_total.load(Ordering::Relaxed),
     }
   }
 
@@ -530,6 +602,7 @@ impl ClientState {
       } else {
         Some(last_pong_at)
       },
+      mux: self.mux_status(),
       tunnels,
       events: self.events(None, 100),
     }

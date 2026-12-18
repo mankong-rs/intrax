@@ -770,6 +770,9 @@ struct ServerConfigView {
   limits_enabled: bool,
   max_clients: usize,
   max_connections_per_client: usize,
+  data_mux: String,
+  data_mux_connections: u32,
+  data_mux_streams: u32,
   linux: LinuxConfigView,
 }
 
@@ -843,6 +846,9 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     limits_enabled: true,
     max_clients: cfg.max_clients,
     max_connections_per_client: cfg.max_connections_per_client,
+    data_mux: cfg.data_mux.as_str().to_string(),
+    data_mux_connections: cfg.data_mux_connections,
+    data_mux_streams: cfg.data_mux_streams,
     linux: LinuxConfigView {
       ktls: cfg.linux.ktls.as_str().to_string(),
       zero_copy: cfg.linux.zero_copy.as_str().to_string(),

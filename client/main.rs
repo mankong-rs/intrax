@@ -50,6 +50,11 @@ async fn run(
   state.set_config_path(&config_path);
   state.set_dashboard(config.dashboard_bind.as_deref(), config.dashboard_port);
   state.set_linux_config(config.linux);
+  state.set_mux_config(
+    config.data_mux.as_str(),
+    config.data_mux_connections,
+    config.data_mux_streams,
+  );
   #[cfg(target_os = "linux")]
   let probe_report = intrax_io::linux::probe::probe_report().await;
   #[cfg(not(target_os = "linux"))]
@@ -183,6 +188,11 @@ async fn run(
             *token.write().unwrap_or_else(|e| e.into_inner()) = next.token.clone();
             *shared.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
             auth.set_tokens(intrax_client_dashboard::auth_tokens_from_config(&next));
+            st.set_mux_config(
+              next.data_mux.as_str(),
+              next.data_mux_connections,
+              next.data_mux_streams,
+            );
             tracing::info!("client credentials reloaded via SIGHUP; reconnecting");
             h.reconnect();
           }
@@ -300,6 +310,9 @@ fn reload_client_config(
   next.dashboard_token = new.dashboard_token;
   next.dashboard_tokens = new.dashboard_tokens;
   next.alerts = new.alerts;
+  next.data_mux = new.data_mux;
+  next.data_mux_connections = new.data_mux_connections;
+  next.data_mux_streams = new.data_mux_streams;
   let certs = intrax_io::cert::inspect_certificates(&[
     ("client", Path::new(&next.client_cert_path)),
     ("ca", Path::new(&next.ca_cert_path)),

@@ -4,20 +4,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use intrax_core::config::{IdentityBind, IdentityConfig, LinuxConfig, LinuxToggle};
+use intrax_core::capability::EXT_DATA_MUX;
+use intrax_core::config::{
+  DataMuxMode, IdentityBind, IdentityConfig, LinuxConfig, LinuxToggle, ServerConfig,
+};
 use intrax_core::msg::{
   FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
 };
+use intrax_core::mux::{
+  MUX_ERR_AUTH, MUX_ERR_CANCELLED, MUX_ERR_UNKNOWN_STREAM, MUX_INITIAL_CONNECTION_WINDOW,
+  MUX_INITIAL_STREAM_WINDOW, MUX_TOKEN_LEN,
+};
 use intrax_core::{
   ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID,
-  IntraxError, Message, ProtocolVersion, ServerConfig, TunnelKey, TunnelSelector, TunnelType,
+  IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelType, constant_time_eq,
   validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
 use intrax_io::limiter::{LimitedRead, Limiter, now_unix};
+use intrax_io::mux::{MuxOptions, MuxServerHandshake};
 use intrax_io::transport::{
-  ControlAcceptor, ControlChannel, DataAcceptor, DataRead, DataStream, DataWrite,
+  ControlAcceptor, ControlChannel, DataAcceptor, DataIncoming, DataRead, DataStream, DataWrite,
 };
 use intrax_metrics::ledger::Ledger;
 use intrax_metrics::{
@@ -77,7 +85,19 @@ fn count_targets(
   (egress, ingress)
 }
 
-type PendingFlows = Arc<Mutex<HashMap<u32, (String, oneshot::Sender<Box<dyn DataStream>>)>>>;
+struct PendingFlow {
+  owner: String,
+  key: TunnelKey,
+  tx: oneshot::Sender<Box<dyn DataStream>>,
+}
+type PendingFlows = Arc<Mutex<HashMap<u32, PendingFlow>>>;
+
+/// 已协商 mux 的会话绑定状态：mux_token + 会话结束广播关闭。
+struct MuxSessionInfo {
+  owner: String,
+  token: [u8; MUX_TOKEN_LEN],
+  close: tokio::sync::watch::Sender<bool>,
+}
 type Routes = Arc<RwLock<HashMap<String, (TunnelKey, bool)>>>;
 
 trait FlowIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
@@ -308,6 +328,13 @@ fn identity_mismatch_reason(
   }
 }
 
+fn random_mux_token() -> Option<[u8; MUX_TOKEN_LEN]> {
+  use ring::rand::{SecureRandom, SystemRandom};
+  let mut token = [0u8; MUX_TOKEN_LEN];
+  SystemRandom::new().fill(&mut token).ok()?;
+  Some(token)
+}
+
 #[derive(Clone)]
 pub struct ServerCore {
   control: ControlReload,
@@ -342,6 +369,12 @@ pub struct ServerCore {
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
   linux: LinuxConfig,
   handshake_auth: HandshakeAuthLimiter,
+  data_mux: DataMuxMode,
+  data_mux_connections: u32,
+  data_mux_streams: u32,
+  mux_sessions: Arc<RwLock<HashMap<u64, Arc<MuxSessionInfo>>>>,
+  mux_conn_counts: Arc<std::sync::Mutex<HashMap<u64, u32>>>,
+  mux_next_conn_id: Arc<AtomicU64>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -475,7 +508,14 @@ impl ServerCore {
       .ok_or(IoError::Closed)?;
     let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
     let (tx, rx) = oneshot::channel();
-    self.pending.lock().await.insert(sid, (owner.clone(), tx));
+    self.pending.lock().await.insert(
+      sid,
+      PendingFlow {
+        owner: owner.clone(),
+        key: key.clone(),
+        tx,
+      },
+    );
     let _ = outbound.send(Message::OpenFlow(OpenFlow {
       stream_id: sid,
       tunnel_key: key.clone(),
@@ -663,6 +703,111 @@ impl ServerCore {
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
 
+  /// 校验并接管一条 mux 数据连接，把入站逻辑流按 pending stream_id 路由给业务流程。
+  async fn handle_mux_incoming(&self, incoming: MuxServerHandshake) {
+    let session_id = incoming.bind.session_id;
+    let session = self.mux_sessions.read().await.get(&session_id).cloned();
+    let authorized = match &session {
+      Some(info) => {
+        constant_time_eq(&info.token, &incoming.bind.token)
+          && self.clients.read().await.contains_key(&info.owner)
+      }
+      None => false,
+    };
+    let Some(session) = session.filter(|_| authorized) else {
+      self.runtime.mux_auth_failure();
+      tracing::warn!(
+        "mux bind rejected: unknown session or invalid token (session_id={session_id})"
+      );
+      incoming.reject(MUX_ERR_AUTH).await;
+      return;
+    };
+    let over_limit = {
+      let mut counts = self
+        .mux_conn_counts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      let count = counts.entry(session_id).or_insert(0);
+      if *count >= self.data_mux_connections {
+        true
+      } else {
+        *count += 1;
+        false
+      }
+    };
+    if over_limit {
+      tracing::warn!("mux bind rejected: connection limit reached (session_id={session_id})");
+      incoming.reject(MUX_ERR_CANCELLED).await;
+      return;
+    }
+    let conn_id = self.mux_next_conn_id.fetch_add(1, Ordering::Relaxed) as u32;
+    let options = MuxOptions {
+      max_streams: incoming.bind.max_streams.min(self.data_mux_streams).max(1),
+      initial_stream_window: MUX_INITIAL_STREAM_WINDOW,
+      initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+    };
+    let mut conn = match incoming.accept(conn_id, options).await {
+      Ok(c) => c,
+      Err(e) => {
+        tracing::warn!("mux bind accept failed (session_id={session_id}): {e}");
+        self.dec_mux_connections(session_id);
+        return;
+      }
+    };
+    self.runtime.mux_connection_opened();
+    let mut close_rx = session.close.subscribe();
+    loop {
+      tokio::select! {
+        changed = close_rx.changed() => {
+          if changed.is_err() || *close_rx.borrow() {
+            break;
+          }
+        }
+        incoming_stream = conn.accept() => {
+          let Some(inc) = incoming_stream else { break };
+          let stream_id = inc.stream_id;
+          let tx = {
+            let mut pending = self.pending.lock().await;
+            match pending.get(&stream_id) {
+              Some(p) if p.owner == session.owner && p.key == inc.tunnel_key => {
+                pending.remove(&stream_id).map(|p| p.tx)
+              }
+              _ => None,
+            }
+          };
+          match tx {
+            Some(tx) => {
+              self.runtime.mux_stream_opened();
+              let _ = tx.send(Box::new(inc.stream));
+            }
+            None => {
+              tracing::warn!(
+                "mux OPEN rejected: unknown/mismatched pending stream_id={stream_id} session_id={session_id}"
+              );
+              inc.stream.reset(MUX_ERR_UNKNOWN_STREAM);
+            }
+          }
+        }
+      }
+    }
+    conn.shutdown(MUX_ERR_CANCELLED).await;
+    self.runtime.mux_connection_closed();
+    self.dec_mux_connections(session_id);
+  }
+
+  fn dec_mux_connections(&self, session_id: u64) {
+    let mut counts = self
+      .mux_conn_counts
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = counts.get_mut(&session_id) {
+      *n = n.saturating_sub(1);
+      if *n == 0 {
+        counts.remove(&session_id);
+      }
+    }
+  }
+
   async fn handle_control(self, mut control: Box<dyn ControlChannel>) -> Result<(), IoError> {
     let peer_ip = control.peer_addr().map(|a| a.ip());
     let peer_fingerprint = control.peer_cert_fingerprint();
@@ -698,7 +843,7 @@ impl ServerCore {
       }
     };
     let control_token = self.control.token();
-    let (version, _caps) = match negotiate_hello(&control_token, &hello) {
+    let (version, caps) = match negotiate_hello(&control_token, &hello) {
       Ok(r) => {
         if let Some(ip) = peer_ip {
           self.handshake_auth.record_success(ip);
@@ -855,16 +1000,37 @@ impl ServerCore {
     let owner = format!("session-{session_id}");
     let client_key = client_id.clone().unwrap_or_else(|| owner.clone());
     let build = intrax_core::build_info::build_info();
-    control
+    let mux_negotiated = self.data_mux == DataMuxMode::Auto
+      && version.minor >= 3
+      && caps.supports_extension(EXT_DATA_MUX)
+      && hello.client_transport.as_deref() != Some("quic");
+    let mut mux_token = None;
+    if mux_negotiated && let Some(token) = random_mux_token() {
+      let (close_tx, _close_rx) = tokio::sync::watch::channel(false);
+      self.mux_sessions.write().await.insert(
+        session_id,
+        Arc::new(MuxSessionInfo {
+          owner: owner.clone(),
+          token,
+          close: close_tx,
+        }),
+      );
+      mux_token = Some(token);
+    }
+    if let Err(e) = control
       .send(&Message::HelloResponse(HelloResponse {
         negotiated_version: version,
         session_id,
         error: None,
         server_version: Some(build.version.to_string()),
         server_platform: Some(build.platform()),
-        mux_token: None,
+        mux_token,
       }))
-      .await?;
+      .await
+    {
+      self.mux_sessions.write().await.remove(&session_id);
+      return Err(e);
+    }
 
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
     let kick = Arc::new(tokio::sync::Notify::new());
@@ -1066,7 +1232,15 @@ impl ServerCore {
         index.remove(cid);
       }
     }
-    self.pending.lock().await.retain(|_, (o, _)| o != &owner);
+    self.pending.lock().await.retain(|_, p| p.owner != owner);
+    if let Some(info) = self.mux_sessions.write().await.remove(&session_id) {
+      let _ = info.close.send(true);
+    }
+    self
+      .mux_conn_counts
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&session_id);
     let removed = self.registry.write().await.unregister_owner(&owner);
     for key in removed {
       if let TunnelSelector::Domain(d) = &key.selector {
@@ -1291,6 +1465,12 @@ impl Server {
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
         linux: config.linux,
         handshake_auth: HandshakeAuthLimiter::default(),
+        data_mux: config.data_mux,
+        data_mux_connections: config.data_mux_connections,
+        data_mux_streams: config.data_mux_streams,
+        mux_sessions: Arc::new(RwLock::new(HashMap::new())),
+        mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        mux_next_conn_id: Arc::new(AtomicU64::new(1)),
       },
     }
   }
@@ -1391,23 +1571,38 @@ impl Server {
     let core = self.core.clone();
     tokio::spawn(async move {
       loop {
-        let (sid, key, stream) = match data_accept.accept_data().await {
+        let incoming = match data_accept.accept_incoming().await {
           Ok(v) => v,
           Err(_) => continue,
         };
-        let entry = core.pending.lock().await.remove(&sid);
-        if let Some((owner, tx)) = entry {
-          let owned = core
-            .registry
-            .read()
-            .await
-            .get(&key)
-            .map(|s| s.owner == owner)
-            .unwrap_or(false);
-          if owned {
-            let _ = tx.send(stream);
-          } else {
-            tracing::warn!("data stream {sid} owner mismatch; dropped");
+        match incoming {
+          DataIncoming::Stream {
+            stream_id: sid,
+            tunnel_key: key,
+            stream,
+          } => {
+            let entry = core.pending.lock().await.remove(&sid);
+            if let Some(entry) = entry {
+              let owned = entry.key == key
+                && core
+                  .registry
+                  .read()
+                  .await
+                  .get(&key)
+                  .map(|s| s.owner == entry.owner)
+                  .unwrap_or(false);
+              if owned {
+                let _ = entry.tx.send(stream);
+              } else {
+                tracing::warn!("data stream {sid} owner or tunnel mismatch; dropped");
+              }
+            }
+          }
+          DataIncoming::Mux(handshake) => {
+            let core = core.clone();
+            tokio::spawn(async move {
+              core.handle_mux_incoming(handshake).await;
+            });
           }
         }
       }
@@ -1483,6 +1678,12 @@ mod session_tests {
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
       linux: LinuxConfig::default(),
       handshake_auth: HandshakeAuthLimiter::default(),
+      data_mux: DataMuxMode::Off,
+      data_mux_connections: 4,
+      data_mux_streams: 512,
+      mux_sessions: Arc::new(RwLock::new(HashMap::new())),
+      mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+      mux_next_conn_id: Arc::new(AtomicU64::new(1)),
     }
   }
 

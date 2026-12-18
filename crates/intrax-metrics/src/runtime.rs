@@ -82,6 +82,10 @@ struct Inner {
   linux_fallback_rate_limited: AtomicU64,
   linux_fallback_zero_copy_off: AtomicU64,
   linux_fallback_splice_unsupported: AtomicU64,
+  mux_connections_active: AtomicI64,
+  mux_connections_total: AtomicU64,
+  mux_streams_total: AtomicU64,
+  mux_auth_failures: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
@@ -105,6 +109,10 @@ pub struct RuntimeSnapshot {
   pub config_reload_ok_total: u64,
   pub config_reload_error_total: u64,
   pub dashboard_auth_failures_total: u64,
+  pub mux_connections_active: i64,
+  pub mux_connections_total: u64,
+  pub mux_streams_total: u64,
+  pub mux_auth_failures_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,6 +237,43 @@ impl RuntimeMetrics {
     }
   }
 
+  /// mux 数据连接建立/关闭（active 不低于 0）。
+  pub fn mux_connection_opened(&self) {
+    self
+      .inner
+      .mux_connections_total
+      .fetch_add(1, Ordering::Relaxed);
+    let counter = &self.inner.mux_connections_active;
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+      let next = (cur + 1).max(0);
+      match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => break,
+        Err(actual) => cur = actual,
+      }
+    }
+  }
+
+  pub fn mux_connection_closed(&self) {
+    let counter = &self.inner.mux_connections_active;
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+      let next = (cur - 1).max(0);
+      match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => break,
+        Err(actual) => cur = actual,
+      }
+    }
+  }
+
+  pub fn mux_stream_opened(&self) {
+    self.inner.mux_streams_total.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn mux_auth_failure(&self) {
+    self.inner.mux_auth_failures.fetch_add(1, Ordering::Relaxed);
+  }
+
   pub fn snapshot(&self) -> RuntimeSnapshot {
     let handshake = [
       &self.inner.handshake_auth,
@@ -268,6 +313,10 @@ impl RuntimeMetrics {
       config_reload_ok_total: self.inner.config_reload_ok.load(Ordering::Relaxed),
       config_reload_error_total: self.inner.config_reload_error.load(Ordering::Relaxed),
       dashboard_auth_failures_total: self.inner.dashboard_auth_failures.load(Ordering::Relaxed),
+      mux_connections_active: self.inner.mux_connections_active.load(Ordering::Relaxed),
+      mux_connections_total: self.inner.mux_connections_total.load(Ordering::Relaxed),
+      mux_streams_total: self.inner.mux_streams_total.load(Ordering::Relaxed),
+      mux_auth_failures_total: self.inner.mux_auth_failures.load(Ordering::Relaxed),
     }
   }
 
@@ -342,6 +391,26 @@ impl RuntimeMetrics {
       "intrax_dashboard_auth_failures_total {}\n",
       self.inner.dashboard_auth_failures.load(Ordering::Relaxed)
     ));
+    out.push_str("# TYPE intrax_mux_connections_active gauge\n");
+    out.push_str(&format!(
+      "intrax_mux_connections_active {}\n",
+      self.inner.mux_connections_active.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_mux_connections_total counter\n");
+    out.push_str(&format!(
+      "intrax_mux_connections_total {}\n",
+      self.inner.mux_connections_total.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_mux_streams_total counter\n");
+    out.push_str(&format!(
+      "intrax_mux_streams_total {}\n",
+      self.inner.mux_streams_total.load(Ordering::Relaxed)
+    ));
+    out.push_str("# TYPE intrax_mux_auth_failures_total counter\n");
+    out.push_str(&format!(
+      "intrax_mux_auth_failures_total {}\n",
+      self.inner.mux_auth_failures.load(Ordering::Relaxed)
+    ));
     out.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");
     for (mode, c) in [
       ("splice", &self.inner.linux_splice_flows),
@@ -405,6 +474,11 @@ mod tests {
     m.linux_fastpath_fallback(LinuxFallbackReason::RateLimited);
     m.linux_fastpath_fallback(LinuxFallbackReason::ZeroCopyOff);
     m.linux_fastpath_fallback(LinuxFallbackReason::SpliceUnsupported);
+    m.mux_connection_opened();
+    m.mux_connection_opened();
+    m.mux_connection_closed();
+    m.mux_stream_opened();
+    m.mux_auth_failure();
 
     let snap = m.snapshot();
     assert_eq!(snap.sessions_online, 1);
@@ -416,6 +490,10 @@ mod tests {
     assert_eq!(snap.config_reload_ok_total, 1);
     assert_eq!(snap.config_reload_error_total, 1);
     assert_eq!(snap.dashboard_auth_failures_total, 1);
+    assert_eq!(snap.mux_connections_active, 1);
+    assert_eq!(snap.mux_connections_total, 2);
+    assert_eq!(snap.mux_streams_total, 1);
+    assert_eq!(snap.mux_auth_failures_total, 1);
     let fast = m.fastpath_snapshot();
     assert_eq!(fast.splice_flows, 1);
     assert_eq!(fast.ktls_copy_flows, 1);
@@ -442,6 +520,10 @@ mod tests {
       "intrax_config_reload_total{result=\"ok\"} 1",
       "intrax_config_reload_total{result=\"error\"} 1",
       "intrax_dashboard_auth_failures_total 1",
+      "intrax_mux_connections_active 1",
+      "intrax_mux_connections_total 2",
+      "intrax_mux_streams_total 1",
+      "intrax_mux_auth_failures_total 1",
       "intrax_linux_fastpath_flows_total{mode=\"splice\"} 1",
       "intrax_linux_fastpath_flows_total{mode=\"ktls_copy\"} 1",
       "intrax_linux_fastpath_flows_total{mode=\"userspace\"} 1",

@@ -153,6 +153,19 @@ export function ClientOverview() {
           <div className="text-muted-foreground">
             session <span className="font-mono text-foreground">{sessionId ?? "—"}</span>
           </div>
+          {status.mux ? (
+            <div className="flex items-center gap-2 text-muted-foreground">
+              数据面 mux{" "}
+              <Badge variant="outline" className={status.mux.enabled ? OK_BADGE : undefined}>
+                {status.mux.enabled ? "enabled" : "disabled"}
+              </Badge>
+              <span>
+                conns <span className="text-foreground">{status.mux.connections}</span> · streams{" "}
+                <span className="text-foreground">{status.mux.streams_opened}</span> · fallback{" "}
+                <span className="text-foreground">{status.mux.fallback_total}</span>
+              </span>
+            </div>
+          ) : null}
           <div className="text-muted-foreground">
             重连 <span className="text-foreground">{status.reconnect_count}</span>
           </div>

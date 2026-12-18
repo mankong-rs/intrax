@@ -273,6 +273,9 @@ struct ClientConfigView {
   dashboard_bind: String,
   dashboard_port: Option<u16>,
   tunnels: usize,
+  data_mux: String,
+  data_mux_connections: u32,
+  data_mux_streams: u32,
   linux: LinuxConfigView,
 }
 
@@ -319,12 +322,21 @@ struct PeerView {
 }
 
 #[derive(Serialize)]
+struct MuxView {
+  enabled: bool,
+  connections: u64,
+  streams_opened: u64,
+  fallback_total: u64,
+}
+
+#[derive(Serialize)]
 struct SystemView {
   build: BuildDto,
   host: HostSnapshot,
   process: ProcessView,
   config: ClientConfigView,
   fastpath: FastpathView,
+  mux: MuxView,
   peer: PeerView,
   certificates: Vec<intrax_io::cert::CertificateInfo>,
 }
@@ -335,6 +347,8 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
   let linux = s.client.linux_config();
   let started_at = s.client.started_at();
   let fp = s.client.fastpath_snapshot();
+  let (mux_mode, mux_connections_limit, mux_streams_limit) = s.client.mux_config();
+  let mux = snap.mux;
   Json(SystemView {
     build: BuildDto::current(),
     host: sample.host,
@@ -358,6 +372,9 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
         .unwrap_or_else(|| "127.0.0.1".to_string()),
       dashboard_port: s.client.dashboard_port(),
       tunnels: snap.tunnels.len(),
+      data_mux: mux_mode,
+      data_mux_connections: mux_connections_limit,
+      data_mux_streams: mux_streams_limit,
       linux: LinuxConfigView {
         ktls: linux.ktls.as_str().to_string(),
         zero_copy: linux.zero_copy.as_str().to_string(),
@@ -376,6 +393,12 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
         splice_unsupported: fp.fallbacks.splice_unsupported,
         ktls_unavailable: fp.fallbacks.ktls_unavailable,
       },
+    },
+    mux: MuxView {
+      enabled: mux.enabled,
+      connections: mux.connections,
+      streams_opened: mux.streams_opened,
+      fallback_total: mux.fallback_total,
     },
     peer: PeerView {
       server_version: snap.server_version,
@@ -473,6 +496,26 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
   text.push_str(&format!(
     "intrax_client_uptime_seconds {}\n",
     snap.uptime_secs
+  ));
+  text.push_str("# TYPE intrax_mux_enabled gauge\n");
+  text.push_str(&format!(
+    "intrax_mux_enabled {}\n",
+    if snap.mux.enabled { 1 } else { 0 }
+  ));
+  text.push_str("# TYPE intrax_mux_connections_active gauge\n");
+  text.push_str(&format!(
+    "intrax_mux_connections_active {}\n",
+    snap.mux.connections
+  ));
+  text.push_str("# TYPE intrax_mux_streams_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_streams_total {}\n",
+    snap.mux.streams_opened
+  ));
+  text.push_str("# TYPE intrax_mux_fallbacks_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_fallbacks_total {}\n",
+    snap.mux.fallback_total
   ));
   let fp = s.client.fastpath_snapshot();
   text.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");

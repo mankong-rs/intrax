@@ -7,6 +7,7 @@ import {
   ConfigSummaryCard,
   FastpathCard,
   HostProcessCard,
+  MuxCard,
   PeerCard,
   StorageCard,
 } from "@/components/system-panels";
@@ -84,6 +85,33 @@ export function System() {
         />
         <PeerCard peers={data.peers} peer={data.peer} />
       </div>
+      <MuxCard
+        config={{
+          mode: data.config?.data_mux,
+          connections: data.config?.data_mux_connections,
+          streams: data.config?.data_mux_streams,
+        }}
+        status={
+          role === "client"
+            ? data.mux
+              ? {
+                  enabled: data.mux.enabled,
+                  connections: data.mux.connections,
+                  streams_opened: data.mux.streams_opened,
+                  fallback_total: data.mux.fallback_total,
+                }
+              : null
+            : {
+                enabled:
+                  (data.runtime?.mux_connections_active ?? 0) > 0 ||
+                  (data.runtime?.mux_connections_total ?? 0) > 0,
+                connections: data.runtime?.mux_connections_active ?? 0,
+                total_connections: data.runtime?.mux_connections_total ?? 0,
+                streams_opened: data.runtime?.mux_streams_total ?? 0,
+                auth_failures: data.runtime?.mux_auth_failures_total ?? 0,
+              }
+        }
+      />
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CertificateCard certificates={data.certificates} />
         <StorageCard storage={data.storage} />
