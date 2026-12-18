@@ -1,0 +1,1202 @@
+//! ACME HTTP-01 自动证书：账号/证书持久化、HTTP-01 挑战响应、签发与续期调度、状态指标。
+
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use instant_acme::{
+  Account, AccountBuilder, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier,
+  NewAccount, NewOrder, OrderStatus, RetryPolicy,
+};
+use intrax_core::config::AcmeConfig;
+use intrax_io::cert::{CertificateInfo, inspect_certificate, load_private_key};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use crate::alerts::{Alert, AlertDispatcher};
+use crate::audit::{AuditEvent, AuditLog};
+
+const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
+const MAX_CHALLENGE_TOKEN_LEN: usize = 256;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_unix() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+/// HTTP-01 临时挑战表：仅在签发窗口内保存 `token -> key authorization`。
+#[derive(Clone, Default)]
+pub struct AcmeChallengeStore {
+  tokens: Arc<RwLock<std::collections::HashMap<String, String>>>,
+}
+
+impl AcmeChallengeStore {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn insert(&self, token: impl Into<String>, key_authorization: impl Into<String>) {
+    self
+      .tokens
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(token.into(), key_authorization.into());
+  }
+
+  pub fn remove(&self, token: &str) {
+    self
+      .tokens
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(token);
+  }
+
+  pub fn clear(&self) {
+    self
+      .tokens
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .clear();
+  }
+
+  pub fn len(&self) -> usize {
+    self.tokens.read().unwrap_or_else(|e| e.into_inner()).len()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  fn lookup(&self, token: &str) -> Option<String> {
+    self
+      .tokens
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(token)
+      .cloned()
+  }
+
+  /// 若请求头是 ACME HTTP-01 challenge 路径，返回完整 HTTP 响应（200/404/405）；
+  /// 非 challenge 路径返回 `None`，由正常隧道 HTTP 路由继续处理。
+  pub fn response_for_head(&self, head: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(head).ok()?;
+    let line = text.split("\r\n").next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    let rest = path.strip_prefix(ACME_CHALLENGE_PREFIX)?;
+    if method != "GET" && method != "HEAD" {
+      return Some(http_response(
+        "405 Method Not Allowed",
+        None,
+        "",
+        method == "HEAD",
+      ));
+    }
+    let token = rest.split('?').next().unwrap_or(rest);
+    let valid_token = !token.is_empty()
+      && token.len() <= MAX_CHALLENGE_TOKEN_LEN
+      && token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let key_auth = if valid_token {
+      self.lookup(token)
+    } else {
+      None
+    };
+    Some(match key_auth {
+      Some(body) => http_response("200 OK", Some("text/plain"), &body, method == "HEAD"),
+      None => http_response("404 Not Found", None, "", method == "HEAD"),
+    })
+  }
+}
+
+fn http_response(status: &str, content_type: Option<&str>, body: &str, head_only: bool) -> Vec<u8> {
+  let mut out = format!("HTTP/1.1 {status}\r\n");
+  if let Some(ct) = content_type {
+    out.push_str(&format!("Content-Type: {ct}\r\n"));
+  }
+  out.push_str(&format!(
+    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+    body.len()
+  ));
+  if !head_only {
+    out.push_str(body);
+  }
+  out.into_bytes()
+}
+
+/// 初始签发阶段临时 HTTP-01 challenge 监听器（仅响应 challenge 路径）。
+pub async fn serve_challenge_listener(
+  listener: TcpListener,
+  store: AcmeChallengeStore,
+  mut shutdown_rx: watch::Receiver<bool>,
+) {
+  loop {
+    tokio::select! {
+      changed = shutdown_rx.changed() => {
+        if changed.is_err() || *shutdown_rx.borrow() {
+          break;
+        }
+      }
+      res = listener.accept() => {
+        let (mut socket, _) = match res {
+          Ok(v) => v,
+          Err(_) => continue,
+        };
+        let store = store.clone();
+        tokio::spawn(async move {
+          let head = match tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::http::read_head(&mut socket),
+          )
+          .await
+          {
+            Ok(Ok((head, _))) => head,
+            _ => return,
+          };
+          let resp = store.response_for_head(&head).unwrap_or_else(|| {
+            http_response("404 Not Found", None, "", false)
+          });
+          let _ = socket.write_all(&resp).await;
+        });
+      }
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AcmeStatusSnapshot {
+  pub enabled: bool,
+  pub domains: Vec<String>,
+  pub directory_url: String,
+  pub renew_before_days: u32,
+  pub last_attempt_at: Option<u64>,
+  pub last_success_at: Option<u64>,
+  pub last_error_at: Option<u64>,
+  pub last_error: Option<String>,
+  pub renewals_success_total: u64,
+  pub renewals_failure_total: u64,
+  pub next_check_at: Option<u64>,
+}
+
+/// ACME 运行态状态与 Prometheus 指标（线程安全、可被面板与后台任务共享）。
+pub struct AcmeStatus {
+  cfg: AcmeConfig,
+  last_attempt_at: AtomicU64,
+  last_success_at: AtomicU64,
+  last_error_at: AtomicU64,
+  success_total: AtomicU64,
+  failure_total: AtomicU64,
+  next_check_at: AtomicU64,
+  last_error: Mutex<Option<String>>,
+}
+
+impl AcmeStatus {
+  pub fn new(cfg: &AcmeConfig) -> Self {
+    Self {
+      cfg: cfg.clone(),
+      last_attempt_at: AtomicU64::new(0),
+      last_success_at: AtomicU64::new(0),
+      last_error_at: AtomicU64::new(0),
+      success_total: AtomicU64::new(0),
+      failure_total: AtomicU64::new(0),
+      next_check_at: AtomicU64::new(0),
+      last_error: Mutex::new(None),
+    }
+  }
+
+  pub fn record_attempt(&self) {
+    self.last_attempt_at.store(now_unix(), Ordering::Relaxed);
+  }
+
+  pub fn record_success(&self) {
+    self.last_success_at.store(now_unix(), Ordering::Relaxed);
+    self.success_total.fetch_add(1, Ordering::Relaxed);
+    *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+  }
+
+  pub fn record_failure(&self, error: &str) {
+    let now = now_unix();
+    self.last_error_at.store(now, Ordering::Relaxed);
+    self.failure_total.fetch_add(1, Ordering::Relaxed);
+    let cleaned: String = error.chars().take(512).collect();
+    *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(cleaned);
+  }
+
+  pub fn set_next_check(&self, ts: u64) {
+    self.next_check_at.store(ts, Ordering::Relaxed);
+  }
+
+  fn opt(ts: u64) -> Option<u64> {
+    (ts > 0).then_some(ts)
+  }
+
+  pub fn snapshot(&self) -> AcmeStatusSnapshot {
+    AcmeStatusSnapshot {
+      enabled: self.cfg.enabled,
+      domains: self.cfg.domains.clone(),
+      directory_url: self.cfg.directory_url.clone(),
+      renew_before_days: self.cfg.renew_before_days,
+      last_attempt_at: Self::opt(self.last_attempt_at.load(Ordering::Relaxed)),
+      last_success_at: Self::opt(self.last_success_at.load(Ordering::Relaxed)),
+      last_error_at: Self::opt(self.last_error_at.load(Ordering::Relaxed)),
+      last_error: self
+        .last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone(),
+      renewals_success_total: self.success_total.load(Ordering::Relaxed),
+      renewals_failure_total: self.failure_total.load(Ordering::Relaxed),
+      next_check_at: Self::opt(self.next_check_at.load(Ordering::Relaxed)),
+    }
+  }
+
+  pub fn render_prometheus(&self) -> String {
+    let snap = self.snapshot();
+    let mut out = String::new();
+    out.push_str("# TYPE intrax_acme_enabled gauge\n");
+    out.push_str(&format!(
+      "intrax_acme_enabled {}\n",
+      if snap.enabled { 1 } else { 0 }
+    ));
+    out.push_str("# TYPE intrax_acme_renewals_total counter\n");
+    out.push_str(&format!(
+      "intrax_acme_renewals_total{{result=\"success\"}} {}\n",
+      snap.renewals_success_total
+    ));
+    out.push_str(&format!(
+      "intrax_acme_renewals_total{{result=\"failure\"}} {}\n",
+      snap.renewals_failure_total
+    ));
+    out.push_str("# TYPE intrax_acme_last_success_timestamp_seconds gauge\n");
+    out.push_str(&format!(
+      "intrax_acme_last_success_timestamp_seconds {}\n",
+      snap.last_success_at.unwrap_or(0)
+    ));
+    out.push_str("# TYPE intrax_acme_last_attempt_timestamp_seconds gauge\n");
+    out.push_str(&format!(
+      "intrax_acme_last_attempt_timestamp_seconds {}\n",
+      snap.last_attempt_at.unwrap_or(0)
+    ));
+    out.push_str("# TYPE intrax_acme_last_error_timestamp_seconds gauge\n");
+    out.push_str(&format!(
+      "intrax_acme_last_error_timestamp_seconds {}\n",
+      snap.last_error_at.unwrap_or(0)
+    ));
+    out
+  }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredAccount {
+  directory_url: String,
+  credentials: AccountCredentials,
+}
+
+/// 签发结果摘要（不包含私钥）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcmeIssueResult {
+  pub domains: Vec<String>,
+  pub not_before: Option<i64>,
+  pub not_after: Option<i64>,
+  pub days_remaining: Option<i64>,
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+  std::fs::create_dir_all(dir).map_err(|e| format!("create ACME storage dir: {e}"))?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+  }
+  Ok(())
+}
+
+fn write_private_temp(dir: &Path, stem: &str, data: &[u8]) -> Result<PathBuf, String> {
+  create_private_dir(dir)?;
+  let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+  let tmp = dir.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
+  let mut opts = OpenOptions::new();
+  opts.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  let mut f = opts
+    .open(&tmp)
+    .map_err(|e| format!("open ACME temp file: {e}"))?;
+  let result = (|| -> Result<(), String> {
+    f.write_all(data)
+      .map_err(|e| format!("write ACME temp file: {e}"))?;
+    f.sync_all()
+      .map_err(|e| format!("sync ACME temp file: {e}"))?;
+    Ok(())
+  })();
+  drop(f);
+  if let Err(e) = result {
+    let _ = std::fs::remove_file(&tmp);
+    return Err(e);
+  }
+  Ok(tmp)
+}
+
+fn set_private_file_mode(path: &Path) {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+  }
+  let _ = path;
+}
+
+fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+  let parent = path
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."));
+  let stem = path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .ok_or_else(|| "invalid ACME storage path".to_string())?;
+  let tmp = write_private_temp(parent, stem, data)?;
+  if let Err(e) = std::fs::rename(&tmp, path) {
+    let _ = std::fs::remove_file(&tmp);
+    return Err(format!("rename ACME file: {e}"));
+  }
+  set_private_file_mode(path);
+  Ok(())
+}
+
+async fn load_or_create_account<F>(cfg: &AcmeConfig, mut builder: F) -> Result<Account, String>
+where
+  F: FnMut() -> Result<AccountBuilder, String>,
+{
+  let account_path = cfg.account_path();
+  if account_path.exists() {
+    let text =
+      std::fs::read_to_string(&account_path).map_err(|e| format!("read ACME account: {e}"))?;
+    let stored: StoredAccount =
+      serde_json::from_str(&text).map_err(|e| format!("parse ACME account: {e}"))?;
+    if stored.directory_url != cfg.directory_url {
+      return Err(format!(
+        "ACME account directory mismatch (stored {} vs configured {}); use the same directory_url or clear {}",
+        stored.directory_url,
+        cfg.directory_url,
+        account_path.display()
+      ));
+    }
+    builder()?
+      .from_credentials(stored.credentials)
+      .await
+      .map_err(|e| format!("ACME account load: {e}"))
+  } else {
+    let contacts: Vec<String> = cfg
+      .email
+      .as_ref()
+      .map(|email| format!("mailto:{email}"))
+      .into_iter()
+      .collect();
+    let contact_refs: Vec<&str> = contacts.iter().map(String::as_str).collect();
+    let (account, credentials) = builder()?
+      .create(
+        &NewAccount {
+          contact: &contact_refs,
+          terms_of_service_agreed: true,
+          only_return_existing: false,
+        },
+        cfg.directory_url.clone(),
+        None,
+      )
+      .await
+      .map_err(|e| format!("ACME account create: {e}"))?;
+    let stored = StoredAccount {
+      directory_url: cfg.directory_url.clone(),
+      credentials,
+    };
+    let data =
+      serde_json::to_vec_pretty(&stored).map_err(|e| format!("serialize ACME account: {e}"))?;
+    write_private_atomic(&account_path, &data)?;
+    Ok(account)
+  }
+}
+
+fn install_certificate(
+  cfg: &AcmeConfig,
+  certificate_chain_pem: &str,
+  private_key_pem: &str,
+) -> Result<AcmeIssueResult, String> {
+  let cert_path = cfg.certificate_path();
+  let key_path = cfg.key_path();
+  let dir = cert_path
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."));
+  let tmp_key = write_private_temp(dir, "key.pem", private_key_pem.as_bytes())?;
+  let tmp_cert = match write_private_temp(dir, "cert.pem", certificate_chain_pem.as_bytes()) {
+    Ok(p) => p,
+    Err(e) => {
+      let _ = std::fs::remove_file(&tmp_key);
+      return Err(e);
+    }
+  };
+  let cleanup = |a: &Path, b: &Path| {
+    let _ = std::fs::remove_file(a);
+    let _ = std::fs::remove_file(b);
+  };
+  if let Err(e) = load_private_key(&tmp_key) {
+    cleanup(&tmp_key, &tmp_cert);
+    return Err(format!("ACME returned invalid private key: {e}"));
+  }
+  let info = inspect_certificate("acme", &tmp_cert);
+  if info.error.is_some() || info.expired || info.not_after.is_none() {
+    cleanup(&tmp_key, &tmp_cert);
+    return Err(format!(
+      "ACME returned invalid certificate: {}",
+      info
+        .error
+        .unwrap_or_else(|| "expired or missing notAfter".into())
+    ));
+  }
+  if let Err(e) = std::fs::rename(&tmp_key, &key_path) {
+    cleanup(&tmp_key, &tmp_cert);
+    return Err(format!("install ACME key: {e}"));
+  }
+  if let Err(e) = std::fs::rename(&tmp_cert, &cert_path) {
+    let _ = std::fs::remove_file(&tmp_cert);
+    return Err(format!("install ACME certificate: {e}"));
+  }
+  set_private_file_mode(&key_path);
+  set_private_file_mode(&cert_path);
+  Ok(AcmeIssueResult {
+    domains: cfg.domains.clone(),
+    not_before: info.not_before,
+    not_after: info.not_after,
+    days_remaining: info.days_remaining,
+  })
+}
+
+async fn issue_certificate_with_builder<F>(
+  cfg: &AcmeConfig,
+  store: &AcmeChallengeStore,
+  mut factory: F,
+) -> Result<AcmeIssueResult, String>
+where
+  F: FnMut() -> Result<AccountBuilder, String>,
+{
+  let account = load_or_create_account(cfg, &mut factory).await?;
+  let identifiers: Vec<Identifier> = cfg.domains.iter().cloned().map(Identifier::Dns).collect();
+  let new_order = NewOrder::new(&identifiers);
+  let mut order = account
+    .new_order(&new_order)
+    .await
+    .map_err(|e| format!("ACME order create: {e}"))?;
+  let mut inserted = Vec::new();
+  let result = async {
+    let status = order.state().status;
+    if status == OrderStatus::Pending {
+      {
+        let mut authorizations = order.authorizations();
+        while let Some(auth_result) = authorizations.next().await {
+          let mut authz = auth_result.map_err(|e| format!("ACME authorization: {e}"))?;
+          match authz.status {
+            AuthorizationStatus::Pending => {
+              let mut challenge = authz
+                .challenge(ChallengeType::Http01)
+                .ok_or_else(|| "ACME order has no http-01 challenge".to_string())?;
+              let token = challenge.token.clone();
+              if token.is_empty() {
+                return Err("ACME http-01 challenge token is empty".into());
+              }
+              let key_auth = challenge.key_authorization().as_str().to_string();
+              store.insert(token.clone(), key_auth);
+              inserted.push(token);
+              challenge
+                .set_ready()
+                .await
+                .map_err(|e| format!("ACME http-01 set_ready: {e}"))?;
+            }
+            AuthorizationStatus::Valid => {}
+            other => {
+              return Err(format!("ACME authorization unexpected status: {other:?}"));
+            }
+          }
+        }
+      }
+      let status = order
+        .poll_ready(&RetryPolicy::default())
+        .await
+        .map_err(|e| format!("ACME order poll_ready: {e}"))?;
+      if status != OrderStatus::Ready {
+        return Err(format!("ACME order not ready: {status:?}"));
+      }
+    } else if status != OrderStatus::Ready {
+      return Err(format!("ACME order unexpected status: {status:?}"));
+    }
+    let private_key_pem = order
+      .finalize()
+      .await
+      .map_err(|e| format!("ACME finalize: {e}"))?;
+    let certificate_chain_pem = order
+      .poll_certificate(&RetryPolicy::default())
+      .await
+      .map_err(|e| format!("ACME certificate download: {e}"))?;
+    install_certificate(cfg, &certificate_chain_pem, &private_key_pem)
+  }
+  .await;
+  for token in inserted {
+    store.remove(&token);
+  }
+  result
+}
+
+/// 执行一次 ACME 下单/HTTP-01/签发/原子落盘。调用方需保证 HTTP-01 challenge 路径可被访问。
+pub async fn issue_certificate(
+  cfg: &AcmeConfig,
+  store: &AcmeChallengeStore,
+) -> Result<AcmeIssueResult, String> {
+  issue_certificate_with_builder(cfg, store, || {
+    Account::builder().map_err(|e| format!("ACME client init: {e}"))
+  })
+  .await
+}
+
+fn record_audit(audit: Option<&AuditLog>, action: &str, outcome: &str, detail: serde_json::Value) {
+  if let Some(log) = audit {
+    let event = AuditEvent::new(action, "system", "acme", outcome).with_detail(detail);
+    let _ = log.record(event);
+  }
+}
+
+fn dispatch_alert(
+  alerts: Option<&AlertDispatcher>,
+  event: &str,
+  severity: &str,
+  message: String,
+  detail: serde_json::Value,
+) {
+  if let Some(dispatcher) = alerts {
+    dispatcher.dispatch(Alert::new(event, severity, message).with_details(detail));
+  }
+}
+
+fn record_issue_failure(
+  status: &AcmeStatus,
+  error: &str,
+  audit: Option<&AuditLog>,
+  alerts: Option<&AlertDispatcher>,
+  cfg: &AcmeConfig,
+) {
+  status.record_failure(error);
+  let detail = serde_json::json!({"domains": cfg.domains, "error": error});
+  record_audit(audit, "acme.failed", "error", detail.clone());
+  dispatch_alert(
+    alerts,
+    "acme.failed",
+    "error",
+    format!("ACME certificate issuance failed: {error}"),
+    detail,
+  );
+}
+
+fn record_issue_success(
+  status: &AcmeStatus,
+  audit: Option<&AuditLog>,
+  alerts: Option<&AlertDispatcher>,
+  result: &AcmeIssueResult,
+  action: &str,
+) {
+  status.record_success();
+  let detail = serde_json::json!({
+    "domains": result.domains,
+    "not_before": result.not_before,
+    "not_after": result.not_after,
+    "days_remaining": result.days_remaining,
+  });
+  record_audit(audit, action, "ok", detail.clone());
+  dispatch_alert(
+    alerts,
+    "acme.renewed",
+    "info",
+    format!(
+      "ACME certificate issued for {} ({} days remaining)",
+      result.domains.join(", "),
+      result.days_remaining.unwrap_or(0)
+    ),
+    detail,
+  );
+}
+
+/// 启动阶段：若无有效 ACME 证书，则临时绑定 `http_port` 提供 HTTP-01 挑战并完成首次签发。
+pub async fn ensure_startup_certificate(
+  cfg: &AcmeConfig,
+  bind: &str,
+  http_port: u16,
+  store: &AcmeChallengeStore,
+  status: &AcmeStatus,
+  audit: Option<&AuditLog>,
+  alerts: Option<&AlertDispatcher>,
+) -> Result<(), String> {
+  let cert = inspect_certificate("acme", &cfg.certificate_path());
+  let has_valid_cert = cert.error.is_none() && !cert.expired && cert.not_after.is_some();
+  if has_valid_cert {
+    return Ok(());
+  }
+  let listener = TcpListener::bind((bind, http_port)).await.map_err(|e| {
+    format!("ACME initial issuance requires http_port {http_port} but bind failed: {e}")
+  })?;
+  let (stop_tx, stop_rx) = watch::channel(false);
+  let server_store = store.clone();
+  let server_task = tokio::spawn(serve_challenge_listener(listener, server_store, stop_rx));
+  status.record_attempt();
+  let result = issue_certificate(cfg, store).await;
+  let _ = stop_tx.send(true);
+  let _ = server_task.await;
+  match result {
+    Ok(info) => {
+      record_issue_success(status, audit, alerts, &info, "acme.issued");
+      Ok(())
+    }
+    Err(e) => {
+      record_issue_failure(status, &e, audit, alerts, cfg);
+      Err(format!("ACME initial certificate issuance failed: {e}"))
+    }
+  }
+}
+
+/// 判断证书是否需要新签发（错误/过期/剩余时间 <= renew_before_days）。
+pub fn cert_needs_renewal(cert: &CertificateInfo, now_unix: i64, renew_before_days: u32) -> bool {
+  if cert.error.is_some() {
+    return true;
+  }
+  let Some(not_after) = cert.not_after else {
+    return true;
+  };
+  not_after - now_unix <= renew_before_days as i64 * 86_400
+}
+
+/// 启动后台续期任务：按 interval 检查证书，续期成功后调用 `on_renewed` 触发热轮换。
+pub fn spawn_renewal_task(
+  cfg: AcmeConfig,
+  store: AcmeChallengeStore,
+  status: Arc<AcmeStatus>,
+  audit: Option<AuditLog>,
+  alerts: Option<AlertDispatcher>,
+  on_renewed: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+  mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+  tokio::spawn(async move {
+    let base_interval = cfg.check_interval_secs.max(1);
+    let mut retry_delay = base_interval;
+    loop {
+      let cert = inspect_certificate("acme", &cfg.certificate_path());
+      let due = cert_needs_renewal(&cert, now_unix() as i64, cfg.renew_before_days);
+      let mut sleep_secs = base_interval;
+      if due {
+        status.record_attempt();
+        match issue_certificate(&cfg, &store).await {
+          Ok(info) => {
+            record_issue_success(
+              &status,
+              audit.as_ref(),
+              alerts.as_ref(),
+              &info,
+              "acme.renewed",
+            );
+            if let Err(e) = on_renewed() {
+              tracing::error!("ACME certificate hot reload failed: {e}");
+              let detail = serde_json::json!({"domains": cfg.domains, "error": e});
+              record_audit(
+                audit.as_ref(),
+                "acme.reload_failed",
+                "error",
+                detail.clone(),
+              );
+              dispatch_alert(
+                alerts.as_ref(),
+                "acme.reload_failed",
+                "error",
+                format!("ACME certificate hot reload failed: {e}"),
+                detail,
+              );
+            }
+            retry_delay = base_interval;
+          }
+          Err(e) => {
+            tracing::warn!("ACME certificate renewal failed: {e}");
+            record_issue_failure(&status, &e, audit.as_ref(), alerts.as_ref(), &cfg);
+            retry_delay = retry_delay.saturating_mul(2).clamp(base_interval, 3600);
+            sleep_secs = retry_delay;
+          }
+        }
+      } else {
+        retry_delay = base_interval;
+      }
+      status.set_next_check(now_unix().saturating_add(sleep_secs));
+      tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+        changed = shutdown_rx.changed() => {
+          if changed.is_err() || *shutdown_rx.borrow() {
+            break;
+          }
+        }
+      }
+    }
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use intrax_core::config::DEFAULT_ACME_DIRECTORY_URL;
+
+  fn test_cfg() -> AcmeConfig {
+    AcmeConfig {
+      enabled: true,
+      domains: vec!["app.example.com".into()],
+      email: Some("ops@example.com".into()),
+      directory_url: DEFAULT_ACME_DIRECTORY_URL.into(),
+      storage_dir: format!(
+        "/tmp/intrax-acme-test-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+      ),
+      renew_before_days: 30,
+      check_interval_secs: 3600,
+    }
+  }
+
+  #[test]
+  fn challenge_store_serves_only_known_token() {
+    let store = AcmeChallengeStore::new();
+    store.insert("tok_1-2", "tok_1-2.thumbprint");
+    let get = b"GET /.well-known/acme-challenge/tok_1-2 HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    let resp = store.response_for_head(get).unwrap();
+    let text = String::from_utf8(resp).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("Content-Type: text/plain"));
+    assert!(text.ends_with("\r\n\r\ntok_1-2.thumbprint"));
+
+    let unknown = b"GET /.well-known/acme-challenge/nope HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    let resp = store.response_for_head(unknown).unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+
+    let other = b"GET /hello HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    assert!(store.response_for_head(other).is_none());
+
+    let post =
+      b"POST /.well-known/acme-challenge/tok_1-2 HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    let resp = store.response_for_head(post).unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    let head =
+      b"HEAD /.well-known/acme-challenge/tok_1-2 HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    let resp = store.response_for_head(head).unwrap();
+    let text = String::from_utf8(resp).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.ends_with("\r\n\r\n"));
+  }
+
+  #[tokio::test]
+  async fn challenge_listener_serves_http01() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = AcmeChallengeStore::new();
+    store.insert("abc", "abc.key");
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(serve_challenge_listener(listener, store, rx));
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /.well-known/acme-challenge/abc HTTP/1.1\r\nHost: x\r\n\r\n")
+      .await
+      .unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+      let n = tokio::io::AsyncReadExt::read(&mut s, &mut chunk)
+        .await
+        .unwrap();
+      if n == 0 {
+        break;
+      }
+      buf.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK"));
+    assert!(text.ends_with("abc.key"));
+    let _ = tx.send(true);
+    task.await.unwrap();
+  }
+
+  #[test]
+  fn renewal_predicate_handles_error_expiry_and_threshold() {
+    let now = 1_700_000_000i64;
+    let mut cert = CertificateInfo {
+      kind: "acme".into(),
+      not_before: Some(now - 100),
+      not_after: Some(now + 10 * 86_400),
+      days_remaining: Some(10),
+      ..Default::default()
+    };
+    assert!(cert_needs_renewal(&cert, now, 30));
+    cert.not_after = Some(now + 40 * 86_400);
+    assert!(!cert_needs_renewal(&cert, now, 30));
+    cert.not_after = Some(now - 1);
+    assert!(cert_needs_renewal(&cert, now, 30));
+    cert.error = Some("unreadable".into());
+    assert!(cert_needs_renewal(&cert, now, 30));
+  }
+
+  #[test]
+  fn status_snapshot_and_prometheus() {
+    let cfg = test_cfg();
+    let status = AcmeStatus::new(&cfg);
+    status.record_attempt();
+    status.record_failure("boom");
+    let snap = status.snapshot();
+    assert!(snap.enabled);
+    assert_eq!(snap.domains, vec!["app.example.com"]);
+    assert_eq!(snap.renewals_failure_total, 1);
+    assert_eq!(snap.last_error.as_deref(), Some("boom"));
+    let prom = status.render_prometheus();
+    assert!(prom.contains("intrax_acme_enabled 1"));
+    assert!(prom.contains("intrax_acme_renewals_total{result=\"failure\"} 1"));
+    status.record_success();
+    let snap = status.snapshot();
+    assert_eq!(snap.renewals_success_total, 1);
+    assert!(snap.last_error.is_none());
+  }
+
+  #[test]
+  fn private_file_writes_are_atomic_and_restricted() {
+    let cfg = test_cfg();
+    let dir = PathBuf::from(&cfg.storage_dir);
+    let path = dir.join("secret.bin");
+    write_private_atomic(&path, b"first").unwrap();
+    write_private_atomic(&path, b"second").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+      assert_eq!(mode, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+      out.push_str(std::str::from_utf8(chunk).unwrap());
+      out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+  }
+
+  fn mock_resp(
+    status: &str,
+    content_type: Option<&str>,
+    body: &str,
+    extra: &[(&str, &str)],
+  ) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status}\r\n");
+    if let Some(ct) = content_type {
+      out.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    for (k, v) in extra {
+      out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str(&format!(
+      "Content-Length: {}\r\nConnection: close\r\nReplay-Nonce: mock-nonce-1\r\n\r\n",
+      body.len()
+    ));
+    out.push_str(body);
+    out.into_bytes()
+  }
+
+  async fn read_mock_request<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+  ) -> Result<(String, String), String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos;
+      }
+      if buf.len() > 64 * 1024 {
+        return Err("mock ACME header too large".into());
+      }
+      let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+      if n == 0 {
+        return Err("mock ACME eof".into());
+      }
+      buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut body_len = 0usize;
+    for line in head.split("\r\n").skip(1) {
+      if let Some((k, v)) = line.split_once(':')
+        && k.trim().eq_ignore_ascii_case("content-length")
+      {
+        body_len = v.trim().parse::<usize>().unwrap_or(0);
+      }
+    }
+    let mut have_body = buf.len().saturating_sub(header_end + 4);
+    while have_body < body_len {
+      let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+      if n == 0 {
+        break;
+      }
+      have_body += n;
+    }
+    let line = head
+      .split("\r\n")
+      .next()
+      .ok_or_else(|| "missing request line".to_string())?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    Ok((method, path))
+  }
+
+  #[tokio::test]
+  async fn mock_acme_http01_issue_and_account_directory_check() {
+    use intrax_io::cert::generate_test_certs;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let certs = generate_test_certs();
+    let server_cert_pem = der_to_pem(certs.server_cert.as_ref());
+    let mut server_cfg =
+      rustls::ServerConfig::builder_with_provider(intrax_io::cert::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+          vec![certs.server_cert.clone()],
+          certs.server_key.clone_key(),
+        )
+        .unwrap();
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("https://localhost:{port}");
+    let store = AcmeChallengeStore::new();
+    let mock_state = Arc::new(Mutex::new((false, false))); // (challenge_ready, finalized)
+    let server_store = store.clone();
+    let server_cert = server_cert_pem.clone();
+    let server_base = base.clone();
+    let server_state = mock_state.clone();
+    let server_task = tokio::spawn(async move {
+      loop {
+        let (tcp, _) = match listener.accept().await {
+          Ok(v) => v,
+          Err(_) => break,
+        };
+        let acceptor = acceptor.clone();
+        let store = server_store.clone();
+        let base = server_base.clone();
+        let cert_pem = server_cert.clone();
+        let state = server_state.clone();
+        tokio::spawn(async move {
+          let Ok(mut tls) = acceptor.accept(tcp).await else {
+            return;
+          };
+          let Ok((method, path)) = read_mock_request(&mut tls).await else {
+            return;
+          };
+          let path_only = path.split('?').next().unwrap_or(&path);
+          let (status, ct, body, location): (&str, Option<&str>, String, Option<String>) = match (
+            method.as_str(),
+            path_only,
+          ) {
+            (_, "/directory") => (
+              "200 OK",
+              Some("application/json"),
+              format!(
+                r#"{{"newNonce":"{base}/new-nonce","newAccount":"{base}/new-account","newOrder":"{base}/new-order","revokeCert":"{base}/revoke-cert","keyChange":"{base}/key-change"}}"#
+              ),
+              None,
+            ),
+            ("HEAD", "/new-nonce") => ("200 OK", None, String::new(), None),
+            ("POST", "/new-account") => (
+              "200 OK",
+              Some("application/json"),
+              "{}".into(),
+              Some(format!("{base}/acct/1")),
+            ),
+            ("POST", "/new-order") => (
+              "201 Created",
+              Some("application/json"),
+              format!(
+                r#"{{"status":"pending","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1"}}"#
+              ),
+              Some(format!("{base}/order/1")),
+            ),
+            ("POST", "/authz/1") => (
+              "200 OK",
+              Some("application/json"),
+              format!(
+                r#"{{"identifier":{{"type":"dns","value":"app.example.com"}},"status":"pending","challenges":[{{"type":"http-01","url":"{base}/challenge/1","token":"mock-token-1","status":"pending"}}],"wildcard":false}}"#
+              ),
+              None,
+            ),
+            ("POST", "/challenge/1") => {
+              if store.lookup("mock-token-1").is_none() {
+                (
+                    "400 Bad Request",
+                    Some("application/problem+json"),
+                    r#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"challenge token not installed"}"#.into(),
+                    None,
+                  )
+              } else {
+                state.lock().unwrap().0 = true;
+                (
+                  "200 OK",
+                  Some("application/json"),
+                  format!(
+                    r#"{{"type":"http-01","url":"{base}/challenge/1","token":"mock-token-1","status":"valid"}}"#
+                  ),
+                  None,
+                )
+              }
+            }
+            ("POST", "/finalize/1") => {
+              state.lock().unwrap().1 = true;
+              (
+                "200 OK",
+                Some("application/json"),
+                format!(
+                  r#"{{"status":"valid","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1","certificate":"{base}/cert/1"}}"#
+                ),
+                None,
+              )
+            }
+            ("POST", "/order/1") => {
+              let (ready, finalized) = *state.lock().unwrap();
+              if finalized {
+                (
+                  "200 OK",
+                  Some("application/json"),
+                  format!(
+                    r#"{{"status":"valid","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1","certificate":"{base}/cert/1"}}"#
+                  ),
+                  None,
+                )
+              } else if ready {
+                (
+                  "200 OK",
+                  Some("application/json"),
+                  format!(
+                    r#"{{"status":"ready","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1"}}"#
+                  ),
+                  None,
+                )
+              } else {
+                (
+                  "200 OK",
+                  Some("application/json"),
+                  format!(
+                    r#"{{"status":"pending","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1"}}"#
+                  ),
+                  None,
+                )
+              }
+            }
+            ("POST", "/cert/1") => (
+              "200 OK",
+              Some("application/pem-certificate-chain"),
+              cert_pem,
+              None,
+            ),
+            _ => (
+              "404 Not Found",
+              Some("application/problem+json"),
+              r#"{"type":"urn:ietf:params:acme:error:malformed","detail":"unknown mock endpoint"}"#
+                .into(),
+              None,
+            ),
+          };
+          let extra_refs: Vec<(&str, &str)> = location
+            .as_deref()
+            .map(|loc| vec![("Location", loc)])
+            .unwrap_or_default();
+          let resp = mock_resp(status, ct, &body, &extra_refs);
+          let _ = tls.write_all(&resp).await;
+          let _ = tls.shutdown().await;
+          let _ = tls.read(&mut [0u8; 1]).await;
+        });
+      }
+    });
+
+    let dir = PathBuf::from(format!(
+      "/tmp/intrax-acme-mock-{}-{}",
+      std::process::id(),
+      TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_pem_path = dir.join("ca.pem");
+    std::fs::write(&ca_pem_path, der_to_pem(certs.ca_der.as_ref())).unwrap();
+    let cfg = AcmeConfig {
+      enabled: true,
+      domains: vec!["app.example.com".into()],
+      email: Some("ops@example.com".into()),
+      directory_url: format!("{base}/directory"),
+      storage_dir: dir.join("acme").to_string_lossy().into_owned(),
+      renew_before_days: 30,
+      check_interval_secs: 3600,
+    };
+    let result = issue_certificate_with_builder(&cfg, &store, || {
+      Account::builder_with_root(&ca_pem_path).map_err(|e| format!("ACME test client init: {e}"))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.domains, vec!["app.example.com"]);
+    assert!(result.not_after.is_some());
+    assert!(
+      store.is_empty(),
+      "challenge tokens must be cleared after issuance"
+    );
+    assert!(cfg.account_path().exists());
+    assert!(cfg.certificate_path().exists());
+    assert!(cfg.key_path().exists());
+    let info = inspect_certificate("acme", &cfg.certificate_path());
+    assert!(info.error.is_none() && !info.expired);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      for p in [cfg.account_path(), cfg.certificate_path(), cfg.key_path()] {
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "file {p:?} must be 0600");
+      }
+    }
+
+    // 账号凭据 directory 不匹配时必须拒绝静默复用
+    let mut wrong = cfg.clone();
+    wrong.directory_url = format!("{base}/other-directory");
+    let err = issue_certificate(&wrong, &store).await.unwrap_err();
+    assert!(
+      err.contains("directory mismatch"),
+      "unexpected error: {err}"
+    );
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+}

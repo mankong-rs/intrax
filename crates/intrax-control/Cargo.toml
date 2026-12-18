@@ -13,6 +13,7 @@ intrax-metrics = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
 bcrypt = { workspace = true }
+instant-acme = { workspace = true }
 ipnet = { workspace = true }
 ring = { workspace = true }
 tokio-rustls = { workspace = true }

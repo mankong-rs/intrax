@@ -34,6 +34,10 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
         Ok(Ok(v)) => v,
         _ => return,
       };
+      if let Some(resp) = core.acme_challenge_response(&head) {
+        let _ = socket.write_all(&resp).await;
+        return;
+      }
       let host = match parse_host(&head) {
         Some(h) => h.to_ascii_lowercase(),
         None => {

@@ -38,6 +38,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 
 use crate::access;
+use crate::acme::AcmeChallengeStore;
 use crate::audit::{AuditEvent, AuditLog};
 use crate::client_auth::{AuthRegistry, ClientRecord};
 use crate::handshake::{negotiate_hello, negotiate_hello_no_token};
@@ -380,6 +381,7 @@ pub struct ServerCore {
   mux_sessions: Arc<RwLock<HashMap<u64, Arc<MuxSessionInfo>>>>,
   mux_conn_counts: Arc<std::sync::Mutex<HashMap<u64, u32>>>,
   mux_next_conn_id: Arc<AtomicU64>,
+  acme_challenges: AcmeChallengeStore,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -453,6 +455,11 @@ impl ServerCore {
   /// 取终结接受器的克隆快照供路由任务使用。
   pub(crate) fn terminator(&self) -> Option<Arc<TlsAcceptor>> {
     self.terminator.as_ref().map(|t| t.snapshot())
+  }
+
+  /// ACME HTTP-01 挑战响应：仅匹配 `/.well-known/acme-challenge/<token>`；其它路径返回 None。
+  pub fn acme_challenge_response(&self, head: &[u8]) -> Option<Vec<u8>> {
+    self.acme_challenges.response_for_head(head)
   }
 
   /// 按域名查 7 层路由，返回 (隧道键, 是否 TLS 终结)。
@@ -1725,6 +1732,8 @@ impl Server {
     let access = Arc::new(std::sync::RwLock::new(config.access.clone()));
     let config_max_clients = config.max_clients;
     let config_max_flows = config.max_connections_per_client;
+    let https_cert_path = config.effective_https_cert_path();
+    let https_key_path = config.effective_https_key_path();
     Ok(Self {
       core: ServerCore {
         control: ControlReload::new(config.token, config.identity),
@@ -1738,8 +1747,8 @@ impl Server {
         routes: Arc::new(RwLock::new(HashMap::new())),
         http_port: config.http_port,
         https_port: config.https_port,
-        https_cert_path: config.https_cert_path,
-        https_key_path: config.https_key_path,
+        https_cert_path,
+        https_key_path,
         metrics: None,
         ledger: None,
         audit: None,
@@ -1761,8 +1770,14 @@ impl Server {
         mux_sessions: Arc::new(RwLock::new(HashMap::new())),
         mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         mux_next_conn_id: Arc::new(AtomicU64::new(1)),
+        acme_challenges: AcmeChallengeStore::new(),
       },
     })
+  }
+
+  /// 共享 ACME HTTP-01 挑战表（后台续期任务写入、HTTP 路由读取）。
+  pub fn acme_challenges(&self) -> AcmeChallengeStore {
+    self.core.acme_challenges.clone()
   }
 
   /// 使用共享的可热更新控制面凭据（token + identity bindings）。
@@ -2010,6 +2025,7 @@ mod session_tests {
       mux_sessions: Arc::new(RwLock::new(HashMap::new())),
       mux_conn_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
       mux_next_conn_id: Arc::new(AtomicU64::new(1)),
+      acme_challenges: AcmeChallengeStore::new(),
     }
   }
 

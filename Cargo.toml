@@ -38,6 +38,7 @@ bcrypt = "0.19"
 bytes = "1"
 criterion = "0.8"
 http-body-util = "0.1"
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 io-uring = "0.7"
 ipnet = "2"
 libc = "0.2"

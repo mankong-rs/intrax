@@ -14,6 +14,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use intrax_control::acme::{AcmeStatus, AcmeStatusSnapshot};
 use intrax_control::alerts::AlertDispatcher;
 use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
 use intrax_control::state::LinuxProbeDetail;
@@ -64,6 +65,7 @@ struct AppState {
   sampler: SystemSampler,
   certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
   alerts: Option<AlertDispatcher>,
+  acme: Option<Arc<AcmeStatus>>,
 }
 
 fn now_ts() -> u64 {
@@ -89,6 +91,7 @@ pub struct DashboardCtx {
   pub transport: String,
   pub certificates: Arc<std::sync::RwLock<Vec<CertificateInfo>>>,
   pub alerts: Option<AlertDispatcher>,
+  pub acme: Option<Arc<AcmeStatus>>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -120,6 +123,7 @@ pub async fn serve(
     sampler,
     certificates: ctx.certificates,
     alerts: ctx.alerts,
+    acme: ctx.acme,
   };
 
   let hs = state.clone();
@@ -232,6 +236,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   ));
   if let Some(alerts) = &state.alerts {
     text.push_str(&alerts.render_prometheus());
+  }
+  if let Some(acme) = &state.acme {
+    text.push_str(&acme.render_prometheus());
   }
   ([("content-type", "text/plain; version=0.0.4")], text)
 }
@@ -835,6 +842,7 @@ struct SystemView {
   peers: PeersView,
   certificates: Vec<CertificateInfo>,
   storage: StorageSnapshot,
+  acme: Option<AcmeStatusSnapshot>,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -939,6 +947,7 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
       .unwrap_or_else(|e| e.into_inner())
       .clone(),
     storage: storage_snapshot(cfg.ledger_dir.as_deref(), cfg.audit_log.as_deref()),
+    acme: state.acme.as_ref().map(|a| a.snapshot()),
   })
 }
 
@@ -1636,6 +1645,7 @@ mod tests {
       sampler: SystemSampler::default(),
       certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
       alerts: None,
+      acme: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -1693,6 +1703,7 @@ mod tests {
       sampler: SystemSampler::default(),
       certificates: Arc::new(std::sync::RwLock::new(Vec::new())),
       alerts: None,
+      acme: None,
     }
   }
 

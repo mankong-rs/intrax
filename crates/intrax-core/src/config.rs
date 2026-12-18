@@ -397,6 +397,146 @@ impl AlertsConfig {
   }
 }
 
+/// 默认 ACME directory（Let's Encrypt production）。
+pub const DEFAULT_ACME_DIRECTORY_URL: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const DEFAULT_ACME_STORAGE_DIR: &str = "acme";
+pub const DEFAULT_ACME_RENEW_BEFORE_DAYS: u32 = 30;
+pub const DEFAULT_ACME_CHECK_INTERVAL_SECS: u64 = 3600;
+
+fn validate_acme_domain(domain: &str) -> Result<(), IntraxError> {
+  let bad = || {
+    IntraxError::InvalidData(format!(
+      "acme.domains contains invalid DNS hostname {domain:?}"
+    ))
+  };
+  if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
+    return Err(bad());
+  }
+  let labels: Vec<&str> = domain.split('.').collect();
+  if labels.len() < 2 {
+    return Err(bad());
+  }
+  for label in labels {
+    if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+      return Err(bad());
+    }
+    if !label
+      .bytes()
+      .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+      return Err(bad());
+    }
+  }
+  Ok(())
+}
+
+/// v0.8：ACME HTTP-01 自动证书配置（仅 server；默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcmeConfig {
+  pub enabled: bool,
+  pub domains: Vec<String>,
+  pub email: Option<String>,
+  pub directory_url: String,
+  pub storage_dir: String,
+  pub renew_before_days: u32,
+  pub check_interval_secs: u64,
+}
+
+impl Default for AcmeConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      domains: Vec::new(),
+      email: None,
+      directory_url: DEFAULT_ACME_DIRECTORY_URL.to_string(),
+      storage_dir: DEFAULT_ACME_STORAGE_DIR.to_string(),
+      renew_before_days: DEFAULT_ACME_RENEW_BEFORE_DAYS,
+      check_interval_secs: DEFAULT_ACME_CHECK_INTERVAL_SECS,
+    }
+  }
+}
+
+impl AcmeConfig {
+  pub fn certificate_path(&self) -> std::path::PathBuf {
+    std::path::Path::new(&self.storage_dir).join("cert.pem")
+  }
+
+  pub fn key_path(&self) -> std::path::PathBuf {
+    std::path::Path::new(&self.storage_dir).join("key.pem")
+  }
+
+  pub fn account_path(&self) -> std::path::PathBuf {
+    std::path::Path::new(&self.storage_dir).join("account.json")
+  }
+
+  pub fn certificate_path_string(&self) -> String {
+    self.certificate_path().to_string_lossy().into_owned()
+  }
+
+  pub fn key_path_string(&self) -> String {
+    self.key_path().to_string_lossy().into_owned()
+  }
+
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if self.storage_dir.trim().is_empty() {
+      return Err(IntraxError::InvalidData(
+        "acme.storage_dir must not be empty".into(),
+      ));
+    }
+    if self.renew_before_days == 0 || self.renew_before_days > 365 {
+      return Err(IntraxError::InvalidData(
+        "acme.renew_before_days must be 1..=365".into(),
+      ));
+    }
+    if self.check_interval_secs == 0 || self.check_interval_secs > 86_400 {
+      return Err(IntraxError::InvalidData(
+        "acme.check_interval_secs must be 1..=86400".into(),
+      ));
+    }
+    if !(self.directory_url.starts_with("https://") || self.directory_url.starts_with("http://"))
+      || self.directory_url.chars().any(char::is_whitespace)
+    {
+      return Err(IntraxError::InvalidData(
+        "acme.directory_url must be a http(s) URL".into(),
+      ));
+    }
+    if let Some(email) = &self.email {
+      let mut parts = email.split('@');
+      let local = parts.next().unwrap_or("");
+      let domain = parts.next().unwrap_or("");
+      if local.is_empty()
+        || domain.is_empty()
+        || parts.next().is_some()
+        || email.len() > 254
+        || email.chars().any(char::is_whitespace)
+        || !domain.contains('.')
+      {
+        return Err(IntraxError::InvalidData(
+          "acme.email must be a valid email address".into(),
+        ));
+      }
+    }
+    if !self.enabled {
+      return Ok(());
+    }
+    if self.domains.is_empty() {
+      return Err(IntraxError::InvalidData(
+        "acme.domains must not be empty when acme.enabled=true".into(),
+      ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for domain in &self.domains {
+      validate_acme_domain(domain)?;
+      if !seen.insert(domain.as_str()) {
+        return Err(IntraxError::InvalidData(format!(
+          "acme.domains contains duplicate domain {domain}"
+        )));
+      }
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
@@ -447,6 +587,8 @@ pub struct ServerConfig {
   pub audit_max_files: u32,
   /// Linux 平台加速开关。
   pub linux: LinuxConfig,
+  /// v0.8：ACME HTTP-01 自动证书（仅 HTTPS 访客终结；默认关闭）。
+  pub acme: AcmeConfig,
 }
 
 impl Default for ServerConfig {
@@ -483,17 +625,49 @@ impl Default for ServerConfig {
       audit_max_bytes: DEFAULT_AUDIT_MAX_BYTES,
       audit_max_files: DEFAULT_AUDIT_MAX_FILES,
       linux: LinuxConfig::default(),
+      acme: AcmeConfig::default(),
     }
   }
 }
 
 impl ServerConfig {
+  /// HTTPS 访客终结模式实际使用的证书路径；启用 ACME 时由 ACME 存储目录托管。
+  pub fn effective_https_cert_path(&self) -> String {
+    if self.acme.enabled {
+      self.acme.certificate_path_string()
+    } else {
+      self.https_cert_path.clone()
+    }
+  }
+
+  /// HTTPS 访客终结模式实际使用的私钥路径。
+  pub fn effective_https_key_path(&self) -> String {
+    if self.acme.enabled {
+      self.acme.key_path_string()
+    } else {
+      self.https_key_path.clone()
+    }
+  }
+
   pub fn validate(&self) -> Result<(), IntraxError> {
     self.limits.validate()?;
     self.identity.validate()?;
     self.alerts.validate()?;
     self.auth.validate()?;
     self.access.validate()?;
+    self.acme.validate()?;
+    if self.acme.enabled {
+      if self.http_port.is_none() {
+        return Err(IntraxError::InvalidData(
+          "server: acme.enabled requires http_port for HTTP-01 challenge".into(),
+        ));
+      }
+      if self.https_port.is_none() {
+        return Err(IntraxError::InvalidData(
+          "server: acme.enabled requires https_port for HTTPS termination".into(),
+        ));
+      }
+    }
     validate_data_mux(
       self.data_mux,
       self.data_mux_connections,

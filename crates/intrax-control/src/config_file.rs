@@ -1,5 +1,5 @@
 use intrax_core::config::{
-  AccessConfig, AlertsConfig, AuthConfig, AuthMode, DEFAULT_AUDIT_MAX_BYTES,
+  AccessConfig, AcmeConfig, AlertsConfig, AuthConfig, AuthMode, DEFAULT_AUDIT_MAX_BYTES,
   DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS, DEFAULT_DATA_MUX_STREAMS,
   DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS, DashboardRole,
   DashboardTokenConfig, DataMuxMode, FailbackMode, IdentityBind, IdentityConfig, LimitsConfig,
@@ -164,6 +164,40 @@ pub struct AuthToml {
   pub registry_file: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub domains: Vec<String>,
+  #[serde(default)]
+  pub email: Option<String>,
+  #[serde(default)]
+  pub directory_url: Option<String>,
+  #[serde(default)]
+  pub storage_dir: Option<String>,
+  #[serde(default)]
+  pub renew_before_days: Option<u32>,
+  #[serde(default)]
+  pub check_interval_secs: Option<u64>,
+}
+
+fn parse_acme(t: AcmeToml) -> Result<AcmeConfig, String> {
+  let d = AcmeConfig::default();
+  let cfg = AcmeConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    domains: t.domains,
+    email: t.email,
+    directory_url: t.directory_url.unwrap_or(d.directory_url),
+    storage_dir: t.storage_dir.unwrap_or(d.storage_dir),
+    renew_before_days: t.renew_before_days.unwrap_or(d.renew_before_days),
+    check_interval_secs: t.check_interval_secs.unwrap_or(d.check_interval_secs),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
 fn parse_auth(t: AuthToml) -> Result<AuthConfig, String> {
   let mode = match t.mode.as_deref() {
     None => AuthMode::default(),
@@ -278,6 +312,8 @@ pub struct ServerToml {
   pub audit_max_files: Option<u32>,
   #[serde(default)]
   pub linux: LinuxToml,
+  #[serde(default)]
+  pub acme: AcmeToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -457,6 +493,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     audit_max_bytes: t.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES),
     audit_max_files: t.audit_max_files.unwrap_or(DEFAULT_AUDIT_MAX_FILES),
     linux: parse_linux(t.linux)?,
+    acme: parse_acme(t.acme)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -1221,5 +1258,62 @@ public_port = 2222
       "{SERVER_TOML}\n[access.tunnels.\"http:a.example.com\"]\nbasic_auth_user = \"guest\"\n"
     );
     assert!(parse_server_toml(&partial_auth).is_err());
+  }
+
+  #[test]
+  fn parse_server_acme_config_and_effective_paths() {
+    let toml = format!(
+      "{SERVER_TOML}\n[acme]\nenabled = true\ndomains = [\"app.example.com\", \"api.example.com\"]\nemail = \"ops@example.com\"\ndirectory_url = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\nstorage_dir = \"/var/lib/intrax/acme\"\nrenew_before_days = 20\ncheck_interval_secs = 600\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert!(cfg.acme.enabled);
+    assert_eq!(cfg.acme.domains.len(), 2);
+    assert_eq!(cfg.acme.renew_before_days, 20);
+    assert_eq!(cfg.acme.check_interval_secs, 600);
+    assert_eq!(
+      cfg.effective_https_cert_path(),
+      "/var/lib/intrax/acme/cert.pem"
+    );
+    assert_eq!(
+      cfg.effective_https_key_path(),
+      "/var/lib/intrax/acme/key.pem"
+    );
+    assert_eq!(
+      cfg.effective_https_cert_path(),
+      cfg.acme.certificate_path_string()
+    );
+    // 默认关闭，且不改变手工 HTTPS 路径
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(!def.acme.enabled);
+    assert_eq!(def.effective_https_cert_path(), def.https_cert_path);
+    assert_eq!(def.effective_https_key_path(), def.https_key_path);
+  }
+
+  #[test]
+  fn parse_server_rejects_bad_acme_config() {
+    let cases = [
+      "[acme]\nenabled = true\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\", \"app.example.com\"]\n",
+      "[acme]\nenabled = true\ndomains = [\"*.example.com\"]\n",
+      "[acme]\nenabled = true\ndomains = [\"App.example.com\"]\n",
+      "[acme]\nenabled = true\ndomains = [\"localhost\"]\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\nemail = \"not-an-email\"\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ndirectory_url = \"ftp://acme\"\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\nrenew_before_days = 0\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\ncheck_interval_secs = 0\n",
+      "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\nstorage_dir = \"  \"\n",
+    ];
+    for case in cases {
+      let toml = format!("{SERVER_TOML}\n{case}");
+      assert!(
+        parse_server_toml(&toml).is_err(),
+        "expected error for {case}"
+      );
+    }
+    let missing_http = SERVER_TOML.replace("http_port = 8080\n", "");
+    let acme = "[acme]\nenabled = true\ndomains = [\"app.example.com\"]\n";
+    assert!(parse_server_toml(&format!("{missing_http}\n{acme}")).is_err());
+    let missing_https = SERVER_TOML.replace("https_port = 8443\n", "");
+    assert!(parse_server_toml(&format!("{missing_https}\n{acme}")).is_err());
   }
 }

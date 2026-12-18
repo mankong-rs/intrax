@@ -306,19 +306,16 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   #[cfg(not(target_os = "linux"))]
   let probe_report = ();
   let linux_probe = build_linux_probe_detail(probe_report, transport, config.linux);
-  let mut cert_specs: Vec<(&str, &Path)> = vec![
-    ("tls", Path::new(&config.tls_cert_path)),
-    ("ca", Path::new(&config.ca_cert_path)),
-  ];
-  if config.https_port.is_some() && config.https_cert_path != config.tls_cert_path {
-    cert_specs.insert(1, ("https", Path::new(&config.https_cert_path)));
-  }
-  let certificates = Arc::new(std::sync::RwLock::new(
-    intrax_io::cert::inspect_certificates(&cert_specs),
-  ));
-  intrax_io::cert::log_certificate_warnings(
-    &certificates.read().unwrap_or_else(|e| e.into_inner()),
-  );
+  let acme_status = if config.acme.enabled {
+    Some(Arc::new(intrax_control::acme::AcmeStatus::new(
+      &config.acme,
+    )))
+  } else {
+    None
+  };
+  let acme_config = config.acme.clone();
+  let acme_bind = config.bind.clone();
+  let acme_http_port = config.http_port;
   let control_reload = intrax_control::server::ControlReload::from_config(&config);
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
   let runtime_metrics = Arc::new(intrax_metrics::RuntimeMetrics::new());
@@ -426,6 +423,35 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   } else {
     None
   };
+  if let Some(status) = &acme_status {
+    let store = intrax_control::acme::AcmeChallengeStore::new();
+    intrax_control::acme::ensure_startup_certificate(
+      &acme_config,
+      &acme_bind,
+      acme_http_port.expect("validated acme requires http_port"),
+      &store,
+      status,
+      audit.as_ref(),
+      alerts.as_ref(),
+    )
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+  }
+  let https_cert_path = config.effective_https_cert_path();
+  let mut cert_specs: Vec<(&str, &Path)> = vec![
+    ("tls", Path::new(&config.tls_cert_path)),
+    ("ca", Path::new(&config.ca_cert_path)),
+  ];
+  if config.https_port.is_some() && https_cert_path != config.tls_cert_path {
+    let kind = if config.acme.enabled { "acme" } else { "https" };
+    cert_specs.insert(1, (kind, Path::new(&https_cert_path)));
+  }
+  let certificates = Arc::new(std::sync::RwLock::new(
+    intrax_io::cert::inspect_certificates(&cert_specs),
+  ));
+  intrax_io::cert::log_certificate_warnings(
+    &certificates.read().unwrap_or_else(|e| e.into_inner()),
+  );
   intrax_control::alerts::dispatch_certificate_alerts(
     alerts.as_ref(),
     &certificates.read().unwrap_or_else(|e| e.into_inner()),
@@ -570,6 +596,25 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     data_enabled: data_tls_enabled,
   });
   runtime.set_server_core(server.core_handle());
+  let acme_challenges = server.acme_challenges();
+  if let Some(status) = acme_status.clone() {
+    let rt = runtime.clone();
+    let on_renewed: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
+      Arc::new(move || rt.reload("acme").map(|_| ()));
+    let _renewer = intrax_control::acme::spawn_renewal_task(
+      acme_config.clone(),
+      acme_challenges,
+      status,
+      audit.clone(),
+      alerts.clone(),
+      on_renewed,
+      shutdown_rx.clone(),
+    );
+    tracing::info!(
+      "ACME certificate manager enabled for domains: {}",
+      acme_config.domains.join(", ")
+    );
+  }
 
   if let Some(port) = dashboard_port {
     let ctx = intrax_dashboard::DashboardCtx {
@@ -587,6 +632,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       transport: transport_name.to_string(),
       certificates,
       alerts: alerts.clone(),
+      acme: acme_status.clone(),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {

@@ -143,15 +143,28 @@ impl RuntimeConfig {
     self
   }
 
-  fn server_cert_specs(cfg: &ServerConfig) -> Vec<(&'static str, &Path)> {
-    let mut specs: Vec<(&'static str, &Path)> = vec![
-      ("tls", Path::new(&cfg.tls_cert_path)),
-      ("ca", Path::new(&cfg.ca_cert_path)),
+  fn server_cert_specs(cfg: &ServerConfig) -> Vec<(&'static str, PathBuf)> {
+    let mut specs: Vec<(&'static str, PathBuf)> = vec![
+      ("tls", PathBuf::from(&cfg.tls_cert_path)),
+      ("ca", PathBuf::from(&cfg.ca_cert_path)),
     ];
-    if cfg.https_port.is_some() && cfg.https_cert_path != cfg.tls_cert_path {
-      specs.insert(1, ("https", Path::new(&cfg.https_cert_path)));
+    if cfg.https_port.is_some() {
+      let https_path = cfg.effective_https_cert_path();
+      if https_path != cfg.tls_cert_path {
+        let kind = if cfg.acme.enabled { "acme" } else { "https" };
+        specs.insert(1, (kind, PathBuf::from(https_path)));
+      }
     }
     specs
+  }
+
+  fn inspect_server_certificates(cfg: &ServerConfig) -> Vec<CertificateInfo> {
+    let specs = Self::server_cert_specs(cfg);
+    let refs: Vec<(&str, &Path)> = specs
+      .iter()
+      .map(|(kind, path)| (*kind, path.as_path()))
+      .collect();
+    inspect_certificates(&refs)
   }
 
   pub fn auth(&self) -> AuthState {
@@ -230,9 +243,11 @@ impl RuntimeConfig {
       }
       let mut new_https = None;
       if handles.https.is_some() {
+        let https_cert = new.effective_https_cert_path();
+        let https_key = new.effective_https_key_path();
         let cfg = intrax_io::cert::server_tls_config_visitor_from_pem(
-          Path::new(&new.https_cert_path),
-          Path::new(&new.https_key_path),
+          Path::new(&https_cert),
+          Path::new(&https_key),
         )
         .map_err(|e| format!("load https certificate: {e}"))?;
         new_https = Some(TlsAcceptor::from(cfg));
@@ -249,7 +264,7 @@ impl RuntimeConfig {
       }
       prepared_tls = Some((new_tcp, new_https, new_quic));
     }
-    let new_certs = inspect_certificates(&Self::server_cert_specs(&new));
+    let new_certs = Self::inspect_server_certificates(&new);
     if tls_handles.is_some() && new_certs.iter().any(|c| !c.is_healthy()) {
       return Err("certificate expired or unreadable".into());
     }
@@ -354,8 +369,8 @@ impl RuntimeConfig {
     let tls_paths_changed = new.tls_cert_path != stored.tls_cert_path
       || new.tls_key_path != stored.tls_key_path
       || new.ca_cert_path != stored.ca_cert_path;
-    let https_paths_changed =
-      new.https_cert_path != stored.https_cert_path || new.https_key_path != stored.https_key_path;
+    let https_paths_changed = new.effective_https_cert_path() != stored.effective_https_cert_path()
+      || new.effective_https_key_path() != stored.effective_https_key_path();
     if tls_paths_changed || https_paths_changed {
       if let Some(handles) = &tls_handles {
         if tls_paths_changed {
@@ -425,6 +440,7 @@ impl RuntimeConfig {
       &mut report.warnings,
     );
     warn(new.linux != stored.linux, "linux", &mut report.warnings);
+    warn(new.acme != stored.acme, "acme", &mut report.warnings);
     warn(
       new.data_mux != stored.data_mux,
       "data_mux",
