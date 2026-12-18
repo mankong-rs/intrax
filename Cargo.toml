@@ -30,10 +30,10 @@ intrax-dashboard-web = { path = "crates/intrax-dashboard-web" }
 intrax-client-dashboard = { path = "crates/intrax-client-dashboard" }
 
 # 外部 crate：版本与共用特性在此统一，成员用 { workspace = true } 继承
-argon2 = "0.5"
+argon2 = "0.6"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
+base64 = "0.23"
 bcrypt = "0.19"
 bytes = "1"
 criterion = "0.8"
@@ -51,7 +51,7 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sysinfo = "0.33"
+sysinfo = "0.38"
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 toml = "1"
