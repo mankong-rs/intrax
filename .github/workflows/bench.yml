@@ -96,7 +96,7 @@ jobs:
             printf '{"checked":0,"skipped_inconclusive":0,"warnings":["no baseline artifact"],"violations":[]}\n' > bench-compare.json
           fi
       - name: Upload benchmark artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: bench-matrix
           path: |
