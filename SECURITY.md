@@ -7,9 +7,9 @@ practical, the previous minor line:
 
 | Version | Supported |
 |---------|-----------|
-| 0.15.x  | Yes       |
-| 0.14.x  | Best effort |
-| < 0.14  | No        |
+| 0.16.x  | Yes       |
+| 0.15.x  | Best effort |
+| < 0.15  | No        |
 
 ## Reporting a Vulnerability
 
