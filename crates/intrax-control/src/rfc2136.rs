@@ -24,6 +24,15 @@ const MAX_RETRIES: u32 = 3;
 static NEXT_ID: AtomicU16 = AtomicU16::new(0x4a21);
 
 fn next_id() -> u16 {
+  // 使用系统随机 ID 避免并发请求/故障注入响应被错误匹配；随机源失败时退化到递增计数。
+  let rng = ring::rand::SystemRandom::new();
+  let mut buf = [0u8; 2];
+  if ring::rand::SecureRandom::fill(&rng, &mut buf).is_ok() {
+    let id = u16::from_be_bytes(buf);
+    if id != 0 {
+      return id;
+    }
+  }
   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
   if id == 0 { 1 } else { id }
 }
@@ -573,8 +582,25 @@ pub(crate) struct Rfc2136Provider {
   pub timeout_secs: u64,
 }
 
+fn name_in_zone(name: &str, zone: &str) -> bool {
+  let name = name.trim_end_matches('.').to_ascii_lowercase();
+  let zone = zone.trim_end_matches('.').to_ascii_lowercase();
+  !zone.is_empty() && name.len() > zone.len() + 1 && name.ends_with(&format!(".{zone}"))
+}
+
 impl Rfc2136Provider {
   async fn apply(&self, ops: Vec<UpdateOp<'_>>) -> Result<(), String> {
+    for op in &ops {
+      let name = match op {
+        UpdateOp::Add { name, .. } | UpdateOp::Delete { name, .. } => name,
+      };
+      if !name_in_zone(name, &self.zone) {
+        return Err(format!(
+          "rfc2136 record {name} is outside configured zone {}",
+          self.zone
+        ));
+      }
+    }
     let deadline = Instant::now() + Duration::from_secs(self.timeout_secs.max(1));
     let target = resolve_server(&self.server, self.timeout_secs).await?;
     let bind = if target.is_ipv4() {
@@ -1184,5 +1210,53 @@ mod tests {
     };
     provider.present(&rec).await.unwrap();
     provider.cleanup(&rec).await.unwrap();
+  }
+  #[test]
+  fn record_outside_zone_is_rejected_before_network() {
+    let provider = Rfc2136Provider {
+      server: "127.0.0.1:1".into(),
+      zone: "example.com".into(),
+      key_name: "acme-key".into(),
+      algorithm: Rfc2136TsigAlgorithm::HmacSha256,
+      secret: test_key(),
+      ttl: 60,
+      timeout_secs: 1,
+    };
+    let rec = DnsRecord {
+      record: "_acme-challenge.other.org".into(),
+      value: "v".into(),
+      identifier: "other.org".into(),
+      token: "t".into(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .build()
+      .unwrap();
+    let err = rt.block_on(provider.present(&rec)).unwrap_err();
+    assert!(err.contains("outside configured zone"), "err={err}");
+    assert!(name_in_zone(
+      "_acme-challenge.app.example.com",
+      "example.com"
+    ));
+    assert!(name_in_zone("_acme-challenge.example.com.", "Example.COM."));
+    assert!(!name_in_zone(
+      "_acme-challenge.badexample.com",
+      "example.com"
+    ));
+    assert!(!name_in_zone("_acme-challenge.example.com", "other.com"));
+  }
+
+  #[test]
+  fn truncated_response_is_reported_without_tcp_fallback() {
+    let err = verify_response(
+      &[0, 1, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      1,
+      &[],
+      "acme-key",
+      Rfc2136TsigAlgorithm::HmacSha256,
+      &test_key(),
+      100,
+    )
+    .unwrap_err();
+    assert!(err.contains("truncated"), "err={err}");
   }
 }

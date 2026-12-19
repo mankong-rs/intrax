@@ -2,6 +2,20 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.13.1（2026-12-19）
+
+v0.13.0 发布后的补丁完善（协议仍 v1.4；配置默认值不变，`[http3] enabled=false`、`data_mux`/`[linux]`/`upstream_pool` 默认仍 `off`）：
+
+- **ACME RFC 2136 provider 补强**：
+  - `present`/`cleanup` 在任何网络发送前校验记录名位于 `[acme.dns] zone` 之下，越界返回明确错误（如 `rfc2136 record ... is outside configured zone ...`）。
+  - UDP UPDATE 请求 ID 改为系统随机 16 位（`ring::rand::SystemRandom`，0 重试/失败退化递增），避免并发请求响应错配。
+  - 新增与 mock ACME CA 的完整签发 e2e（`tests/v0121_acme_rfc2136_e2e.rs`，跨平台）：通配符+根域首次签发、`acme.dns_present`/`acme.dns_cleanup` 审计、`intrax_acme_dns_operations_total{provider="rfc2136",result="ok"} 4`、present 精确 Delete+Add 与 cleanup 精确 Delete（6 次 UPDATE 事件）、共享 zone 文件清理为空、mock ACME ES256 验签/CSR SAN 校验通过；注入 RCODE REFUSED 验证错误映射且不产生证书/不残留记录。
+  - 独立 mock UDP RFC2136/TSIG 服务器（`tests/support/mock_rfc2136.rs`，独立解析/验签/签名）作为 e2e 对端；新增越界记录、TC 截断、缺失/错误环境变量（不泄漏值）与 missing env 诊断单测。
+- **告警 webhook 签名测试**：新增 2 次 500 后成功的重试 mock 测试，逐次独立重算 `sha256=HMAC-SHA256(secret, "{ts}.{body}")` 并确认请求体一致。
+- **HTTP/3 取消清理**：新增 h3 访客在流式请求中途 reset（`H3_REQUEST_CANCELLED`）e2e，验证在途流 `active_streams` 归零、上游转发中止且同一 QUIC/h3 连接后续普通请求仍成功。
+- **验证记录**：`docs/experiments/2026-12-19-v0.13.1-http3-ops-completion-validation.md`；`curl 8.14.1` 本地未编译 HTTP/3（`curl -V` 无 HTTP3 协议/特性），`curl --http3` 不适用，h3 由 `h3` 测试客户端与 `intrax-bench` 覆盖。
+- **未改变/未执行**：线协议、配置文件结构、默认值不变；M1 完整性能矩阵/30 分钟 soak/默认值决策继续挂起；真实 DNS 服务商、真实 RFC2136/BIND/Windows DNS 验收仍按用户决定未执行（`#[ignore]` 保留）。
+
 ## v0.13.0（2026-12-19）
 
 HTTP/3 访客终结、ACME RFC 2136 DNS-01 与告警 webhook 签名（协议仍为 v1.4；新能力默认安全关闭）：

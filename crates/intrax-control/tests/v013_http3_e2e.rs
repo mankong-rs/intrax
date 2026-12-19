@@ -1752,3 +1752,94 @@ async fn h3_oidc_redirect_and_reserved_login_endpoint() {
   );
   idp_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_client_reset_cancels_inflight_request_and_connection_stays_usable() {
+  let backend = spawn_h1_backend().await;
+  let ts = spawn_server(
+    vec![https_tunnel("localhost", backend.port)],
+    AccessConfig::default(),
+    Http3Config {
+      enabled: true,
+      ..Default::default()
+    },
+    None,
+    InspectorConfig {
+      enabled: true,
+      max_events: 50,
+      capture_headers: true,
+      strip_query: true,
+    },
+  )
+  .await;
+  let state = ts.core.http3_state();
+  let (mut driver, mut send_request, _endpoint, conn) =
+    open_h3_connection(ts.https_port, &ts.certs).await;
+  let drive = tokio::spawn(async move {
+    let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+  });
+  let req = http::Request::builder()
+    .method("POST")
+    .uri("https://localhost/echo")
+    .header("content-length", "1000000")
+    .body(())
+    .unwrap();
+  let mut stream = send_request.send_request(req).await.unwrap();
+  stream
+    .send_data(Bytes::from_static(b"partial-body"))
+    .await
+    .unwrap();
+  let mut saw_stream = false;
+  for _ in 0..200 {
+    if state.status().active_streams >= 1 {
+      saw_stream = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(saw_stream, "server did not observe in-flight h3 stream");
+  // 访客流 reset（取消请求体）；服务端应中止上游转发并释放活跃流。
+  stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+  stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+  drop(stream);
+  let mut released = false;
+  for _ in 0..300 {
+    if state.status().active_streams == 0 {
+      released = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(released, "active h3 stream was not released after reset");
+  assert_eq!(state.status().active_connections, 1);
+
+  // 同一 QUIC/h3 连接上后续普通请求仍成功（取消仅影响该流）。
+  let req2 = http::Request::builder()
+    .method("GET")
+    .uri("https://localhost/hello")
+    .body(())
+    .unwrap();
+  let mut stream2 = send_request.send_request(req2).await.unwrap();
+  stream2.finish().await.unwrap();
+  let resp = stream2.recv_response().await.unwrap();
+  assert_eq!(resp.status().as_u16(), 200);
+  let mut body = Vec::new();
+  while let Some(mut chunk) = stream2.recv_data().await.unwrap() {
+    let len = chunk.remaining();
+    body.extend_from_slice(&chunk.copy_to_bytes(len));
+  }
+  assert_eq!(body, b"hello");
+  let events = ts
+    .core
+    .inspector_handle()
+    .query(&intrax_control::inspector::InspectorQuery::default());
+  assert!(
+    events
+      .events
+      .iter()
+      .any(|e| e.protocol.as_deref() == Some("h3"))
+  );
+
+  conn.close(quinn::VarInt::from_u32(0), b"done");
+  drive.abort();
+}

@@ -445,7 +445,7 @@ ttl = 60                          # 1..=86400
 
 - present 发送精确删除同名同值 TXT + 新增 TXT；cleanup 按精确 TXT 值删除；均带 RFC 8945 TSIG 请求签名并校验响应 TSIG MAC/时间窗口（fudge 300s）与 RCODE（仅 `NOERROR` 成功）。
 - 仅 UDP；响应 TC（截断）按错误提示且**不回落 TCP**。UDP 超时/网络错误最多重试 3 次（指数退避，总时长受 `dns_timeout_secs` 约束）；DNS RCODE/TSIG 校验失败为永久错误不重试。
-- 缺少 `tsig_secret_env` 指定环境变量时，签发前报清晰错误（仅变量名），`config validate --check-files` 输出 warning；`[acme.dns.rfc2136]` 仅在 `dns_provider="rfc2136"` 时允许。
+- 缺少 `tsig_secret_env` 指定环境变量时，签发前报清晰错误（仅变量名），`config validate --check-files` 输出 warning；`[acme.dns.rfc2136]` 仅在 `dns_provider="rfc2136"` 时允许。v0.13.1 起 UPDATE 记录名必须位于配置的 `[acme.dns] zone` 之下，越界记录在发网络包前明确报错；请求 ID 使用系统随机数。
 - 状态/Prometheus/审计沿用：`/api/v1/system.acme` 的 `dns_provider`、`intrax_acme_dns_operations_total{provider="rfc2136",result}`、`acme.dns_present`/`acme.dns_cleanup`。真实 BIND/Windows DNS 服务器验收本次未执行，仅通过本地 mock UDP RFC 2136/TSIG 服务器验证。
 
 ### Inspector 实时流、服务端导出与 Trace Context（v0.11）

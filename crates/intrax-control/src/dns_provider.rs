@@ -1289,6 +1289,49 @@ mod tests {
   }
 
   #[test]
+  fn rfc2136_missing_env_and_bad_secret_error_without_leaking() {
+    let var = format!("INTRAX_TEST_RFC2136_ENV_{}", std::process::id());
+    unsafe {
+      std::env::remove_var(&var);
+    }
+    let mut cfg = AcmeConfig {
+      enabled: true,
+      domains: vec!["example.com".into()],
+      challenge: intrax_core::config::AcmeChallengeType::Dns01,
+      dns_provider: DnsProviderKind::Rfc2136,
+      dns_zone: Some("example.com".into()),
+      rfc2136: Some(intrax_core::config::Rfc2136Config {
+        server: "127.0.0.1:53".into(),
+        tsig_key_name: "acme-key".into(),
+        tsig_algorithm: intrax_core::config::Rfc2136TsigAlgorithm::HmacSha256,
+        tsig_secret_env: var.clone(),
+        ttl: 60,
+      }),
+      ..Default::default()
+    };
+    assert_eq!(missing_env_vars(&cfg), vec![var.clone()]);
+    let err = create_provider(&cfg).err().unwrap();
+    assert!(err.contains(&var), "err={err}");
+    unsafe {
+      std::env::set_var(&var, "not-base64!!!-secret-value");
+    }
+    let err = create_provider(&cfg).err().unwrap();
+    assert!(err.contains(&var), "err={err}");
+    assert!(!err.contains("not-base64!!!-secret-value"));
+    unsafe {
+      std::env::set_var(&var, "c2VjcmV0");
+    }
+    assert!(missing_env_vars(&cfg).is_empty());
+    let p = create_provider(&cfg).unwrap();
+    assert_eq!(p.name(), "rfc2136");
+    unsafe {
+      std::env::remove_var(&var);
+    }
+    cfg.rfc2136 = None;
+    assert!(create_provider(&cfg).is_err());
+  }
+
+  #[test]
   fn missing_env_vars_are_reported_without_values() {
     // 仅验证清单名称固定；不依赖测试进程 env 的实际值
     assert_eq!(

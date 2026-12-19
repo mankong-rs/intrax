@@ -835,4 +835,108 @@ mod tests {
       std::env::remove_var(&var);
     }
   }
+  #[tokio::test]
+  async fn webhook_retries_use_fresh_timestamps_and_valid_signatures() {
+    let var = format!("INTRAX_TEST_WEBHOOK_RETRY_SECRET_{}", std::process::id());
+    let secret = b"retry-secret-key-0123456789";
+    unsafe {
+      std::env::set_var(&var, "retry-secret-key-0123456789");
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap = captured.clone();
+    let server = tokio::spawn(async move {
+      for idx in 0..3 {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+          let n = sock.read(&mut tmp).await.unwrap();
+          if n == 0 {
+            break;
+          }
+          buf.extend_from_slice(&tmp[..n]);
+          if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+            let len = head
+              .lines()
+              .find_map(|l| l.strip_prefix("content-length:"))
+              .and_then(|v| v.trim().parse::<usize>().ok())
+              .unwrap_or(0);
+            if buf.len() >= pos + 4 + len {
+              break;
+            }
+          }
+        }
+        cap
+          .lock()
+          .unwrap()
+          .push(String::from_utf8_lossy(&buf).into_owned());
+        let status = if idx < 2 {
+          "500 Internal Server Error"
+        } else {
+          "200 OK"
+        };
+        let _ = sock
+          .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+          .await;
+      }
+    });
+    let cfg = AlertsConfig {
+      enabled: true,
+      webhook_url: Some(format!("http://{addr}/hook")),
+      webhook_timeout_secs: 2,
+      webhook_secret_env: Some(var.clone()),
+      min_interval_secs: 0,
+      ..Default::default()
+    };
+    let dispatcher = AlertDispatcher::new(cfg);
+    dispatcher.dispatch(
+      Alert::new("cert.test_retry", "warn", "retry signing")
+        .with_details(serde_json::json!({"dedupe": "retry"})),
+    );
+    for _ in 0..100 {
+      if captured.lock().unwrap().len() >= 3 {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3, "expected 3 delivery attempts");
+    let mut bodies = Vec::new();
+    for req in &reqs {
+      let pos = req.find("\r\n\r\n").unwrap();
+      let head = &req[..pos];
+      let body = &req[pos + 4..];
+      bodies.push(body.to_string());
+      let ts: u64 = head
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Intrax-Timestamp: "))
+        .expect("timestamp header")
+        .trim()
+        .parse()
+        .unwrap();
+      let sig = head
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Intrax-Signature: "))
+        .expect("signature header")
+        .trim()
+        .to_string();
+      let mut signed = format!("{ts}.").into_bytes();
+      signed.extend_from_slice(body.as_bytes());
+      let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+      let expected = format!(
+        "sha256={}",
+        hex_lower(ring::hmac::sign(&key, &signed).as_ref())
+      );
+      assert_eq!(sig, expected);
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(bodies[1], bodies[2]);
+    server.abort();
+    unsafe {
+      std::env::remove_var(&var);
+    }
+  }
 }
