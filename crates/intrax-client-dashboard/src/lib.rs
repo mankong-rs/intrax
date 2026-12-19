@@ -596,6 +596,37 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
     &s.client.certificates(),
     now,
   ));
+  let rotation = s.client.rotation_status();
+  text.push_str("# TYPE intrax_client_cert_rotation_enabled gauge\n");
+  text.push_str(&format!(
+    "intrax_client_cert_rotation_enabled {}\n",
+    if rotation.enabled { 1 } else { 0 }
+  ));
+  text.push_str("# TYPE intrax_client_cert_rotation_failed gauge\n");
+  text.push_str(&format!(
+    "intrax_client_cert_rotation_failed {}\n",
+    if rotation.last_error.is_some() { 1 } else { 0 }
+  ));
+  if let Some(ts) = rotation.last_check_at {
+    text.push_str("# TYPE intrax_client_cert_rotation_last_check_timestamp_seconds gauge\n");
+    text.push_str(&format!(
+      "intrax_client_cert_rotation_last_check_timestamp_seconds {ts}\n"
+    ));
+  }
+  if let Some(ts) = rotation.last_success_at {
+    text.push_str("# TYPE intrax_client_cert_rotation_last_success_timestamp_seconds gauge\n");
+    text.push_str(&format!(
+      "intrax_client_cert_rotation_last_success_timestamp_seconds {ts}\n"
+    ));
+  }
+  if let Some(not_after) = rotation.last_cert_not_after
+    && not_after >= 0
+  {
+    text.push_str("# TYPE intrax_client_cert_rotation_cert_not_after_timestamp_seconds gauge\n");
+    text.push_str(&format!(
+      "intrax_client_cert_rotation_cert_not_after_timestamp_seconds {not_after}\n"
+    ));
+  }
   if let Some(telemetry) = &s.telemetry {
     text.push_str(&telemetry.render_prometheus());
   }
@@ -780,5 +811,34 @@ mod tests {
     assert!(text.contains("\"port\":7443"));
     assert!(text.contains("\"renew_before_days\":14"));
     assert!(text.contains("\"last_success_at\":1800000000"));
+  }
+  #[tokio::test]
+  async fn metrics_include_certificate_rotation_status() {
+    let state = Arc::new(ClientState::new());
+    state.set_rotation_config(&intrax_core::config::RotationConfig {
+      enabled: true,
+      port: Some(7443),
+      server_name: Some("localhost".into()),
+      renew_before_days: 14,
+      check_interval_secs: 60,
+    });
+    state.mark_rotation_success(100, 200);
+    state.mark_rotation_error(150, "boom");
+    let app = AppState {
+      client: state,
+      manager: None,
+      sampler: SystemSampler::default(),
+      telemetry: None,
+    };
+    let resp = metrics_handler(State(app)).await.into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("intrax_client_cert_rotation_enabled 1"));
+    assert!(text.contains("intrax_client_cert_rotation_failed 1"));
+    assert!(text.contains("intrax_client_cert_rotation_last_check_timestamp_seconds 150"));
+    assert!(text.contains("intrax_client_cert_rotation_last_success_timestamp_seconds 100"));
+    assert!(text.contains("intrax_client_cert_rotation_cert_not_after_timestamp_seconds 200"));
   }
 }

@@ -233,7 +233,7 @@ fn handle_enroll_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 fn handle_renew_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-  use intrax_control::enrollment::{renew_client_via_tls, replace_certificate_files};
+  use intrax_control::enrollment::replace_certificate_files;
 
   let mut config_path = "client.toml".to_string();
   let mut port_override: Option<u16> = None;
@@ -267,26 +267,8 @@ fn handle_renew_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     .client_id
     .clone()
     .ok_or("client_id required for certificate renewal")?;
-  let primary = cfg
-    .effective_servers()
-    .into_iter()
-    .next()
-    .ok_or("no server configured")?;
-  let token = token_for_config(&cfg, &primary);
-  if token.is_empty() {
-    return Err("client token required for certificate renewal".into());
-  }
   let rt = tokio::runtime::Runtime::new()?;
-  let renewal = rt.block_on(renew_client_via_tls(
-    &primary.addr,
-    port,
-    cfg.rotation.server_name.as_deref(),
-    Path::new(&cfg.ca_cert_path),
-    Path::new(&cfg.client_cert_path),
-    Path::new(&cfg.client_key_path),
-    &client_id,
-    &token,
-  ))?;
+  let renewal = rt.block_on(renew_certificate_with_servers(&cfg, port, &client_id))?;
   replace_certificate_files(
     Path::new(&cfg.client_cert_path),
     Path::new(&cfg.client_key_path),
@@ -495,8 +477,13 @@ async fn run(
   let client_auth = intrax_client_dashboard::auth_state_from_config(&config);
   let telemetry = {
     let st = state.clone();
-    let source: intrax_control::telemetry::MetricsSource =
-      Arc::new(move |_sys| intrax_control::telemetry::client_status_metrics(&st.snapshot()));
+    let source: intrax_control::telemetry::MetricsSource = Arc::new(move |_sys| {
+      let mut out = intrax_control::telemetry::client_status_metrics(&st.snapshot());
+      out.extend(intrax_control::telemetry::client_rotation_metrics(
+        &st.rotation_status(),
+      ));
+      out
+    });
     intrax_control::telemetry::spawn_telemetry_exporter(
       config.telemetry.clone(),
       "intrax-client",
@@ -852,18 +839,23 @@ fn spawn_certificate_rotation_task(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+      let mut last_attempt_failed = false;
       if cfg.rotation.enabled {
         state.mark_rotation_check(now_unix());
         match maybe_rotate_certificate(&state, &cfg, &handle, alerts.as_ref()).await {
           Ok(Some(not_after)) => state.mark_rotation_success(now_unix(), not_after),
           Ok(None) => {}
           Err(e) => {
+            last_attempt_failed = true;
             state.mark_rotation_error(now_unix(), &sanitize_rotation_error(&e, &cfg));
             tracing::warn!("client certificate auto-renewal failed: {e}");
           }
         }
       }
-      let interval = std::time::Duration::from_secs(cfg.rotation.check_interval_secs.max(1));
+      let interval = std::time::Duration::from_secs(rotation_next_delay(
+        cfg.rotation.check_interval_secs,
+        last_attempt_failed,
+      ));
       tokio::select! {
         _ = tokio::time::sleep(interval) => {}
         _ = notify.notified() => {}
@@ -873,6 +865,63 @@ fn spawn_certificate_rotation_task(
       }
     }
   });
+}
+
+fn server_label(server: &ServerEndpoint) -> &str {
+  if server.name.is_empty() {
+    &server.addr
+  } else {
+    &server.name
+  }
+}
+
+async fn renew_certificate_with_servers(
+  cfg: &ClientConfig,
+  port: u16,
+  client_id: &str,
+) -> Result<intrax_control::enrollment::ClientRenewal, String> {
+  use intrax_control::enrollment::renew_client_via_tls;
+  let servers = cfg.effective_servers();
+  if servers.is_empty() {
+    return Err("no server configured for certificate renewal".into());
+  }
+  let mut failures = Vec::new();
+  for server in servers {
+    let token = token_for_config(cfg, &server);
+    if token.is_empty() {
+      failures.push(format!("{}: client token missing", server_label(&server)));
+      continue;
+    }
+    match renew_client_via_tls(
+      &server.addr,
+      port,
+      cfg.rotation.server_name.as_deref(),
+      Path::new(&cfg.ca_cert_path),
+      Path::new(&cfg.client_cert_path),
+      Path::new(&cfg.client_key_path),
+      client_id,
+      &token,
+    )
+    .await
+    {
+      Ok(renewal) => return Ok(renewal),
+      Err(e) => failures.push(format!("{}: {e}", server_label(&server))),
+    }
+  }
+  Err(format!(
+    "certificate renewal failed on all {} server(s): {}",
+    failures.len(),
+    failures.join("; ")
+  ))
+}
+
+fn rotation_next_delay(check_interval_secs: u64, last_attempt_failed: bool) -> u64 {
+  let base = check_interval_secs.max(1);
+  if last_attempt_failed {
+    base.min(60)
+  } else {
+    base
+  }
 }
 
 fn sanitize_rotation_error(err: &str, cfg: &ClientConfig) -> String {
@@ -908,9 +957,7 @@ async fn maybe_rotate_certificate(
   handle: &intrax_control::client::ClientHandle,
   alerts: Option<&intrax_control::alerts::AlertDispatcher>,
 ) -> Result<Option<i64>, String> {
-  use intrax_control::enrollment::{
-    certificate_needs_renewal, renew_client_via_tls, replace_certificate_files,
-  };
+  use intrax_control::enrollment::{certificate_needs_renewal, replace_certificate_files};
   let port = cfg.rotation.port.ok_or("rotation.port is not configured")?;
   let client_id = cfg
     .client_id
@@ -927,31 +974,10 @@ async fn maybe_rotate_certificate(
   if !certificate_needs_renewal(not_after, now_unix(), cfg.rotation.renew_before_days) {
     return Ok(None);
   }
-  let primary = cfg
-    .effective_servers()
-    .into_iter()
-    .next()
-    .ok_or("no server configured for certificate rotation")?;
-  let token = token_for_config(cfg, &primary);
-  if token.is_empty() {
-    return Err("client token required for certificate rotation".into());
-  }
   tracing::info!(
-    "client certificate expires soon (not_after={not_after}); renewing via {}:{}",
-    primary.addr,
-    port
+    "client certificate expires soon (not_after={not_after}); renewing via configured server(s) port {port}"
   );
-  let renewal = renew_client_via_tls(
-    &primary.addr,
-    port,
-    cfg.rotation.server_name.as_deref(),
-    Path::new(&cfg.ca_cert_path),
-    Path::new(&cfg.client_cert_path),
-    Path::new(&cfg.client_key_path),
-    client_id,
-    &token,
-  )
-  .await?;
+  let renewal = renew_certificate_with_servers(cfg, port, client_id).await?;
   replace_certificate_files(
     Path::new(&cfg.client_cert_path),
     Path::new(&cfg.client_key_path),
@@ -1076,5 +1102,13 @@ mod cli_tests {
     assert!(!err.contains("top-secret-token"));
     assert!(err.contains("<redacted-path>"));
     assert!(err.contains("<redacted-token>"));
+  }
+  #[test]
+  fn rotation_next_delay_retries_sooner_after_failure() {
+    assert_eq!(rotation_next_delay(3600, false), 3600);
+    assert_eq!(rotation_next_delay(3600, true), 60);
+    assert_eq!(rotation_next_delay(60, true), 60);
+    assert_eq!(rotation_next_delay(600, false), 600);
+    assert_eq!(rotation_next_delay(0, false), 1);
   }
 }

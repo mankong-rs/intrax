@@ -314,6 +314,109 @@ async fn dashboard_system_json(port: u16) -> String {
   buf
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_multi_server_config(
+  path: &Path,
+  env: &Env,
+  client_id: &str,
+  correct_token: &str,
+  wrong_token: &str,
+  cert_path: &Path,
+  key_path: &Path,
+  dashboard_port: Option<u16>,
+) {
+  let dashboard = dashboard_port
+    .map(|port| format!("dashboard_bind = \"127.0.0.1\"\ndashboard_port = {port}\n"))
+    .unwrap_or_default();
+  let text = format!(
+    "client_id = \"{client_id}\"\ntoken = \"{correct_token}\"\nca_cert_path = \"{}\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\ntransport = \"tcp\"\ntunnels = []\n{dashboard}\n[[servers]]\nname = \"primary\"\naddr = \"127.0.0.1\"\nport = {}\npriority = 1\ntransport = \"tcp\"\ntoken = \"{wrong_token}\"\n\n[[servers]]\nname = \"backup\"\naddr = \"127.0.0.1\"\nport = {}\npriority = 2\ntransport = \"tcp\"\ntoken = \"{correct_token}\"\n\n[rotation]\nenabled = true\nport = {}\nserver_name = \"localhost\"\nrenew_before_days = 14\ncheck_interval_secs = 60\n",
+    toml_path(&env.ca_cert),
+    toml_path(cert_path),
+    toml_path(key_path),
+    env.ctrl_addr.port(),
+    env.ctrl_addr.port(),
+    env.enroll_port,
+  );
+  std::fs::write(path, text).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_rotation_and_renew_cli_fall_back_to_backup_server() {
+  let env = start_env("multi-server").await;
+  let (cert_path, key_path, token, initial_not_after) =
+    seed_short_lived_client(&env, "multi-edge", 86_400);
+  let cfg_path = env.dir.join("multi.toml");
+  let dash_port = alloc_port();
+  write_multi_server_config(
+    &cfg_path,
+    &env,
+    "multi-edge",
+    &token,
+    "wrong-primary-token",
+    &cert_path,
+    &key_path,
+    Some(dash_port),
+  );
+  let _daemon = ChildGuard::spawn(&cfg_path);
+  let rotated = wait_until(Duration::from_secs(15), || async {
+    inspect_certificate("client", &cert_path)
+      .not_after
+      .is_some_and(|na| na > initial_not_after + 10 * 86_400)
+  })
+  .await;
+  assert!(
+    rotated,
+    "auto rotation did not fall back from primary to backup server"
+  );
+  let status_ok = wait_until(Duration::from_secs(5), || async {
+    let body = dashboard_system_json(dash_port).await;
+    body.contains("\"rotation\"")
+      && body.contains("\"last_success_at\":1")
+      && body.contains("\"last_error\":null")
+  })
+  .await;
+  assert!(
+    status_ok,
+    "rotation status did not record fallback success without error"
+  );
+
+  // 手动 renew CLI 同样按优先级回退到 backup 的 per-server token。
+  let (cert2, key2, token2, initial2) = seed_short_lived_client(&env, "multi-cli", 86_400);
+  let cfg2 = env.dir.join("multi-cli.toml");
+  write_multi_server_config(
+    &cfg2,
+    &env,
+    "multi-cli",
+    &token2,
+    "wrong-primary-token",
+    &cert2,
+    &key2,
+    None,
+  );
+  let out = run_client(vec![
+    "renew".into(),
+    "--config".into(),
+    cfg2.to_string_lossy().into_owned(),
+  ])
+  .await;
+  assert!(
+    out.status.success(),
+    "manual renew fallback failed: stdout={} stderr={}",
+    String::from_utf8_lossy(&out.stdout),
+    String::from_utf8_lossy(&out.stderr)
+  );
+  let renewed = inspect_certificate("client", &cert2)
+    .not_after
+    .is_some_and(|na| na > initial2 + 10 * 86_400);
+  assert!(renewed, "manual renew did not replace with 30-day cert");
+  let rec = client_auth::list_clients(&env.registry_path)
+    .unwrap()
+    .into_iter()
+    .find(|c| c.client_id == "multi-cli")
+    .unwrap();
+  assert!(rec.cert_not_after.unwrap() as i64 > initial2 + 10 * 86_400);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_enroll_and_renew_cli_paths() {
   let env = start_env("cli").await;

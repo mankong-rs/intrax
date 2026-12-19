@@ -897,6 +897,10 @@ pub struct EnrollmentSummary {
   pub total_tokens: usize,
   pub clients_with_cert: usize,
   pub clients_expiring_soon: usize,
+  pub cert_validity_days: u32,
+  pub token_default_ttl_secs: u64,
+  pub max_tokens: usize,
+  pub max_connections: usize,
 }
 
 fn classify_tls_accept_failure(error: &std::io::Error) -> &'static str {
@@ -1060,30 +1064,29 @@ impl EnrollmentService {
       total_tokens,
       clients_with_cert,
       clients_expiring_soon,
+      cert_validity_days: self.cfg.cert_validity_days,
+      token_default_ttl_secs: self.cfg.token_default_ttl_secs,
+      max_tokens: self.cfg.max_tokens,
+      max_connections: self.cfg.max_connections,
     }
   }
 
   pub fn render_prometheus(&self, now: u64) -> String {
     let s = self.stats.snapshot();
-    let active_tokens = read_enrollment_file(&self.token_file)
-      .map(|f| {
-        f.tokens
-          .iter()
-          .filter(|t| t.status_at(now) == "active")
-          .count()
-      })
-      .unwrap_or(0);
+    let summary = self.summary(now);
     format!(
-      "# HELP intrax_enrollment_enabled Whether client enrollment endpoint is enabled\n# TYPE intrax_enrollment_enabled gauge\nintrax_enrollment_enabled 1\n# HELP intrax_enroll_total Enrollment attempts\n# TYPE intrax_enroll_total counter\nintrax_enroll_total{{result=\"ok\"}} {}\nintrax_enroll_total{{result=\"denied\"}} {}\nintrax_enroll_total{{result=\"error\"}} {}\n# HELP intrax_client_cert_rotations_total Certificate renewal attempts\n# TYPE intrax_client_cert_rotations_total counter\nintrax_client_cert_rotations_total{{result=\"ok\"}} {}\nintrax_client_cert_rotations_total{{result=\"denied\"}} {}\nintrax_client_cert_rotations_total{{result=\"error\"}} {}\n# HELP intrax_enrollment_tokens_active Active enrollment tokens\n# TYPE intrax_enrollment_tokens_active gauge\nintrax_enrollment_tokens_active {}\n# HELP intrax_enroll_tokens_active Active enrollment tokens (v0.15 design alias)\n# TYPE intrax_enroll_tokens_active gauge\nintrax_enroll_tokens_active {}\n# HELP intrax_enrollment_connections_active Active enrollment TLS connections\n# TYPE intrax_enrollment_connections_active gauge\nintrax_enrollment_connections_active {}\n",
+      "# HELP intrax_enrollment_enabled Whether client enrollment endpoint is enabled\n# TYPE intrax_enrollment_enabled gauge\nintrax_enrollment_enabled 1\n# HELP intrax_enroll_total Enrollment attempts\n# TYPE intrax_enroll_total counter\nintrax_enroll_total{{result=\"ok\"}} {}\nintrax_enroll_total{{result=\"denied\"}} {}\nintrax_enroll_total{{result=\"error\"}} {}\n# HELP intrax_client_cert_rotations_total Certificate renewal attempts\n# TYPE intrax_client_cert_rotations_total counter\nintrax_client_cert_rotations_total{{result=\"ok\"}} {}\nintrax_client_cert_rotations_total{{result=\"denied\"}} {}\nintrax_client_cert_rotations_total{{result=\"error\"}} {}\n# HELP intrax_enrollment_tokens_active Active enrollment tokens\n# TYPE intrax_enrollment_tokens_active gauge\nintrax_enrollment_tokens_active {}\n# HELP intrax_enroll_tokens_active Active enrollment tokens (v0.15 design alias)\n# TYPE intrax_enroll_tokens_active gauge\nintrax_enroll_tokens_active {}\n# HELP intrax_enrollment_connections_active Active enrollment TLS connections\n# TYPE intrax_enrollment_connections_active gauge\nintrax_enrollment_connections_active {}\n# HELP intrax_enrollment_clients_with_cert Clients with issued certificate\n# TYPE intrax_enrollment_clients_with_cert gauge\nintrax_enrollment_clients_with_cert {}\n# HELP intrax_enrollment_clients_expiring_soon Clients with certificate expiring within 30 days\n# TYPE intrax_enrollment_clients_expiring_soon gauge\nintrax_enrollment_clients_expiring_soon {}\n",
       s.enroll_ok,
       s.enroll_denied,
       s.enroll_error,
       s.rotation_ok,
       s.rotation_denied,
       s.rotation_error,
-      active_tokens,
-      active_tokens,
+      summary.active_tokens,
+      summary.active_tokens,
       s.active_connections,
+      summary.clients_with_cert,
+      summary.clients_expiring_soon,
     )
   }
 
@@ -2547,11 +2550,17 @@ mod tests {
     assert_eq!(summary.clients_with_cert, 1);
     assert_eq!(summary.active_tokens, 0);
     assert_eq!(summary.total_tokens, 1);
+    assert_eq!(summary.cert_validity_days, 30);
+    assert_eq!(summary.token_default_ttl_secs, 1800);
+    assert_eq!(summary.max_tokens, 10);
+    assert_eq!(summary.max_connections, 4);
     let prom = svc.render_prometheus(now);
     assert!(prom.contains("intrax_enrollment_enabled 1"));
     assert!(prom.contains("intrax_enroll_total{result=\"ok\"} 1"));
     assert!(prom.contains("intrax_enrollment_tokens_active 0"));
     assert!(prom.contains("intrax_enroll_tokens_active 0"));
+    assert!(prom.contains("intrax_enrollment_clients_with_cert 1"));
+    assert!(prom.contains("intrax_enrollment_clients_expiring_soon 1"));
     let audit_text = fs::read_to_string(&audit_path).unwrap();
     assert!(audit_text.contains("enrollment_token.create"));
     assert!(audit_text.contains("client.enroll"));

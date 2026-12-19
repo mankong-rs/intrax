@@ -1056,6 +1056,10 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
         total_tokens: 0,
         clients_with_cert: 0,
         clients_expiring_soon: 0,
+        cert_validity_days: 0,
+        token_default_ttl_secs: 0,
+        max_tokens: 0,
+        max_connections: 0,
       }),
   })
 }
@@ -3371,6 +3375,10 @@ mod tests {
     assert_eq!(sys["enrollment"]["port"], 7443);
     assert_eq!(sys["enrollment"]["total_tokens"], 1);
     assert_eq!(sys["enrollment"]["active_tokens"], 0);
+    assert_eq!(sys["enrollment"]["cert_validity_days"], 30);
+    assert_eq!(sys["enrollment"]["token_default_ttl_secs"], 900);
+    assert_eq!(sys["enrollment"]["max_tokens"], 10);
+    assert_eq!(sys["enrollment"]["max_connections"], 4);
     assert!(!sys.to_string().contains(&token));
 
     let resp = metrics_handler(State(s)).await.into_response();
@@ -3381,6 +3389,8 @@ mod tests {
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(text.contains("intrax_enrollment_enabled 1"));
     assert!(text.contains("intrax_enroll_total{result=\"ok\"} 0"));
+    assert!(text.contains("intrax_enrollment_clients_with_cert 0"));
+    assert!(text.contains("intrax_enrollment_clients_expiring_soon 0"));
     assert!(!text.contains(&token));
   }
 

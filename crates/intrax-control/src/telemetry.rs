@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use crate::acme::AcmeStatusSnapshot;
 use crate::inspector::{HttpMetrics, InspectorStatusSnapshot};
 use crate::share::ShareStatusSnapshot;
-use crate::state::ClientStatus;
+use crate::state::{ClientStatus, RotationStatus};
 
 const EVENT_QUEUE_CAPACITY: usize = 1024;
 const MAX_TRACE_BATCH: usize = 512;
@@ -735,6 +735,41 @@ pub fn client_status_metrics(status: &ClientStatus) -> Vec<TelemetryMetric> {
   out
 }
 
+/// v0.15.2 客户端证书自动轮换状态指标（OTLP）。
+pub fn client_rotation_metrics(status: &RotationStatus) -> Vec<TelemetryMetric> {
+  let mut out = vec![
+    TelemetryMetric::gauge_i64(
+      "intrax.client.cert_rotation.enabled",
+      if status.enabled { 1 } else { 0 },
+    ),
+    TelemetryMetric::gauge_i64(
+      "intrax.client.cert_rotation.failed",
+      if status.last_error.is_some() { 1 } else { 0 },
+    ),
+  ];
+  if let Some(ts) = status.last_check_at {
+    out.push(TelemetryMetric::gauge_u64(
+      "intrax.client.cert_rotation.last_check_timestamp_seconds",
+      ts,
+    ));
+  }
+  if let Some(ts) = status.last_success_at {
+    out.push(TelemetryMetric::gauge_u64(
+      "intrax.client.cert_rotation.last_success_timestamp_seconds",
+      ts,
+    ));
+  }
+  if let Some(not_after) = status.last_cert_not_after
+    && not_after >= 0
+  {
+    out.push(TelemetryMetric::gauge_u64(
+      "intrax.client.cert_rotation.cert_not_after_timestamp_seconds",
+      not_after as u64,
+    ));
+  }
+  out
+}
+
 struct ParsedUrl<'a> {
   tls: bool,
   host: &'a str,
@@ -1174,6 +1209,55 @@ mod tests {
   use super::*;
   use std::sync::atomic::AtomicBool;
   use tokio::net::TcpListener;
+
+  #[test]
+  fn client_rotation_metrics_cover_timestamps_and_failure() {
+    let status = RotationStatus {
+      enabled: true,
+      port: Some(7443),
+      server_name: Some("localhost".into()),
+      renew_before_days: 14,
+      check_interval_secs: 60,
+      last_check_at: Some(150),
+      last_success_at: Some(120),
+      last_error: Some("boom".into()),
+      last_cert_not_after: Some(1_800_000_000),
+    };
+    let points = client_rotation_metrics(&status);
+    let find = |name: &str| points.iter().find(|p| p.name == name).unwrap();
+    assert_eq!(
+      find("intrax.client.cert_rotation.enabled").value,
+      TelemetryValue::Int(1)
+    );
+    assert_eq!(
+      find("intrax.client.cert_rotation.failed").value,
+      TelemetryValue::Int(1)
+    );
+    assert_eq!(
+      find("intrax.client.cert_rotation.last_check_timestamp_seconds").value,
+      TelemetryValue::Int(150)
+    );
+    assert_eq!(
+      find("intrax.client.cert_rotation.last_success_timestamp_seconds").value,
+      TelemetryValue::Int(120)
+    );
+    assert_eq!(
+      find("intrax.client.cert_rotation.cert_not_after_timestamp_seconds").value,
+      TelemetryValue::Int(1_800_000_000)
+    );
+    let disabled = RotationStatus {
+      enabled: false,
+      last_check_at: None,
+      last_success_at: None,
+      last_error: None,
+      last_cert_not_after: Some(-1),
+      ..status
+    };
+    let points = client_rotation_metrics(&disabled);
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0].value, TelemetryValue::Int(0));
+    assert_eq!(points[1].value, TelemetryValue::Int(0));
+  }
 
   #[test]
   fn metrics_payload_shape_groups_attributes() {
