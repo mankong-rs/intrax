@@ -610,6 +610,45 @@ struct KeepAliveBackend {
   requests: Arc<AtomicU64>,
 }
 
+async fn keepalive_read_head(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<String> {
+  loop {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+      buf.drain(..pos + 4);
+      return Some(head);
+    }
+    let mut tmp = [0u8; 2048];
+    let n = stream.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    if buf.len() > 65536 {
+      return None;
+    }
+  }
+}
+
+async fn keepalive_drain_body(stream: &mut TcpStream, buf: &mut Vec<u8>, head: &str) {
+  let lower = head.to_ascii_lowercase();
+  if lower.contains("transfer-encoding: chunked") {
+    let mut dq: VecDeque<u8> = buf.drain(..).collect();
+    let _ = decode_chunked(stream, &mut dq).await;
+    buf.extend(dq);
+  } else if let Some(n) = head.lines().find_map(|l| {
+    let (k, v) = l.split_once(':')?;
+    if k.eq_ignore_ascii_case("content-length") {
+      v.trim().parse::<usize>().ok()
+    } else {
+      None
+    }
+  }) {
+    let mut dq: VecDeque<u8> = buf.drain(..).collect();
+    let _ = read_n(stream, &mut dq, n).await;
+    buf.extend(dq);
+  }
+}
+
 async fn spawn_keepalive_h1_backend() -> KeepAliveBackend {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = listener.local_addr().unwrap().port();
@@ -627,67 +666,18 @@ async fn spawn_keepalive_h1_backend() -> KeepAliveBackend {
       tokio::spawn(async move {
         conns.fetch_add(1, Ordering::SeqCst);
         let mut buf: Vec<u8> = Vec::new();
-        let mut tmp = [0u8; 2048];
-        let mut head_end = loop {
-          if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-          }
-          let Ok(n) = stream.read(&mut tmp).await else {
+        loop {
+          let Some(head) = keepalive_read_head(&mut stream, &mut buf).await else {
             return;
           };
-          if n == 0 {
-            return;
-          }
-          buf.extend_from_slice(&tmp[..n]);
-        };
-        reqs.fetch_add(1, Ordering::SeqCst);
-        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-        let want_close = head
-          .lines()
-          .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("connection")
-              .then(|| v.to_ascii_lowercase().contains("close"))
-          })
-          .unwrap_or(false);
-        buf.drain(..head_end + 4);
-        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\npool!";
-        if stream.write_all(resp.as_bytes()).await.is_err() || want_close {
-          return;
-        }
-        // 简化连续请求读取：池化复用只会发 GET /hello（无 body），循环等待下一个头。
-        loop {
-          let mut chunk = [0u8; 2048];
-          loop {
-            head_end = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
-              Some(pos) => pos,
-              None => {
-                let Ok(n) = stream.read(&mut chunk).await else {
-                  return;
-                };
-                if n == 0 {
-                  return;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 65536 {
-                  return;
-                }
-                continue;
-              }
-            };
-            break;
-          }
-          let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-          let want_close = head
-            .lines()
-            .find_map(|l| {
-              let (k, v) = l.split_once(':')?;
-              k.eq_ignore_ascii_case("connection")
-                .then(|| v.to_ascii_lowercase().contains("close"))
-            })
-            .unwrap_or(false);
-          buf.drain(..head_end + 4);
           reqs.fetch_add(1, Ordering::SeqCst);
+          keepalive_drain_body(&mut stream, &mut buf, &head).await;
+          let want_close = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+              k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close")
+            })
+          });
+          let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\npool!";
           if stream.write_all(resp.as_bytes()).await.is_err() || want_close {
             return;
           }
