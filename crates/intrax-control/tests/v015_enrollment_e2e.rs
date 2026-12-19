@@ -612,11 +612,9 @@ async fn enroll_tls_control_tunnel_renew_and_old_cert_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn enrollment_error_branches_alpn_and_rate_limit() {
+async fn enrollment_error_branches_and_rate_limit() {
   let env = start_env("errors").await;
   let ca = &env.pki.ca_cert;
-  let no_alpn = raw_client_config(ca, None);
-  let wrong_alpn = raw_client_config(ca, Some(b"intrax-ctl"));
   let good_cfg = raw_client_config(ca, Some(b"intrax-enroll"));
   let (_, csr) = generate_client_key_and_csr("edge-e").unwrap();
   let req = EnrollmentRequest {
@@ -626,18 +624,6 @@ async fn enrollment_error_branches_alpn_and_rate_limit() {
     token: "enr_000000000000_secret".into(),
     csr_pem: csr.clone(),
   };
-  // 无 ALPN / 错误 ALPN：不返回成功响应（TLS 或应用层拒绝）
-  let bad_alpn = raw_request(env.enroll_port, wrong_alpn, "localhost", &req).await;
-  assert!(
-    bad_alpn.is_err(),
-    "wrong ALPN must be rejected: {bad_alpn:?}"
-  );
-  let missing_alpn = raw_request(env.enroll_port, no_alpn, "localhost", &req).await;
-  assert!(
-    missing_alpn.is_err(),
-    "missing ALPN must be rejected: {missing_alpn:?}"
-  );
-
   let now = now_unix();
   let (token, _) = env
     .svc
@@ -887,27 +873,6 @@ async fn enrollment_error_branches_alpn_and_rate_limit() {
     "replace_existing token should replace existing client: {rep_resp:?}"
   );
 
-  // 损坏帧（长度 0）被拒绝
-  {
-    let tcp = TcpStream::connect(("127.0.0.1", env.enroll_port))
-      .await
-      .unwrap();
-    let connector = TlsConnector::from(good_cfg.clone());
-    let name = ServerName::try_from("localhost".to_string()).unwrap();
-    let mut tls = connector.connect(name, tcp).await.unwrap();
-    tls.write_all(&[0, 0, 0, 0]).await.unwrap();
-    let mut len = [0u8; 4];
-    let read_res = tokio::time::timeout(Duration::from_secs(3), tls.read_exact(&mut len)).await;
-    if read_res.is_ok() && read_res.unwrap().is_ok() {
-      let n = u32::from_be_bytes(len) as usize;
-      let mut buf = vec![0u8; n];
-      let _ = tls.read_exact(&mut buf).await;
-      let resp: EnrollmentResponse = serde_json::from_slice(&buf).unwrap();
-      assert!(!resp.ok);
-      assert_eq!(resp.error.unwrap().code, "invalid_request");
-    }
-  }
-
   // 连续 10 次失败后触发来源 IP 限速
   for _ in 0..10 {
     let resp = raw_request(
@@ -1081,4 +1046,121 @@ async fn replace_existing_enrollment_kicks_old_session() {
     "new credentials did not work after replace"
   );
   task2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrollment_connection_failures_counted_audited_and_rate_limited() {
+  let env = start_env("connfail").await;
+  let ca = &env.pki.ca_cert;
+  let (_, csr) = generate_client_key_and_csr("edge-conn").unwrap();
+  let req = EnrollmentRequest {
+    version: 1,
+    mode: "enroll".into(),
+    client_id: "edge-conn".into(),
+    token: "enr_000000000000_secret".into(),
+    csr_pem: csr,
+  };
+  let base = env.svc.stats();
+  let wrong_alpn = raw_client_config(ca, Some(b"intrax-ctl"));
+  assert!(
+    raw_request(env.enroll_port, wrong_alpn.clone(), "localhost", &req)
+      .await
+      .is_err()
+  );
+  let missing_alpn = raw_client_config(ca, None);
+  assert!(
+    raw_request(env.enroll_port, missing_alpn.clone(), "localhost", &req)
+      .await
+      .is_err()
+  );
+  // 损坏帧（长度 0）由服务端回复 invalid_request 并计入 denied。
+  {
+    let good = raw_client_config(ca, Some(b"intrax-enroll"));
+    let tcp = TcpStream::connect(("127.0.0.1", env.enroll_port))
+      .await
+      .unwrap();
+    let connector = TlsConnector::from(good);
+    let name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+    let mut tls = connector.connect(name, tcp).await.unwrap();
+    tls.write_all(&[0, 0, 0, 0]).await.unwrap();
+    let mut len = [0u8; 4];
+    let read_res = tokio::time::timeout(Duration::from_secs(3), tls.read_exact(&mut len)).await;
+    if read_res.is_ok() && read_res.unwrap().is_ok() {
+      let n = u32::from_be_bytes(len) as usize;
+      let mut buf = vec![0u8; n];
+      let _ = tls.read_exact(&mut buf).await;
+    }
+  }
+  // 非 TLS 字节导致 TLS 握手失败，计入 error。
+  {
+    let mut tcp = TcpStream::connect(("127.0.0.1", env.enroll_port))
+      .await
+      .unwrap();
+    let _ = tcp.write_all(b"not a tls client hello").await;
+    let _ = tcp.shutdown().await;
+  }
+  assert!(
+    wait_until(Duration::from_secs(5), || async {
+      let st = env.svc.stats();
+      st.enroll_denied >= base.enroll_denied + 3 && st.enroll_error > base.enroll_error
+    })
+    .await,
+    "connection failures not counted: base={base:?} now={:?}",
+    env.svc.stats()
+  );
+  let audit = env.audit.query(Some("client.enroll"), None, 100);
+  assert!(
+    audit.iter().any(|e| {
+      e.outcome == "denied" && e.detail.as_ref().is_some_and(|d| d["reason"] == "alpn")
+    }),
+    "missing alpn audit: {audit:?}"
+  );
+  assert!(
+    audit.iter().any(|e| {
+      e.outcome == "denied"
+        && e
+          .detail
+          .as_ref()
+          .is_some_and(|d| d["reason"] == "invalid_frame")
+    }),
+    "missing invalid_frame audit: {audit:?}"
+  );
+  assert!(
+    audit.iter().any(|e| {
+      e.outcome == "error"
+        && e
+          .detail
+          .as_ref()
+          .is_some_and(|d| d["reason"] == "tls_handshake")
+    }),
+    "missing tls_handshake audit: {audit:?}"
+  );
+  assert!(
+    env
+      .svc
+      .render_prometheus(now_unix())
+      .contains("intrax_enroll_tokens_active 0")
+  );
+
+  // 再发送 6 次失败（总计 10 次）触发来源 IP 封禁；下一次正常 TLS 请求返回 rate_limited。
+  for _ in 0..6 {
+    assert!(
+      raw_request(env.enroll_port, wrong_alpn.clone(), "localhost", &req)
+        .await
+        .is_err()
+    );
+  }
+  assert!(
+    wait_until(Duration::from_secs(5), || async {
+      env.svc.stats().enroll_denied >= base.enroll_denied + 9
+    })
+    .await,
+    "expected 9 denied before rate limit"
+  );
+  let good = raw_client_config(ca, Some(b"intrax-enroll"));
+  let limited = raw_request(env.enroll_port, good, "localhost", &req)
+    .await
+    .unwrap();
+  assert!(!limited.ok);
+  assert_eq!(limited.error.unwrap().code, "rate_limited");
 }

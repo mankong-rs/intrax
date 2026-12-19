@@ -1033,6 +1033,62 @@ mod tests {
   }
 
   #[test]
+  fn accepts_supported_client_keys_and_rejects_rsa_csr() {
+    let dir = std::env::temp_dir().join(format!(
+      "intrax-enroll-algs-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    gencert_files(&dir).unwrap();
+    let ca_cert = std::fs::read_to_string(dir.join("ca.crt")).unwrap();
+    let ca_key = std::fs::read_to_string(dir.join("ca.key")).unwrap();
+    let not_before = 1_800_000_000u64;
+    let not_after = not_before + 30 * 86_400;
+
+    for alg in [&PKCS_ECDSA_P384_SHA384, &PKCS_ED25519] {
+      let key = KeyPair::generate_for(alg).unwrap();
+      let csr = CertificateParams::default()
+        .serialize_request(&key)
+        .unwrap()
+        .pem()
+        .unwrap();
+      let issued =
+        issue_client_cert_from_csr(&ca_cert, &ca_key, "alg-client", &csr, not_before, not_after)
+          .unwrap();
+      validate_cert_key_pair(&issued.cert_pem, &key.serialize_pem()).unwrap();
+    }
+
+    // 静态 RSA-2048 CSR（仅公钥）必须被拒绝。
+    let rsa_csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIICWjCCAUICAQAwFTETMBEGA1UEAwwKcnNhLWNsaWVudDCCASIwDQYJKoZIhvcN\nAQEBBQADggEPADCCAQoCggEBAKV1Jio9otI57OqH/qukn7yvfF4paVHAtnPX92Eg\nuG5RFfZ4PJjpkluP/Tk304xDt26t7xWnAgXqox6gYaOPp6RgXflTNHT9R5Rt99H7\ngJXZ3OA6Ktgufv/ZbYeNVsSEuQMJ0iWWNfNc2SEe99qjgYC3mbkNEUWHSb4J488v\niDCZmEJlwYP0ywcLzi5OHfFODT6yMqDfQSDSjyHHjiEbuI5LMDiSvdnYMr0jfTlo\nLm1zcw0XYaiibKVgPubVQuHfWluWdSw5rWyzQHHIHXzDoF4flrBQ0l6n9VT2aRUv\nZOMq9G2O13OGEfJVi/eIMGBvlQ/szAtJWnr+VojaTo84QMkCAwEAAaAAMA0GCSqG\nSIb3DQEBCwUAA4IBAQAePuqjJbxgCOX4788+yzaqURTANuhW1QxkJ1MZEF1FXOI2\njJaRC2vJ+EFewoRMKpH4VqDWQs+N2lWj+xNf6jcGVfACN14iDC5/OAc1jXDggQPO\nQMfj2ogBBxI3EToWsrgc0WdwjPzVPuXFqs2eQnLbibnPHV0L3915syZgO4Q2Kj2Q\nkz/hVu9Y1ESs6z/Ecm2wIHXdDwyTTahrfmndkNNlHbe+LDSr1+sFgzj17T3wdxdg\nKozD8DP+2rjniLvnN4EWMw4DI/3GMlwcnbEBx+CiTYxdZnBNzkswU9JUnNYf3bhd\nCHyoupSIqGcIrQaoWS/6LsU1P4JrdUwVslidrtLS\n-----END CERTIFICATE REQUEST-----\n";
+    assert!(matches!(
+      issue_client_cert_from_csr(
+        &ca_cert,
+        &ca_key,
+        "rsa-client",
+        rsa_csr,
+        not_before,
+        not_after
+      ),
+      Err(ClientCertIssueError::UnsupportedKey(_))
+    ));
+
+    // Ed25519 CA 也能通过 CA 签名者校验。
+    let ed_ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params
+      .distinguished_name
+      .push(DnType::CommonName, "ed25519-test-ca");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ed_ca = ca_params.self_signed(&ed_ca_key).unwrap();
+    validate_ca_signer_pem(&ed_ca.pem(), &ed_ca_key.serialize_pem()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
   fn issues_client_cert_from_csr_with_enforced_fields() {
     let dir = std::env::temp_dir().join(format!(
       "intrax-enroll-cert-{}-{}",

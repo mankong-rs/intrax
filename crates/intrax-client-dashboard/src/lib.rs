@@ -12,7 +12,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use intrax_control::state::{ClientState, ClientStatus, LinuxProbeDetail, LogEntry, TunnelStatus};
+use intrax_control::state::{
+  ClientState, ClientStatus, LinuxProbeDetail, LogEntry, RotationStatus, TunnelStatus,
+};
 use intrax_control::telemetry::{TelemetryHandle, TelemetryStatusSnapshot};
 use intrax_core::config::DashboardRole;
 pub use intrax_dashboard_web::AuthState as ClientAuthState;
@@ -348,6 +350,7 @@ struct SystemView {
   certificates: Vec<intrax_io::cert::CertificateInfo>,
   telemetry: Option<TelemetryStatusSnapshot>,
   http3: Option<intrax_control::http3::Http3Status>,
+  rotation: RotationStatus,
 }
 
 async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
@@ -422,6 +425,7 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
     certificates: s.client.certificates(),
     telemetry: s.telemetry.as_ref().map(|t| t.snapshot()),
     http3: None,
+    rotation: s.client.rotation_status(),
   })
 }
 
@@ -742,6 +746,14 @@ mod tests {
       Some("linux/x86_64".into()),
       Some("1.2".into()),
     );
+    state.set_rotation_config(&intrax_core::config::RotationConfig {
+      enabled: true,
+      port: Some(7443),
+      server_name: Some("enroll.example.com".into()),
+      renew_before_days: 14,
+      check_interval_secs: 3600,
+    });
+    state.mark_rotation_success(1_800_000_000, 1_800_700_000);
     state.set_certificates(vec![intrax_io::cert::CertificateInfo {
       kind: "client".into(),
       subject: Some("CN=client".into()),
@@ -763,5 +775,10 @@ mod tests {
     assert!(text.contains("\"probe\""));
     assert!(text.contains("\"certificates\""));
     assert!(text.contains("\"kind\":\"client\""));
+    assert!(text.contains("\"rotation\""));
+    assert!(text.contains("\"enabled\":true"));
+    assert!(text.contains("\"port\":7443"));
+    assert!(text.contains("\"renew_before_days\":14"));
+    assert!(text.contains("\"last_success_at\":1800000000"));
   }
 }

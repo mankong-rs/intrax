@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use intrax_core::TunnelSpec;
-use intrax_core::config::{LinuxConfig, ServerEndpoint};
+use intrax_core::config::{LinuxConfig, RotationConfig, ServerEndpoint};
 use intrax_io::cert::CertificateInfo;
 use intrax_metrics::MetricsRegistry;
 use serde::Serialize;
@@ -205,6 +205,37 @@ pub struct ClientStatus {
   pub events: Vec<LogEntry>,
 }
 
+/// v0.15.1：客户端证书自动轮换配置与最近一次检查/续期状态（脱敏展示）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RotationStatus {
+  pub enabled: bool,
+  pub port: Option<u16>,
+  pub server_name: Option<String>,
+  pub renew_before_days: u64,
+  pub check_interval_secs: u64,
+  pub last_check_at: Option<u64>,
+  pub last_success_at: Option<u64>,
+  pub last_error: Option<String>,
+  pub last_cert_not_after: Option<i64>,
+}
+
+impl Default for RotationStatus {
+  fn default() -> Self {
+    let cfg = RotationConfig::default();
+    Self {
+      enabled: cfg.enabled,
+      port: cfg.port,
+      server_name: cfg.server_name,
+      renew_before_days: cfg.renew_before_days,
+      check_interval_secs: cfg.check_interval_secs,
+      last_check_at: None,
+      last_success_at: None,
+      last_error: None,
+      last_cert_not_after: None,
+    }
+  }
+}
+
 pub fn now_unix() -> u64 {
   std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
@@ -229,6 +260,7 @@ pub struct ClientState {
   dashboard_port: RwLock<Option<u16>>,
   linux_config: RwLock<LinuxConfig>,
   linux_probe: RwLock<LinuxProbeDetail>,
+  rotation: RwLock<RotationStatus>,
   certificates: RwLock<Vec<CertificateInfo>>,
   last_pong_at: AtomicU64,
   fastpath_splice: AtomicU64,
@@ -273,6 +305,7 @@ impl ClientState {
       dashboard_port: RwLock::new(None),
       linux_config: RwLock::new(LinuxConfig::default()),
       linux_probe: RwLock::new(LinuxProbeDetail::default()),
+      rotation: RwLock::new(RotationStatus::default()),
       certificates: RwLock::new(Vec::new()),
       last_pong_at: AtomicU64::new(0),
       fastpath_splice: AtomicU64::new(0),
@@ -612,6 +645,47 @@ impl ClientState {
       .clone()
   }
 
+  pub fn set_rotation_config(&self, cfg: &RotationConfig) {
+    let mut r = self.rotation.write().unwrap_or_else(|e| e.into_inner());
+    r.enabled = cfg.enabled;
+    r.port = cfg.port;
+    r.server_name = cfg.server_name.clone();
+    r.renew_before_days = cfg.renew_before_days;
+    r.check_interval_secs = cfg.check_interval_secs;
+  }
+
+  pub fn rotation_status(&self) -> RotationStatus {
+    self
+      .rotation
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub fn mark_rotation_check(&self, now: u64) {
+    let mut r = self.rotation.write().unwrap_or_else(|e| e.into_inner());
+    r.last_check_at = Some(now);
+  }
+
+  pub fn mark_rotation_success(&self, now: u64, not_after: i64) {
+    let mut r = self.rotation.write().unwrap_or_else(|e| e.into_inner());
+    r.last_check_at = Some(now);
+    r.last_success_at = Some(now);
+    r.last_cert_not_after = Some(not_after);
+    r.last_error = None;
+  }
+
+  pub fn mark_rotation_error(&self, now: u64, error: &str) {
+    let mut r = self.rotation.write().unwrap_or_else(|e| e.into_inner());
+    r.last_check_at = Some(now);
+    let sanitized: String = error
+      .chars()
+      .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+      .take(256)
+      .collect();
+    r.last_error = Some(sanitized);
+  }
+
   pub fn set_certificates(&self, certs: Vec<CertificateInfo>) {
     *self.certificates.write().unwrap_or_else(|e| e.into_inner()) = certs;
   }
@@ -866,6 +940,41 @@ mod tests {
     assert_eq!(snap.fallbacks.zero_copy_off, 1);
     assert_eq!(snap.fallbacks.splice_unsupported, 1);
     assert_eq!(snap.fallbacks.ktls_unavailable, 1);
+  }
+
+  #[test]
+  fn rotation_status_tracks_config_check_success_and_error() {
+    let s = ClientState::new();
+    let def = s.rotation_status();
+    assert!(!def.enabled);
+    assert_eq!(def.renew_before_days, 14);
+    assert_eq!(def.check_interval_secs, 3600);
+    let cfg = RotationConfig {
+      enabled: true,
+      port: Some(7443),
+      server_name: Some("localhost".into()),
+      renew_before_days: 30,
+      check_interval_secs: 600,
+    };
+    s.set_rotation_config(&cfg);
+    let status = s.rotation_status();
+    assert!(status.enabled);
+    assert_eq!(status.port, Some(7443));
+    assert_eq!(status.server_name.as_deref(), Some("localhost"));
+    assert_eq!(status.renew_before_days, 30);
+    assert_eq!(status.check_interval_secs, 600);
+    s.mark_rotation_check(100);
+    assert_eq!(s.rotation_status().last_check_at, Some(100));
+    s.mark_rotation_error(110, "line1\nline2");
+    let status = s.rotation_status();
+    assert_eq!(status.last_check_at, Some(110));
+    assert_eq!(status.last_error.as_deref(), Some("line1 line2"));
+    s.mark_rotation_success(120, 1900000000);
+    let status = s.rotation_status();
+    assert_eq!(status.last_check_at, Some(120));
+    assert_eq!(status.last_success_at, Some(120));
+    assert_eq!(status.last_cert_not_after, Some(1900000000));
+    assert!(status.last_error.is_none());
   }
 
   #[test]

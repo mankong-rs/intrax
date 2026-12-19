@@ -127,6 +127,12 @@ fn handle_enroll_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
   }
   let server = server.ok_or("usage: intrax-client enroll --server <host> --enrollment-port <port> --ca-cert <ca.crt> --client-id <id> --token <token>|--token-file <path> --out-dir <dir> [--server-name <name>] [--control-port 7000] [--config-out <client.toml>] [--force]")?;
   let enrollment_port = enrollment_port.ok_or("--enrollment-port is required for enroll")?;
+  if enrollment_port == 0 {
+    return Err("--enrollment-port must be 1..=65535".into());
+  }
+  if control_port == 0 {
+    return Err("--control-port must be 1..=65535".into());
+  }
   let ca_cert = ca_cert.ok_or("--ca-cert is required for enroll")?;
   let client_id = client_id.ok_or("--client-id is required for enroll")?;
   let out_dir = out_dir.ok_or("--out-dir is required for enroll")?;
@@ -204,13 +210,25 @@ fn handle_enroll_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
   println!("certificate: {}", files.cert_path.display());
   println!("private key: {}", files.key_path.display());
   println!("client token: {}", files.token_path.display());
-  if let Some(path) = config_path {
+  if let Some(path) = &config_path {
     println!("config: {}", path.display());
   }
   println!(
     "certificate validity: not_before={} not_after={}",
     result.not_before, result.not_after
   );
+  if let Some(path) = &config_path {
+    println!(
+      "next: review control_port/tunnels in {} and run `intrax-client {}`",
+      path.display(),
+      path.display()
+    );
+  } else {
+    println!(
+      "next: add client_id, token (from {}), ca_cert_path, client_cert_path and client_key_path to client.toml, then run `intrax-client client.toml`",
+      files.token_path.display()
+    );
+  }
   Ok(())
 }
 
@@ -366,9 +384,10 @@ fn check_client_config_files(cfg: &intrax_core::ClientConfig) -> Result<Vec<Stri
       let remaining = not_after.saturating_sub(now_unix() as i64);
       let threshold = (cfg.rotation.renew_before_days as i64).saturating_mul(86_400);
       if remaining <= threshold {
+        let remaining_days = (remaining.max(0) + 86_399) / 86_400;
         warnings.push(format!(
-          "client certificate {} is due for rotation within {} days (renew_before_days={})",
-          cfg.client_cert_path, cfg.rotation.renew_before_days, cfg.rotation.renew_before_days
+          "client certificate {} is due for rotation: {} day(s) remaining <= renew_before_days={}",
+          cfg.client_cert_path, remaining_days, cfg.rotation.renew_before_days
         ));
       }
     }
@@ -401,6 +420,7 @@ async fn run(
     config.data_mux_connections,
     config.data_mux_streams,
   );
+  state.set_rotation_config(&config.rotation);
   #[cfg(target_os = "linux")]
   let probe_report = intrax_io::linux::probe::probe_report().await;
   #[cfg(not(target_os = "linux"))]
@@ -573,6 +593,7 @@ async fn run(
               next.data_mux_connections,
               next.data_mux_streams,
             );
+            st.set_rotation_config(&next.rotation);
             tracing::info!("client credentials reloaded via SIGHUP; reconnecting");
             rotation_notify_hup.notify_waiters();
             h.reconnect();
@@ -831,10 +852,16 @@ fn spawn_certificate_rotation_task(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-      if cfg.rotation.enabled
-        && let Err(e) = maybe_rotate_certificate(&state, &cfg, &handle, alerts.as_ref()).await
-      {
-        tracing::warn!("client certificate auto-renewal failed: {e}");
+      if cfg.rotation.enabled {
+        state.mark_rotation_check(now_unix());
+        match maybe_rotate_certificate(&state, &cfg, &handle, alerts.as_ref()).await {
+          Ok(Some(not_after)) => state.mark_rotation_success(now_unix(), not_after),
+          Ok(None) => {}
+          Err(e) => {
+            state.mark_rotation_error(now_unix(), &sanitize_rotation_error(&e, &cfg));
+            tracing::warn!("client certificate auto-renewal failed: {e}");
+          }
+        }
       }
       let interval = std::time::Duration::from_secs(cfg.rotation.check_interval_secs.max(1));
       tokio::select! {
@@ -848,12 +875,39 @@ fn spawn_certificate_rotation_task(
   });
 }
 
+fn sanitize_rotation_error(err: &str, cfg: &ClientConfig) -> String {
+  let mut out = err.to_string();
+  for p in [
+    cfg.client_cert_path.as_str(),
+    cfg.client_key_path.as_str(),
+    cfg.ca_cert_path.as_str(),
+  ] {
+    if !p.is_empty() {
+      out = out.replace(p, "<redacted-path>");
+    }
+  }
+  let mut tokens: Vec<&str> = cfg
+    .servers
+    .iter()
+    .filter_map(|s| s.token.as_deref())
+    .collect();
+  if !cfg.token.is_empty() {
+    tokens.push(cfg.token.as_str());
+  }
+  for token in tokens {
+    if !token.is_empty() {
+      out = out.replace(token, "<redacted-token>");
+    }
+  }
+  out
+}
+
 async fn maybe_rotate_certificate(
   state: &Arc<ClientState>,
   cfg: &ClientConfig,
   handle: &intrax_control::client::ClientHandle,
   alerts: Option<&intrax_control::alerts::AlertDispatcher>,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
   use intrax_control::enrollment::{
     certificate_needs_renewal, renew_client_via_tls, replace_certificate_files,
   };
@@ -871,7 +925,7 @@ async fn maybe_rotate_certificate(
     );
   };
   if !certificate_needs_renewal(not_after, now_unix(), cfg.rotation.renew_before_days) {
-    return Ok(());
+    return Ok(None);
   }
   let primary = cfg
     .effective_servers()
@@ -918,7 +972,7 @@ async fn maybe_rotate_certificate(
     renewal.not_after
   );
   handle.reconnect();
-  Ok(())
+  Ok(Some(renewal.not_after.min(i64::MAX as u64) as i64))
 }
 
 #[cfg(target_os = "linux")]
@@ -1003,5 +1057,24 @@ mod cli_tests {
       .is_err()
     );
     let _ = std::fs::remove_dir_all(&dir);
+  }
+  #[test]
+  fn sanitize_rotation_error_redacts_paths_and_tokens() {
+    let cfg = ClientConfig {
+      client_id: Some("edge-a".into()),
+      token: "top-secret-token".into(),
+      client_cert_path: "/secret/certs/client.crt".into(),
+      client_key_path: "/secret/certs/client.key".into(),
+      ca_cert_path: "/secret/certs/ca.crt".into(),
+      ..Default::default()
+    };
+    let err = sanitize_rotation_error(
+      "write /secret/certs/client.crt failed for top-secret-token",
+      &cfg,
+    );
+    assert!(!err.contains("/secret/certs/client.crt"));
+    assert!(!err.contains("top-secret-token"));
+    assert!(err.contains("<redacted-path>"));
+    assert!(err.contains("<redacted-token>"));
   }
 }

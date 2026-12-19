@@ -899,6 +899,25 @@ pub struct EnrollmentSummary {
   pub clients_expiring_soon: usize,
 }
 
+fn classify_tls_accept_failure(error: &std::io::Error) -> &'static str {
+  let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+  while let Some(err) = source {
+    if let Some(rustls_err) = err.downcast_ref::<rustls::Error>()
+      && matches!(rustls_err, rustls::Error::NoApplicationProtocol)
+    {
+      return "alpn";
+    }
+    if err
+      .to_string()
+      .contains("peer doesn't support any known protocol")
+    {
+      return "alpn";
+    }
+    source = err.source();
+  }
+  "tls_handshake"
+}
+
 type OnReplaceHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// v0.15 Enrollment 服务（server 监听、CLI/API 共享）。
@@ -1055,13 +1074,14 @@ impl EnrollmentService {
       })
       .unwrap_or(0);
     format!(
-      "# HELP intrax_enrollment_enabled Whether client enrollment endpoint is enabled\n# TYPE intrax_enrollment_enabled gauge\nintrax_enrollment_enabled 1\n# HELP intrax_enroll_total Enrollment attempts\n# TYPE intrax_enroll_total counter\nintrax_enroll_total{{result=\"ok\"}} {}\nintrax_enroll_total{{result=\"denied\"}} {}\nintrax_enroll_total{{result=\"error\"}} {}\n# HELP intrax_client_cert_rotations_total Certificate renewal attempts\n# TYPE intrax_client_cert_rotations_total counter\nintrax_client_cert_rotations_total{{result=\"ok\"}} {}\nintrax_client_cert_rotations_total{{result=\"denied\"}} {}\nintrax_client_cert_rotations_total{{result=\"error\"}} {}\n# HELP intrax_enrollment_tokens_active Active enrollment tokens\n# TYPE intrax_enrollment_tokens_active gauge\nintrax_enrollment_tokens_active {}\n# HELP intrax_enrollment_connections_active Active enrollment TLS connections\n# TYPE intrax_enrollment_connections_active gauge\nintrax_enrollment_connections_active {}\n",
+      "# HELP intrax_enrollment_enabled Whether client enrollment endpoint is enabled\n# TYPE intrax_enrollment_enabled gauge\nintrax_enrollment_enabled 1\n# HELP intrax_enroll_total Enrollment attempts\n# TYPE intrax_enroll_total counter\nintrax_enroll_total{{result=\"ok\"}} {}\nintrax_enroll_total{{result=\"denied\"}} {}\nintrax_enroll_total{{result=\"error\"}} {}\n# HELP intrax_client_cert_rotations_total Certificate renewal attempts\n# TYPE intrax_client_cert_rotations_total counter\nintrax_client_cert_rotations_total{{result=\"ok\"}} {}\nintrax_client_cert_rotations_total{{result=\"denied\"}} {}\nintrax_client_cert_rotations_total{{result=\"error\"}} {}\n# HELP intrax_enrollment_tokens_active Active enrollment tokens\n# TYPE intrax_enrollment_tokens_active gauge\nintrax_enrollment_tokens_active {}\n# HELP intrax_enroll_tokens_active Active enrollment tokens (v0.15 design alias)\n# TYPE intrax_enroll_tokens_active gauge\nintrax_enroll_tokens_active {}\n# HELP intrax_enrollment_connections_active Active enrollment TLS connections\n# TYPE intrax_enrollment_connections_active gauge\nintrax_enrollment_connections_active {}\n",
       s.enroll_ok,
       s.enroll_denied,
       s.enroll_error,
       s.rotation_ok,
       s.rotation_denied,
       s.rotation_error,
+      active_tokens,
       active_tokens,
       s.active_connections,
     )
@@ -1281,9 +1301,47 @@ impl EnrollmentService {
             "code": fail.code.as_str(),
           }),
         );
-        EnrollmentResponse::error(fail.code, fail.message)
+        let public_message = if matches!(fail.code, EnrollmentErrorCode::Internal) {
+          tracing::error!(
+            "enrollment internal error ({}): {}",
+            fail.reason,
+            fail.message
+          );
+          "internal enrollment error".to_string()
+        } else {
+          fail.message
+        };
+        EnrollmentResponse::error(fail.code, public_message)
       }
     }
+  }
+
+  /// 记录请求解析前的连接级失败（TLS/ALPN/超长或损坏帧），计入指标/审计/来源限速。
+  fn record_pre_request_failure(
+    &self,
+    peer_ip: IpAddr,
+    reason: &'static str,
+    outcome: &'static str,
+    detail: &str,
+  ) {
+    if outcome == "denied" {
+      self.stats.enroll_denied.fetch_add(1, Ordering::Relaxed);
+    } else {
+      self.stats.enroll_error.fetch_add(1, Ordering::Relaxed);
+    }
+    self.audit(
+      "client.enroll",
+      "enrollment",
+      "client:invalid",
+      outcome,
+      Some(serde_json::json!({"reason": reason})),
+    );
+    self
+      .rate
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .record_failure(peer_ip, Instant::now());
+    tracing::debug!("enrollment connection from {peer_ip} failed ({reason}): {detail}");
   }
 
   fn sign_for_client(
@@ -1539,13 +1597,17 @@ impl EnrollmentService {
     let peer_ip = peer.ip();
     let service = self.clone();
     let outcome = tokio::time::timeout(timeout, async move {
-      let mut tls = service
-        .tls_acceptor
-        .accept(stream)
-        .await
-        .map_err(|e| format!("tls accept: {e}"))?;
+      let mut tls = service.tls_acceptor.accept(stream).await.map_err(|e| {
+        let reason = classify_tls_accept_failure(&e);
+        let label = if reason == "alpn" { "denied" } else { "error" };
+        (reason, format!("tls accept: {e}"), Some(label))
+      })?;
       if tls.get_ref().1.alpn_protocol() != Some(ALPN_ENROLL) {
-        return Err("alpn_mismatch".to_string());
+        return Err((
+          "alpn",
+          "alpn mismatch or missing".to_string(),
+          Some("denied"),
+        ));
       }
       let peer_fp = fingerprint_sha256_certs(tls.get_ref().1.peer_certificates());
       let req = match read_enrollment_request(&mut tls).await {
@@ -1554,19 +1616,35 @@ impl EnrollmentService {
           let resp =
             EnrollmentResponse::error(EnrollmentErrorCode::InvalidRequest, "invalid request");
           let _ = write_enrollment_response(&mut tls, &resp).await;
-          return Err(e);
+          return Err(("invalid_frame", e, Some("denied")));
         }
       };
       let resp = service.process_request(&req, peer_fp.as_deref(), Some(peer_ip), now_unix());
-      write_enrollment_response(&mut tls, &resp).await?;
+      write_enrollment_response(&mut tls, &resp)
+        .await
+        .map_err(|e| {
+          (
+            "response_write",
+            format!("write enrollment response: {e}"),
+            None,
+          )
+        })?;
       let _ = tls.shutdown().await;
-      Ok::<(), String>(())
+      Ok::<(), (&'static str, String, Option<&'static str>)>(())
     })
     .await;
     match outcome {
       Ok(Ok(())) => {}
-      Ok(Err(e)) => tracing::debug!("enrollment connection from {peer_ip} failed: {e}"),
-      Err(_) => tracing::debug!("enrollment connection from {peer_ip} timed out"),
+      Ok(Err((reason, detail, label))) => {
+        if let Some(label) = label {
+          self.record_pre_request_failure(peer_ip, reason, label, &detail);
+        } else {
+          tracing::debug!("enrollment connection from {peer_ip} failed ({reason}): {detail}");
+        }
+      }
+      Err(_) => {
+        self.record_pre_request_failure(peer_ip, "timeout", "error", "handshake/request timeout");
+      }
     }
   }
 
@@ -1590,6 +1668,7 @@ impl EnrollmentService {
             match res {
               Ok((stream, peer)) => {
                 let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                  service.stats.enroll_error.fetch_add(1, Ordering::Relaxed);
                   tracing::warn!("enrollment connection limit reached; rejecting {peer}");
                   drop(stream);
                   continue;
@@ -2472,6 +2551,7 @@ mod tests {
     assert!(prom.contains("intrax_enrollment_enabled 1"));
     assert!(prom.contains("intrax_enroll_total{result=\"ok\"} 1"));
     assert!(prom.contains("intrax_enrollment_tokens_active 0"));
+    assert!(prom.contains("intrax_enroll_tokens_active 0"));
     let audit_text = fs::read_to_string(&audit_path).unwrap();
     assert!(audit_text.contains("enrollment_token.create"));
     assert!(audit_text.contains("client.enroll"));
@@ -2876,6 +2956,47 @@ mod tests {
       .is_ok()
     );
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn internal_error_response_is_generic_and_does_not_consume_token() {
+    let now = 1_800_000_000u64;
+    let (dir, svc, pki, registry_path, _audit_path) = service_fixture("internal");
+    let (token, _) = svc
+      .create_token(
+        &NewEnrollmentToken {
+          client_id: "edge-internal".into(),
+          ttl_secs: Some(600),
+          max_uses: None,
+          allow_tunnels: None,
+          replace_existing: false,
+          client_expires_at: None,
+        },
+        "admin",
+        now,
+      )
+      .unwrap();
+    // 让注册表路径变成目录，触发内部 registry_io 错误。
+    std::fs::create_dir_all(&registry_path).unwrap();
+    let (_, csr, _) = issue_for(&pki.ca_pem, &pki.ca_key_pem, "edge-internal", now);
+    let resp = svc.process_request(&enroll_req("edge-internal", &token, &csr), None, None, now);
+    assert!(!resp.ok);
+    let err = resp.error.unwrap();
+    assert_eq!(err.code, "internal");
+    assert_eq!(err.message, "internal enrollment error");
+    assert!(
+      !err
+        .message
+        .contains(&registry_path.to_string_lossy().to_string())
+    );
+    assert_eq!(
+      check_enrollment_token(&svc.token_file, &token, "edge-internal", now)
+        .unwrap()
+        .used_count,
+      0
+    );
+    assert_eq!(svc.stats().enroll_error, 1);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

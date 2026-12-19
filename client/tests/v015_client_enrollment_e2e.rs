@@ -20,6 +20,8 @@ use intrax_io::cert::{
   server_tls_config_from_pem,
 };
 use intrax_io::tcp::TcpAcceptor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 static NEXT_PORT: AtomicU64 = AtomicU64::new(0);
@@ -278,15 +280,38 @@ fn write_client_config(
   rotation_enabled: bool,
   rotation_port: u16,
   server_name: &str,
+  dashboard_port: Option<u16>,
 ) {
+  let dashboard = dashboard_port
+    .map(|port| format!("dashboard_bind = \"127.0.0.1\"\ndashboard_port = {port}\n"))
+    .unwrap_or_default();
   let text = format!(
-    "client_id = \"{client_id}\"\nserver_addr = \"127.0.0.1\"\nserver_port = {}\ntoken = \"{token}\"\nca_cert_path = \"{}\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\ntunnels = []\n\n[rotation]\nenabled = {rotation_enabled}\nport = {rotation_port}\nserver_name = \"{server_name}\"\nrenew_before_days = 14\ncheck_interval_secs = 60\n",
+    "client_id = \"{client_id}\"\nserver_addr = \"127.0.0.1\"\nserver_port = {}\ntoken = \"{token}\"\nca_cert_path = \"{}\"\nclient_cert_path = \"{}\"\nclient_key_path = \"{}\"\n{dashboard}tunnels = []\n\n[rotation]\nenabled = {rotation_enabled}\nport = {rotation_port}\nserver_name = \"{server_name}\"\nrenew_before_days = 14\ncheck_interval_secs = 60\n",
     env.ctrl_addr.port(),
     toml_path(&env.ca_cert),
     toml_path(cert_path),
     toml_path(key_path),
   );
   std::fs::write(path, text).unwrap();
+}
+
+async fn dashboard_system_json(port: u16) -> String {
+  let Ok(Ok(mut stream)) = tokio::time::timeout(
+    Duration::from_secs(2),
+    TcpStream::connect(("127.0.0.1", port)),
+  )
+  .await
+  else {
+    return String::new();
+  };
+  let req =
+    format!("GET /api/v1/system HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+  if stream.write_all(req.as_bytes()).await.is_err() {
+    return String::new();
+  }
+  let mut buf = String::new();
+  let _ = stream.read_to_string(&mut buf).await;
+  buf
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -341,6 +366,7 @@ async fn client_enroll_and_renew_cli_paths() {
   let stdout = String::from_utf8_lossy(&output.stdout);
   assert!(!stdout.contains(&token));
   assert!(!stdout.contains("PRIVATE KEY"));
+  assert!(stdout.contains("next:"), "missing next-step hint: {stdout}");
   for name in ["client.crt", "client.key", "client.token"] {
     assert!(out_dir.join(name).exists(), "missing {name}");
   }
@@ -428,6 +454,48 @@ async fn client_enroll_and_renew_cli_paths() {
   assert!(!bad_out.join("client.crt").exists());
   assert_eq!(
     check_enrollment_token(&env.token_file, &bad_token, "cli-bad", now_unix())
+      .unwrap()
+      .used_count,
+    0
+  );
+
+  // 端口预检在联网/消费令牌前拒绝 --control-port 0
+  let (port_token, _) = env
+    .svc
+    .create_token(
+      &NewEnrollmentToken {
+        client_id: "cli-port".into(),
+        ttl_secs: Some(600),
+        max_uses: Some(1),
+        allow_tunnels: None,
+        replace_existing: false,
+        client_expires_at: None,
+      },
+      "admin",
+      now_unix(),
+    )
+    .unwrap();
+  let bad_port = run_client(vec![
+    "enroll".into(),
+    "--server".into(),
+    "127.0.0.1".into(),
+    "--enrollment-port".into(),
+    env.enroll_port.to_string(),
+    "--ca-cert".into(),
+    env.ca_cert.to_string_lossy().into_owned(),
+    "--client-id".into(),
+    "cli-port".into(),
+    "--token".into(),
+    port_token.clone(),
+    "--out-dir".into(),
+    env.dir.join("port-out").to_string_lossy().into_owned(),
+    "--control-port".into(),
+    "0".into(),
+  ])
+  .await;
+  assert!(!bad_port.status.success());
+  assert_eq!(
+    check_enrollment_token(&env.token_file, &port_token, "cli-port", now_unix())
       .unwrap()
       .used_count,
     0
@@ -547,6 +615,7 @@ async fn client_automatic_rotation_replaces_files_updates_state_and_reconnects()
   let (cert_path, key_path, token, initial_not_after) =
     seed_short_lived_client(&env, "daemon-edge", 86_400);
   let cfg_path = env.dir.join("daemon.toml");
+  let dash_port = alloc_port();
   write_client_config(
     &cfg_path,
     &env,
@@ -557,6 +626,7 @@ async fn client_automatic_rotation_replaces_files_updates_state_and_reconnects()
     true,
     env.enroll_port,
     "localhost",
+    Some(dash_port),
   );
   let _daemon = ChildGuard::spawn(&cfg_path);
   let ok = wait_until(Duration::from_secs(15), || async {
@@ -585,6 +655,19 @@ async fn client_automatic_rotation_replaces_files_updates_state_and_reconnects()
   })
   .await;
   assert!(connected, "client did not reconnect after rotation");
+  let sys_ok = wait_until(Duration::from_secs(5), || async {
+    let body = dashboard_system_json(dash_port).await;
+    body.contains("\"rotation\"")
+      && body.contains("\"enabled\":true")
+      && body.contains(&format!("\"port\":{}", env.enroll_port))
+      && body.contains("\"last_success_at\":1")
+      && body.contains("\"last_cert_not_after\":")
+  })
+  .await;
+  assert!(
+    sys_ok,
+    "rotation status missing or stale in client dashboard"
+  );
   // 新证书剩余时间大于阈值，短时间再次检查不应再次轮换
   let after = std::fs::read(&cert_path).unwrap();
   tokio::time::sleep(Duration::from_millis(500)).await;
@@ -600,6 +683,7 @@ async fn client_rotation_failure_preserves_files_and_process_stays_alive() {
   let key_before = std::fs::read(&key_path).unwrap();
   let closed_port = alloc_port();
   let cfg_path = env.dir.join("fail.toml");
+  let dash_port = alloc_port();
   write_client_config(
     &cfg_path,
     &env,
@@ -610,9 +694,18 @@ async fn client_rotation_failure_preserves_files_and_process_stays_alive() {
     true,
     closed_port,
     "localhost",
+    Some(dash_port),
   );
   let mut daemon = ChildGuard::spawn(&cfg_path);
-  tokio::time::sleep(Duration::from_millis(900)).await;
+  let err_recorded = wait_until(Duration::from_secs(6), || async {
+    let body = dashboard_system_json(dash_port).await;
+    body.contains("\"rotation\"") && body.contains("\"last_error\":\"") && !body.contains(&token)
+  })
+  .await;
+  assert!(
+    err_recorded,
+    "rotation failure status missing in client dashboard"
+  );
   assert!(
     daemon.is_running(),
     "client should survive rotation failure"
@@ -638,6 +731,7 @@ async fn client_sighup_enables_rotation_and_notifies_task() {
     false,
     env.enroll_port,
     "localhost",
+    None,
   );
   let daemon = ChildGuard::spawn(&cfg_path);
   // 等待初始控制连接建立，确认未开启 rotation 时不改文件
@@ -664,6 +758,7 @@ async fn client_sighup_enables_rotation_and_notifies_task() {
     true,
     env.enroll_port,
     "localhost",
+    None,
   );
   let status = Command::new("kill")
     .args(["-HUP", &daemon.pid().to_string()])
