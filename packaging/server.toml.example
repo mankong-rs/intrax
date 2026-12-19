@@ -289,3 +289,33 @@ dashboard_bind = "127.0.0.1"
 # [limits.clients."office-nas"]
 # daily_egress_bytes = 1073741824
 # egress_bps = 10485760
+
+# v0.15：客户端零信任接入 / 一次性注册令牌与证书自动轮换（默认关闭；变更需重启）
+# 启用前提：[auth] mode="registry" 且 registry_file 非空；CA 私钥仅支持 ECDSA P-256/P-384 或 Ed25519
+# （gencert 生成的 ca.key，Unix 上权限必须为 0600）；TLS 身份复用顶层 tls_cert_path/tls_key_path。
+# 独立 TLS 1.3 监听（ALPN intrax-enroll）同时处理首次注册（mode=enroll，无客户端证书 + 一次性令牌）
+# 与证书续期（mode=renew，当前客户端证书 mTLS + 每客户端 token）；控制/数据协议保持 v1.4。
+# [enrollment]
+# enabled = false
+# bind = "0.0.0.0"                         # 可选；缺省使用顶层 bind
+# port = 7443                              # enabled=true 时必填；不能与 control/http/https/dashboard 端口冲突
+# token_file = "/var/lib/intrax/enrollment.json" # enabled=true 时必填；0600 原子写、仅存加盐哈希；父目录必须存在可写
+# ca_key_path = "/etc/intrax/certs/ca.key" # enabled=true 时必填；与顶层 ca_cert_path 配对
+# cert_validity_days = 90                  # 1..=3650
+# token_default_ttl_secs = 1800            # 60..=604800（令牌默认有效期 30 分钟）
+# max_tokens = 1000                        # 1..=10000
+# max_connections = 64                     # 1..=512
+# handshake_timeout_secs = 10              # 1..=60
+# 一次性注册令牌（明文仅创建时显示一次）：
+#   intrax-server enroll --config server.toml create <client_id> [--ttl-secs N] [--max-uses 1..10]
+#     [--allow tcp:2222 ...] [--replace] [--client-expires-at TS]
+#   intrax-server enroll --config server.toml list|revoke <token_id>
+# 客户端接入：
+#   intrax-client enroll --server <host> --enrollment-port 7443 --ca-cert /path/ca.crt \
+#     --client-id <id> --token <token>|--token-file <path> --out-dir ./client-creds \
+#     [--server-name <hostname>] [--control-port 7000] [--config-out client.toml] [--force]
+# 续期（手动，或由客户端 [rotation] 自动执行）：
+#   intrax-client renew --config client.toml [--port 7443]
+# 面板 API：GET/POST /api/v1/enrollment/tokens、POST /api/v1/enrollment/tokens/{id}/revoke；
+# Clients 页「注册令牌」tab 与 System 页 Enrollment 卡片；指标 intrax_enrollment_* / intrax_enroll_* /
+# intrax_client_cert_rotations_total；审计 enrollment_token.create/revoke、client.enroll、client.cert_rotated。

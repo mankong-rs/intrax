@@ -28,7 +28,8 @@
 ```bash
 intrax-server gencert ./certs
 # 生成：
-#   ca.crt / server.crt / server.key   服务端用
+#   ca.crt / server.crt / server.key   服务端用（ca.crt 双方共用）
+#   ca.key                             服务端用（v0.15 [enrollment] 签发客户端证书；仅留服务端/离线，0600）
 #   client.crt / client.key            客户端用
 #   token.txt                          注册 Token
 ```
@@ -39,7 +40,7 @@ intrax-server gencert ./certs
 - 客户端需要 `ca.crt`、`client.crt`、`client.key`。
 - 两端 `token` 必须相同（`token.txt` 的内容）。
 
-> 证书文件包含私钥，注意权限（建议 `chmod 600 *.key`）。生产环境请替换为受信任 CA 签发的证书。
+> 证书文件包含私钥，注意权限（`gencert` 在 Unix 上把 `*.key` 与 `token.txt` 写为 0600）。生产环境请替换为受信任 CA 签发的证书。`ca.key` 仅用于 v0.15 `[enrollment]` 签发/轮换客户端证书，禁止分发给客户端；其权限过宽（含组/其他位）会使 `[enrollment]` 启动/`--check-files` 失败。
 
 ## 2. 服务端
 
@@ -122,6 +123,63 @@ registry_file = "/var/lib/intrax/clients.json"
   intrax-server client revoke office-nas
   ```
 - 面板 admin 角色 API（viewer 写操作 403）：`GET /api/v1/clients`、`POST /api/v1/clients`（一次性返回 token）、`POST /api/v1/clients/{id}/revoke|rotate-token|bind-cert`；全部写 `client.*` 审计；Clients 页面「客户端凭据」tab 提供创建/列表/吊销/轮换/绑定指纹。
+
+### 客户端零信任接入与证书自动轮换（v0.15，可选，默认关闭）
+
+用于替代“共享 `client.crt/key` 手工分发 + 人工轮换”：每客户端本地生成密钥，通过独立 TLS 1.3 注册端点用一次性令牌换取证书与独立 token，并可在临期前自动续期。需要服务端已有 `[auth] mode="registry"` + `registry_file`、顶层 `ca_cert_path` 与 CA 私钥 `ca_key_path`（`gencert` 生成的 `ca.key`，Unix 0600；不支持 RSA CA），TLS 身份复用顶层 `tls_cert_path`/`tls_key_path`。控制/数据协议仍 v1.4，现有手工流程不变。
+
+```toml
+[auth]
+mode = "registry"
+registry_file = "/var/lib/intrax/clients.json"
+
+[enrollment]
+enabled = true                    # 默认关闭；变更需重启
+bind = "0.0.0.0"                  # 可选；缺省使用顶层 bind
+port = 7443                       # enabled=true 必填；不能与 control/http/https/dashboard 端口冲突
+token_file = "/var/lib/intrax/enrollment.json" # 必填；0600 原子写、仅存加盐哈希；父目录须存在可写
+ca_key_path = "/etc/intrax/certs/ca.key"       # 必填；与顶层 ca_cert_path 配对
+cert_validity_days = 90           # 1..=3650（默认 90 天）
+token_default_ttl_secs = 1800     # 60..=604800（默认 30 分钟）
+max_tokens = 1000                 # 1..=10000
+max_connections = 64              # 1..=512（并发 enrollment 连接上限）
+handshake_timeout_secs = 10       # 1..=60（TLS 握手 + 请求/响应读写总超时）
+```
+
+- 监听仅 TCP + TLS 1.3 + ALPN `intrax-enroll`；每连接单请求/单响应（4 字节大端长度 + UTF-8 JSON，请求 ≤16 KiB、响应 ≤32 KiB），来源 IP 失败限速 60 秒/10 次 → 封禁 60 秒；未协商 `intrax-enroll` 或携带证书做首次注册会被拒绝。`token_file` 每次读取最新内容（mtime/文件级热读取），`[enrollment]` 其余字段与端口变更需重启；`token_file` 与 `ca_key_path` 不得复用 CA/注册表/审计/账本路径。
+- 令牌格式 `enr_<12 hex id>_<43 char base64url secret>`，服务端只存 `SHA-256(salt || secret)`；默认 1 次使用、TTL 1800 秒，可创建多用途（`max_uses` 1..=10）或 `--replace` 替换已有客户端；容量达到 `max_tokens` 时自动清理已过期/已撤销/已耗尽记录，否则报错。状态：`active|consumed|expired|revoked`。
+- 服务端 CLI（管理令牌，明文仅创建时输出一次；`--config` 默认 `server.toml`）：
+  ```bash
+  intrax-server enroll --config server.toml create office-nas \
+    [--ttl-secs 1800] [--max-uses 1] [--allow tcp:2222] [--replace] [--client-expires-at 1800000000]
+  intrax-server enroll --config server.toml list
+  intrax-server enroll --config server.toml revoke <token_id>
+  ```
+- 客户端首次接入（生成 P-256 密钥/CSR，私钥不出本机；验证服务端证书链与 `--server-name`/`--server` 主机名）：
+  ```bash
+  intrax-client enroll --server your-server.example.com --enrollment-port 7443 \
+    --ca-cert /path/ca.crt --client-id office-nas \
+    --token-file /path/enroll.token --out-dir ./client-creds \
+    --server-name your-server.example.com --control-port 7000 \
+    --config-out client.toml
+  ```
+  - 令牌来源优先级 `--token` > `--token-file` > `INTRAX_ENROLL_TOKEN`（推荐文件/环境变量，避免 shell 历史/进程列表泄露）；`--out-dir` 写出 `client.crt`、`client.key`（0600）、`client.token`（0600）；目标文件已存在默认拒绝覆盖（`--force` 强制），预检查发生在联网/消费令牌之前（避免白耗令牌）。`--config-out` 仅在文件不存在或 `--force` 时生成新 `client.toml`（0600，含 `client_id`/`server_addr`/`server_port`/`token`/路径及 `[rotation] enabled=true, port=<enrollment-port>, server_name`），`--control-port` 缺省 7000，请按实际服务端 `control_port` 调整。
+  - 服务端验证令牌（存在/未撤销/未过期/未耗尽/绑定 `client_id`）后接受 CSR：忽略 CSR 的 DN/扩展并重建 `CN=client_id`、`IsCa::NoCa`、`KeyUsage=DigitalSignature`、`EKU=ClientAuth`、随机 16 字节序列号；`not_before=now-300s`、`not_after=now+cert_validity_days*86400`；仅接受 ECDSA P-256/P-384、Ed25519 客户端公钥（拒绝 RSA/未知算法）；在进程内互斥下写 `clients.json`（含 `cert_not_after`），随后消费 `enrollment.json` 令牌并 `AuthRegistry.reload()`；`--replace` 替换已有客户端（恢复 enabled、清除 revoked，沿用旧 `allow_tunnels`/过期时间除非令牌显式指定）并踢掉该客户端旧在线会话。
+- 手动续期与自动轮换（已接入客户端）：
+  ```toml
+  [rotation]
+  enabled = true                 # 默认 false；SIGHUP 可热更新并唤醒检查
+  port = 7443                    # 服务端 [enrollment] port；enabled=true 或手动 renew 时必填
+  server_name = "your-server.example.com" # 可选；缺省取主服务端 addr（IP 用 IP SAN）
+  renew_before_days = 14         # 1..=3650；剩余 <= 阈值时续期
+  check_interval_secs = 3600     # 60..=86400；启动后立即检查一次，之后按周期检查
+  ```
+  ```bash
+  intrax-client renew --config client.toml [--port 7443]
+  ```
+  - `renew` 使用当前客户端证书做 mTLS + 每客户端 token（主服务端 per-server token 或顶层 `token`），服务端校验活跃/未吊销/未过期 + token 哈希 + 当前证书指纹后签发新证书并原子更新 `clients.json` 指纹与 `cert_not_after`（不返回新 client token）；旧证书随后无法新建控制连接，但**普通续期不踢活跃会话**。客户端校验新证书与新私钥配对后原子替换 `client.crt`/`client.key`，后台任务更新状态/告警并重连控制通道（`ReloadableDialer` 重新读取文件）；失败保留旧文件、记录 warning，下个周期重试。多服务端轮换仅使用主服务端；手动 `renew` 与后台任务不要并发执行。
+  - `intrax-client config validate --config client.toml --check-files` 会校验 `[rotation]` 并在启用且证书临期时告警；`intrax-server config validate --check-files` 校验 `[enrollment]` 的 CA 私钥权限/配对、`token_file` 位置/可写与格式（不创建文件、不联网、不输出 secret）。
+- API/面板/指标/审计：`GET|POST /api/v1/enrollment/tokens`（列表不返回 token/hash；创建返回 `{token, record}` 仅此一次；viewer 只读，admin 写）、`POST /api/v1/enrollment/tokens/{id}/revoke`；`/api/v1/system.enrollment` 返回 `{enabled, port, active_tokens, total_tokens, clients_with_cert, clients_expiring_soon}`；面板 Clients 页「注册令牌」tab 与「客户端凭据」证书到期列、System 页 Enrollment 卡片；Prometheus `intrax_enrollment_enabled`、`intrax_enroll_total{result}`、`intrax_enrollment_tokens_active`、`intrax_enrollment_connections_active`、`intrax_client_cert_rotations_total{result}`，OTLP 同步；审计 `enrollment_token.create/revoke`、`client.enroll`、`client.cert_rotated`（不含 token/私钥/CSR 原文）。
 
 ### 访客访问策略（v0.7，可选）
 
@@ -750,13 +808,13 @@ tls_terminate = true
 |------|------|-----------|
 | **Overview** | 4 个 KPI（egress/s、ingress/s、活跃流/在线会话、真实进程 uptime）、构建/系统摘要、Linux fastpath 探针与计数、吞吐曲线、Top 隧道（速率/流量/配额/错误）、客户端摘要（版本） | 观察实时负载，跳转 System |
 | **Tunnels** | 全部隧道：类型/路由/本地目标/owner/client 版本/流/速率/累计流量/配额/错误/`limited` 状态 | 排序、按 id/type/route/client 过滤 |
-| **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown） | 过滤、刷新、**断开**某会话（踢下线） |
+| **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown）；另有「客户端凭据」tab（含 v0.15 证书到期列/徽标）与「注册令牌」tab（一次性令牌创建/状态/撤销） | 过滤、刷新、**断开**某会话（踢下线）；注册令牌 admin 创建/撤销（token 仅创建时展示一次），viewer 只读；旧后端显示不支持提示 |
 | **Shares** | v0.9 临时分享链接列表（id/tunnel/label/status/expires/uses/created_by）；创建后一次性展示完整链接与复制按钮 | 新建分享（需 admin 且 `[share] enabled=true`）、撤销；viewer 只读；未启用/旧后端显示明确提示 |
 | **Inspector** | v0.9/v0.10 HTTP 请求事件表（时间/方法/host+path/状态/decision/延迟/客户端 IP/tunnel/request_id）、buffer/evicted 状态；详情 Sheet 展示脱敏 Header 与字节数 | 按 tunnel/method/status class/精确 status code/decision/path 搜索过滤、刷新/暂停自动刷新、当前结果导出 JSON/CSV、admin 清空；viewer 只读 |
 | **Traffic** | 按区间的账本报表（需 `ledger_dir`）：总 egress/ingress/flows/errors、Top 隧道图与表、客户端表 | 今日/7 天/30 天/自定义区间、导出 CSV |
 | **Limits** | 实时用量（quota/used/reserved/remaining/limited）+ `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
 | **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载、**导出 CSV**（当前过滤条件） |
-| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用、ACME/Telemetry/Inspector/OIDC 状态卡片 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
+| **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用、ACME/Telemetry/Inspector/OIDC/Enrollment（v0.15，端口/活跃令牌/证书客户端/临期数）状态卡片 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
 | **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、重载配置 | 保存 token、重载配置并查看 warnings |
 
 典型操作：
@@ -943,6 +1001,9 @@ curl -s -H "Authorization: Bearer <token>" \
 - **Alt-Svc 未出现或未切换**：检查 `advertise_alt_svc` 是否被设为 false、是否在 plain HTTP 请求上观察、规则 `remove_response_headers` 是否含 `Alt-Svc`、上游是否已返回 `Alt-Svc`（已有值不覆盖）；h3 响应自身不添加 Alt-Svc。
 - **ACME rfc2136 更新失败**：确认 `[acme.dns] zone` 精确匹配托管区、`[acme.dns.rfc2136] server` 仅走 UDP 且 DNS 服务器允许来自本机的 UPDATE；查看错误中的 RCODE/TSIG 信息；`config validate --check-files` 会警告缺失 `tsig_secret_env` 环境变量；TSIG 密钥为 base64；响应 TC 表示需要改用 TCP（本实现不支持 TCP 回落）。
 - **告警 webhook 验签失败**：确认使用原始请求体字节与 `X-Intrax-Timestamp` 头组成 `"{ts}.{body}"`，不要重新序列化 JSON；检查服务端启动/check-files 是否提示 `webhook_secret_env` 缺失；重试会带新时间戳与新签名。
+- **Enrollment 启动失败/不监听**：确认 `[enrollment] enabled=true`、`auth.mode="registry"` 与 `registry_file`、`token_file` 父目录存在可写、`ca_key_path` 权限 0600 且与 `ca_cert_path` 配对（不支持 RSA CA），端口不与 control/http/https/dashboard 冲突；`config validate --check-files` 会提前报告。
+- **enroll 返回 token_invalid/client_exists/csr_invalid**：令牌仅一次性（默认 `max_uses=1`、TTL 30 分钟），过期/撤销/已用/`client_id` 不匹配统一报 `token_invalid`；已有客户端需用 `--replace` 令牌；CSR 仅允许 ECDSA P-256/P-384 或 Ed25519 且不得请求 CA；`--server-name` 需匹配服务端证书 SAN（IP 需 IP SAN），客户端校验失败不会消费令牌。
+- **renew / 自动轮换失败**：确认 `[rotation].port` 指向服务端 enrollment 端口、当前证书未过期且注册表指纹/token 匹配；普通续期成功后旧证书无法新建连接但旧活跃会话保持；手动 renew 与 daemon 自动轮换勿并发；`[rotation]` 变更可 SIGHUP 生效，服务端 `[enrollment]` 变更需重启。
 
 ## 7. 安全建议
 
@@ -958,3 +1019,4 @@ curl -s -H "Authorization: Bearer <token>" \
 - HTTP 终结复用访客连接时每个请求都会重新验证会话/策略；不要依赖上游连接复用传递认证状态（上游每请求独立连接且 `Connection: close`）。Header 策略可能影响缓存/安全策略，请避免注入不可信值并在变更后重载/验证。
 - 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换；证书内容替换后 SIGHUP/reload 即可热更新（TCP/HTTPS/QUIC 均支持，旧连接保持），证书路径变更需重启。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。
+- 启用 `[enrollment]` 时保护好 `ca_key_path`（Unix 0600、不随配置分发、不放客户端/面板；`gencert` 生成的 `ca.key` 仅作服务端/离线备份），注册令牌明文仅创建时显示一次并尽快交付（推荐 `--token-file` 或 `INTRAX_ENROLL_TOKEN`，避免命令历史泄露）；按需缩短 TTL/`max_uses`、用 `--allow` 限制隧道并在泄露后撤销令牌或吊销客户端；客户端 `client.key`/`client.token` 与生成的 `client.toml` 为 0600。

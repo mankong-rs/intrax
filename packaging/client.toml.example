@@ -92,3 +92,17 @@ public_port = 2222
 # local_host = "127.0.0.1"
 # local_port = 8443
 # tls_terminate = true   # true: 服务端终结 TLS；false: 透传给本地服务终结（透传不支持路径前缀与 HTTP-only 策略）
+
+# v0.15：客户端证书自动轮换（默认关闭；手动 renew 即使 enabled=false 也可使用）
+# 需要服务端启用 [enrollment] 且客户端已通过 intrax-client enroll 获得 client.crt/client.key/client.token。
+# 后台任务启动后立即检查一次，之后每 check_interval_secs 读取本地证书剩余有效期；
+# 剩余 <= renew_before_days 时用当前证书 mTLS + token 续期，校验配对后原子替换证书/私钥并重连控制通道。
+# 主服务端需可访问；多服务端故障转移/多边缘轮换不在 v0.15 范围。
+# [rotation]
+# enabled = false
+# port = 7443                      # 服务端 [enrollment] port；enabled=true 或手动 renew 时必填（可 --port 覆盖）
+# server_name = "intrax.example.com"  # 可选 TLS 校验 SAN/主机名；缺省取主服务端 addr（IP 使用 IP SAN）
+# renew_before_days = 14           # 1..=3650
+# check_interval_secs = 3600       # 60..=86400
+# 手动续期：intrax-client renew --config client.toml [--port 7443]
+# 注意：手动 renew 与 daemon 自动任务不要并发执行（文件写入未做跨进程锁）；建议仅由 daemon 自动轮换。

@@ -15,6 +15,7 @@
 - HTTP/3 与运维补强 v0.13.1 补丁：ACME RFC 2136 provider 校验记录归属配置 zone、随机 DNS 请求 ID、完整 mock ACME + 独立 mock UDP RFC2136/TSIG 签发 e2e（通配符/REFUSED 映射）；告警签名重试复算测试；HTTP/3 流取消清理 e2e；无协议/配置默认值变更
 - v0.13.2 补丁：修复 HTTP/3 优雅关闭末段响应被 QUIC `CONNECTION_CLOSE` 丢弃的竞态（在途请求结束后短暂 flush 再关闭）；HTTP/3 请求头上限与 h2 对齐（99 请求头+Host，超出 431）；Alt-Svc 同步覆盖 h2 WebSocket 200 响应；新增 HTTP/3 优雅关闭在途请求、完整 OIDC 登录/回调/登出与 ARM64 VM 验证
 - 前端面板多语言（v0.14.0）：内置简体中文（`zh-CN`）与英文（`en`），按浏览器语言自动检测或通过 Header 语言菜单即时切换并持久化到 `localStorage["intrax_locale"]`，同步 `<html lang>`；覆盖服务端/客户端全部页面、状态/错误提示、表单与无障碍标签，配置键/API 字段与 CSV 列名保持原样；无新增前端依赖，协议/配置默认值不变
+- 客户端零信任接入与证书自动轮换（v0.15.0，默认关闭，协议仍 v1.4）：`[enrollment]` 独立 TLS 1.3 监听（ALPN `intrax-enroll`、可选客户端证书 + 一次性加盐哈希注册令牌）与 `[rotation]`；`intrax-client enroll` 本地生成 P-256 密钥/CSR 获取客户端证书与每客户端 token，`renew`/后台任务在临期前 mTLS 续期并原子替换证书/私钥后重连（活跃会话不受影响，旧证书拒绝新建连）；`clients.json` 增加 `cert_not_after`，面板 Clients 页新增「注册令牌」tab 与证书到期状态，System 页新增 Enrollment 卡片；CLI/API/指标/审计同步，需 `auth.mode="registry"` 且取得 `ca.key`
 - 版本可观测性（v0.4）：协议 v1.2 可选交换客户端/服务端版本与平台、构建元数据与 `/api/v1/system`、`/api/v1/tunnels`、System 页面及更丰富的运维面板
 - 安全边界、热轮换与运维闭环（v0.6）：客户端 `client_id` 证书指纹绑定、面板 viewer/admin 多角色、服务端/客户端证书与 token 热轮换、Webhook/SMTP 主动告警、账本审计备份恢复、Playwright E2E 与发布签名证明/跨版本 CI
 - 生产可靠性与运维加固（v0.5）：客户端 fastpath/运行时指标补齐、限额热更新即时唤醒、审计日志按大小轮转（默认 64 MiB × 5）与 CSV/JSONL 导出、server/client 深度 `/readyz` 检查、协议 v1.1 兼容回归；另含证书有效期解析/告警、面板与控制端口握手鉴权失败限速、账本/审计存储占用观测、前端路由拆包与 Linux 基准脚本
@@ -65,13 +66,15 @@ cargo dist build --tag=v0.11.0
 intrax-server gencert ./certs
 # 生成：
 #   ca.crt         共享根 CA（双方都要用）
+#   ca.key         共享 CA 私钥（仅服务端/离线备份；v0.15 enrollment 签发用，权限 0600）
 #   server.crt/server.key   服务端身份（仅服务端用）
 #   client.crt/client.key   客户端身份（仅客户端用）
 #   token.txt      注册 Token（非证书）
 ```
 
-- 服务端需要：`ca.crt`、`server.crt`、`server.key`、`token.txt`
+- 服务端需要：`ca.crt`、`server.crt`、`server.key`、`token.txt`（启用 v0.15 `[enrollment]` 时另需 `ca.key`）
 - 客户端需要：`ca.crt`、`client.crt`、`client.key`、`token.txt`
+- 私钥文件（`ca.key`/`server.key`/`client.key`/`token.txt`）在 Unix 上为 0600；`ca.key` 只留在服务端/离线备份，不得分发给客户端，权限过宽会使 `[enrollment]` 启动失败
 
 `ca.crt` 在两端必须是同一次 `gencert` 产出的同一文件（服务端用它校验客户端证书，客户端用它校验服务端）。
 把 `token.txt` 的内容填到 **服务端和客户端配置里相同的 `token` 字段**。
@@ -119,6 +122,8 @@ intrax-server gencert ./certs
 | `data_mux_connections` | u32?  | mux 持久连接数上限 1..=16，默认 4（服务端为每会话连接上限） |
 | `data_mux_streams`   | u32?    | 单条 mux 连接最大流数 1..=4096，默认 512（协商取双方较小值） |
 
+> **客户端零信任接入与证书轮换（v0.15）**：`[enrollment] enabled=true` 时服务端另启独立 TCP TLS 1.3 监听（默认 `port=7443`，ALPN `intrax-enroll`；关闭默认），要求 `[auth] mode="registry"`、`registry_file`、`token_file`（`enrollment.json` 0600，仅存加盐哈希）与 `ca_key_path`（默认 0600；仅支持 ECDSA P-256/P-384 或 Ed25519 CA，不支持 RSA）。`intrax-server enroll create <client_id>` 生成一次性令牌（默认 TTL 1800s、`max_uses=1`，支持 `--ttl-secs`/`--max-uses`/`--allow`/`--replace`/`--client-expires-at`；明文仅显示一次）；客户端 `intrax-client enroll --server <host> --enrollment-port 7443 --ca-cert ca.crt --client-id <id> --token <token>|--token-file <path> --out-dir <dir> [--server-name <name>] [--config-out client.toml]` 本地生成 P-256 密钥/CSR，经 TLS 1.3 + 服务端证书校验（`--ca-cert`）获取新客户端证书与每客户端 token；`--config-out` 可生成含 `[rotation] enabled=true` 的 `client.toml`。已启用客户端可使用 `intrax-client renew --config client.toml [--port 7443]` 或 `[rotation] enabled=true`（默认关闭；`renew_before_days=14`、`check_interval_secs=3600`）用当前证书 mTLS + token 续期，服务端校验当前指纹后原子更新 `clients.json` 的指纹与 `cert_not_after`；普通续期不踢活跃会话，旧证书无法新建连接；重注册 `--replace` 会踢该客户端旧会话。`client.crt/client.key/client.token` 与生成的 `client.toml` 在 Unix 上为 0600（证书 0644），已存在时拒绝覆盖（除 `--force`）。[rotation] 变更可经 SIGHUP 生效并唤醒检查；[enrollment] 变更需重启。详见 [使用指南](docs/usage.md) 与 [配置示例](packaging/server.toml.example)。
+>
 > `[limits]` 除 `default`/`tunnels`（隧道作用域）外，还支持 `client_default`/`clients`（客户端作用域，仅配置了稳定 `client_id` 的会话生效）。v0.6/v0.7 起 SIGHUP/面板 reload 热更新证书（TLS/HTTPS/CA/QUIC）、注册 token、`[identity]`、`[[dashboard_tokens]]`、`[limits]`、`[alerts]`、`[access]`（新连接/新请求生效，旧连接保持）、`ledger_flush_secs` 与 `clients.json` 注册表；QUIC 与 HTTP/3 经 `Endpoint::set_server_config` 轮换证书且不中断旧连接（HTTP/3 新连接用新证书，旧连接保持）；审计轮转/日志路径、bind/端口、`auth` 模式/registry_file、`data_mux*`、`transport`、`[linux]`、`[acme]`、`[telemetry]`、`[share]`、`[inspector]`、`[oidc]` 等需重启（reload warnings 明确提示）。客户端 SIGHUP 重新加载凭据、多服务端列表、failover/failback 与 data_mux/面板 tokens 后重连生效；`[telemetry]` 变更需重启。
 >
 > **ACME 自动证书（v0.8）**：`[acme] enabled=true` 时为 HTTPS 访客终结（`https_port`）通过 HTTP-01 自动签发/续期证书；`http_port` 用于响应 `/.well-known/acme-challenge/<token>`（不进入隧道路由/ACL/计数），证书与账号密钥以 0600 原子写入 `storage_dir`（`account.json`/`cert.pem`/`key.pem`），单次 ACME 操作受 `timeout_secs` 限制；需要外部账户绑定的服务商可配置 `eab_kid` 与 `eab_hmac_env`（成对，HMAC 密钥经环境变量 base64url/base64 提供，不写入配置）；续期成功后自动热替换 HTTPS 终止证书；控制面 mTLS/QUIC 仍使用内部 CA 的 `tls_cert_path`/`ca_cert_path`，不会被 ACME 覆盖。状态与指标见 `/api/v1/system.acme`、`intrax_acme_*`、System 页「ACME 自动证书」卡片，admin 可点击「立即检查/续期」或调用 `POST /api/v1/acme/renew` 触发一次强制续期（审计 `acme.renew_requested`）。首次无有效证书启动时需可绑定 `http_port`，失败则启动失败并输出原因。
@@ -601,6 +606,7 @@ sha256sum -c sha256.sum
 - **证书与存储观测（v0.5）**：`/system` 展示各叶子证书 subject/有效期/剩余天数/状态（正常、即将到期 <=30 天、已过期、解析失败），以及服务端账本/审计文件数、备份数与磁盘占用；启动日志对过期/临期/无法解析证书输出 warning；过期或无法解析证书使 `/readyz` 返回 503（临期仅告警）。
 - **ACME 与 OpenTelemetry 状态（v0.8）**：`/system` 增加「ACME 自动证书」卡片（domains/directory、成功/失败计数、最近成功/尝试/下次检查与错误）和「OpenTelemetry 导出」卡片（enabled/endpoint/service、metrics/traces 成功失败计数、spans dropped 与最近错误）；对应 `/api/v1/system.acme`/`.telemetry` 与 Prometheus `intrax_acme_*`/`intrax_telemetry_*`。
 - **分享与请求观测（v0.9/v0.10）**：服务端侧新增 **Shares** 页（创建一次性链接并复制、查看 TTL/次数/状态、admin 撤销；viewer 只读）与 **Inspector** 页（事件表、tunnel/method/status class/精确 status code/decision/search 过滤、2s 轮询可暂停、当前结果 JSON/CSV 导出、详情 Sheet 查看脱敏 Header/字节/request_id、admin 清空）；`/system` 增加「请求观测 Inspector」与「访客 OIDC/SSO」状态卡片（enabled、issuer/白名单计数、active/max sessions、TTL、cookie_secure）。
+- **客户端接入与证书状态（v0.15.0）**：服务端面板 Clients 页新增「注册令牌」tab（admin 创建一次性令牌/查看到期与使用次数/撤销；viewer 只读，token 仅创建时显示一次）与「客户端凭据」表的证书到期列（正常/即将到期/已过期），System 页新增「客户端接入（Enrollment）」卡片（启用/端口/活跃令牌/已签发客户端/即将到期客户端；旧后端显示兼容空态）；Audit 页可过滤 `enrollment_token.create|revoke`、`client.enroll`、`client.cert_rotated`；相关 API `GET|POST /api/v1/enrollment/tokens`、`POST /api/v1/enrollment/tokens/{id}/revoke`。
 - **服务端面板**：Overview / Tunnels / Clients / Shares / Inspector / Traffic / Limits / Audit / System / Settings；Clients 显示稳定 `client_id`、客户端版本/平台/协议/传输与版本偏差提示；Tunnels 合并 `/api/v1/tunnels` 元数据（类型/路由/本地目标/owner/版本/配额）；Traffic 支持预设区间、汇总与 CSV 导出；Limits 展示 used/reserved/remaining；Audit 支持 action/outcome 过滤；支持在线编辑 `[limits]`（含客户端作用域，写回 `server.toml` 并热应用）并断开在线会话；Settings 可重载配置（热更新 `limits` 与 `dashboard_token`，旧 WS 连接会被关闭）。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings；Overview 显示服务端版本/平台/协议/session/重连状态/uptime/Linux 加速摘要与结构化事件；Tunnels 支持增删改（热应用并写回 `client.toml`）；Logs 支持级别/关键词过滤、行数选择与暂停刷新；支持手动重连。
 - **审计**：配置 `audit_log` 后，会话/隧道/限额/配置重载/面板鉴权失败写入 JSONL；默认单文件 64 MiB、保留 5 个文件（`.1..N` 轮转，`audit_max_bytes=0` 关闭轮转），启动时从备份环回填最近事件；`GET /api/v1/audit`（需鉴权）与 Audit 页可查询过滤；`GET /api/v1/audit/export?format=csv|jsonl&action=&outcome=&before_ts=&limit=` 导出（Audit 页“导出 CSV”按钮）。

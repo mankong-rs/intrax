@@ -32,6 +32,8 @@
    ```bash
    intrax-server gencert /etc/intrax/certs
    ```
-   生产环境请使用正规 PKI；证书与 token 需定期轮换。
+   生产环境请使用正规 PKI；证书与 token 需定期轮换。`gencert` 同时写出 `ca.key`（0600）供
+   v0.15 `[enrollment]` 签发客户端证书；`ca.key` 只留在服务端/离线备份，不得分发给客户端。
+   客户端证书自动轮换见配置示例中的 `[enrollment]` / `[rotation]` 注释与 `docs/usage.md`。
 5. Linux 平台加速（可选）见配置示例中的 `[linux]` 注释。完整说明见仓库 `docs/usage.md`
    与 `README.md`。`[share]`/`[inspector]` 配置变更需重启；运行期可热更新字段与重启边界见 `docs/usage.md`。
