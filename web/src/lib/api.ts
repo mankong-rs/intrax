@@ -369,6 +369,15 @@ export interface Http3Status {
   handshake_failures: number;
 }
 
+export interface EnrollmentSummary {
+  enabled: boolean;
+  port?: number | null;
+  active_tokens: number;
+  total_tokens: number;
+  clients_with_cert: number;
+  clients_expiring_soon: number;
+}
+
 export interface SystemInfo {
   build?: BuildInfo;
   host?: SystemHost | null;
@@ -392,6 +401,7 @@ export interface SystemInfo {
   inspector?: InspectorStatus | null;
   oidc?: OidcStatus | null;
   http3?: Http3Status | null;
+  enrollment?: EnrollmentSummary | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {
@@ -686,6 +696,7 @@ export interface TunnelAclRule {
 export interface RegistryClient {
   client_id: string;
   fingerprint_sha256?: string | null;
+  cert_not_after?: number | null;
   enabled: boolean;
   created_at: number;
   expires_at?: number | null;
@@ -742,6 +753,65 @@ export function bindRegistryCert(clientId: string, fingerprint: string): Promise
   return registryRequest(`/api/v1/clients/${encodeURIComponent(clientId)}/bind-cert`, "POST", {
     fingerprint,
   });
+}
+
+export interface EnrollmentTokenView {
+  id: string;
+  client_id: string;
+  created_at: number;
+  expires_at: number;
+  max_uses: number;
+  used_count: number;
+  last_used_at?: number | null;
+  revoked_at?: number | null;
+  status: string;
+  replace_existing: boolean;
+  allow_tunnels?: TunnelAclRule[] | null;
+  client_expires_at?: number | null;
+}
+
+export interface CreateEnrollmentTokenInput {
+  client_id: string;
+  ttl_secs?: number | null;
+  max_uses?: number | null;
+  allow_tunnels?: TunnelAclRule[];
+  replace_existing?: boolean;
+  client_expires_at?: number | null;
+}
+
+export interface CreatedEnrollmentToken {
+  token: string;
+  record: EnrollmentTokenView;
+}
+
+async function enrollmentRequest<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (res.status === 403) throw new Error("forbidden: admin role required");
+  if (res.status === 404 || res.status === 501) throw new Error("enrollment not enabled");
+  if (!res.ok) {
+    const text = (await res.text()).trim();
+    throw new Error(text || `${method} ${path} -> ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export function fetchEnrollmentTokens(): Promise<EnrollmentTokenView[]> {
+  return enrollmentRequest("/api/v1/enrollment/tokens");
+}
+
+export function createEnrollmentToken(
+  input: CreateEnrollmentTokenInput,
+): Promise<CreatedEnrollmentToken> {
+  return enrollmentRequest("/api/v1/enrollment/tokens", "POST", input);
+}
+
+export function revokeEnrollmentToken(id: string): Promise<EnrollmentTokenView> {
+  return enrollmentRequest(`/api/v1/enrollment/tokens/${encodeURIComponent(id)}/revoke`, "POST");
 }
 
 export function switchClientServer(name: string): Promise<void> {

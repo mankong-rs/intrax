@@ -8,6 +8,7 @@ import {
   BuildInfoCard,
   CertificateCard,
   ConfigSummaryCard,
+  EnrollmentCard,
   FastpathCard,
   HostProcessCard,
   Http3Card,
@@ -155,6 +156,7 @@ export function System() {
         <TelemetryCard telemetry={data.telemetry} />
         <InspectorCard inspector={data.inspector} />
         <OidcCard oidc={data.oidc} />
+        <EnrollmentCard enrollment={data.enrollment} />
       </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CertificateCard certificates={data.certificates} />

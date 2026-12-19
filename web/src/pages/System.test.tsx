@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EnrollmentCard } from "@/components/system-panels";
 import { System } from "./System";
 import { useAppStore } from "@/store/app";
 
@@ -362,5 +363,48 @@ describe("System page", () => {
     const { unmount } = render(<System />);
     expect(await screen.findByText("当前后端不支持系统信息")).toBeInTheDocument();
     unmount();
+  });
+});
+
+describe("v0.15 Enrollment system card", () => {
+  it("renders enabled summary, disabled state and legacy empty state", () => {
+    const { unmount } = render(
+      <EnrollmentCard
+        enrollment={{
+          enabled: true,
+          port: 7443,
+          active_tokens: 2,
+          total_tokens: 5,
+          clients_with_cert: 3,
+          clients_expiring_soon: 1,
+        }}
+      />,
+    );
+    expect(screen.getByText("客户端接入（Enrollment）")).toBeInTheDocument();
+    expect(screen.getByText("已启用")).toBeInTheDocument();
+    expect(screen.getByText("7443")).toBeInTheDocument();
+    expect(screen.getByText("2 活跃 / 5 总数")).toBeInTheDocument();
+    expect(screen.getByText("已签发证书客户端")).toBeInTheDocument();
+    expect(screen.getByText("即将到期客户端")).toBeInTheDocument();
+    unmount();
+
+    const disabled = render(
+      <EnrollmentCard
+        enrollment={{
+          enabled: false,
+          port: null,
+          active_tokens: 0,
+          total_tokens: 0,
+          clients_with_cert: 0,
+          clients_expiring_soon: 0,
+        }}
+      />,
+    );
+    expect(screen.getByText("已禁用")).toBeInTheDocument();
+    expect(screen.getByText("0 活跃 / 0 总数")).toBeInTheDocument();
+    disabled.unmount();
+
+    render(<EnrollmentCard enrollment={null} />);
+    expect(screen.getByText("当前后端未提供客户端接入状态（旧版本 API）。")).toBeInTheDocument();
   });
 });

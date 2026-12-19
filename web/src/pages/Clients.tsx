@@ -5,8 +5,10 @@ import { ErrorState } from "@/components/ErrorState";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Table,
@@ -19,12 +21,16 @@ import {
 import { useI18n, type MessageKey, type MessageVars } from "@/i18n";
 import {
   bindRegistryCert,
+  createEnrollmentToken,
   createRegistryClient,
   disconnectSession,
+  fetchEnrollmentTokens,
   fetchRegistryClients,
   fetchSessions,
+  revokeEnrollmentToken,
   revokeRegistryClient,
   rotateRegistryToken,
+  type EnrollmentTokenView,
   type RegistryClient,
   type SessionInfo,
   type TunnelAclRule,
@@ -73,6 +79,7 @@ export function Clients() {
       <TabsList>
         <TabsTrigger value="sessions">{t("clients.tabSessions")}</TabsTrigger>
         <TabsTrigger value="registry">{t("clients.tabRegistry")}</TabsTrigger>
+        <TabsTrigger value="enrollment">{t("clients.tabEnrollment")}</TabsTrigger>
       </TabsList>
       <TabsContent value="sessions" className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -173,6 +180,9 @@ export function Clients() {
       <TabsContent value="registry">
         <RegistryPanel canWrite={canWrite} />
       </TabsContent>
+      <TabsContent value="enrollment">
+        <EnrollmentTokensPanel canWrite={canWrite} />
+      </TabsContent>
     </Tabs>
   );
 }
@@ -220,6 +230,7 @@ function parseAllowRules(text: string, t: Translator): TunnelAclRule[] {
 function RegistryPanel({ canWrite }: { canWrite: boolean }) {
   const { data, error, loading, refresh } = usePolling(fetchRegistryClients, 3000, true);
   const clients: RegistryClient[] = data ?? [];
+  const now = Math.floor(Date.now() / 1000);
   const [clientId, setClientId] = useState("");
   const [fingerprint, setFingerprint] = useState("");
   const [expires, setExpires] = useState("");
@@ -402,6 +413,7 @@ function RegistryPanel({ canWrite }: { canWrite: boolean }) {
                   <TableHead>client_id</TableHead>
                   <TableHead>{t("clients.colStatus")}</TableHead>
                   <TableHead>{t("clients.colFingerprint")}</TableHead>
+                  <TableHead>{t("clients.colCertExpires")}</TableHead>
                   <TableHead>{t("clients.colExpires")}</TableHead>
                   <TableHead>{t("clients.colAllowTunnels")}</TableHead>
                   <TableHead>{t("clients.colActions")}</TableHead>
@@ -410,6 +422,8 @@ function RegistryPanel({ canWrite }: { canWrite: boolean }) {
               <TableBody>
                 {clients.map((c) => {
                   const revoked = Boolean(c.revoked_at);
+                  const certNotAfter = c.cert_not_after ?? null;
+                  const certRemaining = certNotAfter != null ? certNotAfter - now : null;
                   return (
                     <TableRow key={c.client_id}>
                       <TableCell className="font-mono">{c.client_id}</TableCell>
@@ -429,6 +443,36 @@ function RegistryPanel({ canWrite }: { canWrite: boolean }) {
                         {c.fingerprint_sha256
                           ? `${c.fingerprint_sha256.slice(0, 12)}…`
                           : t("clients.tofu")}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {certNotAfter == null ? (
+                          "—"
+                        ) : (
+                          <div className="flex flex-col gap-1">
+                            <span className="font-mono">
+                              {new Date(certNotAfter * 1000).toLocaleString()}
+                            </span>
+                            {certRemaining != null && certRemaining <= 0 ? (
+                              <Badge variant="destructive" className="w-fit">
+                                {t("clients.certExpired")}
+                              </Badge>
+                            ) : certRemaining != null && certRemaining <= 30 * 86_400 ? (
+                              <Badge
+                                variant="outline"
+                                className="w-fit border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300"
+                              >
+                                {t("clients.certExpiringSoon")}
+                              </Badge>
+                            ) : (
+                              <Badge
+                                variant="outline"
+                                className="w-fit border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                              >
+                                {t("clients.certValid")}
+                              </Badge>
+                            )}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className="font-mono text-xs">
                         {c.expires_at ? new Date(c.expires_at * 1000).toLocaleString() : "—"}
@@ -504,6 +548,311 @@ function RegistryPanel({ canWrite }: { canWrite: boolean }) {
                     </TableRow>
                   );
                 })}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
+  const { data, error, loading, refresh } = usePolling(fetchEnrollmentTokens, 3000, true);
+  const tokens: EnrollmentTokenView[] = data ?? [];
+  const [clientId, setClientId] = useState("");
+  const [ttlSecs, setTtlSecs] = useState("");
+  const [maxUses, setMaxUses] = useState("");
+  const [allowText, setAllowText] = useState("");
+  const [clientExpires, setClientExpires] = useState("");
+  const [replaceExisting, setReplaceExisting] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [oneTime, setOneTime] = useState<{ id: string; token: string } | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const { t } = useI18n();
+
+  const statusLabel = (status: string) => {
+    switch (status) {
+      case "active":
+        return t("clients.enrollmentStatusActive");
+      case "consumed":
+        return t("clients.enrollmentStatusConsumed");
+      case "expired":
+        return t("clients.enrollmentStatusExpired");
+      case "revoked":
+        return t("clients.enrollmentStatusRevoked");
+      default:
+        return status;
+    }
+  };
+
+  const onCreate = async () => {
+    setActionError(null);
+    setOneTime(null);
+    if (!clientId.trim()) {
+      setActionError(t("clients.clientIdRequired"));
+      return;
+    }
+    let ttl: number | undefined;
+    if (ttlSecs.trim()) {
+      const n = Number(ttlSecs.trim());
+      if (!Number.isInteger(n) || n < 60 || n > 604800) {
+        setActionError(t("clients.enrollmentTtlInvalid"));
+        return;
+      }
+      ttl = n;
+    }
+    let uses: number | undefined;
+    if (maxUses.trim()) {
+      const n = Number(maxUses.trim());
+      if (!Number.isInteger(n) || n < 1 || n > 10) {
+        setActionError(t("clients.enrollmentMaxUsesInvalid"));
+        return;
+      }
+      uses = n;
+    }
+    let allow_tunnels: TunnelAclRule[];
+    try {
+      allow_tunnels = parseAllowRules(allowText, t);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    let client_expires_at: number | undefined;
+    if (clientExpires.trim()) {
+      if (/^\d+$/.test(clientExpires.trim())) client_expires_at = Number(clientExpires.trim());
+      else {
+        const ms = Date.parse(clientExpires.trim());
+        if (Number.isNaN(ms)) {
+          setActionError(t("clients.expiresInvalid"));
+          return;
+        }
+        client_expires_at = Math.floor(ms / 1000);
+      }
+    }
+    setBusy(true);
+    try {
+      const out = await createEnrollmentToken({
+        client_id: clientId.trim(),
+        ttl_secs: ttl,
+        max_uses: uses,
+        allow_tunnels: allow_tunnels.length > 0 ? allow_tunnels : undefined,
+        replace_existing: replaceExisting,
+        client_expires_at,
+      });
+      setOneTime({ id: out.record.client_id, token: out.token });
+      setClientId("");
+      setTtlSecs("");
+      setMaxUses("");
+      setAllowText("");
+      setClientExpires("");
+      setReplaceExisting(false);
+      refresh();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onRevoke = async (id: string) => {
+    setActionError(null);
+    setRevokingId(id);
+    try {
+      await revokeEnrollmentToken(id);
+      refresh();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  if (loading && !data) return <Empty title={t("clients.enrollmentLoading")} />;
+  if (error && !data) {
+    if (
+      error.includes("enrollment not enabled") ||
+      error.includes("404") ||
+      error.includes("501")
+    ) {
+      return (
+        <Empty
+          title={t("clients.enrollmentUnsupportedTitle")}
+          hint={t("clients.enrollmentUnsupportedHint")}
+        />
+      );
+    }
+    return <ErrorState message={error} />;
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      {oneTime ? (
+        <Alert>
+          <AlertDescription className="flex flex-col gap-2">
+            <span>{t("clients.enrollmentOneTimeNotice", { id: oneTime.id })}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="rounded bg-muted px-2 py-1 font-mono text-xs break-all">
+                {oneTime.token}
+              </code>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void navigator.clipboard?.writeText(oneTime.token)}
+              >
+                {t("common.copy")}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setOneTime(null)}>
+                {t("common.close")}
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {actionError ? (
+        <Alert variant="destructive">
+          <AlertDescription>{actionError}</AlertDescription>
+        </Alert>
+      ) : null}
+      {error ? (
+        <div className="text-xs text-amber-600 dark:text-amber-400">
+          {t("clients.staleError", { error })}
+        </div>
+      ) : null}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm">{t("clients.enrollmentCreateTitle")}</CardTitle>
+          <CardDescription>{t("clients.enrollmentDesc")}</CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <div className="flex flex-wrap gap-2">
+            <Input
+              className="w-48"
+              placeholder={t("clients.enrollmentClientId")}
+              aria-label={t("clients.ariaClientId")}
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              disabled={!canWrite}
+            />
+            <Input
+              className="w-40"
+              placeholder={t("clients.enrollmentTtl")}
+              aria-label={t("clients.enrollmentAriaTtl")}
+              value={ttlSecs}
+              onChange={(e) => setTtlSecs(e.target.value)}
+              disabled={!canWrite}
+            />
+            <Input
+              className="w-36"
+              placeholder={t("clients.enrollmentMaxUses")}
+              aria-label={t("clients.enrollmentAriaMaxUses")}
+              value={maxUses}
+              onChange={(e) => setMaxUses(e.target.value)}
+              disabled={!canWrite}
+            />
+            <Input
+              className="w-48"
+              placeholder={t("clients.enrollmentExpires")}
+              aria-label={t("clients.enrollmentAriaClientExpires")}
+              value={clientExpires}
+              onChange={(e) => setClientExpires(e.target.value)}
+              disabled={!canWrite}
+            />
+            <Input
+              className="w-64"
+              placeholder={t("clients.enrollmentAllow")}
+              aria-label={t("clients.ariaAllowTunnels")}
+              value={allowText}
+              onChange={(e) => setAllowText(e.target.value)}
+              disabled={!canWrite}
+            />
+            <Button onClick={() => void onCreate()} disabled={busy || !canWrite}>
+              {t("clients.enrollmentCreate")}
+            </Button>
+          </div>
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="enrollment-replace-existing"
+              checked={replaceExisting}
+              onCheckedChange={(checked) => setReplaceExisting(checked === true)}
+              disabled={!canWrite}
+            />
+            <Label htmlFor="enrollment-replace-existing" className="text-xs">
+              {t("clients.enrollmentReplace")}
+            </Label>
+          </div>
+          {!canWrite ? (
+            <div className="text-xs text-muted-foreground">{t("common.viewerReadOnly")}</div>
+          ) : null}
+        </CardContent>
+      </Card>
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="outline">
+          {t("clients.enrollmentTokensBadge", { count: tokens.length })}
+        </Badge>
+        <Button variant="outline" size="sm" onClick={refresh}>
+          {t("common.refresh")}
+        </Button>
+      </div>
+      {tokens.length === 0 ? (
+        <Empty title={t("clients.enrollmentEmpty")} />
+      ) : (
+        <Card>
+          <CardContent className="p-0">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t("clients.enrollmentColId")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColClient")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColStatus")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColExpires")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColUses")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColReplace")}</TableHead>
+                  <TableHead>{t("common.actions")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {tokens.map((tok) => (
+                  <TableRow key={tok.id}>
+                    <TableCell className="font-mono text-xs">{tok.id}</TableCell>
+                    <TableCell className="font-mono text-xs">{tok.client_id}</TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          tok.status === "revoked"
+                            ? "destructive"
+                            : tok.status === "active"
+                              ? "outline"
+                              : "secondary"
+                        }
+                      >
+                        {statusLabel(tok.status)}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {new Date(tok.expires_at * 1000).toLocaleString()}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {tok.used_count} / {tok.max_uses}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {tok.replace_existing ? t("common.yes") : t("common.no")}
+                    </TableCell>
+                    <TableCell>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!canWrite || busy || tok.status !== "active"}
+                        onClick={() => void onRevoke(tok.id)}
+                      >
+                        {revokingId === tok.id
+                          ? t("clients.enrollmentRevoking")
+                          : t("clients.enrollmentRevoke")}
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
               </TableBody>
             </Table>
           </CardContent>

@@ -15,6 +15,7 @@ import { useI18n } from "@/i18n";
 import type {
   AcmeStatus,
   BuildInfo,
+  EnrollmentSummary,
   InspectorStatus,
   OidcStatus,
   Http3Status,
@@ -880,6 +881,54 @@ export function OidcCard({ oidc }: { oidc?: OidcStatus | null }) {
           />
           <Field label={t("system.oidc.sessionTtl")} value={`${oidc.session_ttl_secs}s`} />
         </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function EnrollmentCard({ enrollment }: { enrollment?: EnrollmentSummary | null }) {
+  const { t } = useI18n();
+  if (!enrollment) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>{t("system.enrollment.title")}</CardTitle>
+          <CardDescription>{t("system.enrollment.descEmpty")}</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>{t("system.enrollment.title")}</CardTitle>
+          <Badge variant="outline" className={enrollment.enabled ? OK : undefined}>
+            {enrollment.enabled ? t("common.enabled") : t("common.disabled")}
+          </Badge>
+        </div>
+        <CardDescription>{t("system.enrollment.desc")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <Field
+          label={t("system.enrollment.port")}
+          value={enrollment.port != null ? String(enrollment.port) : "—"}
+        />
+        <Field
+          label={t("system.enrollment.tokens")}
+          value={t("system.enrollment.tokensValue", {
+            active: enrollment.active_tokens,
+            total: enrollment.total_tokens,
+          })}
+        />
+        <Field
+          label={t("system.enrollment.clientsWithCert")}
+          value={String(enrollment.clients_with_cert)}
+        />
+        <Field
+          label={t("system.enrollment.clientsExpiring")}
+          value={String(enrollment.clients_expiring_soon)}
+        />
       </CardContent>
     </Card>
   );
