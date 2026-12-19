@@ -17,6 +17,9 @@ use axum::{Json, Router};
 use intrax_control::acme::{AcmeStatus, AcmeStatusSnapshot};
 use intrax_control::alerts::AlertDispatcher;
 use intrax_control::audit::{AuditEvent, AuditLog, RING_MAX};
+use intrax_control::enrollment::{
+  EnrollmentService, EnrollmentSummary, EnrollmentTokenView, NewEnrollmentToken,
+};
 use intrax_control::inspector::{
   Inspector, InspectorEventsView, InspectorQuery, InspectorStatusSnapshot, RequestEvent,
   event_matches_query,
@@ -77,6 +80,7 @@ struct AppState {
   shares: Option<Arc<ShareService>>,
   inspector: Option<Arc<Inspector>>,
   oidc: Option<OidcService>,
+  enrollment: Option<Arc<EnrollmentService>>,
 }
 
 fn now_ts() -> u64 {
@@ -107,6 +111,7 @@ pub struct DashboardCtx {
   pub shares: Option<Arc<ShareService>>,
   pub inspector: Option<Arc<Inspector>>,
   pub oidc: Option<OidcService>,
+  pub enrollment: Option<Arc<EnrollmentService>>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -143,6 +148,7 @@ pub async fn serve(
     shares: ctx.shares,
     inspector: ctx.inspector,
     oidc: ctx.oidc,
+    enrollment: ctx.enrollment,
   };
 
   let hs = state.clone();
@@ -235,6 +241,14 @@ pub async fn serve(
         "/api/v1/clients/{id}/bind-cert",
         axum::routing::post(bind_client_cert_handler),
       )
+      .route(
+        "/api/v1/enrollment/tokens",
+        get(enrollment_tokens_list_handler).post(create_enrollment_token_handler),
+      )
+      .route(
+        "/api/v1/enrollment/tokens/{id}/revoke",
+        axum::routing::post(revoke_enrollment_token_handler),
+      )
       .route("/ws", get(ws_handler)),
   );
   let app = with_auth(app, auth).with_state(state);
@@ -289,6 +303,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(oidc) = &state.oidc {
     text.push_str(&oidc.metrics_prometheus());
+  }
+  if let Some(enrollment) = &state.enrollment {
+    text.push_str(&enrollment.render_prometheus(now_ts()));
   }
   if let Some(core) = &state.core {
     text.push_str(&core.lb_prometheus());
@@ -918,6 +935,7 @@ struct SystemView {
   inspector: Option<InspectorStatusSnapshot>,
   oidc: Option<OidcStatusSnapshot>,
   http3: Option<intrax_control::http3::Http3Status>,
+  enrollment: EnrollmentSummary,
 }
 
 async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
@@ -1027,6 +1045,18 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     inspector: state.inspector.as_ref().map(|i| i.status_snapshot()),
     oidc: state.oidc.as_ref().map(|o| o.status_snapshot()),
     http3: state.core.as_ref().map(|c| c.http3_status()),
+    enrollment: state
+      .enrollment
+      .as_ref()
+      .map(|e| e.summary(now))
+      .unwrap_or(EnrollmentSummary {
+        enabled: false,
+        port: None,
+        active_tokens: 0,
+        total_tokens: 0,
+        clients_with_cert: 0,
+        clients_expiring_soon: 0,
+      }),
   })
 }
 
@@ -1801,6 +1831,7 @@ struct RegistryClientView {
   expires_at: Option<u64>,
   revoked_at: Option<u64>,
   allow_tunnels: Vec<intrax_control::client_auth::TunnelAclRule>,
+  cert_not_after: Option<u64>,
   online: bool,
 }
 
@@ -1817,6 +1848,7 @@ fn registry_client_view(
     expires_at: rec.expires_at,
     revoked_at: rec.revoked_at,
     allow_tunnels: rec.allow_tunnels,
+    cert_not_after: rec.cert_not_after,
     online: online_flag,
   }
 }
@@ -2047,6 +2079,99 @@ async fn bind_client_cert_handler(
       let online = online_client_ids(&state).await;
       Json(registry_client_view(record, &online)).into_response()
     }
+    Ok(Err(e)) => {
+      let status = if e.contains("not found") {
+        StatusCode::NOT_FOUND
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+#[derive(Deserialize)]
+struct CreateEnrollmentTokenBody {
+  client_id: String,
+  #[serde(default)]
+  ttl_secs: Option<u64>,
+  #[serde(default)]
+  max_uses: Option<u32>,
+  #[serde(default)]
+  allow_tunnels: Option<Vec<intrax_control::client_auth::TunnelAclRule>>,
+  #[serde(default)]
+  replace_existing: bool,
+  #[serde(default)]
+  client_expires_at: Option<u64>,
+}
+
+async fn enrollment_tokens_list_handler(State(state): State<AppState>) -> Response {
+  let Some(svc) = &state.enrollment else {
+    return (StatusCode::NOT_IMPLEMENTED, "enrollment not enabled").into_response();
+  };
+  let svc = svc.clone();
+  let now = now_ts();
+  let result = tokio::task::spawn_blocking(move || svc.list_tokens(now)).await;
+  match result {
+    Ok(Ok(list)) => Json::<Vec<EnrollmentTokenView>>(list).into_response(),
+    Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+async fn create_enrollment_token_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(body): Json<CreateEnrollmentTokenBody>,
+) -> Response {
+  let Some(svc) = &state.enrollment else {
+    return (StatusCode::NOT_IMPLEMENTED, "enrollment not enabled").into_response();
+  };
+  let svc = svc.clone();
+  let now = now_ts();
+  let actor = principal.name.clone();
+  let input = NewEnrollmentToken {
+    client_id: body.client_id,
+    ttl_secs: body.ttl_secs,
+    max_uses: body.max_uses,
+    allow_tunnels: body.allow_tunnels,
+    replace_existing: body.replace_existing,
+    client_expires_at: body.client_expires_at,
+  };
+  let result = tokio::task::spawn_blocking(move || svc.create_token(&input, &actor, now)).await;
+  match result {
+    Ok(Ok((token, record))) => (
+      StatusCode::CREATED,
+      Json(serde_json::json!({"token": token, "record": record})),
+    )
+      .into_response(),
+    Ok(Err(e)) => {
+      let status = if e.contains("already exists") || e.contains("capacity reached") {
+        StatusCode::CONFLICT
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+async fn revoke_enrollment_token_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+  let Some(svc) = &state.enrollment else {
+    return (StatusCode::NOT_IMPLEMENTED, "enrollment not enabled").into_response();
+  };
+  let svc = svc.clone();
+  let actor = principal.name.clone();
+  let now = now_ts();
+  let result = tokio::task::spawn_blocking(move || svc.revoke_token(&id, &actor, now)).await;
+  match result {
+    Ok(Ok(view)) => Json(view).into_response(),
     Ok(Err(e)) => {
       let status = if e.contains("not found") {
         StatusCode::NOT_FOUND
@@ -2313,6 +2438,7 @@ mod tests {
       shares: None,
       inspector: None,
       oidc: None,
+      enrollment: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -2375,6 +2501,7 @@ mod tests {
       shares: None,
       inspector: None,
       oidc: None,
+      enrollment: None,
     }
   }
 
@@ -3095,5 +3222,201 @@ mod tests {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn enrollment_api_handlers_and_system_summary() {
+    let tmp = TempDir::new("enroll-api");
+    let certs = tmp.0.join("certs");
+    intrax_io::cert::gencert_files(&certs).unwrap();
+    let registry_path = tmp.0.join("clients.json");
+    let token_file = tmp.0.join("enrollment.json");
+    let cfg = intrax_core::config::EnrollmentConfig {
+      enabled: true,
+      bind: Some("127.0.0.1".into()),
+      port: Some(7443),
+      token_file: Some(token_file.to_string_lossy().into_owned()),
+      ca_key_path: Some(certs.join("ca.key").to_string_lossy().into_owned()),
+      cert_validity_days: 30,
+      token_default_ttl_secs: 900,
+      max_tokens: 10,
+      max_connections: 4,
+      handshake_timeout_secs: 5,
+    };
+    let svc = Arc::new(
+      EnrollmentService::new(
+        &cfg,
+        "127.0.0.1",
+        &certs.join("ca.crt").to_string_lossy(),
+        &certs.join("server.crt").to_string_lossy(),
+        &certs.join("server.key").to_string_lossy(),
+        intrax_control::client_auth::AuthRegistry::open(&registry_path).unwrap(),
+        None,
+      )
+      .unwrap(),
+    );
+    let mut s = state(None, None);
+    s.enrollment = Some(svc);
+
+    let resp = enrollment_tokens_list_handler(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert!(list.is_empty());
+
+    let resp = create_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(CreateEnrollmentTokenBody {
+        client_id: "edge-api".into(),
+        ttl_secs: Some(600),
+        max_uses: Some(2),
+        allow_tunnels: None,
+        replace_existing: false,
+        client_expires_at: Some(now_ts() + 86_400),
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let token = created["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("enr_"));
+    let id = created["record"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["record"]["client_id"], "edge-api");
+    assert_eq!(created["record"]["status"], "active");
+    assert_eq!(created["record"]["max_uses"], 2);
+
+    // 列表不返回明文 token
+    let resp = enrollment_tokens_list_handler(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let list_text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(list_text.contains(&id));
+    assert!(!list_text.contains(&token));
+
+    // 无效 client_id -> 400；已存在客户端不带 replace -> 409
+    let bad = create_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(CreateEnrollmentTokenBody {
+        client_id: "bad id".into(),
+        ttl_secs: None,
+        max_uses: None,
+        allow_tunnels: None,
+        replace_existing: false,
+        client_expires_at: None,
+      }),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    intrax_control::client_auth::add_client(
+      &registry_path,
+      "edge-api",
+      None,
+      None,
+      vec![],
+      now_ts(),
+    )
+    .unwrap();
+    let conflict = create_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(CreateEnrollmentTokenBody {
+        client_id: "edge-api".into(),
+        ttl_secs: None,
+        max_uses: None,
+        allow_tunnels: None,
+        replace_existing: false,
+        client_expires_at: None,
+      }),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    let revoked = revoke_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path(id.clone()),
+    )
+    .await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(revoked.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["status"], "revoked");
+
+    let missing = revoke_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path("ffffffffffff".into()),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // /api/v1/system 附带 enrollment 摘要；/metrics 输出 enrollment 指标
+    let resp = system_handler(State(s.clone())).await.into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let sys: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sys["enrollment"]["enabled"], true);
+    assert_eq!(sys["enrollment"]["port"], 7443);
+    assert_eq!(sys["enrollment"]["total_tokens"], 1);
+    assert_eq!(sys["enrollment"]["active_tokens"], 0);
+    assert!(!sys.to_string().contains(&token));
+
+    let resp = metrics_handler(State(s)).await.into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+      .await
+      .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("intrax_enrollment_enabled 1"));
+    assert!(text.contains("intrax_enroll_total{result=\"ok\"} 0"));
+    assert!(!text.contains(&token));
+  }
+
+  #[tokio::test]
+  async fn enrollment_api_disabled_returns_501_and_system_disabled_summary() {
+    let s = state(None, None);
+    let resp = enrollment_tokens_list_handler(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let resp = create_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(CreateEnrollmentTokenBody {
+        client_id: "edge".into(),
+        ttl_secs: None,
+        max_uses: None,
+        allow_tunnels: None,
+        replace_existing: false,
+        client_expires_at: None,
+      }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let resp = revoke_enrollment_token_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      axum::extract::Path("a1b2c3d4e5f6".into()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let resp = system_handler(State(s)).await.into_response();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let sys: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sys["enrollment"]["enabled"], false);
+    assert_eq!(sys["enrollment"]["port"], serde_json::Value::Null);
+    assert_eq!(sys["enrollment"]["active_tokens"], 0);
   }
 }

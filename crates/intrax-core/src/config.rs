@@ -1604,6 +1604,142 @@ impl LbConfig {
   }
 }
 
+/// v0.15：客户端注册/证书轮换默认值。
+pub const DEFAULT_ENROLLMENT_CERT_VALIDITY_DAYS: u32 = 90;
+pub const DEFAULT_ENROLLMENT_TOKEN_TTL_SECS: u64 = 1800;
+pub const DEFAULT_ENROLLMENT_MAX_TOKENS: usize = 1000;
+pub const DEFAULT_ENROLLMENT_MAX_CONNECTIONS: usize = 64;
+pub const DEFAULT_ENROLLMENT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_ROTATION_RENEW_BEFORE_DAYS: u64 = 14;
+pub const DEFAULT_ROTATION_CHECK_INTERVAL_SECS: u64 = 3600;
+
+/// v0.15：服务端客户端注册/续期端点配置（默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentConfig {
+  pub enabled: bool,
+  /// 监听地址；缺省使用顶层 `bind`。
+  pub bind: Option<String>,
+  pub port: Option<u16>,
+  pub token_file: Option<String>,
+  /// 与顶层 `ca_cert_path` 配套的 CA 私钥（ECDSA P-256/P-384 或 Ed25519）。
+  pub ca_key_path: Option<String>,
+  pub cert_validity_days: u32,
+  pub token_default_ttl_secs: u64,
+  pub max_tokens: usize,
+  pub max_connections: usize,
+  pub handshake_timeout_secs: u64,
+}
+
+impl Default for EnrollmentConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      bind: None,
+      port: None,
+      token_file: None,
+      ca_key_path: None,
+      cert_validity_days: DEFAULT_ENROLLMENT_CERT_VALIDITY_DAYS,
+      token_default_ttl_secs: DEFAULT_ENROLLMENT_TOKEN_TTL_SECS,
+      max_tokens: DEFAULT_ENROLLMENT_MAX_TOKENS,
+      max_connections: DEFAULT_ENROLLMENT_MAX_CONNECTIONS,
+      handshake_timeout_secs: DEFAULT_ENROLLMENT_HANDSHAKE_TIMEOUT_SECS,
+    }
+  }
+}
+
+impl EnrollmentConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if !(1..=3650).contains(&self.cert_validity_days) {
+      return Err(IntraxError::InvalidData(
+        "enrollment.cert_validity_days must be 1..=3650".into(),
+      ));
+    }
+    if !(60..=604_800).contains(&self.token_default_ttl_secs) {
+      return Err(IntraxError::InvalidData(
+        "enrollment.token_default_ttl_secs must be 60..=604800".into(),
+      ));
+    }
+    if !(1..=10_000).contains(&self.max_tokens) {
+      return Err(IntraxError::InvalidData(
+        "enrollment.max_tokens must be 1..=10000".into(),
+      ));
+    }
+    if !(1..=512).contains(&self.max_connections) {
+      return Err(IntraxError::InvalidData(
+        "enrollment.max_connections must be 1..=512".into(),
+      ));
+    }
+    if !(1..=60).contains(&self.handshake_timeout_secs) {
+      return Err(IntraxError::InvalidData(
+        "enrollment.handshake_timeout_secs must be 1..=60".into(),
+      ));
+    }
+    if self.port == Some(0) {
+      return Err(IntraxError::InvalidPort { port: 0 });
+    }
+    if let Some(bind) = &self.bind
+      && bind.trim().is_empty()
+    {
+      return Err(IntraxError::InvalidData(
+        "enrollment.bind must not be empty".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+/// v0.15：客户端证书自动轮换配置（默认关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationConfig {
+  pub enabled: bool,
+  /// 服务端 `[enrollment] port`；启用或手动续期时使用。
+  pub port: Option<u16>,
+  /// TLS 校验用的服务端名称/SAN；缺省取主服务端 addr。
+  pub server_name: Option<String>,
+  pub renew_before_days: u64,
+  pub check_interval_secs: u64,
+}
+
+impl Default for RotationConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: None,
+      server_name: None,
+      renew_before_days: DEFAULT_ROTATION_RENEW_BEFORE_DAYS,
+      check_interval_secs: DEFAULT_ROTATION_CHECK_INTERVAL_SECS,
+    }
+  }
+}
+
+impl RotationConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    if self.port == Some(0) {
+      return Err(IntraxError::InvalidPort { port: 0 });
+    }
+    if !(1..=3650).contains(&self.renew_before_days) {
+      return Err(IntraxError::InvalidData(
+        "rotation.renew_before_days must be 1..=3650".into(),
+      ));
+    }
+    if !(60..=86_400).contains(&self.check_interval_secs) {
+      return Err(IntraxError::InvalidData(
+        "rotation.check_interval_secs must be 60..=86400".into(),
+      ));
+    }
+    if let Some(name) = &self.server_name
+      && (name.is_empty()
+        || name.len() > 253
+        || name.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+      return Err(IntraxError::InvalidData(
+        "rotation.server_name must be 1..=253 printable non-space chars".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
@@ -1672,6 +1808,8 @@ pub struct ServerConfig {
   pub lb: LbConfig,
   /// v0.12：上游连接复用池（默认关闭；按隧道 `upstream_pool = "on"` 启用）。
   pub upstream_pool: UpstreamPoolConfig,
+  /// v0.15：客户端零信任接入/注册与证书轮换端点（默认关闭）。
+  pub enrollment: EnrollmentConfig,
 }
 
 impl Default for ServerConfig {
@@ -1717,6 +1855,7 @@ impl Default for ServerConfig {
       http3: Http3Config::default(),
       lb: LbConfig::default(),
       upstream_pool: UpstreamPoolConfig::default(),
+      enrollment: EnrollmentConfig::default(),
     }
   }
 }
@@ -1755,6 +1894,87 @@ impl ServerConfig {
     self.http3.validate()?;
     self.lb.validate()?;
     self.upstream_pool.validate()?;
+    self.enrollment.validate()?;
+    if self.enrollment.enabled {
+      if self.auth.mode != AuthMode::Registry {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.enabled requires auth.mode=registry".into(),
+        ));
+      }
+      let registry_file = self
+        .auth
+        .registry_file
+        .as_deref()
+        .ok_or_else(|| IntraxError::InvalidData("server: auth.registry_file required".into()))?;
+      if registry_file.trim().is_empty() {
+        return Err(IntraxError::InvalidData(
+          "server: auth.registry_file required when enrollment.enabled=true".into(),
+        ));
+      }
+      let Some(port) = self.enrollment.port else {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.port required when enrollment.enabled=true".into(),
+        ));
+      };
+      let conflicts = [
+        ("control_port", Some(self.control_port)),
+        ("http_port", self.http_port),
+        ("https_port", self.https_port),
+        ("dashboard_port", self.dashboard_port),
+      ];
+      for (name, other) in conflicts {
+        if other == Some(port) {
+          return Err(IntraxError::InvalidData(format!(
+            "server: enrollment.port conflicts with {name}"
+          )));
+        }
+      }
+      let token_file = self
+        .enrollment
+        .token_file
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| {
+          IntraxError::InvalidData(
+            "server: enrollment.token_file required when enrollment.enabled=true".into(),
+          )
+        })?;
+      let ca_key_path = self
+        .enrollment
+        .ca_key_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| {
+          IntraxError::InvalidData(
+            "server: enrollment.ca_key_path required when enrollment.enabled=true".into(),
+          )
+        })?;
+      if token_file == ca_key_path || token_file == self.ca_cert_path.as_str() {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.token_file must differ from CA paths".into(),
+        ));
+      }
+      if token_file == registry_file {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.token_file must differ from auth.registry_file".into(),
+        ));
+      }
+      if self.audit_log.as_deref() == Some(token_file) {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.token_file must differ from audit_log".into(),
+        ));
+      }
+      if self.ledger_dir.as_deref() == Some(token_file) {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.token_file must differ from ledger_dir".into(),
+        ));
+      }
+      if self.share.registry_file.as_str() == token_file {
+        return Err(IntraxError::InvalidData(
+          "server: enrollment.token_file must differ from share.registry_file".into(),
+        ));
+      }
+    }
     if self.http3.enabled {
       let Some(https_port) = self.https_port else {
         return Err(IntraxError::InvalidData(
@@ -2678,6 +2898,8 @@ pub struct ClientConfig {
   pub telemetry: TelemetryConfig,
   /// v0.12：本地目标拨号超时（秒，默认 10，范围 1..=60）。
   pub local_dial_timeout_secs: u64,
+  /// v0.15：客户端证书自动轮换配置（默认关闭）。
+  pub rotation: RotationConfig,
 }
 
 impl Default for ClientConfig {
@@ -2707,6 +2929,7 @@ impl Default for ClientConfig {
       linux: LinuxConfig::default(),
       telemetry: TelemetryConfig::default(),
       local_dial_timeout_secs: DEFAULT_LOCAL_DIAL_TIMEOUT_SECS,
+      rotation: RotationConfig::default(),
     }
   }
 }
@@ -2833,6 +3056,19 @@ impl ClientConfig {
       return Err(IntraxError::InvalidData(
         "client: ca_cert_path required".into(),
       ));
+    }
+    self.rotation.validate()?;
+    if self.rotation.enabled {
+      if self.client_id.is_none() {
+        return Err(IntraxError::InvalidData(
+          "client: rotation.enabled requires client_id".into(),
+        ));
+      }
+      if self.rotation.port.is_none() {
+        return Err(IntraxError::InvalidData(
+          "client: rotation.enabled requires rotation.port".into(),
+        ));
+      }
     }
     let mut domains: Vec<String> = Vec::new();
     for t in &self.tunnels {
@@ -3744,5 +3980,170 @@ mod tests {
       .tunnels
       .insert("http:a.example.com".into(), header_cfg);
     assert!(cfg.validate().is_err());
+  }
+
+  #[test]
+  fn v015_enrollment_and_rotation_config_validation() {
+    let e = EnrollmentConfig::default();
+    assert!(!e.enabled);
+    assert_eq!(e.cert_validity_days, 90);
+    assert_eq!(e.token_default_ttl_secs, 1800);
+    assert_eq!(e.max_tokens, 1000);
+    assert_eq!(e.max_connections, 64);
+    assert_eq!(e.handshake_timeout_secs, 10);
+    assert!(e.validate().is_ok());
+    for bad in [
+      EnrollmentConfig {
+        cert_validity_days: 0,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        cert_validity_days: 3651,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        token_default_ttl_secs: 59,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        token_default_ttl_secs: 604_801,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        max_tokens: 0,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        max_tokens: 10_001,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        max_connections: 0,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        max_connections: 513,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        handshake_timeout_secs: 0,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        handshake_timeout_secs: 61,
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        port: Some(0),
+        ..e.clone()
+      },
+      EnrollmentConfig {
+        bind: Some(" ".into()),
+        ..e.clone()
+      },
+    ] {
+      assert!(bad.validate().is_err(), "{bad:?}");
+    }
+
+    let mut s = server();
+    s.auth.mode = AuthMode::Registry;
+    s.auth.registry_file = Some("clients.json".into());
+    s.enrollment = EnrollmentConfig {
+      enabled: true,
+      port: Some(7000),
+      token_file: Some("enrollment.json".into()),
+      ca_key_path: Some("ca.key".into()),
+      ..Default::default()
+    };
+    assert!(s.validate().is_err(), "control port conflict");
+    s.enrollment.port = Some(7443);
+    assert!(s.validate().is_ok());
+    s.auth.mode = AuthMode::Legacy;
+    assert!(s.validate().is_err(), "requires registry auth");
+    s.auth.mode = AuthMode::Registry;
+    s.enrollment.token_file = None;
+    assert!(s.validate().is_err());
+    s.enrollment.token_file = Some("clients.json".into());
+    assert!(
+      s.validate().is_err(),
+      "token file must differ from registry"
+    );
+    s.enrollment.token_file = Some(s.ca_cert_path.clone());
+    s.enrollment.ca_key_path = Some("ca.key".into());
+    assert!(s.validate().is_err(), "token file must differ from CA cert");
+    s.enrollment.token_file = Some("enrollment.json".into());
+    assert!(s.validate().is_ok());
+    s.enrollment.ca_key_path = Some("enrollment.json".into());
+    assert!(s.validate().is_err(), "token file must differ from CA key");
+    s.enrollment.ca_key_path = Some("ca.key".into());
+    s.audit_log = Some("enrollment.json".into());
+    assert!(
+      s.validate().is_err(),
+      "token file must differ from audit log"
+    );
+    s.audit_log = None;
+    s.enrollment.enabled = false;
+    s.enrollment.port = None;
+    s.enrollment.token_file = None;
+    s.enrollment.ca_key_path = None;
+    s.auth = AuthConfig::default();
+    assert!(s.validate().is_ok());
+
+    let r = RotationConfig::default();
+    assert!(!r.enabled);
+    assert_eq!(r.renew_before_days, 14);
+    assert_eq!(r.check_interval_secs, 3600);
+    assert!(r.validate().is_ok());
+    for bad in [
+      RotationConfig {
+        port: Some(0),
+        ..r.clone()
+      },
+      RotationConfig {
+        renew_before_days: 0,
+        ..r.clone()
+      },
+      RotationConfig {
+        renew_before_days: 3651,
+        ..r.clone()
+      },
+      RotationConfig {
+        check_interval_secs: 59,
+        ..r.clone()
+      },
+      RotationConfig {
+        check_interval_secs: 86_401,
+        ..r.clone()
+      },
+      RotationConfig {
+        server_name: Some("bad name".into()),
+        ..r.clone()
+      },
+      RotationConfig {
+        server_name: Some(String::new()),
+        ..r.clone()
+      },
+    ] {
+      assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let mut c = ClientConfig {
+      client_id: None,
+      server_addr: "127.0.0.1".into(),
+      server_port: 7000,
+      token: "secret".into(),
+      client_cert_path: "client.crt".into(),
+      client_key_path: "client.key".into(),
+      ca_cert_path: "ca.crt".into(),
+      ..Default::default()
+    };
+    c.rotation.enabled = true;
+    c.rotation.port = Some(7443);
+    assert!(c.validate().is_err(), "enabled requires client_id");
+    c.client_id = Some("edge-a".into());
+    assert!(c.validate().is_ok());
+    c.rotation.port = None;
+    assert!(c.validate().is_err(), "enabled requires rotation.port");
+    c.rotation.enabled = false;
+    assert!(c.validate().is_ok());
   }
 }

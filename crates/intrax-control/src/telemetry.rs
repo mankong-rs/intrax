@@ -988,6 +988,46 @@ pub fn oidc_metrics(svc: &crate::oidc::OidcService) -> Vec<TelemetryMetric> {
   out
 }
 
+/// v0.15 客户端接入/证书轮换指标。
+pub fn enrollment_metrics(
+  svc: &crate::enrollment::EnrollmentService,
+  now: u64,
+) -> Vec<TelemetryMetric> {
+  let stats = svc.stats();
+  let summary = svc.summary(now);
+  vec![
+    TelemetryMetric::gauge_i64("intrax.enrollment.enabled", 1),
+    TelemetryMetric::gauge_u64("intrax.enrollment.port", u64::from(svc.port())),
+    TelemetryMetric::counter_u64("intrax.enroll.total", stats.enroll_ok).with_attr("result", "ok"),
+    TelemetryMetric::counter_u64("intrax.enroll.total", stats.enroll_denied)
+      .with_attr("result", "denied"),
+    TelemetryMetric::counter_u64("intrax.enroll.total", stats.enroll_error)
+      .with_attr("result", "error"),
+    TelemetryMetric::counter_u64("intrax.client_cert_rotations.total", stats.rotation_ok)
+      .with_attr("result", "ok"),
+    TelemetryMetric::counter_u64("intrax.client_cert_rotations.total", stats.rotation_denied)
+      .with_attr("result", "denied"),
+    TelemetryMetric::counter_u64("intrax.client_cert_rotations.total", stats.rotation_error)
+      .with_attr("result", "error"),
+    TelemetryMetric::gauge_u64(
+      "intrax.enrollment.tokens.active",
+      summary.active_tokens as u64,
+    ),
+    TelemetryMetric::gauge_u64(
+      "intrax.enrollment.connections.active",
+      stats.active_connections,
+    ),
+    TelemetryMetric::gauge_u64(
+      "intrax.enrollment.clients_with_cert",
+      summary.clients_with_cert as u64,
+    ),
+    TelemetryMetric::gauge_u64(
+      "intrax.enrollment.clients_expiring_soon",
+      summary.clients_expiring_soon as u64,
+    ),
+  ]
+}
+
 pub type MetricsSource = Arc<dyn Fn(&SystemSnapshot) -> Vec<TelemetryMetric> + Send + Sync>;
 
 /// 启动 OTLP/HTTP JSON 导出任务；未启用时返回禁用句柄且不创建后台任务。

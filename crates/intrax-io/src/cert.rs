@@ -1,12 +1,18 @@
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use rcgen::{
+  BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName, DnType,
+  ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+  PKCS_ECDSA_P384_SHA384, PKCS_ED25519, SerialNumber,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CipherSuite, ClientConfig, RootCertStore, ServerConfig};
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use crate::error::IoError;
 
@@ -15,10 +21,12 @@ pub const ALPN_DATA: &[u8] = b"intrax-data";
 /// 数据面多路复用专用 ALPN（协议 v1.3）。
 pub const ALPN_MUX: &[u8] = b"intrax-mux";
 pub const ALPN_QUIC: &[u8] = b"intrax-quic";
-/// v0.11：HTTPS 访客终结 ALPN（HTTP/2 优先，保留 HTTP/1.1 fallback）。
+/// 网关 HTTPS 终结 ALPN（HTTP/2 优先，保留 HTTP/1.1 fallback）。
 pub const ALPN_H2: &[u8] = b"h2";
 pub const ALPN_HTTP3: &[u8] = b"h3";
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
+/// v0.15：客户端一次性注册/证书轮换专用 ALPN（独立 TCP 监听，不进入控制/数据面）。
+pub const ALPN_ENROLL: &[u8] = b"intrax-enroll";
 
 /// 证书剩余有效期 <= 30 天时产生 warming 告警（不阻止启动/就绪，除非已过期）。
 pub const CERT_EXPIRY_WARN_DAYS: i64 = 30;
@@ -112,6 +120,256 @@ pub fn fingerprint_sha256_certs(certs: Option<&[CertificateDer<'static>]>) -> Op
     .map(|c| fingerprint_sha256_der(c.as_ref()))
 }
 
+/// v0.15：Enrollment 签发客户端证书时的错误分类（映射到对外 `csr_invalid` / 内部错误）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientCertIssueError {
+  InvalidCsr(String),
+  UnsupportedKey(String),
+  InvalidCa(String),
+  Crypto(String),
+}
+
+impl fmt::Display for ClientCertIssueError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::InvalidCsr(m) => write!(f, "invalid CSR: {m}"),
+      Self::UnsupportedKey(m) => write!(f, "unsupported client key: {m}"),
+      Self::InvalidCa(m) => write!(f, "invalid CA signer: {m}"),
+      Self::Crypto(m) => write!(f, "certificate signing failed: {m}"),
+    }
+  }
+}
+
+impl std::error::Error for ClientCertIssueError {}
+
+/// v0.15：签发结果（指纹为证书 DER 的 SHA-256 小写 hex）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedClientCert {
+  pub cert_pem: String,
+  pub fingerprint_sha256: String,
+  pub not_before: u64,
+  pub not_after: u64,
+}
+
+fn allowed_client_key_alg(alg: &rcgen::SignatureAlgorithm) -> bool {
+  alg == &PKCS_ECDSA_P256_SHA256 || alg == &PKCS_ECDSA_P384_SHA384 || alg == &PKCS_ED25519
+}
+
+/// 限制私钥文件权限为仅属主可读写/执行（Unix 0600）；非 Unix 为 no-op。
+pub fn restrict_private_file(path: &Path) -> Result<(), IoError> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(IoError::Io)?;
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+  }
+  Ok(())
+}
+
+/// 校验 CA 私钥文件权限：Unix 上组/其他用户不得有任何权限位；其他平台跳过。
+pub fn check_ca_key_permissions(path: &Path) -> Result<(), String> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::metadata(path).map_err(|e| format!("read CA key metadata: {e}"))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+      return Err(format!(
+        "CA key permissions {mode:o} are too open (expected 0600 / no group or other bits)"
+      ));
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+  }
+  Ok(())
+}
+
+/// 校验 CA 证书与私钥：CA 约束、有效期、支持的算法以及公私钥匹配。
+pub fn validate_ca_signer_files(ca_cert_path: &Path, ca_key_path: &Path) -> Result<(), String> {
+  let cert_text =
+    fs::read_to_string(ca_cert_path).map_err(|e| format!("read CA certificate: {e}"))?;
+  let key_text = fs::read_to_string(ca_key_path).map_err(|e| format!("read CA key: {e}"))?;
+  validate_ca_signer_pem(&cert_text, &key_text)
+}
+
+pub fn validate_ca_signer_pem(ca_cert_pem: &str, ca_key_pem: &str) -> Result<(), String> {
+  let certs = CertificateDer::pem_slice_iter(ca_cert_pem.as_bytes())
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| format!("parse CA certificate PEM: {e}"))?;
+  let Some(leaf) = certs.first() else {
+    return Err("CA certificate PEM contains no certificate".into());
+  };
+  let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+    .map_err(|e| format!("parse CA certificate: {e}"))?;
+  let is_ca = cert
+    .basic_constraints()
+    .map_err(|e| format!("parse CA basicConstraints: {e}"))?
+    .is_some_and(|bc| bc.value.ca);
+  if !is_ca {
+    return Err("CA certificate is not a CA (basicConstraints CA=false/missing)".into());
+  }
+  if !cert.validity().is_valid() {
+    return Err("CA certificate is expired or not yet valid".into());
+  }
+  let key = KeyPair::from_pem(ca_key_pem).map_err(|e| format!("parse CA key: {e}"))?;
+  if !allowed_client_key_alg(key.algorithm()) {
+    return Err(format!(
+      "unsupported CA key algorithm {:?} (expected ECDSA P-256/P-384 or Ed25519)",
+      key.algorithm()
+    ));
+  }
+  if cert
+    .tbs_certificate
+    .subject_pki
+    .subject_public_key
+    .data
+    .as_ref()
+    != key.public_key_raw()
+  {
+    return Err("CA private key does not match CA certificate".into());
+  }
+  // 确认 rcgen 能按现有 CA 证书构造 issuer（subject/aki/key usage 解析）。
+  let issuer_key = KeyPair::from_pem(ca_key_pem).map_err(|e| format!("parse CA key: {e}"))?;
+  Issuer::from_ca_cert_pem(ca_cert_pem, issuer_key).map_err(|e| format!("load CA issuer: {e}"))?;
+  Ok(())
+}
+
+/// v0.15：校验证书 PEM 与私钥 PEM 配对（用于客户端凭据原子替换前验证）。
+pub fn validate_cert_key_pair(cert_pem: &str, key_pem: &str) -> Result<(), String> {
+  let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| format!("parse certificate PEM: {e}"))?;
+  let Some(leaf) = certs.first() else {
+    return Err("certificate PEM contains no certificate".into());
+  };
+  let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+    .map_err(|e| format!("parse certificate: {e}"))?;
+  let key = KeyPair::from_pem(key_pem).map_err(|e| format!("parse private key: {e}"))?;
+  if cert
+    .tbs_certificate
+    .subject_pki
+    .subject_public_key
+    .data
+    .as_ref()
+    != key.public_key_raw()
+  {
+    return Err("private key does not match certificate".into());
+  }
+  Ok(())
+}
+
+/// 本地生成客户端 P-256 私钥与仅含 CN=client_id 的 CSR；返回 (key_pem, csr_pem)。
+pub fn generate_client_key_and_csr(client_id: &str) -> Result<(String, String), String> {
+  let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+    .map_err(|e| format!("generate client key: {e}"))?;
+  let mut params = CertificateParams::default();
+  params.distinguished_name = DistinguishedName::new();
+  params
+    .distinguished_name
+    .push(DnType::CommonName, client_id);
+  params.is_ca = IsCa::NoCa;
+  params.subject_alt_names.clear();
+  params.key_usages.clear();
+  params.extended_key_usages.clear();
+  let csr = params
+    .serialize_request(&key)
+    .map_err(|e| format!("build CSR: {e}"))?;
+  let csr_pem = csr.pem().map_err(|e| format!("encode CSR PEM: {e}"))?;
+  Ok((key.serialize_pem(), csr_pem))
+}
+
+fn random_cert_serial() -> Result<[u8; 16], ClientCertIssueError> {
+  use ring::rand::{SecureRandom, SystemRandom};
+  let mut serial = [0u8; 16];
+  SystemRandom::new()
+    .fill(&mut serial)
+    .map_err(|_| ClientCertIssueError::Crypto("random unavailable".into()))?;
+  serial[0] &= 0x7f;
+  if serial.iter().all(|b| *b == 0) {
+    serial[15] = 1;
+  }
+  Ok(serial)
+}
+
+/// 从 CSR 签发仅用于客户端认证的叶子证书（忽略/重建 CSR 中的 DN 与扩展）。
+pub fn issue_client_cert_from_csr(
+  ca_cert_pem: &str,
+  ca_key_pem: &str,
+  client_id: &str,
+  csr_pem: &str,
+  not_before: u64,
+  not_after: u64,
+) -> Result<IssuedClientCert, ClientCertIssueError> {
+  if csr_pem.is_empty() || csr_pem.len() > 16 * 1024 {
+    return Err(ClientCertIssueError::InvalidCsr(
+      "CSR PEM empty or too large".into(),
+    ));
+  }
+  if not_after <= not_before {
+    return Err(ClientCertIssueError::Crypto(
+      "invalid certificate validity window".into(),
+    ));
+  }
+  let csr = CertificateSigningRequestParams::from_pem(csr_pem)
+    .map_err(|e| ClientCertIssueError::InvalidCsr(e.to_string()))?;
+  if !allowed_client_key_alg(csr.public_key.algorithm()) {
+    return Err(ClientCertIssueError::UnsupportedKey(format!(
+      "{:?}",
+      csr.public_key.algorithm()
+    )));
+  }
+  if !matches!(csr.params.is_ca, IsCa::NoCa) {
+    return Err(ClientCertIssueError::InvalidCsr(
+      "CSR must not request CA basicConstraints".into(),
+    ));
+  }
+  let ca_key =
+    KeyPair::from_pem(ca_key_pem).map_err(|e| ClientCertIssueError::InvalidCa(e.to_string()))?;
+  let issuer = Issuer::from_ca_cert_pem(ca_cert_pem, ca_key)
+    .map_err(|e| ClientCertIssueError::InvalidCa(e.to_string()))?;
+
+  let not_before_dt = OffsetDateTime::from_unix_timestamp(not_before as i64)
+    .map_err(|e| ClientCertIssueError::Crypto(e.to_string()))?;
+  let not_after_dt = OffsetDateTime::from_unix_timestamp(not_after as i64)
+    .map_err(|e| ClientCertIssueError::Crypto(e.to_string()))?;
+  let mut params = CertificateParams::default();
+  params.distinguished_name = DistinguishedName::new();
+  params
+    .distinguished_name
+    .push(DnType::CommonName, client_id);
+  params.not_before = not_before_dt;
+  params.not_after = not_after_dt;
+  params.serial_number = Some(SerialNumber::from_slice(&random_cert_serial()?));
+  params.subject_alt_names.clear();
+  params.is_ca = IsCa::NoCa;
+  params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+  params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+  params.name_constraints = None;
+  params.crl_distribution_points.clear();
+  params.custom_extensions.clear();
+
+  let req = CertificateSigningRequestParams {
+    params,
+    public_key: csr.public_key,
+  };
+  let cert = req
+    .signed_by(&issuer)
+    .map_err(|e| ClientCertIssueError::Crypto(e.to_string()))?;
+  let cert_pem = cert.pem();
+  let fingerprint_sha256 = fingerprint_sha256_der(cert.der().as_ref());
+  Ok(IssuedClientCert {
+    cert_pem,
+    fingerprint_sha256,
+    not_before,
+    not_after,
+  })
+}
+
 /// 解析 PEM 证书链叶子证书的有效期信息。
 pub fn inspect_certificate(kind: &str, path: &Path) -> CertificateInfo {
   inspect_certificate_at(kind, path, now_unix())
@@ -148,6 +406,7 @@ pub fn log_certificate_warnings(certs: &[CertificateInfo]) {
 
 pub struct TestCerts {
   pub ca_der: CertificateDer<'static>,
+  pub ca_key: PrivateKeyDer<'static>,
   pub server_cert: CertificateDer<'static>,
   pub server_key: PrivateKeyDer<'static>,
   pub client_cert: CertificateDer<'static>,
@@ -165,7 +424,12 @@ pub fn generate_test_certs() -> TestCerts {
   let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
 
   let server_key = KeyPair::generate().unwrap();
-  let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+  let mut server_params = CertificateParams::new(vec![
+    "localhost".to_string(),
+    "127.0.0.1".to_string(),
+    "::1".to_string(),
+  ])
+  .unwrap();
   server_params
     .distinguished_name
     .push(DnType::CommonName, "intrax-test-server");
@@ -180,6 +444,7 @@ pub fn generate_test_certs() -> TestCerts {
 
   TestCerts {
     ca_der: ca_cert.der().clone(),
+    ca_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ca_key.serialize_der())),
     server_cert: server_cert.der().clone(),
     server_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
     client_cert: client_cert.der().clone(),
@@ -449,6 +714,56 @@ pub fn server_tls_config_visitor_from_pem(
   server_tls_config_visitor_from_pem_with_h2(cert_path, key_path, true)
 }
 
+/// v0.15：Enrollment 服务端 TLS 配置（TLS 1.3 only、ALPN `intrax-enroll`、可选客户端证书）。
+///
+/// 新客户端注册时不携带客户端证书；续期时由应用层要求并校验现有客户端证书。
+pub fn enrollment_server_tls_config_from_pem(
+  ca_path: &Path,
+  cert_path: &Path,
+  key_path: &Path,
+) -> Result<Arc<ServerConfig>, IoError> {
+  let provider = crypto_provider();
+  let roots = Arc::new(root_store_from_path(ca_path)?);
+  let verifier =
+    rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+      .allow_unauthenticated()
+      .build()
+      .map_err(|e| IoError::Tls(e.to_string()))?;
+  let certs = load_cert_chain(cert_path)?;
+  let key = load_private_key(key_path)?;
+  let mut config = ServerConfig::builder_with_provider(provider)
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(certs, key)?;
+  config.alpn_protocols = vec![ALPN_ENROLL.to_vec()];
+  Ok(Arc::new(config))
+}
+
+/// v0.15：Enrollment 客户端 TLS 配置（TLS 1.3 only、ALPN `intrax-enroll`）。
+///
+/// `client_auth` 为 `Some((cert_path, key_path))` 时用于 `mode=renew` 的 mTLS 身份；
+/// 新客户端 `mode=enroll` 使用 `None`。
+pub fn enrollment_client_tls_config_from_pem(
+  ca_path: &Path,
+  client_auth: Option<(&Path, &Path)>,
+) -> Result<Arc<ClientConfig>, IoError> {
+  let roots = root_store_from_path(ca_path)?;
+  let builder = ClientConfig::builder_with_provider(crypto_provider())
+    .with_protocol_versions(&[&rustls::version::TLS13])?;
+  let mut config = match client_auth {
+    Some((cert_path, key_path)) => {
+      let certs = load_cert_chain(cert_path)?;
+      let key = load_private_key(key_path)?;
+      builder
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)?
+    }
+    None => builder.with_root_certificates(roots).with_no_client_auth(),
+  };
+  config.alpn_protocols = vec![ALPN_ENROLL.to_vec()];
+  Ok(Arc::new(config))
+}
+
 /// v0.11：访客 HTTPS 终结 TLS 配置；`enable_h2=false` 时仅协商 HTTP/1.1 ALPN。
 pub fn server_tls_config_visitor_from_pem_with_h2(
   cert_path: &Path,
@@ -588,6 +903,11 @@ pub fn gencert_files(dir: &Path) -> Result<String, IoError> {
     std::fs::write(dir.join(name), pem::encode(&p).into_bytes()).map_err(IoError::Io)
   };
   write("ca.crt", certs.ca_der.as_ref(), "CERTIFICATE")?;
+  write(
+    "ca.key",
+    &private_key_der_bytes(&certs.ca_key),
+    "PRIVATE KEY",
+  )?;
   write("server.crt", certs.server_cert.as_ref(), "CERTIFICATE")?;
   write(
     "server.key",
@@ -600,12 +920,16 @@ pub fn gencert_files(dir: &Path) -> Result<String, IoError> {
     &private_key_der_bytes(&certs.client_key),
     "PRIVATE KEY",
   )?;
+  restrict_private_file(&dir.join("ca.key"))?;
+  restrict_private_file(&dir.join("server.key"))?;
+  restrict_private_file(&dir.join("client.key"))?;
   let now = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|d| d.as_nanos())
     .unwrap_or(0);
   let token = format!("{now:032x}-{:04x}", std::process::id());
   std::fs::write(dir.join("token.txt"), token.as_bytes()).map_err(IoError::Io)?;
+  restrict_private_file(&dir.join("token.txt"))?;
   Ok(token)
 }
 
@@ -637,8 +961,28 @@ mod tests {
     let token = gencert_files(&dir).unwrap();
     assert!(!token.is_empty());
     assert!(dir.join("ca.crt").exists());
+    assert!(dir.join("ca.key").exists());
     assert!(dir.join("server.crt").exists());
     assert!(dir.join("client.key").exists());
+    assert!(validate_ca_signer_files(&dir.join("ca.crt"), &dir.join("ca.key")).is_ok());
+    assert!(check_ca_key_permissions(&dir.join("ca.key")).is_ok());
+    assert!(
+      enrollment_server_tls_config_from_pem(
+        &dir.join("ca.crt"),
+        &dir.join("server.crt"),
+        &dir.join("server.key")
+      )
+      .is_ok()
+    );
+    assert!(enrollment_client_tls_config_from_pem(&dir.join("ca.crt"), None).is_ok());
+    assert!(
+      enrollment_client_tls_config_from_pem(
+        &dir.join("ca.crt"),
+        Some((&dir.join("client.crt"), &dir.join("client.key")))
+      )
+      .is_ok()
+    );
+    assert!(validate_ca_signer_files(&dir.join("ca.crt"), &dir.join("server.key")).is_err());
 
     assert!(
       client_tls_config_from_pem(
@@ -686,6 +1030,131 @@ mod tests {
     let fp = fingerprint_sha256_certs(Some(std::slice::from_ref(&certs.server_cert))).unwrap();
     assert_eq!(fp.len(), 64);
     assert!(fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+  }
+
+  #[test]
+  fn issues_client_cert_from_csr_with_enforced_fields() {
+    let dir = std::env::temp_dir().join(format!(
+      "intrax-enroll-cert-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+    ));
+    gencert_files(&dir).unwrap();
+    let ca_cert = std::fs::read_to_string(dir.join("ca.crt")).unwrap();
+    let ca_key = std::fs::read_to_string(dir.join("ca.key")).unwrap();
+
+    // 客户端 CSR 自报的 CN 与扩展必须被忽略/重建。
+    let attacker_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut csr_params = CertificateParams::default();
+    csr_params
+      .distinguished_name
+      .push(DnType::CommonName, "spoofed-cn");
+    let csr_pem = csr_params
+      .serialize_request(&attacker_key)
+      .unwrap()
+      .pem()
+      .unwrap();
+    let not_before = 1_800_000_000u64;
+    let not_after = not_before + 30 * 86_400;
+    let issued = issue_client_cert_from_csr(
+      &ca_cert,
+      &ca_key,
+      "office-nas",
+      &csr_pem,
+      not_before,
+      not_after,
+    )
+    .unwrap();
+    assert_eq!(issued.not_before, not_before);
+    assert_eq!(issued.not_after, not_after);
+    let certs = CertificateDer::pem_slice_iter(issued.cert_pem.as_bytes())
+      .collect::<Result<Vec<_>, _>>()
+      .unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(certs[0].as_ref()).unwrap();
+    assert_eq!(cert.subject().to_string(), "CN=office-nas");
+    assert!(
+      cert
+        .basic_constraints()
+        .unwrap()
+        .is_none_or(|bc| !bc.value.ca)
+    );
+    assert!(cert.issuer().to_string().contains("intrax-test-ca"));
+    let fp = fingerprint_sha256_der(certs[0].as_ref());
+    assert_eq!(issued.fingerprint_sha256, fp);
+    // 签发证书能被正常客户端 TLS 栈配合原始私钥加载（验证公私钥匹配）。
+    let key_pem = attacker_key.serialize_pem();
+    let cert_path = dir.join("issued.crt");
+    let key_path = dir.join("issued.key");
+    std::fs::write(&cert_path, &issued.cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+    assert!(
+      client_tls_config_from_pem(&dir.join("ca.crt"), &cert_path, &key_path, ALPN_CONTROL).is_ok()
+    );
+
+    // 另一个密钥生成的 CSR 通过公开辅助函数签发也应得到 P-256 证书。
+    let (generated_key, generated_csr) = generate_client_key_and_csr("edge-a").unwrap();
+    let generated = issue_client_cert_from_csr(
+      &ca_cert,
+      &ca_key,
+      "edge-a",
+      &generated_csr,
+      not_before,
+      not_after,
+    )
+    .unwrap();
+    assert_eq!(generated.fingerprint_sha256.len(), 64);
+    assert!(generated_key.contains("PRIVATE KEY"));
+    assert!(generated_csr.contains("CERTIFICATE REQUEST"));
+
+    // 损坏 CSR / 试图请求 CA 的 CSR 必须拒绝。
+    assert!(matches!(
+      issue_client_cert_from_csr(&ca_cert, &ca_key, "bad", "not a csr", not_before, not_after),
+      Err(ClientCertIssueError::InvalidCsr(_))
+    ));
+    let mut ca_req_params = CertificateParams::default();
+    ca_req_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    let ca_csr = ca_req_params
+      .serialize_request(&attacker_key)
+      .unwrap()
+      .pem()
+      .unwrap();
+    assert!(matches!(
+      issue_client_cert_from_csr(&ca_cert, &ca_key, "bad", &ca_csr, not_before, not_after),
+      Err(ClientCertIssueError::InvalidCsr(_))
+    ));
+    // 把 server 证书当作 CA 必须拒绝。
+    let server_pem = std::fs::read_to_string(dir.join("server.crt")).unwrap();
+    assert!(validate_ca_signer_pem(&server_pem, &ca_key).is_err());
+    assert!(validate_ca_signer_pem(&ca_cert, &ca_key).is_ok());
+    assert!(validate_ca_signer_pem(&ca_cert, "bad key").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  #[cfg(unix)]
+  fn gencert_private_keys_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+      "intrax-cert-perm-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+    ));
+    gencert_files(&dir).unwrap();
+    for name in ["ca.key", "server.key", "client.key", "token.txt"] {
+      let mode = std::fs::metadata(dir.join(name))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+      assert_eq!(mode, 0o600, "{name} mode={mode:o}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

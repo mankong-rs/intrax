@@ -1,13 +1,17 @@
 use intrax_core::config::{
   AccessConfig, AcmeChallengeType, AcmeConfig, AlertsConfig, AuthConfig, AuthMode,
   CookieSecureMode, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
-  DEFAULT_DATA_MUX_STREAMS, DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
-  DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DashboardRole, DashboardTokenConfig, DataMuxMode,
-  DnsProviderKind, FailbackMode, HealthHttpVersion, HealthMethod, HealthScheme, Http2Config,
-  Http3Config, IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy,
+  DEFAULT_DATA_MUX_STREAMS, DEFAULT_ENROLLMENT_CERT_VALIDITY_DAYS,
+  DEFAULT_ENROLLMENT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_ENROLLMENT_MAX_CONNECTIONS,
+  DEFAULT_ENROLLMENT_MAX_TOKENS, DEFAULT_ENROLLMENT_TOKEN_TTL_SECS,
+  DEFAULT_FAILOVER_AFTER_FAILURES, DEFAULT_FAILOVER_BACKOFF_MAX_SECS,
+  DEFAULT_LOCAL_DIAL_TIMEOUT_SECS, DEFAULT_ROTATION_CHECK_INTERVAL_SECS,
+  DEFAULT_ROTATION_RENEW_BEFORE_DAYS, DashboardRole, DashboardTokenConfig, DataMuxMode,
+  DnsProviderKind, EnrollmentConfig, FailbackMode, HealthHttpVersion, HealthMethod, HealthScheme,
+  Http2Config, Http3Config, IdentityBind, IdentityConfig, InspectorConfig, LbConfig, LbStrategy,
   LbTunnelHealthConfig, LimitsConfig, LinuxConfig, LinuxToggle, OidcConfig, Rfc2136Config,
-  Rfc2136TsigAlgorithm, ServerEndpoint, ShareConfig, TelemetryConfig, TraceContextMode,
-  TunnelAccessRule, UpstreamPoolConfig, UpstreamPoolToggle, UpstreamScheme,
+  Rfc2136TsigAlgorithm, RotationConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
+  TraceContextMode, TunnelAccessRule, UpstreamPoolConfig, UpstreamPoolToggle, UpstreamScheme,
 };
 use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
 use serde::Deserialize;
@@ -865,6 +869,8 @@ pub struct ServerToml {
   pub lb: LbToml,
   #[serde(default)]
   pub upstream_pool: UpstreamPoolToml,
+  #[serde(default)]
+  pub enrollment: EnrollmentToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -882,6 +888,89 @@ pub struct UpstreamPoolToml {
   pub max_lifetime_secs: Option<u64>,
   #[serde(default)]
   pub drain_timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub bind: Option<String>,
+  #[serde(default)]
+  pub port: Option<u16>,
+  #[serde(default)]
+  pub token_file: Option<String>,
+  #[serde(default)]
+  pub ca_key_path: Option<String>,
+  #[serde(default)]
+  pub cert_validity_days: Option<u32>,
+  #[serde(default)]
+  pub token_default_ttl_secs: Option<u64>,
+  #[serde(default)]
+  pub max_tokens: Option<usize>,
+  #[serde(default)]
+  pub max_connections: Option<usize>,
+  #[serde(default)]
+  pub handshake_timeout_secs: Option<u64>,
+}
+
+fn parse_enrollment(t: EnrollmentToml) -> Result<EnrollmentConfig, String> {
+  let d = EnrollmentConfig::default();
+  let cfg = EnrollmentConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    bind: t.bind.or(d.bind),
+    port: t.port.or(d.port),
+    token_file: t.token_file.or(d.token_file),
+    ca_key_path: t.ca_key_path.or(d.ca_key_path),
+    cert_validity_days: t
+      .cert_validity_days
+      .unwrap_or(DEFAULT_ENROLLMENT_CERT_VALIDITY_DAYS),
+    token_default_ttl_secs: t
+      .token_default_ttl_secs
+      .unwrap_or(DEFAULT_ENROLLMENT_TOKEN_TTL_SECS),
+    max_tokens: t.max_tokens.unwrap_or(DEFAULT_ENROLLMENT_MAX_TOKENS),
+    max_connections: t
+      .max_connections
+      .unwrap_or(DEFAULT_ENROLLMENT_MAX_CONNECTIONS),
+    handshake_timeout_secs: t
+      .handshake_timeout_secs
+      .unwrap_or(DEFAULT_ENROLLMENT_HANDSHAKE_TIMEOUT_SECS),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RotationToml {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub port: Option<u16>,
+  #[serde(default)]
+  pub server_name: Option<String>,
+  #[serde(default)]
+  pub renew_before_days: Option<u64>,
+  #[serde(default)]
+  pub check_interval_secs: Option<u64>,
+}
+
+fn parse_rotation(t: RotationToml) -> Result<RotationConfig, String> {
+  let d = RotationConfig::default();
+  let cfg = RotationConfig {
+    enabled: t.enabled.unwrap_or(d.enabled),
+    port: t.port.or(d.port),
+    server_name: t.server_name.or(d.server_name),
+    renew_before_days: t
+      .renew_before_days
+      .unwrap_or(DEFAULT_ROTATION_RENEW_BEFORE_DAYS),
+    check_interval_secs: t
+      .check_interval_secs
+      .unwrap_or(DEFAULT_ROTATION_CHECK_INTERVAL_SECS),
+  };
+  cfg.validate().map_err(|e| e.to_string())?;
+  Ok(cfg)
 }
 
 fn parse_upstream_pool(t: UpstreamPoolToml) -> Result<UpstreamPoolConfig, String> {
@@ -979,6 +1068,8 @@ pub struct ClientToml {
   pub telemetry: TelemetryToml,
   #[serde(default)]
   pub local_dial_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub rotation: RotationToml,
 }
 
 #[derive(Deserialize)]
@@ -1121,6 +1212,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     http3: parse_http3(t.http3)?,
     lb: parse_lb(t.lb)?,
     upstream_pool: parse_upstream_pool(t.upstream_pool)?,
+    enrollment: parse_enrollment(t.enrollment)?,
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -1232,6 +1324,7 @@ pub fn parse_client_toml(input: &str) -> Result<(ClientConfig, Transport), Strin
     local_dial_timeout_secs: t
       .local_dial_timeout_secs
       .unwrap_or(DEFAULT_LOCAL_DIAL_TIMEOUT_SECS),
+    rotation: parse_rotation(t.rotation)?,
   };
   config.validate().map_err(|e| e.to_string())?;
   Ok((config, transport))
@@ -2563,6 +2656,149 @@ public_port = 2222
     ] {
       let t = format!("{SERVER_TOML}\n{extra}");
       assert!(parse_server_toml(&t).is_err(), "expected error for {extra}");
+    }
+  }
+
+  #[test]
+  fn v015_parse_enrollment_and_rotation_config() {
+    let p = crate::config_file::toml_path_value;
+    let (def, _) = parse_server_toml(SERVER_TOML).unwrap();
+    assert!(!def.enrollment.enabled);
+    assert_eq!(def.enrollment.cert_validity_days, 90);
+    assert_eq!(def.enrollment.token_default_ttl_secs, 1800);
+    assert_eq!(def.enrollment.max_tokens, 1000);
+    assert_eq!(def.enrollment.max_connections, 64);
+    assert_eq!(def.enrollment.handshake_timeout_secs, 10);
+    let (cdef, _) = parse_client_toml(CLIENT_TOML).unwrap();
+    assert!(!cdef.rotation.enabled);
+    assert_eq!(cdef.rotation.renew_before_days, 14);
+    assert_eq!(cdef.rotation.check_interval_secs, 3600);
+
+    let root = if cfg!(windows) {
+      std::path::PathBuf::from(r"C:\Program Files\intrax test\data")
+    } else {
+      std::path::PathBuf::from("/tmp/intrax enrollment test")
+    };
+    let token_file = root.join("enrollment data.json");
+    let ca_key = root.join("certs").join("ca key.pem");
+    let registry = root.join("clients data.json");
+    let server_text = format!(
+      "{SERVER_TOML}\n[auth]\nmode = \"registry\"\nregistry_file = \"{}\"\n[enrollment]\nenabled = true\nbind = \"127.0.0.1\"\nport = 7443\ntoken_file = \"{}\"\nca_key_path = \"{}\"\ncert_validity_days = 30\ntoken_default_ttl_secs = 900\nmax_tokens = 50\nmax_connections = 8\nhandshake_timeout_secs = 5\n",
+      p(&registry),
+      p(&token_file),
+      p(&ca_key)
+    );
+    let (cfg, _) = parse_server_toml(&server_text).unwrap();
+    assert!(cfg.enrollment.enabled);
+    assert_eq!(cfg.enrollment.bind.as_deref(), Some("127.0.0.1"));
+    assert_eq!(cfg.enrollment.port, Some(7443));
+    assert_eq!(
+      cfg.enrollment.token_file.as_deref(),
+      Some(token_file.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+      cfg.enrollment.ca_key_path.as_deref(),
+      Some(ca_key.to_string_lossy().as_ref())
+    );
+    assert_eq!(cfg.enrollment.cert_validity_days, 30);
+    assert_eq!(cfg.enrollment.token_default_ttl_secs, 900);
+    assert_eq!(cfg.enrollment.max_tokens, 50);
+    assert_eq!(cfg.enrollment.max_connections, 8);
+    assert_eq!(cfg.enrollment.handshake_timeout_secs, 5);
+
+    let mut text = format!(
+      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"certs/server.crt\"\ntls_key_path = \"certs/server.key\"\nca_cert_path = \"certs/ca.crt\"\ntoken = \"secret\"\n[auth]\nmode = \"registry\"\nregistry_file = \"{}\"\n[enrollment]\nenabled = true\nport = 7443\ntoken_file = \"{}\"\nca_key_path = \"{}\"\n",
+      p(&registry),
+      p(&registry),
+      p(&ca_key)
+    );
+    assert!(parse_server_toml(&text).is_err(), "token=registry");
+    text = format!(
+      "bind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"certs/server.crt\"\ntls_key_path = \"certs/server.key\"\nca_cert_path = \"certs/ca.crt\"\ntoken = \"secret\"\n[auth]\nmode = \"registry\"\nregistry_file = \"{}\"\n[enrollment]\nenabled = true\nport = 7443\ntoken_file = \"{}\"\nca_key_path = \"{}\"\n",
+      p(&registry),
+      p(&ca_key),
+      p(&ca_key)
+    );
+    assert!(parse_server_toml(&text).is_err(), "token=ca_key");
+    for (label, extra) in [
+      (
+        "legacy auth",
+        "[enrollment]\nenabled = true\nport = 7443\ntoken_file = \"x\"\nca_key_path = \"y\"\n",
+      ),
+      (
+        "registry missing",
+        "[auth]\nmode = \"registry\"\n[enrollment]\nenabled = true\nport = 7443\ntoken_file = \"x\"\nca_key_path = \"y\"\n",
+      ),
+      (
+        "port conflict",
+        "[auth]\nmode = \"registry\"\nregistry_file = \"clients.json\"\n[enrollment]\nenabled = true\nport = 8443\ntoken_file = \"x\"\nca_key_path = \"y\"\n",
+      ),
+      (
+        "missing port",
+        "[auth]\nmode = \"registry\"\nregistry_file = \"clients.json\"\n[enrollment]\nenabled = true\ntoken_file = \"x\"\nca_key_path = \"y\"\n",
+      ),
+      (
+        "missing token_file",
+        "[auth]\nmode = \"registry\"\nregistry_file = \"clients.json\"\n[enrollment]\nenabled = true\nport = 7443\nca_key_path = \"y\"\n",
+      ),
+      (
+        "missing ca_key",
+        "[auth]\nmode = \"registry\"\nregistry_file = \"clients.json\"\n[enrollment]\nenabled = true\nport = 7443\ntoken_file = \"x\"\n",
+      ),
+      ("validity range", "[enrollment]\ncert_validity_days = 0\n"),
+      ("ttl range", "[enrollment]\ntoken_default_ttl_secs = 59\n"),
+      ("max tokens range", "[enrollment]\nmax_tokens = 0\n"),
+      ("max conns range", "[enrollment]\nmax_connections = 513\n"),
+      (
+        "timeout range",
+        "[enrollment]\nhandshake_timeout_secs = 61\n",
+      ),
+      ("empty bind", "[enrollment]\nbind = \"  \"\n"),
+      ("unknown field", "[enrollment]\nunknown = 1\n"),
+    ] {
+      let input = format!("{SERVER_TOML}\n{extra}");
+      assert!(
+        parse_server_toml(&input).is_err(),
+        "accepted {label}: {extra}"
+      );
+    }
+
+    let client_base = "server_addr = \"127.0.0.1\"\nserver_port = 7000\ntoken = \"secret\"\nclient_cert_path = \"c\"\nclient_key_path = \"k\"\nca_cert_path = \"ca\"\n";
+    let client_text = format!(
+      "{client_base}client_id = \"edge-a\"\n[[tunnels]]\ntype = \"tcp\"\nlocal_host = \"127.0.0.1\"\nlocal_port = 22\npublic_port = 2222\n[rotation]\nenabled = true\nport = 7443\nserver_name = \"enroll.example.com\"\nrenew_before_days = 30\ncheck_interval_secs = 600\n"
+    );
+    let (ccfg, _) = parse_client_toml(&client_text).unwrap();
+    assert!(ccfg.rotation.enabled);
+    assert_eq!(ccfg.rotation.port, Some(7443));
+    assert_eq!(
+      ccfg.rotation.server_name.as_deref(),
+      Some("enroll.example.com")
+    );
+    assert_eq!(ccfg.rotation.renew_before_days, 30);
+    assert_eq!(ccfg.rotation.check_interval_secs, 600);
+    for (label, extra) in [
+      (
+        "enabled no client_id",
+        "[rotation]\nenabled = true\nport = 7443\n",
+      ),
+      (
+        "enabled no port",
+        "client_id = \"a\"\n[rotation]\nenabled = true\n",
+      ),
+      ("port zero", "[rotation]\nport = 0\n"),
+      ("renew range", "[rotation]\nrenew_before_days = 0\n"),
+      ("interval range", "[rotation]\ncheck_interval_secs = 59\n"),
+      (
+        "bad server name",
+        "[rotation]\nserver_name = \"bad name\"\n",
+      ),
+      ("unknown field", "[rotation]\nfoo = 1\n"),
+    ] {
+      let input = format!("{client_base}\n{extra}");
+      assert!(
+        parse_client_toml(&input).is_err(),
+        "accepted {label}: {extra}"
+      );
     }
   }
 

@@ -9,6 +9,14 @@ use intrax_io::transport::Dialer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let args: Vec<String> = std::env::args().collect();
+  if args.get(1).map(String::as_str) == Some("enroll") {
+    handle_enroll_cli(&args[2..])?;
+    return Ok(());
+  }
+  if args.get(1).map(String::as_str) == Some("renew") {
+    handle_renew_cli(&args[2..])?;
+    return Ok(());
+  }
   if args.get(1).map(String::as_str) == Some("config") {
     if args.get(2).map(String::as_str) != Some("validate") {
       return Err(
@@ -40,6 +48,239 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let rt = tokio::runtime::Runtime::new()?;
   rt.block_on(run(config, state, config_path))
+}
+
+fn handle_enroll_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  use intrax_control::enrollment::{
+    enroll_client_via_tls, read_client_token_file, write_credential_files,
+    write_enrollment_client_config,
+  };
+
+  let mut server: Option<String> = None;
+  let mut enrollment_port: Option<u16> = None;
+  let mut ca_cert: Option<String> = None;
+  let mut client_id: Option<String> = None;
+  let mut token: Option<String> = None;
+  let mut token_file: Option<String> = None;
+  let mut out_dir: Option<String> = None;
+  let mut server_name: Option<String> = None;
+  let mut control_port: u16 = 7000;
+  let mut config_out: Option<String> = None;
+  let mut force = false;
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--server" => {
+        i += 1;
+        server = Some(args.get(i).ok_or("--server requires host")?.clone());
+      }
+      "--enrollment-port" => {
+        i += 1;
+        enrollment_port = Some(
+          args
+            .get(i)
+            .ok_or("--enrollment-port requires a port")?
+            .parse()
+            .map_err(|_| "--enrollment-port must be 1..=65535")?,
+        );
+      }
+      "--ca-cert" => {
+        i += 1;
+        ca_cert = Some(args.get(i).ok_or("--ca-cert requires a path")?.clone());
+      }
+      "--client-id" => {
+        i += 1;
+        client_id = Some(args.get(i).ok_or("--client-id requires a value")?.clone());
+      }
+      "--token" => {
+        i += 1;
+        token = Some(args.get(i).ok_or("--token requires a value")?.clone());
+      }
+      "--token-file" => {
+        i += 1;
+        token_file = Some(args.get(i).ok_or("--token-file requires a path")?.clone());
+      }
+      "--out-dir" => {
+        i += 1;
+        out_dir = Some(args.get(i).ok_or("--out-dir requires a path")?.clone());
+      }
+      "--server-name" => {
+        i += 1;
+        server_name = Some(args.get(i).ok_or("--server-name requires a value")?.clone());
+      }
+      "--control-port" => {
+        i += 1;
+        control_port = args
+          .get(i)
+          .ok_or("--control-port requires a port")?
+          .parse()
+          .map_err(|_| "--control-port must be 1..=65535")?;
+      }
+      "--config-out" => {
+        i += 1;
+        config_out = Some(args.get(i).ok_or("--config-out requires a path")?.clone());
+      }
+      "--force" => force = true,
+      other => return Err(format!("unknown enroll option {other}").into()),
+    }
+    i += 1;
+  }
+  let server = server.ok_or("usage: intrax-client enroll --server <host> --enrollment-port <port> --ca-cert <ca.crt> --client-id <id> --token <token>|--token-file <path> --out-dir <dir> [--server-name <name>] [--control-port 7000] [--config-out <client.toml>] [--force]")?;
+  let enrollment_port = enrollment_port.ok_or("--enrollment-port is required for enroll")?;
+  let ca_cert = ca_cert.ok_or("--ca-cert is required for enroll")?;
+  let client_id = client_id.ok_or("--client-id is required for enroll")?;
+  let out_dir = out_dir.ok_or("--out-dir is required for enroll")?;
+  let enrollment_token = if let Some(t) = token {
+    t.trim().to_string()
+  } else if let Some(path) = token_file {
+    read_client_token_file(Path::new(&path))?
+  } else if let Ok(t) = std::env::var("INTRAX_ENROLL_TOKEN") {
+    t.trim().to_string()
+  } else {
+    return Err(
+      "enrollment token required (--token, --token-file, or INTRAX_ENROLL_TOKEN env)".into(),
+    );
+  };
+  if enrollment_token.is_empty() || enrollment_token.chars().any(|c| c.is_whitespace()) {
+    return Err("enrollment token must be non-empty without whitespace".into());
+  }
+  // 预先检查目标文件，避免网络注册成功并消费一次性令牌后才发现无法落盘。
+  let out_path = Path::new(&out_dir);
+  if out_path.exists() && !out_path.is_dir() {
+    return Err(format!("--out-dir {out_dir} exists and is not a directory").into());
+  }
+  if !force {
+    for name in ["client.crt", "client.key", "client.token"] {
+      if out_path.join(name).exists() {
+        return Err(
+          format!("refusing to overwrite existing credential {name} in {out_dir} (use --force)")
+            .into(),
+        );
+      }
+    }
+    if let Some(path) = &config_out
+      && Path::new(path).exists()
+    {
+      return Err(format!("refusing to overwrite existing config {path} (use --force)").into());
+    }
+  }
+
+  let rt = tokio::runtime::Runtime::new()?;
+  let result = rt.block_on(enroll_client_via_tls(
+    &server,
+    enrollment_port,
+    server_name.as_deref(),
+    Path::new(&ca_cert),
+    &client_id,
+    &enrollment_token,
+  ))?;
+  let files = write_credential_files(
+    Path::new(&out_dir),
+    &result.cert_pem,
+    &result.key_pem,
+    &result.client_token,
+    force,
+  )?;
+  let config_path = if let Some(path) = config_out {
+    let p = Path::new(&path);
+    write_enrollment_client_config(
+      p,
+      &client_id,
+      &result.client_token,
+      &server,
+      control_port,
+      enrollment_port,
+      server_name.as_deref(),
+      Path::new(&ca_cert),
+      &files.cert_path,
+      &files.key_path,
+      force,
+    )?;
+    Some(p.to_path_buf())
+  } else {
+    None
+  };
+  println!("enrolled client {}", result.client_id);
+  println!("certificate: {}", files.cert_path.display());
+  println!("private key: {}", files.key_path.display());
+  println!("client token: {}", files.token_path.display());
+  if let Some(path) = config_path {
+    println!("config: {}", path.display());
+  }
+  println!(
+    "certificate validity: not_before={} not_after={}",
+    result.not_before, result.not_after
+  );
+  Ok(())
+}
+
+fn handle_renew_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  use intrax_control::enrollment::{renew_client_via_tls, replace_certificate_files};
+
+  let mut config_path = "client.toml".to_string();
+  let mut port_override: Option<u16> = None;
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => {
+        i += 1;
+        config_path = args.get(i).ok_or("--config requires a path")?.clone();
+      }
+      "--port" => {
+        i += 1;
+        port_override = Some(
+          args
+            .get(i)
+            .ok_or("--port requires a port")?
+            .parse()
+            .map_err(|_| "--port must be 1..=65535")?,
+        );
+      }
+      other => return Err(format!("unknown renew option {other}").into()),
+    }
+    i += 1;
+  }
+  let text = std::fs::read_to_string(&config_path)?;
+  let (cfg, _) = intrax_control::config_file::parse_client_toml(&text)?;
+  let port = port_override
+    .or(cfg.rotation.port)
+    .ok_or("rotation.port required in client.toml or --port")?;
+  let client_id = cfg
+    .client_id
+    .clone()
+    .ok_or("client_id required for certificate renewal")?;
+  let primary = cfg
+    .effective_servers()
+    .into_iter()
+    .next()
+    .ok_or("no server configured")?;
+  let token = token_for_config(&cfg, &primary);
+  if token.is_empty() {
+    return Err("client token required for certificate renewal".into());
+  }
+  let rt = tokio::runtime::Runtime::new()?;
+  let renewal = rt.block_on(renew_client_via_tls(
+    &primary.addr,
+    port,
+    cfg.rotation.server_name.as_deref(),
+    Path::new(&cfg.ca_cert_path),
+    Path::new(&cfg.client_cert_path),
+    Path::new(&cfg.client_key_path),
+    &client_id,
+    &token,
+  ))?;
+  replace_certificate_files(
+    Path::new(&cfg.client_cert_path),
+    Path::new(&cfg.client_key_path),
+    &renewal.cert_pem,
+    &renewal.key_pem,
+  )?;
+  println!("renewed client certificate for {client_id}");
+  println!(
+    "certificate validity: not_before={} not_after={}",
+    renewal.not_before, renewal.not_after
+  );
+  Ok(())
 }
 
 fn handle_config_validate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -113,6 +354,23 @@ fn check_client_config_files(cfg: &intrax_core::ClientConfig) -> Result<Vec<Stri
         "client private key {key} permissions are {:o} (recommended 0600)",
         mode
       ));
+    }
+  }
+  if cfg.rotation.enabled && !cfg.client_cert_path.is_empty() {
+    let info = intrax_io::cert::inspect_certificate("client", Path::new(&cfg.client_cert_path));
+    if info.error.is_none()
+      && !info.expired
+      && !info.expiring_soon
+      && let Some(not_after) = info.not_after
+    {
+      let remaining = not_after.saturating_sub(now_unix() as i64);
+      let threshold = (cfg.rotation.renew_before_days as i64).saturating_mul(86_400);
+      if remaining <= threshold {
+        warnings.push(format!(
+          "client certificate {} is due for rotation within {} days (renew_before_days={})",
+          cfg.client_cert_path, cfg.rotation.renew_before_days, cfg.rotation.renew_before_days
+        ));
+      }
     }
   }
   if !errors.is_empty() {
@@ -213,6 +471,7 @@ async fn run(
   );
   let shared_config = Arc::new(std::sync::RwLock::new(config.clone()));
   let token_handle = Arc::new(std::sync::RwLock::new(config.token.clone()));
+  let rotation_notify = Arc::new(tokio::sync::Notify::new());
   let client_auth = intrax_client_dashboard::auth_state_from_config(&config);
   let telemetry = {
     let st = state.clone();
@@ -280,6 +539,7 @@ async fn run(
     let h = handle.clone();
     let path = config_path.clone();
     let alert_d = alerts.clone();
+    let rotation_notify_hup = rotation_notify.clone();
     tokio::spawn(async move {
       while hup.recv().await.is_some() {
         let path = path.clone();
@@ -314,6 +574,7 @@ async fn run(
               next.data_mux_streams,
             );
             tracing::info!("client credentials reloaded via SIGHUP; reconnecting");
+            rotation_notify_hup.notify_waiters();
             h.reconnect();
           }
           Ok(Err(e)) => tracing::warn!("client credential reload failed (keeping old config): {e}"),
@@ -325,6 +586,14 @@ async fn run(
 
   state.set_linux_config(config.linux);
   tracing::info!("intrax-client connecting to {}", config.server_addr);
+  spawn_certificate_rotation_task(
+    state.clone(),
+    shared_config.clone(),
+    handle.clone(),
+    alerts.clone(),
+    rotation_notify.clone(),
+    shutdown_rx.clone(),
+  );
   let dialer = ReloadableDialer {
     config: shared_config.clone(),
     data_ktls_active,
@@ -464,6 +733,7 @@ fn reload_client_config(
   next.failover_after_failures = new.failover_after_failures;
   next.failover_backoff_max_secs = new.failover_backoff_max_secs;
   next.failback = new.failback;
+  next.rotation = new.rotation;
   let certs = intrax_io::cert::inspect_certificates(&[
     ("client", Path::new(&next.client_cert_path)),
     ("ca", Path::new(&next.ca_cert_path)),
@@ -528,6 +798,129 @@ impl Dialer for ReloadableDialer {
     inner.connect_control().await
   }
 }
+fn now_unix() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+fn token_for_config(cfg: &ClientConfig, server: &ServerEndpoint) -> String {
+  server
+    .token
+    .as_deref()
+    .filter(|t| !t.is_empty())
+    .unwrap_or(cfg.token.as_str())
+    .to_string()
+}
+
+fn spawn_certificate_rotation_task(
+  state: Arc<ClientState>,
+  shared_config: Arc<std::sync::RwLock<ClientConfig>>,
+  handle: intrax_control::client::ClientHandle,
+  alerts: Option<intrax_control::alerts::AlertDispatcher>,
+  notify: Arc<tokio::sync::Notify>,
+  mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+  tokio::spawn(async move {
+    loop {
+      if *shutdown.borrow() {
+        break;
+      }
+      let cfg = shared_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+      if cfg.rotation.enabled
+        && let Err(e) = maybe_rotate_certificate(&state, &cfg, &handle, alerts.as_ref()).await
+      {
+        tracing::warn!("client certificate auto-renewal failed: {e}");
+      }
+      let interval = std::time::Duration::from_secs(cfg.rotation.check_interval_secs.max(1));
+      tokio::select! {
+        _ = tokio::time::sleep(interval) => {}
+        _ = notify.notified() => {}
+        _ = shutdown.changed() => {
+          if *shutdown.borrow() { break; }
+        }
+      }
+    }
+  });
+}
+
+async fn maybe_rotate_certificate(
+  state: &Arc<ClientState>,
+  cfg: &ClientConfig,
+  handle: &intrax_control::client::ClientHandle,
+  alerts: Option<&intrax_control::alerts::AlertDispatcher>,
+) -> Result<(), String> {
+  use intrax_control::enrollment::{
+    certificate_needs_renewal, renew_client_via_tls, replace_certificate_files,
+  };
+  let port = cfg.rotation.port.ok_or("rotation.port is not configured")?;
+  let client_id = cfg
+    .client_id
+    .as_deref()
+    .ok_or("client_id required for certificate rotation")?;
+  let info = intrax_io::cert::inspect_certificate("client", Path::new(&cfg.client_cert_path));
+  let Some(not_after) = info.not_after else {
+    return Err(
+      info
+        .error
+        .unwrap_or_else(|| "client certificate validity unavailable".into()),
+    );
+  };
+  if !certificate_needs_renewal(not_after, now_unix(), cfg.rotation.renew_before_days) {
+    return Ok(());
+  }
+  let primary = cfg
+    .effective_servers()
+    .into_iter()
+    .next()
+    .ok_or("no server configured for certificate rotation")?;
+  let token = token_for_config(cfg, &primary);
+  if token.is_empty() {
+    return Err("client token required for certificate rotation".into());
+  }
+  tracing::info!(
+    "client certificate expires soon (not_after={not_after}); renewing via {}:{}",
+    primary.addr,
+    port
+  );
+  let renewal = renew_client_via_tls(
+    &primary.addr,
+    port,
+    cfg.rotation.server_name.as_deref(),
+    Path::new(&cfg.ca_cert_path),
+    Path::new(&cfg.client_cert_path),
+    Path::new(&cfg.client_key_path),
+    client_id,
+    &token,
+  )
+  .await?;
+  replace_certificate_files(
+    Path::new(&cfg.client_cert_path),
+    Path::new(&cfg.client_key_path),
+    &renewal.cert_pem,
+    &renewal.key_pem,
+  )?;
+  let certs = intrax_io::cert::inspect_certificates(&[
+    ("client", Path::new(&cfg.client_cert_path)),
+    ("ca", Path::new(&cfg.ca_cert_path)),
+  ]);
+  intrax_io::cert::log_certificate_warnings(&certs);
+  state.set_certificates(certs.clone());
+  if let Some(a) = alerts {
+    intrax_control::alerts::dispatch_certificate_alerts(Some(a), &certs, cfg.alerts.cert_warn_days);
+  }
+  tracing::info!(
+    "client certificate renewed (not_after={}); reconnecting",
+    renewal.not_after
+  );
+  handle.reconnect();
+  Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn build_linux_probe_detail(
   report: intrax_io::linux::probe::LinuxProbeReport,

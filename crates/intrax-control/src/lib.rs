@@ -9,6 +9,7 @@ pub mod client_auth;
 pub mod config_file;
 mod connect;
 pub mod dns_provider;
+pub mod enrollment;
 pub mod handshake;
 pub mod http;
 pub mod http2;

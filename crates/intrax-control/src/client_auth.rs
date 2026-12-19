@@ -191,7 +191,58 @@ pub struct ClientRecord {
   pub revoked_at: Option<u64>,
   #[serde(default)]
   pub allow_tunnels: Vec<TunnelAclRule>,
+  /// v0.15：Enrollment 签发/轮换的客户端证书到期时间（Unix 秒）；手工记录为 None。
+  #[serde(default)]
+  pub cert_not_after: Option<u64>,
 }
+
+/// v0.15：Enrollment 注册/轮换对注册表操作的结构化错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientEnrollError {
+  ClientExists,
+  ClientNotFound,
+  Disabled,
+  Revoked,
+  Expired,
+  TokenMismatch,
+  FingerprintMismatch,
+  Invalid(String),
+  Io(String),
+}
+
+impl ClientEnrollError {
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      Self::ClientExists => "client_exists",
+      Self::ClientNotFound => "client_not_found",
+      Self::Disabled => "disabled",
+      Self::Revoked => "revoked",
+      Self::Expired => "expired",
+      Self::TokenMismatch => "token_mismatch",
+      Self::FingerprintMismatch => "fingerprint_mismatch",
+      Self::Invalid(_) => "invalid",
+      Self::Io(_) => "registry_io",
+    }
+  }
+}
+
+impl std::fmt::Display for ClientEnrollError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::ClientExists => write!(f, "client already exists"),
+      Self::ClientNotFound => write!(f, "client not found"),
+      Self::Disabled => write!(f, "client disabled"),
+      Self::Revoked => write!(f, "client revoked"),
+      Self::Expired => write!(f, "client expired"),
+      Self::TokenMismatch => write!(f, "client token mismatch"),
+      Self::FingerprintMismatch => write!(f, "client certificate fingerprint mismatch"),
+      Self::Invalid(m) => write!(f, "{m}"),
+      Self::Io(m) => write!(f, "registry I/O error: {m}"),
+    }
+  }
+}
+
+impl std::error::Error for ClientEnrollError {}
 
 fn default_true() -> bool {
   true
@@ -546,6 +597,7 @@ pub fn add_client(
     expires_at,
     revoked_at: None,
     allow_tunnels,
+    cert_not_after: None,
   };
   mutate_file(path, |file| {
     if file.clients.iter().any(|c| c.client_id == client_id) {
@@ -605,6 +657,168 @@ pub fn bind_client_cert(
     rec.fingerprint_sha256 = Some(fp);
     Ok(rec.clone())
   })
+}
+
+/// v0.15：Enrollment 首次注册/替换已有客户端的输入。
+#[derive(Debug, Clone)]
+pub struct EnrollClientInput {
+  pub client_id: String,
+  pub fingerprint_sha256: String,
+  pub token: String,
+  pub cert_not_after: Option<u64>,
+  pub expires_at: Option<u64>,
+  /// None：新客户端为空 ACL，替换已有客户端时沿用旧 ACL；Some 覆盖。
+  pub allow_tunnels: Option<Vec<TunnelAclRule>>,
+  pub replace_existing: bool,
+}
+
+fn hash_new_client_token(token: &str) -> Result<(String, String), ClientEnrollError> {
+  if token.is_empty() || token.len() > 256 || token.chars().any(|c| c.is_whitespace()) {
+    return Err(ClientEnrollError::Invalid(
+      "client token must be 1..=256 non-space chars".into(),
+    ));
+  }
+  let salt = random_bytes(SALT_LEN).map_err(ClientEnrollError::Io)?;
+  let hash = hash_token(&salt, token);
+  Ok((hex_encode(&salt), hash))
+}
+
+/// v0.15：写入/替换客户端记录（含证书指纹与有效期）；不修改其他客户端。
+pub fn enroll_client(
+  path: &Path,
+  input: EnrollClientInput,
+  now: u64,
+) -> Result<ClientRecord, ClientEnrollError> {
+  validate_client_id(&input.client_id).map_err(|e| ClientEnrollError::Invalid(e.to_string()))?;
+  let fingerprint =
+    normalize_fingerprint(&input.fingerprint_sha256).map_err(ClientEnrollError::Invalid)?;
+  if let Some(rules) = &input.allow_tunnels {
+    for rule in rules {
+      rule.validate().map_err(ClientEnrollError::Invalid)?;
+    }
+  }
+  let (salt_hex, token_hash) = hash_new_client_token(&input.token)?;
+  let mut file = read_clients_file(path).map_err(ClientEnrollError::Io)?;
+  let record = if let Some(idx) = file
+    .clients
+    .iter()
+    .position(|c| c.client_id == input.client_id)
+  {
+    if !input.replace_existing {
+      return Err(ClientEnrollError::ClientExists);
+    }
+    let rec = &mut file.clients[idx];
+    rec.token_salt = salt_hex;
+    rec.token_hash = token_hash;
+    rec.fingerprint_sha256 = Some(fingerprint);
+    rec.cert_not_after = input.cert_not_after;
+    if let Some(allow) = input.allow_tunnels {
+      rec.allow_tunnels = allow;
+    }
+    if let Some(exp) = input.expires_at {
+      rec.expires_at = Some(exp);
+    }
+    rec.enabled = true;
+    rec.revoked_at = None;
+    rec.clone()
+  } else {
+    let rec = ClientRecord {
+      client_id: input.client_id,
+      token_hash,
+      token_salt: salt_hex,
+      fingerprint_sha256: Some(fingerprint),
+      enabled: true,
+      created_at: now,
+      expires_at: input.expires_at,
+      revoked_at: None,
+      allow_tunnels: input.allow_tunnels.unwrap_or_default(),
+      cert_not_after: input.cert_not_after,
+    };
+    file.clients.push(rec.clone());
+    rec
+  };
+  write_clients_file(path, &file).map_err(ClientEnrollError::Io)?;
+  Ok(record)
+}
+
+fn check_renew_record(
+  rec: &ClientRecord,
+  token: &str,
+  expected_fingerprint: &str,
+  now: u64,
+) -> Result<(), ClientEnrollError> {
+  if rec.revoked_at.is_some() {
+    return Err(ClientEnrollError::Revoked);
+  }
+  if !rec.enabled {
+    return Err(ClientEnrollError::Disabled);
+  }
+  if rec.expires_at.is_some_and(|exp| exp <= now) {
+    return Err(ClientEnrollError::Expired);
+  }
+  let salt = hex_decode(&rec.token_salt).ok_or(ClientEnrollError::TokenMismatch)?;
+  let computed = hash_token(&salt, token);
+  if !constant_time_eq(
+    computed.as_bytes(),
+    rec.token_hash.to_ascii_lowercase().as_bytes(),
+  ) {
+    return Err(ClientEnrollError::TokenMismatch);
+  }
+  let Some(current_fp) = rec.fingerprint_sha256.as_deref() else {
+    return Err(ClientEnrollError::FingerprintMismatch);
+  };
+  let current_fp =
+    normalize_fingerprint(current_fp).map_err(|_| ClientEnrollError::FingerprintMismatch)?;
+  let expected_fp = normalize_fingerprint(expected_fingerprint)
+    .map_err(|_| ClientEnrollError::FingerprintMismatch)?;
+  if !constant_time_eq(current_fp.as_bytes(), expected_fp.as_bytes()) {
+    return Err(ClientEnrollError::FingerprintMismatch);
+  }
+  Ok(())
+}
+
+/// v0.15：续期前校验（活跃状态 + token + 当前证书指纹），不写入。
+pub fn verify_client_renewal(
+  path: &Path,
+  client_id: &str,
+  token: &str,
+  expected_fingerprint: &str,
+  now: u64,
+) -> Result<ClientRecord, ClientEnrollError> {
+  let file = read_clients_file(path).map_err(ClientEnrollError::Io)?;
+  let rec = file
+    .clients
+    .iter()
+    .find(|c| c.client_id == client_id)
+    .ok_or(ClientEnrollError::ClientNotFound)?;
+  check_renew_record(rec, token, expected_fingerprint, now)?;
+  Ok(rec.clone())
+}
+
+/// v0.15：证书轮换校验（活跃状态 + token + 当前证书指纹）并原子更新指纹与到期时间。
+pub fn renew_client_cert(
+  path: &Path,
+  client_id: &str,
+  token: &str,
+  expected_fingerprint: &str,
+  new_fingerprint: &str,
+  cert_not_after: u64,
+  now: u64,
+) -> Result<ClientRecord, ClientEnrollError> {
+  let new_fp = normalize_fingerprint(new_fingerprint).map_err(ClientEnrollError::Invalid)?;
+  let mut file = read_clients_file(path).map_err(ClientEnrollError::Io)?;
+  let idx = file
+    .clients
+    .iter()
+    .position(|c| c.client_id == client_id)
+    .ok_or(ClientEnrollError::ClientNotFound)?;
+  check_renew_record(&file.clients[idx], token, expected_fingerprint, now)?;
+  let rec = &mut file.clients[idx];
+  rec.fingerprint_sha256 = Some(new_fp);
+  rec.cert_not_after = Some(cert_not_after);
+  let updated = rec.clone();
+  write_clients_file(path, &file).map_err(ClientEnrollError::Io)?;
+  Ok(updated)
 }
 
 #[cfg(test)]
@@ -730,6 +944,7 @@ mod tests {
       expires_at: None,
       revoked_at: None,
       allow_tunnels: vec![TunnelAclRule::parse("tcp:2222").unwrap()],
+      cert_not_after: None,
     };
     let mut spec = TunnelSpec {
       tunnel_type: TunnelType::Tcp,

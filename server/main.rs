@@ -57,6 +57,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     handle_share_cli(&args[2..])?;
     return Ok(());
   }
+  if args.len() >= 2 && args[1] == "enroll" {
+    handle_enroll_cli(&args[2..])?;
+    return Ok(());
+  }
   if args.len() >= 2 && args[1] == "backup" {
     let cfg_path = args
       .get(2)
@@ -228,10 +232,184 @@ fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<Stri
   if let Err(e) = intrax_control::alerts::read_webhook_secret(&cfg.alerts) {
     warnings.push(e);
   }
+  if cfg.enrollment.enabled {
+    let ca_key = cfg.enrollment.ca_key_path.as_deref().unwrap_or("");
+    if ca_key.trim().is_empty() {
+      errors.push("enrollment.ca_key_path is required when enrollment.enabled=true".into());
+    } else {
+      if let Err(e) = intrax_io::cert::check_ca_key_permissions(Path::new(ca_key)) {
+        errors.push(format!("enrollment CA key {ca_key}: {e}"));
+      }
+      if let Err(e) =
+        intrax_io::cert::validate_ca_signer_files(Path::new(&cfg.ca_cert_path), Path::new(ca_key))
+      {
+        errors.push(format!("enrollment CA signer: {e}"));
+      }
+    }
+    if let Some(token_file) = cfg.enrollment.token_file.as_deref() {
+      match intrax_control::enrollment::check_enrollment_token_file(Path::new(token_file)) {
+        Ok(Some(warning)) => warnings.push(warning),
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+      }
+    } else {
+      errors.push("enrollment.token_file is required when enrollment.enabled=true".into());
+    }
+  }
   if !errors.is_empty() {
     return Err(errors.join("; "));
   }
   Ok(warnings)
+}
+
+fn handle_enroll_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  use intrax_control::client_auth::{AuthRegistry, TunnelAclRule};
+  use intrax_control::enrollment::{EnrollmentService, NewEnrollmentToken};
+
+  let mut config_path = "server.toml".to_string();
+  let mut ttl_secs: Option<u64> = None;
+  let mut max_uses: Option<u32> = None;
+  let mut allow_tunnels: Option<Vec<TunnelAclRule>> = None;
+  let mut replace_existing = false;
+  let mut client_expires_at: Option<u64> = None;
+  let mut positional: Vec<String> = Vec::new();
+  let mut i = 0usize;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => {
+        i += 1;
+        config_path = args.get(i).ok_or("--config requires a path")?.clone();
+      }
+      "--ttl-secs" => {
+        i += 1;
+        let raw = args.get(i).ok_or("--ttl-secs requires seconds")?;
+        ttl_secs = Some(
+          raw
+            .parse()
+            .map_err(|_| "--ttl-secs must be a positive integer")?,
+        );
+      }
+      "--max-uses" => {
+        i += 1;
+        let raw = args.get(i).ok_or("--max-uses requires a value")?;
+        max_uses = Some(
+          raw
+            .parse()
+            .map_err(|_| "--max-uses must be a positive integer")?,
+        );
+      }
+      "--allow" => {
+        i += 1;
+        let raw = args.get(i).ok_or("--allow requires type:value")?;
+        let rule = TunnelAclRule::parse(raw)?;
+        allow_tunnels.get_or_insert_with(Vec::new).push(rule);
+      }
+      "--replace" => replace_existing = true,
+      "--client-expires-at" => {
+        i += 1;
+        let raw = args
+          .get(i)
+          .ok_or("--client-expires-at requires unix seconds")?;
+        client_expires_at = Some(
+          raw
+            .parse()
+            .map_err(|_| "--client-expires-at must be a Unix timestamp")?,
+        );
+      }
+      other if other.starts_with("--") => {
+        return Err(format!("unknown enroll option {other}").into());
+      }
+      other => positional.push(other.to_string()),
+    }
+    i += 1;
+  }
+  let text = std::fs::read_to_string(&config_path)?;
+  let (cfg, _) = intrax_control::config_file::parse_server_toml(&text)?;
+  if !cfg.enrollment.enabled {
+    return Err("enrollment is not enabled in config (set [enrollment] enabled=true)".into());
+  }
+  let registry_path = cfg
+    .auth
+    .registry_file
+    .as_deref()
+    .ok_or("server: auth.registry_file required for enrollment")?;
+  let registry = AuthRegistry::open(registry_path)?;
+  let audit = match &cfg.audit_log {
+    Some(path) => Some(intrax_control::audit::AuditLog::open_with_rotation(
+      path,
+      None,
+      cfg.audit_max_bytes,
+      cfg.audit_max_files,
+    )?),
+    None => None,
+  };
+  let svc = EnrollmentService::new(
+    &cfg.enrollment,
+    &cfg.bind,
+    &cfg.ca_cert_path,
+    &cfg.tls_cert_path,
+    &cfg.tls_key_path,
+    registry,
+    audit,
+  )?;
+  let now = now_unix();
+  match positional.first().map(String::as_str) {
+    Some("create") => {
+      let client_id = positional
+        .get(1)
+        .ok_or("usage: intrax-server enroll create <client_id> [--ttl-secs N] [--max-uses N] [--allow type:value ...] [--replace] [--client-expires-at TS]")?
+        .clone();
+      let input = NewEnrollmentToken {
+        client_id,
+        ttl_secs,
+        max_uses,
+        allow_tunnels,
+        replace_existing,
+        client_expires_at,
+      };
+      let (token, view) = svc.create_token(&input, "cli", now)?;
+      println!(
+        "enrollment token {} created for {} (shown once):",
+        view.id, view.client_id
+      );
+      println!("{token}");
+      println!(
+        "expires_at={} max_uses={} replace_existing={} status={}",
+        view.expires_at, view.max_uses, view.replace_existing, view.status
+      );
+    }
+    Some("list") => {
+      let tokens = svc.list_tokens(now)?;
+      if tokens.is_empty() {
+        println!("no enrollment tokens");
+      } else {
+        println!(
+          "{:<12} {:<24} {:<10} {:<12} {:<8} {:<8} replace",
+          "id", "client_id", "status", "expires_at", "uses", "max_uses"
+        );
+        for t in tokens {
+          println!(
+            "{:<12} {:<24} {:<10} {:<12} {:<8} {:<8} {}",
+            t.id, t.client_id, t.status, t.expires_at, t.used_count, t.max_uses, t.replace_existing
+          );
+        }
+      }
+    }
+    Some("revoke") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server enroll revoke <token_id>")?;
+      let view = svc.revoke_token(id, "cli", now)?;
+      println!("enrollment token {} revoked", view.id);
+    }
+    _ => {
+      return Err(
+        "usage: intrax-server enroll [--config server.toml] create <client_id> [--ttl-secs N] [--max-uses N] [--allow type:value ...] [--replace] [--client-expires-at TS] | list | revoke <token_id>"
+          .into(),
+      );
+    }
+  }
+  Ok(())
 }
 
 fn handle_client_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -759,10 +937,14 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_observability(audit.clone(), alerts.clone());
   let lb_telemetry_core: Arc<std::sync::OnceLock<intrax_control::server::ServerCore>> =
     Arc::new(std::sync::OnceLock::new());
+  let enrollment_telemetry_core: Arc<
+    std::sync::OnceLock<Arc<intrax_control::enrollment::EnrollmentService>>,
+  > = Arc::new(std::sync::OnceLock::new());
   let telemetry = {
     let rt_metrics = runtime_metrics.clone();
     let registry = metrics.clone();
     let lb_tel_core = lb_telemetry_core.clone();
+    let enrollment_tel_core = enrollment_telemetry_core.clone();
     let acme_for_tel = acme_status.clone();
     let inspector_for_tel = inspector.clone();
     let shares_for_tel = share_service.clone();
@@ -786,6 +968,12 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         &shares_for_tel.status_snapshot(now_unix()),
       ));
       out.extend(intrax_control::telemetry::oidc_metrics(&oidc_for_tel));
+      if let Some(enrollment) = enrollment_tel_core.get() {
+        out.extend(intrax_control::telemetry::enrollment_metrics(
+          enrollment,
+          now_unix(),
+        ));
+      }
       if let Some(core) = lb_tel_core.get() {
         out.extend(core.lb_otlp_metrics(now_unix()));
         out.extend(core.http3_otlp_metrics());
@@ -1004,6 +1192,36 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     data_enabled: data_tls_enabled,
   });
   runtime.set_server_core(server.core_handle());
+  let enrollment_service = if dashboard_config.enrollment.enabled {
+    let core = server.core_handle();
+    let registry = core
+      .auth_registry_handle()
+      .ok_or("server: auth registry required for enrollment")?;
+    let core_for_replace = core.clone();
+    let handle = tokio::runtime::Handle::current();
+    let svc = intrax_control::enrollment::EnrollmentService::new(
+      &dashboard_config.enrollment,
+      &dashboard_config.bind,
+      &dashboard_config.ca_cert_path,
+      &dashboard_config.tls_cert_path,
+      &dashboard_config.tls_key_path,
+      registry,
+      audit.clone(),
+    )?
+    .with_on_replace(move |client_id| {
+      let core = core_for_replace.clone();
+      let cid = client_id.to_string();
+      handle.spawn(async move {
+        core.kick_client_sessions(&cid, "client re-enrolled").await;
+      });
+    });
+    let svc = Arc::new(svc);
+    let _task = svc.bind_listener(shutdown_rx.clone()).await?;
+    let _ = enrollment_telemetry_core.set(svc.clone());
+    Some(svc)
+  } else {
+    None
+  };
   let acme_challenges = server.acme_challenges();
   if let Some(status) = acme_status.clone() {
     let rt = runtime.clone();
@@ -1044,6 +1262,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       shares: Some(share_service.clone()),
       inspector: Some(inspector.clone()),
       oidc: Some(oidc_service.clone()),
+      enrollment: enrollment_service.clone(),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -1378,6 +1597,124 @@ mod cli_tests {
       ])
       .is_ok()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn enroll_cli_create_list_revoke_and_check_files() {
+    let dir = temp_dir("enroll-cli");
+    let certs = dir.join("certs");
+    intrax_io::cert::gencert_files(&certs).unwrap();
+    let registry = dir.join("clients.json");
+    let token_file = dir.join("enrollment.json");
+    let cfg_path = dir.join("server.toml");
+    let valid = format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"{}\"\ntls_key_path = \"{}\"\nca_cert_path = \"{}\"\ntoken = \"secret\"\n[auth]\nmode = \"registry\"\nregistry_file = \"{}\"\n[enrollment]\nenabled = true\nbind = \"127.0.0.1\"\nport = 7443\ntoken_file = \"{}\"\nca_key_path = \"{}\"\ncert_validity_days = 30\ntoken_default_ttl_secs = 900\nmax_tokens = 10\nmax_connections = 4\nhandshake_timeout_secs = 5\n",
+      intrax_control::config_file::toml_path_value(&certs.join("server.crt")),
+      intrax_control::config_file::toml_path_value(&certs.join("server.key")),
+      intrax_control::config_file::toml_path_value(&certs.join("ca.crt")),
+      intrax_control::config_file::toml_path_value(&registry),
+      intrax_control::config_file::toml_path_value(&token_file),
+      intrax_control::config_file::toml_path_value(&certs.join("ca.key")),
+    );
+    std::fs::write(&cfg_path, &valid).unwrap();
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    assert!(
+      handle_config_validate(&["--config".into(), cfg_s.clone(), "--check-files".into()]).is_ok()
+    );
+
+    handle_enroll_cli(&[
+      "--config".into(),
+      cfg_s.clone(),
+      "create".into(),
+      "edge-cli".into(),
+      "--ttl-secs".into(),
+      "600".into(),
+      "--max-uses".into(),
+      "2".into(),
+      "--allow".into(),
+      "tcp:2222".into(),
+      "--replace".into(),
+    ])
+    .unwrap();
+    let tokens = intrax_control::enrollment::list_enrollment_tokens(&token_file).unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].client_id, "edge-cli");
+    assert_eq!(tokens[0].max_uses, 2);
+    assert!(tokens[0].replace_existing);
+    assert_eq!(tokens[0].allow_tunnels.as_ref().unwrap().len(), 1);
+    let id = tokens[0].id.clone();
+    handle_enroll_cli(&["--config".into(), cfg_s.clone(), "list".into()]).unwrap();
+    handle_enroll_cli(&[
+      "--config".into(),
+      cfg_s.clone(),
+      "revoke".into(),
+      id.clone(),
+    ])
+    .unwrap();
+    let tokens = intrax_control::enrollment::list_enrollment_tokens(&token_file).unwrap();
+    assert_eq!(tokens[0].id, id);
+    assert_eq!(
+      tokens[0].status_at(intrax_control::state::now_unix()),
+      "revoked"
+    );
+    assert!(
+      handle_enroll_cli(&[
+        "--config".into(),
+        cfg_s.clone(),
+        "revoke".into(),
+        "ffffffffffff".into()
+      ])
+      .is_err()
+    );
+
+    // token_file 父目录不存在：--check-files 必须报错
+    let missing = dir.join("missing-dir").join("enrollment.json");
+    let bad_cfg = valid.replace(
+      &intrax_control::config_file::toml_path_value(&token_file),
+      &intrax_control::config_file::toml_path_value(&missing),
+    );
+    let bad_path = dir.join("bad.toml");
+    std::fs::write(&bad_path, bad_cfg).unwrap();
+    assert!(
+      handle_config_validate(&[
+        "--config".into(),
+        bad_path.to_string_lossy().into_owned(),
+        "--check-files".into()
+      ])
+      .is_err()
+    );
+
+    // 未启用 enrollment 时 CLI 拒绝执行
+    let disabled_cfg = valid.replace("enabled = true", "enabled = false");
+    let disabled_path = dir.join("disabled.toml");
+    std::fs::write(&disabled_path, disabled_cfg).unwrap();
+    assert!(
+      handle_enroll_cli(&[
+        "--config".into(),
+        disabled_path.to_string_lossy().into_owned(),
+        "list".into()
+      ])
+      .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      // 过宽的 CA key 权限必须使 --check-files 失败
+      let ca_key = certs.join("ca.key");
+      std::fs::set_permissions(&ca_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+      assert!(
+        handle_config_validate(&["--config".into(), cfg_s.clone(), "--check-files".into()])
+          .is_err()
+      );
+      std::fs::set_permissions(&ca_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+      // token_file 过宽权限产生 warning 但校验通过（输出到 stderr）
+      std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+      assert!(
+        handle_config_validate(&["--config".into(), cfg_s.clone(), "--check-files".into()]).is_ok()
+      );
+    }
     let _ = std::fs::remove_dir_all(&dir);
   }
 }
