@@ -193,8 +193,8 @@ const ENROLLMENT_TOKEN_FIXTURE = {
   revoked_at: null,
   status: "active",
   replace_existing: false,
-  allow_tunnels: [],
-  client_expires_at: null,
+  allow_tunnels: [{ tunnel_type: "tcp", public_ports: [2222], domain_suffix: null }],
+  client_expires_at: 4102444800,
 };
 
 function openTab(name: string) {
@@ -248,6 +248,9 @@ describe("v0.15 enrollment tokens and certificate expiry UI", () => {
     openTab("注册令牌");
     expect(await screen.findByText("a1b2c3d4e5f6")).toBeInTheDocument();
     expect(await screen.findByText("可用")).toBeInTheDocument();
+    expect(await screen.findByText("tcp:2222")).toBeInTheDocument();
+    expect(screen.getByText("允许隧道")).toBeInTheDocument();
+    expect(screen.getByText("凭据过期")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("客户端 ID"), {
       target: { value: "office-nas" },
     });
@@ -375,6 +378,8 @@ describe("v0.15 enrollment tokens and certificate expiry UI", () => {
     expect(await screen.findByText("正常")).toBeInTheDocument();
     expect(await screen.findByText("即将到期")).toBeInTheDocument();
     expect(await screen.findByText("已过期")).toBeInTheDocument();
+    expect(await screen.findByText("剩余 10 天")).toBeInTheDocument();
+    expect(await screen.findByText("剩余 60 天")).toBeInTheDocument();
     expect(screen.getByText("证书到期")).toBeInTheDocument();
     expect(screen.getByText("manual-client")).toBeInTheDocument();
     unmount();

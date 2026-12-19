@@ -369,6 +369,18 @@ export interface Http3Status {
   handshake_failures: number;
 }
 
+export interface RotationStatus {
+  enabled: boolean;
+  port?: number | null;
+  server_name?: string | null;
+  renew_before_days: number;
+  check_interval_secs: number;
+  last_check_at?: number | null;
+  last_success_at?: number | null;
+  last_error?: string | null;
+  last_cert_not_after?: number | null;
+}
+
 export interface EnrollmentSummary {
   enabled: boolean;
   port?: number | null;
@@ -402,6 +414,7 @@ export interface SystemInfo {
   oidc?: OidcStatus | null;
   http3?: Http3Status | null;
   enrollment?: EnrollmentSummary | null;
+  rotation?: RotationStatus | null;
 }
 
 export function fetchSystem(): Promise<SystemInfo> {

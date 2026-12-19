@@ -471,6 +471,13 @@ function RegistryPanel({ canWrite }: { canWrite: boolean }) {
                                 {t("clients.certValid")}
                               </Badge>
                             )}
+                            {certRemaining != null && certRemaining > 0 ? (
+                              <span className="text-[11px] text-muted-foreground">
+                                {t("clients.certRemainingDays", {
+                                  days: Math.ceil(certRemaining / 86_400),
+                                })}
+                              </span>
+                            ) : null}
                           </div>
                         )}
                       </TableCell>
@@ -569,6 +576,7 @@ function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [oneTime, setOneTime] = useState<{ id: string; token: string } | null>(null);
+  const [copied, setCopied] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const { t } = useI18n();
 
@@ -590,6 +598,7 @@ function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
   const onCreate = async () => {
     setActionError(null);
     setOneTime(null);
+    setCopied(false);
     if (!clientId.trim()) {
       setActionError(t("clients.clientIdRequired"));
       return;
@@ -642,6 +651,7 @@ function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
         client_expires_at,
       });
       setOneTime({ id: out.record.client_id, token: out.token });
+      setCopied(false);
       setClientId("");
       setTtlSecs("");
       setMaxUses("");
@@ -699,11 +709,25 @@ function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void navigator.clipboard?.writeText(oneTime.token)}
+                onClick={() => {
+                  const clip = navigator.clipboard;
+                  if (!clip) return;
+                  void clip
+                    .writeText(oneTime.token)
+                    .then(() => setCopied(true))
+                    .catch(() => {});
+                }}
               >
-                {t("common.copy")}
+                {copied ? t("clients.enrollmentCopied") : t("common.copy")}
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setOneTime(null)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setOneTime(null);
+                  setCopied(false);
+                }}
+              >
                 {t("common.close")}
               </Button>
             </div>
@@ -808,6 +832,8 @@ function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
                   <TableHead>{t("clients.enrollmentColStatus")}</TableHead>
                   <TableHead>{t("clients.enrollmentColExpires")}</TableHead>
                   <TableHead>{t("clients.enrollmentColUses")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColAllow")}</TableHead>
+                  <TableHead>{t("clients.enrollmentColClientExpires")}</TableHead>
                   <TableHead>{t("clients.enrollmentColReplace")}</TableHead>
                   <TableHead>{t("common.actions")}</TableHead>
                 </TableRow>
@@ -835,6 +861,16 @@ function EnrollmentTokensPanel({ canWrite }: { canWrite: boolean }) {
                     </TableCell>
                     <TableCell className="font-mono text-xs">
                       {tok.used_count} / {tok.max_uses}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {tok.allow_tunnels && tok.allow_tunnels.length > 0
+                        ? tok.allow_tunnels.map(formatAllowRule).join("; ")
+                        : "*"}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {tok.client_expires_at
+                        ? new Date(tok.client_expires_at * 1000).toLocaleString()
+                        : "—"}
                     </TableCell>
                     <TableCell className="text-xs">
                       {tok.replace_existing ? t("common.yes") : t("common.no")}

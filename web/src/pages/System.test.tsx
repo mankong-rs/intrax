@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EnrollmentCard } from "@/components/system-panels";
+import { EnrollmentCard, RotationCard } from "@/components/system-panels";
 import { System } from "./System";
 import { useAppStore } from "@/store/app";
 
@@ -406,5 +406,87 @@ describe("v0.15 Enrollment system card", () => {
 
     render(<EnrollmentCard enrollment={null} />);
     expect(screen.getByText("当前后端未提供客户端接入状态（旧版本 API）。")).toBeInTheDocument();
+  });
+});
+
+describe("v0.15.1 client rotation visibility", () => {
+  it("renders rotation config, timestamps, error and empty state", () => {
+    const { unmount } = render(
+      <RotationCard
+        rotation={{
+          enabled: true,
+          port: 7443,
+          server_name: "localhost",
+          renew_before_days: 14,
+          check_interval_secs: 600,
+          last_check_at: 100,
+          last_success_at: 200,
+          last_cert_not_after: 1900000000,
+          last_error: "connect refused",
+        }}
+      />,
+    );
+    expect(screen.getByText("客户端证书自动轮换")).toBeInTheDocument();
+    expect(screen.getByText("已启用")).toBeInTheDocument();
+    expect(screen.getByText("7443")).toBeInTheDocument();
+    expect(screen.getByText("14 天")).toBeInTheDocument();
+    expect(screen.getByText("600s")).toBeInTheDocument();
+    expect(screen.getByText("localhost")).toBeInTheDocument();
+    expect(screen.getByText("最近检查")).toBeInTheDocument();
+    expect(screen.getByText("最近续期成功")).toBeInTheDocument();
+    expect(screen.getByText(/connect refused/)).toBeInTheDocument();
+    unmount();
+
+    const { container } = render(<RotationCard rotation={null} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders rotation card on client system page without server enrollment card", async () => {
+    useAppStore.setState({
+      role: "client",
+      meta: { role: "client", version: "0.15.1", protocol_version: "1.4" },
+      principal: { name: "client-admin", role: "admin" },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        build: {
+          version: "0.15.1",
+          protocol_version: "1.4",
+          git_sha: "abc1234",
+          target: "x86_64-unknown-linux-gnu",
+          os: "linux",
+          arch: "x86_64",
+          profile: "release",
+          features: ["quic"],
+        },
+        config: {
+          config_path: "/tmp/client.toml",
+          client_id: "office-nas",
+          server_addr: "127.0.0.1",
+          server_port: 7000,
+          transport: "tcp",
+          dashboard_bind: "127.0.0.1",
+          dashboard_port: 7600,
+          tunnels: 1,
+          linux: { ktls: "off", zero_copy: "off" },
+        },
+        rotation: {
+          enabled: true,
+          port: 7443,
+          server_name: "localhost",
+          renew_before_days: 14,
+          check_interval_secs: 3600,
+          last_check_at: 1790000000,
+          last_success_at: 1790000000,
+          last_error: null,
+          last_cert_not_after: 1800000000,
+        },
+      }),
+    );
+    const { unmount } = render(<System />);
+    expect(await screen.findByText("客户端证书自动轮换")).toBeInTheDocument();
+    expect(await screen.findByText("7443")).toBeInTheDocument();
+    expect(screen.queryByText("客户端接入（Enrollment）")).not.toBeInTheDocument();
+    unmount();
   });
 });

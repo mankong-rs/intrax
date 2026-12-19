@@ -17,6 +17,7 @@ import type {
   BuildInfo,
   EnrollmentSummary,
   InspectorStatus,
+  RotationStatus,
   OidcStatus,
   Http3Status,
   CertificateInfo,
@@ -929,6 +930,57 @@ export function EnrollmentCard({ enrollment }: { enrollment?: EnrollmentSummary 
           label={t("system.enrollment.clientsExpiring")}
           value={String(enrollment.clients_expiring_soon)}
         />
+      </CardContent>
+    </Card>
+  );
+}
+
+function formatTs(ts?: number | null): string {
+  return ts != null ? new Date(ts * 1000).toLocaleString() : "—";
+}
+
+export function RotationCard({ rotation }: { rotation?: RotationStatus | null }) {
+  const { t } = useI18n();
+  if (!rotation) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>{t("system.rotation.title")}</CardTitle>
+          <Badge variant="outline" className={rotation.enabled ? OK : undefined}>
+            {rotation.enabled ? t("common.enabled") : t("common.disabled")}
+          </Badge>
+        </div>
+        <CardDescription>{t("system.rotation.desc")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <Field
+          label={t("system.rotation.port")}
+          value={rotation.port != null ? String(rotation.port) : "—"}
+        />
+        <Field
+          label={t("system.rotation.renewBefore")}
+          value={t("system.rotation.daysValue", { days: rotation.renew_before_days })}
+        />
+        <Field
+          label={t("system.rotation.checkInterval")}
+          value={`${rotation.check_interval_secs}s`}
+        />
+        <Field label={t("system.rotation.serverName")} value={rotation.server_name ?? "—"} />
+        <Field label={t("system.rotation.lastCheck")} value={formatTs(rotation.last_check_at)} />
+        <Field
+          label={t("system.rotation.lastSuccess")}
+          value={formatTs(rotation.last_success_at)}
+        />
+        <Field
+          label={t("system.rotation.certNotAfter")}
+          value={formatTs(rotation.last_cert_not_after)}
+        />
+        {rotation.last_error ? (
+          <div className="col-span-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 font-mono text-xs text-destructive md:col-span-4">
+            {t("system.rotation.lastError")}: {rotation.last_error}
+          </div>
+        ) : null}
       </CardContent>
     </Card>
   );

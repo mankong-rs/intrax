@@ -155,6 +155,17 @@ describe("v0.15 enrollment API and system/clients fields", () => {
             clients_with_cert: 3,
             clients_expiring_soon: 1,
           },
+          rotation: {
+            enabled: true,
+            port: 7443,
+            server_name: "localhost",
+            renew_before_days: 14,
+            check_interval_secs: 600,
+            last_check_at: 100,
+            last_success_at: 120,
+            last_error: null,
+            last_cert_not_after: 1900000000,
+          },
         });
       }
       if (url === "/api/v1/clients") {
@@ -179,6 +190,13 @@ describe("v0.15 enrollment API and system/clients fields", () => {
       total_tokens: 5,
       clients_with_cert: 3,
       clients_expiring_soon: 1,
+    });
+    expect(system.rotation).toMatchObject({
+      enabled: true,
+      port: 7443,
+      server_name: "localhost",
+      renew_before_days: 14,
+      last_success_at: 120,
     });
     const clients = await fetchRegistryClients();
     expect(clients[0].cert_not_after).toBe(1234567890);

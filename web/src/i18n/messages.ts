@@ -276,6 +276,19 @@ const en = {
   "system.enrollment.clientsWithCert": "Clients with cert",
   "system.enrollment.clientsExpiring": "Expiring soon",
 
+  "system.rotation.title": "Client certificate rotation",
+  "system.rotation.desc":
+    "Automatic mTLS certificate renewal from [rotation] (renew before expiry, atomic file replacement, reconnect).",
+  "system.rotation.port": "Enrollment port",
+  "system.rotation.renewBefore": "Renew before",
+  "system.rotation.daysValue": "{days} days",
+  "system.rotation.checkInterval": "Check interval",
+  "system.rotation.serverName": "Server name",
+  "system.rotation.lastCheck": "Last check",
+  "system.rotation.lastSuccess": "Last successful renewal",
+  "system.rotation.certNotAfter": "Certificate expires",
+  "system.rotation.lastError": "Last error",
+
   "system.servers.title": "Multi-server & failover",
   "system.servers.desc":
     "Tried in ascending priority order; switches automatically after consecutive failures reach the threshold; active marks the selected server.",
@@ -523,6 +536,10 @@ const en = {
   "clients.bindAria": "Bind fingerprint",
   "clients.tabEnrollment": "Enrollment tokens",
   "clients.colCertExpires": "cert_not_after",
+  "clients.certRemainingDays": "{days} days left",
+  "clients.enrollmentColAllow": "allow_tunnels",
+  "clients.enrollmentColClientExpires": "client_expires_at",
+  "clients.enrollmentCopied": "Token copied",
   "clients.certValid": "valid",
   "clients.certExpiringSoon": "expiring soon",
   "clients.certExpired": "expired",
@@ -1060,6 +1077,19 @@ const zhCN: Record<MessageKey, string> = {
   "system.enrollment.clientsWithCert": "已签发证书客户端",
   "system.enrollment.clientsExpiring": "即将到期客户端",
 
+  "system.rotation.title": "客户端证书自动轮换",
+  "system.rotation.desc":
+    "来自 [rotation] 的自动 mTLS 证书续期（临期前续期、原子替换文件并重连）。",
+  "system.rotation.port": "注册端口",
+  "system.rotation.renewBefore": "提前续期阈值",
+  "system.rotation.daysValue": "{days} 天",
+  "system.rotation.checkInterval": "检查周期",
+  "system.rotation.serverName": "服务端名称",
+  "system.rotation.lastCheck": "最近检查",
+  "system.rotation.lastSuccess": "最近续期成功",
+  "system.rotation.certNotAfter": "证书到期时间",
+  "system.rotation.lastError": "最近错误",
+
   "system.servers.title": "多服务端与故障转移",
   "system.servers.desc":
     "按 priority 升序尝试，连续失败达到阈值自动切换；active 表示当前选中服务端。",
@@ -1298,6 +1328,10 @@ const zhCN: Record<MessageKey, string> = {
   "clients.bindAria": "绑定指纹",
   "clients.tabEnrollment": "注册令牌",
   "clients.colCertExpires": "证书到期",
+  "clients.certRemainingDays": "剩余 {days} 天",
+  "clients.enrollmentColAllow": "允许隧道",
+  "clients.enrollmentColClientExpires": "凭据过期",
+  "clients.enrollmentCopied": "令牌已复制",
   "clients.certValid": "正常",
   "clients.certExpiringSoon": "即将到期",
   "clients.certExpired": "已过期",

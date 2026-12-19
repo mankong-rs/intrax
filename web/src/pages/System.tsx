@@ -16,6 +16,7 @@ import {
   MuxCard,
   OidcCard,
   PeerCard,
+  RotationCard,
   ServersCard,
   StorageCard,
   TelemetryCard,
@@ -156,8 +157,9 @@ export function System() {
         <TelemetryCard telemetry={data.telemetry} />
         <InspectorCard inspector={data.inspector} />
         <OidcCard oidc={data.oidc} />
-        <EnrollmentCard enrollment={data.enrollment} />
+        {role === "server" ? <EnrollmentCard enrollment={data.enrollment} /> : null}
       </div>
+      <RotationCard rotation={data.rotation} />
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CertificateCard certificates={data.certificates} />
         <StorageCard storage={data.storage} />
