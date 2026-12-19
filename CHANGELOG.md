@@ -4,13 +4,14 @@
 
 ## v0.16.2（2026-12-20）
 
-v0.16.1 补丁：修复配置 `dashboard_token` 后浏览器首屏没有 token 输入入口的问题（线协议仍 v1.4；后端鉴权与默认值不变）：
+v0.16.1 补丁：修复面板 `dashboard_token` 首屏无输入入口，以及 HTTP 隧道请求结束时客户端日志刷 `relay failed` WARN 的问题（线协议仍 v1.4；配置默认值不变）：
 
 - **前端 token 引导**：将启动 bootstrap 抽到 `web/src/lib/bootstrap.ts`；`GET /api/v1/meta` 失败（如未带 token 返回 401）进入 unknown 状态时，`App` 直接显示 `dashboard_token` 输入表单（「保存并重试」），写入 `localStorage["intrax_token"]` 后重新执行 bootstrap，无需先进入 Settings；保留中英文提示，并新增 `web/src/App.test.tsx` 覆盖保存与带 Bearer 重试。
-- **兼容性**：仅前端交互修复；后端 token 校验、角色、限速、配置字段与协议均不变，既有 API 客户端无影响。
-- **文档**：README、usage 与故障排查补充首屏 token 输入说明；新增 `docs/experiments/2026-12-20-v0.16.2-dashboard-token-login-validation.md`。
+- **HTTP 隧道优雅关闭**：`crates/intrax-control/src/upstream.rs` 的 `BridgeTasks` 为 `UpstreamConn` 增加 graceful 模式；连接结束时先关闭 duplex 客户端侧，短暂等待桥接 reader/writer task 读到 EOF 并调用 `DataWrite::shutdown()` 发送 TLS `close_notify`（500ms 超时兜底 abort），避免服务端直接 drop 导致客户端 relay 收到 `unexpected EOF` 并刷 `WARN relay failed`；`ProbeIo` 保持立即 abort。新增 `graceful_bridge_drop_waits_for_writer_shutdown` 单测。
+- **最近事件与轮询负载优化**：客户端 Overview 最近事件卡片改为固定最大高度内滚动、仅展示最新 10 条并对长消息做两行截断（hover 查看全文），避免长日志把页面无限拉高；`/api/v1/status` 内嵌事件由最近 100 条降为 20 条（完整日志继续走 `/api/v1/logs`），降低每秒轮询经隧道的响应体积；新增 `ClientOverview` 前端测试与 `snapshot_events_are_capped_for_status_polling` 单测。
+- **兼容性与文档**：后端鉴权、角色、限速、配置字段与协议不变，既有 API 客户端无影响；README、usage 与故障排查补充首屏 token 输入说明；验证记录见 `docs/experiments/2026-12-20-v0.16.2-panel-token-and-http-close-validation.md`。
 - **验证与发布**：本地验证与 CI/preflight/Release 结果发布后回填。
-- **未改变/未执行**：线协议仍 v1.4；各配置默认值不变；未改 Linux/后端 Rust 代码（由跨平台 CI 覆盖）；M1 性能门禁/soak/默认值决策仍挂起。
+- **未改变/未执行**：线协议仍 v1.4；各配置默认值不变；M1 性能门禁/soak/默认值决策仍挂起。
 
 ## v0.16.1（2026-12-20）
 

@@ -279,22 +279,26 @@ export function ClientOverview() {
           <CardTitle>{t("clientOverview.eventsTitle")}</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="flex flex-col gap-1.5 text-xs">
+          <div
+            data-testid="client-recent-events"
+            className="flex max-h-56 flex-col gap-1.5 overflow-y-auto pr-1 text-xs"
+          >
             {status.events.length === 0 ? (
               <Empty title={t("clientOverview.eventsEmpty")} />
             ) : (
               status.events
-                .slice(-20)
+                .slice(-10)
                 .reverse()
                 .map((e) => (
                   <div
                     key={`${e.ts}-${e.target}-${e.message}`}
-                    className="flex flex-wrap items-center gap-2"
+                    className="flex min-w-0 items-start gap-2"
                   >
-                    <span className="text-muted-foreground">
+                    <span className="shrink-0 font-mono text-muted-foreground">
                       {new Date(e.ts * 1000).toLocaleTimeString()}
                     </span>
                     <Badge
+                      className="shrink-0"
                       variant={
                         e.level === "ERROR"
                           ? "destructive"
@@ -305,8 +309,12 @@ export function ClientOverview() {
                     >
                       {e.level.toLowerCase()}
                     </Badge>
-                    <span className="text-muted-foreground">{e.target}</span>
-                    <span>{e.message}</span>
+                    <span className="hidden max-w-56 shrink-0 truncate font-mono text-muted-foreground lg:inline">
+                      {e.target}
+                    </span>
+                    <span className="line-clamp-2 min-w-0 flex-1 break-words" title={e.message}>
+                      {e.message}
+                    </span>
                   </div>
                 ))
             )}

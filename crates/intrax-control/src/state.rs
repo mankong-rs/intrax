@@ -11,6 +11,8 @@ use intrax_metrics::MetricsRegistry;
 use serde::Serialize;
 
 pub const EVENTS_MAX: usize = 500;
+/// `/api/v1/status` 只返回最近事件摘要，完整日志走 `/api/v1/logs`。
+const SNAPSHOT_EVENTS_LIMIT: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -855,7 +857,7 @@ impl ClientState {
         .cloned()
         .collect(),
       tunnels,
-      events: self.events(None, 100),
+      events: self.events(None, SNAPSHOT_EVENTS_LIMIT),
     }
   }
 }
@@ -984,5 +986,17 @@ mod tests {
       s.push_event("info", "t", format!("{i}"));
     }
     assert_eq!(s.events(None, EVENTS_MAX + 50).len(), EVENTS_MAX);
+  }
+
+  #[test]
+  fn snapshot_events_are_capped_for_status_polling() {
+    let s = ClientState::new();
+    for i in 0..(SNAPSHOT_EVENTS_LIMIT + 15) {
+      s.push_event("warn", "t", format!("e{i}"));
+    }
+    let events = s.snapshot().events;
+    assert_eq!(events.len(), SNAPSHOT_EVENTS_LIMIT);
+    assert_eq!(events.first().unwrap().message, "e15");
+    assert_eq!(events.last().unwrap().message, "e34");
   }
 }

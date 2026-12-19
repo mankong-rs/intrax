@@ -305,14 +305,78 @@ enum UpstreamIoInner {
 }
 
 struct BridgeTasks {
-  reader_task: tokio::task::JoinHandle<()>,
-  writer_task: tokio::task::JoinHandle<()>,
+  reader_task: Option<tokio::task::JoinHandle<()>>,
+  writer_task: Option<tokio::task::JoinHandle<()>>,
+  graceful: bool,
+}
+
+impl BridgeTasks {
+  fn new(
+    reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+    graceful: bool,
+  ) -> Self {
+    Self {
+      reader_task: Some(reader_task),
+      writer_task: Some(writer_task),
+      graceful,
+    }
+  }
 }
 
 impl Drop for BridgeTasks {
   fn drop(&mut self) {
-    self.reader_task.abort();
-    self.writer_task.abort();
+    let reader = self.reader_task.take();
+    let writer = self.writer_task.take();
+    if !self.graceful {
+      if let Some(h) = reader {
+        h.abort();
+      }
+      if let Some(h) = writer {
+        h.abort();
+      }
+      return;
+    }
+    // HTTP 上游连接结束时先关闭 duplex 客户端侧，让 writer_task 读到 EOF 并向隧道
+    // 发送 TLS close_notify；短暂等待双向收尾，避免直接 abort 导致对端 unexpected EOF。
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+      if let Some(h) = reader {
+        h.abort();
+      }
+      if let Some(h) = writer {
+        h.abort();
+      }
+      return;
+    };
+    runtime.spawn(async move {
+      let mut reader = reader;
+      let mut writer = writer;
+      let drain = async {
+        tokio::join!(
+          async {
+            if let Some(h) = reader.as_mut() {
+              let _ = h.await;
+            }
+          },
+          async {
+            if let Some(h) = writer.as_mut() {
+              let _ = h.await;
+            }
+          }
+        );
+      };
+      if tokio::time::timeout(Duration::from_millis(500), drain)
+        .await
+        .is_err()
+      {
+        if let Some(h) = reader.as_ref() {
+          h.abort();
+        }
+        if let Some(h) = writer.as_ref() {
+          h.abort();
+        }
+      }
+    });
   }
 }
 
@@ -423,10 +487,7 @@ pub(crate) async fn open_upstream(
     }
     let _ = dw.shutdown().await;
   });
-  let bridge = BridgeTasks {
-    reader_task,
-    writer_task,
-  };
+  let bridge = BridgeTasks::new(reader_task, writer_task, true);
   let io = match tls {
     None => UpstreamIoInner::Plain(client_io),
     Some(t) => match tls_wrap(client_io, t, handshake_timeout).await {
@@ -535,10 +596,7 @@ pub(crate) async fn open_probe_io(
     }
     let _ = dw.shutdown().await;
   });
-  let bridge = BridgeTasks {
-    reader_task,
-    writer_task,
-  };
+  let bridge = BridgeTasks::new(reader_task, writer_task, false);
   let io = match tls {
     None => ProbeIoInner::Plain(client_io),
     Some(t) => match tls_wrap(client_io, t, handshake_timeout).await {
@@ -646,5 +704,29 @@ mod tests {
     assert!(!valid_sni_name("bad_underscore.example.com"));
     assert!(!valid_sni_name("has space"));
     assert!(!valid_sni_name("*.example.com"));
+  }
+
+  #[tokio::test]
+  async fn graceful_bridge_drop_waits_for_writer_shutdown() {
+    let (client, server) = tokio::io::duplex(1024);
+    let (mut sr, _sw) = tokio::io::split(server);
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal = shutdown.clone();
+    let writer_task = tokio::spawn(async move {
+      let mut buf = [0u8; 8];
+      let _ = sr.read(&mut buf).await;
+      signal.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let reader_task = tokio::spawn(std::future::pending::<()>());
+    let bridge = BridgeTasks::new(reader_task, writer_task, true);
+    drop(client);
+    drop(bridge);
+    tokio::time::timeout(Duration::from_millis(400), async {
+      while !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .expect("graceful bridge should let writer task observe EOF and finish");
   }
 }
