@@ -11,6 +11,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 import type {
   AcmeStatus,
   BuildInfo,
@@ -49,12 +50,13 @@ function Field({ label, value }: { label: string; value: ReactNode }) {
 }
 
 export function BuildInfoCard({ build }: { build?: BuildInfo | null }) {
+  const { t } = useI18n();
   if (!build) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>版本与构建</CardTitle>
-          <CardDescription>当前后端未提供构建元数据（旧版本 API）。</CardDescription>
+          <CardTitle>{t("system.build.title")}</CardTitle>
+          <CardDescription>{t("system.build.descEmpty")}</CardDescription>
         </CardHeader>
       </Card>
     );
@@ -62,18 +64,18 @@ export function BuildInfoCard({ build }: { build?: BuildInfo | null }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>版本与构建</CardTitle>
-        <CardDescription>二进制版本、协议版本与编译目标。</CardDescription>
+        <CardTitle>{t("system.build.title")}</CardTitle>
+        <CardDescription>{t("system.build.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
-        <Field label="version" value={build.version} />
-        <Field label="protocol" value={build.protocol_version} />
-        <Field label="git sha" value={build.git_sha ?? "unknown"} />
-        <Field label="target" value={build.target} />
-        <Field label="os / arch" value={`${build.os}/${build.arch}`} />
-        <Field label="profile" value={build.profile} />
+        <Field label={t("system.field.version")} value={build.version} />
+        <Field label={t("system.field.protocol")} value={build.protocol_version} />
+        <Field label={t("system.field.gitSha")} value={build.git_sha ?? t("common.unknown")} />
+        <Field label={t("system.field.target")} value={build.target} />
+        <Field label={t("system.field.osArch")} value={`${build.os}/${build.arch}`} />
+        <Field label={t("system.field.profile")} value={build.profile} />
         <div className="col-span-2 flex flex-col gap-1 md:col-span-1">
-          <span className="text-xs text-muted-foreground">features</span>
+          <span className="text-xs text-muted-foreground">{t("system.field.features")}</span>
           <div className="flex flex-wrap gap-1">
             {build.features?.length ? (
               build.features.map((f) => (
@@ -98,51 +100,57 @@ export function HostProcessCard({
   host?: SystemHost | null;
   process?: SystemProcess | null;
 }) {
+  const { t } = useI18n();
   const total = host?.memory_total_bytes ?? 0;
   const used = host?.memory_used_bytes ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>主机与进程</CardTitle>
-        <CardDescription>运行环境与资源占用（后台每 2s 采样缓存）。</CardDescription>
+        <CardTitle>{t("system.host.title")}</CardTitle>
+        <CardDescription>{t("system.host.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-          <Field label="hostname" value={host?.hostname ?? "—"} />
-          <Field label="os" value={host?.os_name ?? "—"} />
-          <Field label="os version" value={host?.os_version ?? "—"} />
-          <Field label="kernel" value={host?.kernel_version ?? "—"} />
-          <Field label="cpu" value={host?.cpu_count != null ? `${host.cpu_count} cores` : "—"} />
+          <Field label={t("system.host.hostname")} value={host?.hostname ?? "—"} />
+          <Field label={t("system.host.os")} value={host?.os_name ?? "—"} />
+          <Field label={t("system.host.osVersion")} value={host?.os_version ?? "—"} />
+          <Field label={t("system.host.kernel")} value={host?.kernel_version ?? "—"} />
           <Field
-            label="load avg"
+            label={t("system.host.cpu")}
+            value={
+              host?.cpu_count != null ? t("system.host.cores", { count: host.cpu_count }) : "—"
+            }
+          />
+          <Field
+            label={t("system.host.loadAvg")}
             value={host?.load_avg ? host.load_avg.map((v) => v.toFixed(2)).join(" / ") : "—"}
           />
-          <Field label="process" value={process ? `pid ${process.pid}` : "—"} />
+          <Field label={t("system.host.process")} value={process ? `pid ${process.pid}` : "—"} />
           <Field
-            label="process uptime"
+            label={t("system.host.processUptime")}
             value={process ? formatDuration(process.uptime_secs) : "—"}
           />
           <Field
-            label="process rss"
+            label={t("system.host.rss")}
             value={process?.rss_bytes != null ? formatBytes(process.rss_bytes) : "—"}
           />
           <Field
-            label="process cpu"
+            label={t("system.host.cpuPercent")}
             value={process?.cpu_percent != null ? `${process.cpu_percent.toFixed(1)}%` : "—"}
           />
           <Field
-            label="open fds"
+            label={t("system.host.openFds")}
             value={process?.open_fds != null ? String(process.open_fds) : "—"}
           />
           <Field
-            label="started at"
+            label={t("system.host.startedAt")}
             value={process ? new Date(process.started_at * 1000).toLocaleString() : "—"}
           />
         </div>
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>memory</span>
+            <span>{t("system.host.memory")}</span>
             <span>
               {total > 0 ? `${formatBytes(used)} / ${formatBytes(total)} (${pct}%)` : "—"}
             </span>
@@ -159,12 +167,13 @@ export function ConfigSummaryCard({
 }: {
   config?: ServerSystemConfig | ClientSystemConfig | null;
 }) {
+  const { t } = useI18n();
   if (!config) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>配置摘要</CardTitle>
-          <CardDescription>当前后端未提供配置摘要。</CardDescription>
+          <CardTitle>{t("system.config.title")}</CardTitle>
+          <CardDescription>{t("system.config.descEmpty")}</CardDescription>
         </CardHeader>
       </Card>
     );
@@ -174,42 +183,54 @@ export function ConfigSummaryCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>配置摘要</CardTitle>
-        <CardDescription>仅展示脱敏字段；不包含 token、证书/私钥路径或内容。</CardDescription>
+        <CardTitle>{t("system.config.title")}</CardTitle>
+        <CardDescription>{t("system.config.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
-        <Field label="config path" value={config.config_path ?? "—"} />
-        <Field label="transport" value={config.transport} />
+        <Field label={t("system.config.configPath")} value={config.config_path ?? "—"} />
+        <Field label={t("system.config.transport")} value={config.transport} />
         {server ? (
           <>
-            <Field label="bind / control" value={`${server.bind}:${server.control_port}`} />
             <Field
-              label="http / https"
+              label={t("system.config.bindControl")}
+              value={`${server.bind}:${server.control_port}`}
+            />
+            <Field
+              label={t("system.config.httpHttps")}
               value={`${server.http_port ?? "—"} / ${server.https_port ?? "—"}`}
             />
             <Field
-              label="dashboard"
+              label={t("system.config.dashboard")}
               value={`${server.dashboard_bind}:${server.dashboard_port ?? "—"}`}
             />
-            <Field label="ledger" value={server.ledger_enabled ? "enabled" : "disabled"} />
-            <Field label="audit" value={server.audit_enabled ? "enabled" : "disabled"} />
+            <Field
+              label={t("system.config.ledger")}
+              value={server.ledger_enabled ? t("common.enabled") : t("common.disabled")}
+            />
+            <Field
+              label={t("system.config.audit")}
+              value={server.audit_enabled ? t("common.enabled") : t("common.disabled")}
+            />
             {server.audit_max_bytes != null ? (
               <Field
-                label="audit rotation"
+                label={t("system.config.auditRotation")}
                 value={
                   server.audit_max_bytes === 0
-                    ? "disabled"
+                    ? t("common.disabled")
                     : `${Math.round((server.audit_max_bytes / 1048576) * 10) / 10} MiB × ${server.audit_max_files ?? "—"}`
                 }
               />
             ) : null}
-            <Field label="limits" value={server.limits_enabled ? "enabled" : "disabled"} />
+            <Field
+              label={t("system.config.limits")}
+              value={server.limits_enabled ? t("common.enabled") : t("common.disabled")}
+            />
             {server.max_clients != null ? (
-              <Field label="max clients" value={String(server.max_clients)} />
+              <Field label={t("system.config.maxClients")} value={String(server.max_clients)} />
             ) : null}
             {server.data_mux ? (
               <Field
-                label="data mux"
+                label={t("system.config.dataMux")}
                 value={`${server.data_mux} (${server.data_mux_connections ?? "—"} conns × ${server.data_mux_streams ?? "—"} streams)`}
               />
             ) : null}
@@ -217,23 +238,29 @@ export function ConfigSummaryCard({
         ) : null}
         {client ? (
           <>
-            <Field label="client id" value={client.client_id ?? "unset"} />
-            <Field label="server" value={`${client.server_addr}:${client.server_port}`} />
             <Field
-              label="dashboard"
+              label={t("system.config.clientId")}
+              value={client.client_id ?? t("system.config.clientIdUnset")}
+            />
+            <Field
+              label={t("system.config.server")}
+              value={`${client.server_addr}:${client.server_port}`}
+            />
+            <Field
+              label={t("system.config.dashboard")}
               value={`${client.dashboard_bind}:${client.dashboard_port ?? "—"}`}
             />
-            <Field label="tunnels" value={String(client.tunnels)} />
+            <Field label={t("system.config.tunnels")} value={String(client.tunnels)} />
             {client.data_mux ? (
               <Field
-                label="data mux"
+                label={t("system.config.dataMux")}
                 value={`${client.data_mux} (${client.data_mux_connections ?? "—"} conns × ${client.data_mux_streams ?? "—"} streams)`}
               />
             ) : null}
           </>
         ) : null}
         <div className="flex flex-col gap-1">
-          <span className="text-xs text-muted-foreground">linux fastpath config</span>
+          <span className="text-xs text-muted-foreground">{t("system.config.linuxFastpath")}</span>
           <div className="flex gap-1">
             <Badge variant="outline" className="font-mono">
               ktls={config.linux?.ktls ?? "off"}
@@ -249,9 +276,10 @@ export function ConfigSummaryCard({
 }
 
 function CapBadge({ label, ok }: { label: string; ok: boolean }) {
+  const { t } = useI18n();
   return (
     <Badge variant="outline" className={ok ? OK : WARN}>
-      {label}: {ok ? "available" : "unavailable"}
+      {label}: {t(ok ? "system.fastpath.available" : "system.fastpath.unavailable")}
     </Badge>
   );
 }
@@ -265,30 +293,32 @@ export function FastpathCard({
   flows?: FastpathFlows | null;
   fallbacks?: FastpathFallbacks | null;
 }) {
+  const { t } = useI18n();
   const p = probe ?? {
     basic_ktls: false,
     online_rekey: false,
     splice: false,
     enabled_ktls: false,
     enabled_splice: false,
-    disable_reason: "not probed",
+    disable_reason: t("system.fastpath.notProbed"),
   };
+  const yesNo = (value: boolean) => (value ? t("system.fastpath.yes") : t("system.fastpath.no"));
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Linux 快路径</CardTitle>
-        <CardDescription>启动探针能力、当前启用状态与活跃流模式/回退计数。</CardDescription>
+        <CardTitle>{t("system.fastpath.title")}</CardTitle>
+        <CardDescription>{t("system.fastpath.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
-          <CapBadge label="kTLS basic" ok={p.basic_ktls} />
-          <CapBadge label="online rekey" ok={p.online_rekey} />
-          <CapBadge label="splice" ok={p.splice} />
+          <CapBadge label={t("system.fastpath.capKtlsBasic")} ok={p.basic_ktls} />
+          <CapBadge label={t("system.fastpath.capOnlineRekey")} ok={p.online_rekey} />
+          <CapBadge label={t("system.fastpath.capSplice")} ok={p.splice} />
           <Badge variant="outline" className={p.enabled_ktls ? OK : undefined}>
-            enabled kTLS: {p.enabled_ktls ? "yes" : "no"}
+            {t("system.fastpath.enabledKtls", { value: yesNo(p.enabled_ktls) })}
           </Badge>
           <Badge variant="outline" className={p.enabled_splice ? OK : undefined}>
-            enabled splice: {p.enabled_splice ? "yes" : "no"}
+            {t("system.fastpath.enabledSplice", { value: yesNo(p.enabled_splice) })}
           </Badge>
         </div>
         {p.disable_reason ? (
@@ -297,17 +327,26 @@ export function FastpathCard({
           </div>
         ) : null}
         <div className="grid grid-cols-3 gap-3 md:grid-cols-6">
-          <Field label="splice flows" value={String(flows?.splice ?? 0)} />
-          <Field label="ktls copy flows" value={String(flows?.ktls_copy ?? 0)} />
-          <Field label="userspace flows" value={String(flows?.userspace ?? 0)} />
-          <Field label="fallback rate_limited" value={String(fallbacks?.rate_limited ?? 0)} />
-          <Field label="fallback zero_copy_off" value={String(fallbacks?.zero_copy_off ?? 0)} />
+          <Field label={t("system.fastpath.spliceFlows")} value={String(flows?.splice ?? 0)} />
+          <Field label={t("system.fastpath.ktlsCopyFlows")} value={String(flows?.ktls_copy ?? 0)} />
           <Field
-            label="fallback splice_unsupported"
+            label={t("system.fastpath.userspaceFlows")}
+            value={String(flows?.userspace ?? 0)}
+          />
+          <Field
+            label={t("system.fastpath.fallbackRateLimited")}
+            value={String(fallbacks?.rate_limited ?? 0)}
+          />
+          <Field
+            label={t("system.fastpath.fallbackZeroCopyOff")}
+            value={String(fallbacks?.zero_copy_off ?? 0)}
+          />
+          <Field
+            label={t("system.fastpath.fallbackSpliceUnsupported")}
             value={String(fallbacks?.splice_unsupported ?? 0)}
           />
           <Field
-            label="fallback ktls_unavailable"
+            label={t("system.fastpath.fallbackKtlsUnavailable")}
             value={String(fallbacks?.ktls_unavailable ?? 0)}
           />
         </div>
@@ -323,26 +362,27 @@ export function PeerCard({
   peers?: SystemPeers | null;
   peer?: SystemPeer | null;
 }) {
+  const { t } = useI18n();
   if (peers) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>在线客户端版本分布</CardTitle>
+          <CardTitle>{t("system.peers.title")}</CardTitle>
           <CardDescription>
-            共 {peers.total} 个在线会话，其中未知版本 {peers.unknown} 个。
+            {t("system.peers.desc", { total: peers.total, unknown: peers.unknown })}
           </CardDescription>
         </CardHeader>
         <CardContent>
           {peers.by_version.length === 0 ? (
-            <div className="text-sm text-muted-foreground">暂无可识别版本的客户端</div>
+            <div className="text-sm text-muted-foreground">{t("system.peers.empty")}</div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>version</TableHead>
-                  <TableHead>platform</TableHead>
-                  <TableHead>protocol</TableHead>
-                  <TableHead>count</TableHead>
+                  <TableHead>{t("system.peers.version")}</TableHead>
+                  <TableHead>{t("system.peers.platform")}</TableHead>
+                  <TableHead>{t("system.peers.protocol")}</TableHead>
+                  <TableHead>{t("system.peers.count")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -364,25 +404,34 @@ export function PeerCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>对端信息</CardTitle>
-        <CardDescription>当前控制连接的服务端版本与协议。</CardDescription>
+        <CardTitle>{t("system.peer.title")}</CardTitle>
+        <CardDescription>{t("system.peer.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
-        <Field label="server version" value={peer?.server_version ?? "unknown"} />
-        <Field label="server platform" value={peer?.server_platform ?? "unknown"} />
-        <Field label="protocol" value={peer?.protocol_version ?? "unknown"} />
         <Field
-          label="session id"
+          label={t("system.peer.serverVersion")}
+          value={peer?.server_version ?? t("common.unknown")}
+        />
+        <Field
+          label={t("system.peer.serverPlatform")}
+          value={peer?.server_platform ?? t("common.unknown")}
+        />
+        <Field
+          label={t("system.peer.protocol")}
+          value={peer?.protocol_version ?? t("common.unknown")}
+        />
+        <Field
+          label={t("system.peer.sessionId")}
           value={peer?.session_id != null ? String(peer.session_id) : "—"}
         />
         <Field
-          label="connected at"
+          label={t("system.peer.connectedAt")}
           value={
             peer?.connected_since ? new Date(peer.connected_since * 1000).toLocaleString() : "—"
           }
         />
         <Field
-          label="last pong"
+          label={t("system.peer.lastPong")}
           value={peer?.last_pong_at ? new Date(peer.last_pong_at * 1000).toLocaleString() : "—"}
         />
       </CardContent>
@@ -391,12 +440,13 @@ export function PeerCard({
 }
 
 export function CertificateCard({ certificates }: { certificates?: CertificateInfo[] | null }) {
+  const { t } = useI18n();
   if (!certificates) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>证书有效期</CardTitle>
-          <CardDescription>当前后端未提供证书信息（旧版本 API）。</CardDescription>
+          <CardTitle>{t("system.certs.title")}</CardTitle>
+          <CardDescription>{t("system.certs.descEmpty")}</CardDescription>
         </CardHeader>
       </Card>
     );
@@ -404,23 +454,21 @@ export function CertificateCard({ certificates }: { certificates?: CertificateIn
   return (
     <Card>
       <CardHeader>
-        <CardTitle>证书有效期</CardTitle>
-        <CardDescription>
-          叶子证书有效期（不展示证书/私钥路径与内容；临期阈值 30 天）。
-        </CardDescription>
+        <CardTitle>{t("system.certs.title")}</CardTitle>
+        <CardDescription>{t("system.certs.desc")}</CardDescription>
       </CardHeader>
       <CardContent>
         {certificates.length === 0 ? (
-          <div className="text-sm text-muted-foreground">未配置可解析的证书。</div>
+          <div className="text-sm text-muted-foreground">{t("system.certs.empty")}</div>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>kind</TableHead>
-                <TableHead>subject</TableHead>
-                <TableHead>not after</TableHead>
-                <TableHead>remaining</TableHead>
-                <TableHead>status</TableHead>
+                <TableHead>{t("system.certs.kind")}</TableHead>
+                <TableHead>{t("system.certs.subject")}</TableHead>
+                <TableHead>{t("system.certs.notAfter")}</TableHead>
+                <TableHead>{t("system.certs.remaining")}</TableHead>
+                <TableHead>{t("system.certs.status")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -432,22 +480,24 @@ export function CertificateCard({ certificates }: { certificates?: CertificateIn
                     {c.not_after != null ? new Date(c.not_after * 1000).toLocaleString() : "—"}
                   </TableCell>
                   <TableCell className="font-mono text-xs">
-                    {c.days_remaining != null ? `剩余 ${c.days_remaining} 天` : "—"}
+                    {c.days_remaining != null
+                      ? t("system.certs.daysRemaining", { days: c.days_remaining })
+                      : "—"}
                   </TableCell>
                   <TableCell>
                     {c.error ? (
                       <Badge variant="destructive" title={c.error}>
-                        解析失败
+                        {t("system.certs.parseFailed")}
                       </Badge>
                     ) : c.expired ? (
-                      <Badge variant="destructive">已过期</Badge>
+                      <Badge variant="destructive">{t("system.certs.expired")}</Badge>
                     ) : c.expiring_soon ? (
                       <Badge variant="outline" className={WARN}>
-                        即将到期
+                        {t("system.certs.expiringSoon")}
                       </Badge>
                     ) : (
                       <Badge variant="outline" className={OK}>
-                        正常
+                        {t("system.certs.ok")}
                       </Badge>
                     )}
                   </TableCell>
@@ -462,42 +512,44 @@ export function CertificateCard({ certificates }: { certificates?: CertificateIn
 }
 
 function StorageEntryBadge({ enabled, ready }: { enabled: boolean; ready: boolean }) {
-  if (!enabled) return <Badge variant="outline">disabled</Badge>;
+  const { t } = useI18n();
+  if (!enabled) return <Badge variant="outline">{t("common.disabled")}</Badge>;
   return (
     <Badge variant="outline" className={ready ? OK : WARN}>
-      {ready ? "ready" : "not ready"}
+      {ready ? t("system.storage.ready") : t("system.storage.notReady")}
     </Badge>
   );
 }
 
 export function StorageCard({ storage }: { storage?: StorageSnapshot | null }) {
+  const { t } = useI18n();
   if (!storage) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>账本与审计存储</CardTitle>
-        <CardDescription>磁盘占用与轮转文件统计（只读统计，不包含文件内容）。</CardDescription>
+        <CardTitle>{t("system.storage.title")}</CardTitle>
+        <CardDescription>{t("system.storage.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div className="flex flex-col gap-2 rounded-md border border-border/60 p-3">
           <div className="flex items-center justify-between">
-            <span className="text-sm font-medium">ledger</span>
+            <span className="text-sm font-medium">{t("system.storage.ledger")}</span>
             <StorageEntryBadge enabled={storage.ledger.enabled} ready={storage.ledger.ready} />
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="files" value={String(storage.ledger.files)} />
-            <Field label="size" value={formatBytes(storage.ledger.bytes)} />
+            <Field label={t("system.storage.files")} value={String(storage.ledger.files)} />
+            <Field label={t("system.storage.size")} value={formatBytes(storage.ledger.bytes)} />
           </div>
         </div>
         <div className="flex flex-col gap-2 rounded-md border border-border/60 p-3">
           <div className="flex items-center justify-between">
-            <span className="text-sm font-medium">audit</span>
+            <span className="text-sm font-medium">{t("system.storage.audit")}</span>
             <StorageEntryBadge enabled={storage.audit.enabled} ready={storage.audit.ready} />
           </div>
           <div className="grid grid-cols-3 gap-3">
-            <Field label="files" value={String(storage.audit.files)} />
-            <Field label="backups" value={String(storage.audit.backups)} />
-            <Field label="size" value={formatBytes(storage.audit.bytes)} />
+            <Field label={t("system.storage.files")} value={String(storage.audit.files)} />
+            <Field label={t("system.storage.backups")} value={String(storage.audit.backups)} />
+            <Field label={t("system.storage.size")} value={formatBytes(storage.audit.bytes)} />
           </div>
         </div>
       </CardContent>
@@ -525,14 +577,13 @@ export function MuxCard({
   } | null;
   status?: MuxCardStatus | null;
 }) {
+  const { t } = useI18n();
   const enabled = status?.enabled;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>数据面多路复用 (TCP)</CardTitle>
-        <CardDescription>
-          协议 v1.3 持久 TLS 数据连接复用、流级/连接级流控与 v1.2 逐流回退。
-        </CardDescription>
+        <CardTitle>{t("system.mux.title")}</CardTitle>
+        <CardDescription>{t("system.mux.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
@@ -540,25 +591,41 @@ export function MuxCard({
             data_mux={config?.mode ?? "off"}
           </Badge>
           <Badge variant="outline" className="font-mono">
-            pool={config?.connections ?? "—"} conns × {config?.streams ?? "—"} streams
+            {t("system.mux.pool", {
+              connections: config?.connections ?? "—",
+              streams: config?.streams ?? "—",
+            })}
           </Badge>
           {enabled !== undefined ? (
             <Badge variant="outline" className={enabled ? OK : undefined}>
-              {enabled ? "enabled" : config?.mode === "auto" ? "idle" : "disabled"}
+              {enabled
+                ? t("common.enabled")
+                : config?.mode === "auto"
+                  ? t("system.mux.idle")
+                  : t("common.disabled")}
             </Badge>
           ) : null}
         </div>
         <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
-          <Field label="active connections" value={String(status?.connections ?? 0)} />
+          <Field
+            label={t("system.mux.activeConnections")}
+            value={String(status?.connections ?? 0)}
+          />
           {status?.total_connections != null ? (
-            <Field label="total connections" value={String(status.total_connections)} />
+            <Field
+              label={t("system.mux.totalConnections")}
+              value={String(status.total_connections)}
+            />
           ) : null}
-          <Field label="streams opened" value={String(status?.streams_opened ?? 0)} />
+          <Field
+            label={t("system.mux.streamsOpened")}
+            value={String(status?.streams_opened ?? 0)}
+          />
           {status?.fallback_total != null ? (
-            <Field label="fallback total" value={String(status.fallback_total)} />
+            <Field label={t("system.mux.fallbackTotal")} value={String(status.fallback_total)} />
           ) : null}
           {status?.auth_failures != null ? (
-            <Field label="auth failures" value={String(status.auth_failures)} />
+            <Field label={t("system.mux.authFailures")} value={String(status.auth_failures)} />
           ) : null}
         </div>
       </CardContent>
@@ -577,19 +644,18 @@ export function AcmeCard({
   canRenew?: boolean;
   renewing?: boolean;
 }) {
+  const { t } = useI18n();
   if (!acme) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>ACME 自动证书</CardTitle>
-        <CardDescription>
-          HTTP-01 / DNS-01（本地 hook）自动签发/续期，续期成功后热替换 HTTPS 终结证书。
-        </CardDescription>
+        <CardTitle>{t("system.acme.title")}</CardTitle>
+        <CardDescription>{t("system.acme.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={acme.enabled ? OK : undefined}>
-            {acme.enabled ? "enabled" : "disabled"}
+            {acme.enabled ? t("common.enabled") : t("common.disabled")}
           </Badge>
           <Badge variant="outline" className="font-mono">
             renew_before={acme.renew_before_days}d
@@ -602,12 +668,12 @@ export function AcmeCard({
           </Badge>
           {acme.dns_hook_configured ? (
             <Badge variant="outline" className="font-mono">
-              dns hook
+              {t("system.acme.dnsHook")}
             </Badge>
           ) : null}
           {acme.eab_enabled ? (
             <Badge variant="outline" className="font-mono">
-              EAB
+              {t("system.acme.eab")}
             </Badge>
           ) : null}
           {onRenew ? (
@@ -617,35 +683,44 @@ export function AcmeCard({
               disabled={!canRenew || renewing || !acme.enabled}
               onClick={() => void onRenew()}
             >
-              {renewing ? "请求中…" : "立即检查/续期"}
+              {renewing ? t("system.acme.renewing") : t("system.acme.renew")}
             </Button>
           ) : null}
         </div>
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-          <Field label="domains" value={acme.domains.join(", ") || "—"} />
-          <Field label="directory" value={acme.directory_url} />
+          <Field label={t("system.acme.domains")} value={acme.domains.join(", ") || "—"} />
+          <Field label={t("system.acme.directory")} value={acme.directory_url} />
           <Field
-            label="challenge"
-            value={`${acme.challenge ?? "http-01"}${acme.dns_hook_configured ? " (dns hook configured)" : ""}`}
+            label={t("system.acme.challenge")}
+            value={
+              acme.dns_hook_configured
+                ? t("system.acme.dnsHookConfigured", {
+                    challenge: acme.challenge ?? "http-01",
+                  })
+                : (acme.challenge ?? "http-01")
+            }
           />
           <Field
-            label="renewals"
-            value={`${acme.renewals_success_total} ok / ${acme.renewals_failure_total} failed`}
+            label={t("system.acme.renewals")}
+            value={t("system.acme.renewalsValue", {
+              ok: acme.renewals_success_total,
+              failed: acme.renewals_failure_total,
+            })}
           />
           <Field
-            label="last success"
+            label={t("system.acme.lastSuccess")}
             value={
               acme.last_success_at ? new Date(acme.last_success_at * 1000).toLocaleString() : "—"
             }
           />
           <Field
-            label="last attempt"
+            label={t("system.acme.lastAttempt")}
             value={
               acme.last_attempt_at ? new Date(acme.last_attempt_at * 1000).toLocaleString() : "—"
             }
           />
           <Field
-            label="next check"
+            label={t("system.acme.nextCheck")}
             value={acme.next_check_at ? new Date(acme.next_check_at * 1000).toLocaleString() : "—"}
           />
         </div>
@@ -660,46 +735,59 @@ export function AcmeCard({
 }
 
 export function TelemetryCard({ telemetry }: { telemetry?: TelemetryStatus | null }) {
+  const { t } = useI18n();
   if (!telemetry) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>OpenTelemetry 导出</CardTitle>
-        <CardDescription>
-          可选 OTLP/HTTP JSON 指标与 span 导出（默认关闭；不替代 Prometheus）。
-        </CardDescription>
+        <CardTitle>{t("system.telemetry.title")}</CardTitle>
+        <CardDescription>{t("system.telemetry.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={telemetry.enabled ? OK : undefined}>
-            {telemetry.enabled ? "enabled" : "disabled"}
+            {telemetry.enabled ? t("common.enabled") : t("common.disabled")}
           </Badge>
           <Badge variant="outline" className="font-mono">
             interval={telemetry.interval_secs}s timeout={telemetry.timeout_secs}s
           </Badge>
         </div>
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-          <Field label="endpoint" value={telemetry.endpoint ?? "—"} />
-          <Field label="service" value={telemetry.service_name} />
+          <Field label={t("system.telemetry.endpoint")} value={telemetry.endpoint ?? "—"} />
+          <Field label={t("system.telemetry.service")} value={telemetry.service_name} />
           <Field
-            label="headers"
+            label={t("system.telemetry.headers")}
             value={
               telemetry.headers_env
-                ? `${telemetry.headers_env} (${telemetry.headers_configured ? "configured" : "unset"})`
+                ? t("system.telemetry.headersValue", {
+                    env: telemetry.headers_env,
+                    state: telemetry.headers_configured
+                      ? t("system.telemetry.configured")
+                      : t("system.telemetry.unset"),
+                  })
                 : "—"
             }
           />
           <Field
-            label="metrics exports"
-            value={`${telemetry.metrics_exports_success_total} ok / ${telemetry.metrics_exports_failure_total} failed`}
+            label={t("system.telemetry.metricsExports")}
+            value={t("system.telemetry.exportsValue", {
+              ok: telemetry.metrics_exports_success_total,
+              failed: telemetry.metrics_exports_failure_total,
+            })}
           />
           <Field
-            label="traces exports"
-            value={`${telemetry.traces_exports_success_total} ok / ${telemetry.traces_exports_failure_total} failed`}
+            label={t("system.telemetry.tracesExports")}
+            value={t("system.telemetry.exportsValue", {
+              ok: telemetry.traces_exports_success_total,
+              failed: telemetry.traces_exports_failure_total,
+            })}
           />
-          <Field label="spans dropped" value={String(telemetry.spans_dropped_total)} />
           <Field
-            label="last success"
+            label={t("system.telemetry.spansDropped")}
+            value={String(telemetry.spans_dropped_total)}
+          />
+          <Field
+            label={t("system.telemetry.lastSuccess")}
             value={
               telemetry.last_success_at
                 ? new Date(telemetry.last_success_at * 1000).toLocaleString()
@@ -718,28 +806,30 @@ export function TelemetryCard({ telemetry }: { telemetry?: TelemetryStatus | nul
 }
 
 export function InspectorCard({ inspector }: { inspector?: InspectorStatus | null }) {
+  const { t } = useI18n();
   if (!inspector) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>请求观测 Inspector</CardTitle>
-        <CardDescription>
-          HTTP/HTTPS 终结请求的有界内存观测（默认关闭；不捕获正文，默认剥离 query 与 Header）。
-        </CardDescription>
+        <CardTitle>{t("system.inspector.title")}</CardTitle>
+        <CardDescription>{t("system.inspector.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={inspector.enabled ? OK : undefined}>
-            {inspector.enabled ? "enabled" : "disabled"}
+            {inspector.enabled ? t("common.enabled") : t("common.disabled")}
           </Badge>
           <Badge variant="outline" className="font-mono">
-            memory-only ring
+            {t("system.inspector.memoryRing")}
           </Badge>
         </div>
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-          <Field label="buffer" value={`${inspector.stored_events} / ${inspector.max_events}`} />
-          <Field label="evicted" value={String(inspector.evicted_total)} />
-          <Field label="scope" value="HTTP / HTTPS termination" />
+          <Field
+            label={t("system.inspector.buffer")}
+            value={`${inspector.stored_events} / ${inspector.max_events}`}
+          />
+          <Field label={t("system.inspector.evicted")} value={String(inspector.evicted_total)} />
+          <Field label={t("system.inspector.scope")} value={t("system.inspector.scopeValue")} />
         </div>
       </CardContent>
     </Card>
@@ -747,41 +837,48 @@ export function InspectorCard({ inspector }: { inspector?: InspectorStatus | nul
 }
 
 export function OidcCard({ oidc }: { oidc?: OidcStatus | null }) {
+  const { t } = useI18n();
   if (!oidc) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>访客 OIDC/SSO</CardTitle>
-        <CardDescription>
-          HTTP/HTTPS 终结隧道的访客 OIDC 登录（Authorization Code + PKCE、JWKS
-          校验、邮箱/域名/组白名单；默认关闭）。
-        </CardDescription>
+        <CardTitle>{t("system.oidc.title")}</CardTitle>
+        <CardDescription>{t("system.oidc.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={oidc.enabled ? OK : undefined}>
-            {oidc.enabled ? "enabled" : "disabled"}
+            {oidc.enabled ? t("common.enabled") : t("common.disabled")}
           </Badge>
           <Badge variant="outline" className="font-mono">
             cookie={oidc.cookie_secure}
           </Badge>
           {oidc.enabled ? (
             <Badge variant="outline" className="font-mono">
-              secret {oidc.client_secret_configured ? "configured" : "public PKCE"}
+              {oidc.client_secret_configured
+                ? t("system.oidc.secretConfigured")
+                : t("system.oidc.secretPkce")}
             </Badge>
           ) : null}
         </div>
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-          <Field label="issuer" value={oidc.issuer_url || "—"} />
-          <Field label="client_id" value={oidc.client_id || "—"} />
-          <Field label="scopes" value={oidc.scopes.join(" ") || "—"} />
+          <Field label={t("system.oidc.issuer")} value={oidc.issuer_url || "—"} />
+          <Field label={t("system.oidc.clientId")} value={oidc.client_id || "—"} />
+          <Field label={t("system.oidc.scopes")} value={oidc.scopes.join(" ") || "—"} />
           <Field
-            label="whitelists"
-            value={`${oidc.allowed_emails} emails / ${oidc.allowed_domains} domains / ${oidc.allowed_groups} groups`}
+            label={t("system.oidc.whitelists")}
+            value={t("system.oidc.whitelistsValue", {
+              emails: oidc.allowed_emails,
+              domains: oidc.allowed_domains,
+              groups: oidc.allowed_groups,
+            })}
           />
-          <Field label="groups claim" value={oidc.groups_claim} />
-          <Field label="sessions" value={`${oidc.active_sessions} / ${oidc.max_sessions}`} />
-          <Field label="session ttl" value={`${oidc.session_ttl_secs}s`} />
+          <Field label={t("system.oidc.groupsClaim")} value={oidc.groups_claim} />
+          <Field
+            label={t("system.oidc.sessions")}
+            value={`${oidc.active_sessions} / ${oidc.max_sessions}`}
+          />
+          <Field label={t("system.oidc.sessionTtl")} value={`${oidc.session_ttl_secs}s`} />
         </div>
       </CardContent>
     </Card>
@@ -799,28 +896,29 @@ export function ServersCard({
   onSwitch?: (name: string) => void;
   canSwitch?: boolean;
 }) {
+  const { t } = useI18n();
   if (!servers || servers.length === 0) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>多服务端与故障转移</CardTitle>
+        <CardTitle>{t("system.servers.title")}</CardTitle>
         <CardDescription>
-          按 priority 升序尝试，连续失败达到阈值自动切换；active 表示当前选中服务端。
-          {failover ? ` 累计切换 ${failover.total} 次。` : ""}
+          {t("system.servers.desc")}
+          {failover ? t("system.servers.descTotal", { total: failover.total }) : ""}
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>name</TableHead>
-              <TableHead>endpoint</TableHead>
-              <TableHead>priority</TableHead>
-              <TableHead>transport</TableHead>
-              <TableHead>status</TableHead>
-              <TableHead>last success</TableHead>
-              <TableHead>last error</TableHead>
-              {onSwitch ? <TableHead>actions</TableHead> : null}
+              <TableHead>{t("system.servers.name")}</TableHead>
+              <TableHead>{t("system.servers.endpoint")}</TableHead>
+              <TableHead>{t("system.servers.priority")}</TableHead>
+              <TableHead>{t("system.servers.transport")}</TableHead>
+              <TableHead>{t("system.servers.status")}</TableHead>
+              <TableHead>{t("system.servers.lastSuccess")}</TableHead>
+              <TableHead>{t("system.servers.lastError")}</TableHead>
+              {onSwitch ? <TableHead>{t("common.actions")}</TableHead> : null}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -830,7 +928,7 @@ export function ServersCard({
                   {sv.name}
                   {sv.active ? (
                     <Badge variant="outline" className="ml-2">
-                      active
+                      {t("system.servers.active")}
                     </Badge>
                   ) : null}
                 </TableCell>
@@ -870,7 +968,7 @@ export function ServersCard({
                       disabled={!canSwitch || sv.active}
                       onClick={() => onSwitch(sv.name)}
                     >
-                      切换
+                      {t("system.servers.switch")}
                     </Button>
                   </TableCell>
                 ) : null}
@@ -880,8 +978,12 @@ export function ServersCard({
         </Table>
         {failover?.last ? (
           <div className="text-xs text-muted-foreground">
-            最近切换：{failover.last.from} → {failover.last.to}（{failover.last.reason}，
-            {new Date(failover.last.at * 1000).toLocaleString()}）
+            {t("system.servers.recentFailover", {
+              from: failover.last.from,
+              to: failover.last.to,
+              reason: failover.last.reason,
+              time: new Date(failover.last.at * 1000).toLocaleString(),
+            })}
           </div>
         ) : null}
       </CardContent>
@@ -890,17 +992,16 @@ export function ServersCard({
 }
 
 export function Http3Card({ http3 }: { http3?: Http3Status | null }) {
+  const { t } = useI18n();
   if (!http3) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>HTTP/3</CardTitle>
-          <CardDescription>QUIC 访客终结（v0.13+）。</CardDescription>
+          <CardTitle>{t("system.http3.title")}</CardTitle>
+          <CardDescription>{t("system.http3.descEmpty")}</CardDescription>
         </CardHeader>
         <CardContent>
-          <span className="text-sm text-muted-foreground">
-            当前后端未提供 HTTP/3 状态（旧版本 API）。
-          </span>
+          <span className="text-sm text-muted-foreground">{t("system.http3.unsupported")}</span>
         </CardContent>
       </Card>
     );
@@ -910,28 +1011,36 @@ export function Http3Card({ http3 }: { http3?: Http3Status | null }) {
     <Card>
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
-          <CardTitle>HTTP/3</CardTitle>
+          <CardTitle>{t("system.http3.title")}</CardTitle>
           <Badge variant="outline" className={listening ? OK : WARN}>
-            {listening ? "listening" : http3.enabled ? "not listening" : "disabled"}
+            {listening
+              ? t("system.http3.listening")
+              : http3.enabled
+                ? t("system.http3.notListening")
+                : t("common.disabled")}
           </Badge>
         </div>
-        <CardDescription>
-          QUIC TLS 1.3 + ALPN h3；默认关闭，Alt-Svc 由 HTTPS 响应广告。
-        </CardDescription>
+        <CardDescription>{t("system.http3.desc")}</CardDescription>
       </CardHeader>
       <CardContent className="grid grid-cols-2 gap-4 md:grid-cols-3">
-        <Field label="port (UDP)" value={http3.port} />
-        <Field label="enabled" value={http3.enabled ? "true" : "false"} />
-        <Field label="listening" value={http3.listening ? "true" : "false"} />
-        <Field label="max concurrent streams" value={http3.max_concurrent_streams} />
-        <Field label="max connections" value={http3.max_connections} />
-        <Field label="idle timeout" value={`${http3.idle_timeout_secs}s`} />
-        <Field label="advertise Alt-Svc" value={http3.advertise_alt_svc ? "true" : "false"} />
-        <Field label="active connections" value={http3.active_connections} />
-        <Field label="active streams" value={http3.active_streams} />
-        <Field label="total connections" value={http3.total_connections} />
-        <Field label="rejected connections" value={http3.rejected_connections} />
-        <Field label="handshake failures" value={http3.handshake_failures} />
+        <Field label={t("system.http3.port")} value={http3.port} />
+        <Field label={t("system.http3.enabled")} value={http3.enabled ? "true" : "false"} />
+        <Field label={t("system.http3.isListening")} value={http3.listening ? "true" : "false"} />
+        <Field
+          label={t("system.http3.maxConcurrentStreams")}
+          value={http3.max_concurrent_streams}
+        />
+        <Field label={t("system.http3.maxConnections")} value={http3.max_connections} />
+        <Field label={t("system.http3.idleTimeout")} value={`${http3.idle_timeout_secs}s`} />
+        <Field
+          label={t("system.http3.advertiseAltSvc")}
+          value={http3.advertise_alt_svc ? "true" : "false"}
+        />
+        <Field label={t("system.http3.activeConnections")} value={http3.active_connections} />
+        <Field label={t("system.http3.activeStreams")} value={http3.active_streams} />
+        <Field label={t("system.http3.totalConnections")} value={http3.total_connections} />
+        <Field label={t("system.http3.rejectedConnections")} value={http3.rejected_connections} />
+        <Field label={t("system.http3.handshakeFailures")} value={http3.handshake_failures} />
       </CardContent>
     </Card>
   );

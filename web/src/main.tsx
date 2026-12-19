@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { initI18n } from "./i18n";
 import { fetchAuth, fetchMeta } from "./lib/api";
 import { connectLive } from "./lib/ws";
 import { useAppStore } from "./store/app";
@@ -9,6 +10,7 @@ import { initTheme } from "./store/theme";
 import "./styles/index.css";
 
 initTheme();
+initI18n();
 
 fetchMeta()
   .then((m) => {

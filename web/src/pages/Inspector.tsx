@@ -30,6 +30,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 import {
   authHeaders,
   clearInspectorEvents,
@@ -158,8 +159,9 @@ function exportEventsCsv(events: InspectorEvent[]) {
 }
 
 function HeadersView({ headers }: { headers?: Record<string, string> | null }) {
+  const { t } = useI18n();
   if (!headers)
-    return <span className="text-sm text-muted-foreground">未捕获（capture_headers=false）</span>;
+    return <span className="text-sm text-muted-foreground">{t("inspector.notCaptured")}</span>;
   const entries = Object.entries(headers);
   if (entries.length === 0) return <span className="text-sm text-muted-foreground">—</span>;
   return (
@@ -191,6 +193,7 @@ export function Inspector() {
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<InspectorEvent | null>(null);
+  const { t } = useI18n();
 
   const currentQuery = (): InspectorQuery => ({
     limit: 100,
@@ -365,7 +368,11 @@ export function Inspector() {
         text,
       );
     } catch (e) {
-      toast.error(`导出失败: ${e instanceof Error ? e.message : String(e)}`);
+      toast.error(
+        t("inspector.exportFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
     }
   };
 
@@ -374,19 +381,25 @@ export function Inspector() {
     setClearing(true);
     try {
       const res = await clearInspectorEvents();
-      toast.success(`已清空 ${res.cleared} 条事件`);
+      toast.success(t("inspector.clearedToast", { count: res.cleared }));
       setRefreshTick((n) => n + 1);
     } catch (e) {
-      toast.error(`清空失败: ${e instanceof Error ? e.message : String(e)}`);
+      toast.error(
+        t("inspector.clearFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
     } finally {
       setClearing(false);
     }
   };
 
-  if (loading && !data) return <Empty title="加载请求观测…" />;
+  if (loading && !data) return <Empty title={t("inspector.loading")} />;
   if (error && !data) {
     if (error.includes("404") || error.includes("not found")) {
-      return <Empty title="当前后端不支持请求观测" hint="请升级服务端到 v0.9.0+。" />;
+      return (
+        <Empty title={t("inspector.unsupportedTitle")} hint={t("inspector.unsupportedHint")} />
+      );
     }
     return <ErrorState message={error} />;
   }
@@ -398,21 +411,21 @@ export function Inspector() {
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
           <div className="flex flex-col gap-1">
-            <CardTitle>请求观测 Inspector</CardTitle>
-            <CardDescription>
-              HTTP / HTTPS 终结请求元数据（有界内存环形缓冲，不捕获正文；默认剥离 query 与
-              Header）。
-            </CardDescription>
+            <CardTitle>{t("inspector.title")}</CardTitle>
+            <CardDescription>{t("inspector.desc")}</CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline" className={data?.enabled ? OK_BADGE : undefined}>
-              {data?.enabled ? "enabled" : "disabled"}
+              {data?.enabled ? t("common.enabled") : t("common.disabled")}
             </Badge>
             <Badge variant="outline" className="font-mono">
-              buffer {data?.stored_events ?? 0}/{data?.max_events ?? 0}
+              {t("inspector.bufferBadge", {
+                stored: data?.stored_events ?? 0,
+                max: data?.max_events ?? 0,
+              })}
             </Badge>
             <Badge variant="outline" className="font-mono">
-              evicted {data?.evicted_total ?? 0}
+              {t("inspector.evictedBadge", { count: data?.evicted_total ?? 0 })}
             </Badge>
           </div>
         </CardHeader>
@@ -420,26 +433,30 @@ export function Inspector() {
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-tunnel" className="text-xs">
-                tunnel
+                {t("inspector.filterTunnel")}
               </Label>
               <Input
                 id="inspector-tunnel"
                 className="w-44"
-                placeholder="https:app.example.com"
+                placeholder={t("inspector.phTunnel")}
                 value={tunnel}
                 onChange={(e) => setTunnel(e.target.value)}
               />
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-method" className="text-xs">
-                method
+                {t("inspector.filterMethod")}
               </Label>
               <Select value={method} onValueChange={setMethod}>
-                <SelectTrigger id="inspector-method" className="w-32" aria-label="method filter">
+                <SelectTrigger
+                  id="inspector-method"
+                  className="w-32"
+                  aria-label={t("inspector.methodFilterAria")}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={ALL}>全部</SelectItem>
+                  <SelectItem value={ALL}>{t("inspector.all")}</SelectItem>
                   {METHOD_OPTIONS.map((m) => (
                     <SelectItem key={m} value={m}>
                       {m}
@@ -450,14 +467,18 @@ export function Inspector() {
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-status" className="text-xs">
-                status class
+                {t("inspector.filterStatusClass")}
               </Label>
               <Select value={statusClass} onValueChange={setStatusClass}>
-                <SelectTrigger id="inspector-status" className="w-32" aria-label="status filter">
+                <SelectTrigger
+                  id="inspector-status"
+                  className="w-32"
+                  aria-label={t("inspector.statusFilterAria")}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={ALL}>全部</SelectItem>
+                  <SelectItem value={ALL}>{t("inspector.all")}</SelectItem>
                   {STATUS_CLASS_OPTIONS.map((c) => (
                     <SelectItem key={c} value={c}>
                       {c}
@@ -468,7 +489,7 @@ export function Inspector() {
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-status-code" className="text-xs">
-                status code
+                {t("inspector.filterStatusCode")}
               </Label>
               <Input
                 id="inspector-status-code"
@@ -481,18 +502,18 @@ export function Inspector() {
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-decision" className="text-xs">
-                decision
+                {t("inspector.filterDecision")}
               </Label>
               <Select value={decision} onValueChange={setDecision}>
                 <SelectTrigger
                   id="inspector-decision"
                   className="w-44"
-                  aria-label="decision filter"
+                  aria-label={t("inspector.decisionFilterAria")}
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={ALL}>全部</SelectItem>
+                  <SelectItem value={ALL}>{t("inspector.all")}</SelectItem>
                   {DECISIONS.map((d) => (
                     <SelectItem key={d} value={d}>
                       {d}
@@ -503,24 +524,24 @@ export function Inspector() {
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-search" className="text-xs">
-                search
+                {t("inspector.filterSearch")}
               </Label>
               <Input
                 id="inspector-search"
                 className="w-48"
-                placeholder="path / host"
+                placeholder={t("inspector.phSearch")}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="inspector-trace" className="text-xs">
-                trace_id
+                {t("inspector.filterTraceId")}
               </Label>
               <Input
                 id="inspector-trace"
                 className="w-64 font-mono"
-                placeholder="32 hex trace id"
+                placeholder={t("inspector.phTrace")}
                 value={traceId}
                 onChange={(e) => setTraceId(e.target.value)}
               />
@@ -532,15 +553,15 @@ export function Inspector() {
                 onCheckedChange={(checked) => setLive(checked === true)}
               />
               <Label htmlFor="inspector-live" className="text-xs">
-                实时流
+                {t("inspector.live")}
               </Label>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" size="sm" onClick={() => setRefreshTick((n) => n + 1)}>
-                刷新
+                {t("common.refresh")}
               </Button>
               <Button variant="outline" size="sm" onClick={() => setPaused((p) => !p)}>
-                {paused ? "继续刷新" : "暂停刷新"}
+                {paused ? t("inspector.resume") : t("inspector.pause")}
               </Button>
               <Button
                 variant="outline"
@@ -548,7 +569,7 @@ export function Inspector() {
                 disabled={events.length === 0}
                 onClick={() => exportEventsJson(events)}
               >
-                导出 JSON
+                {t("inspector.exportJson")}
               </Button>
               <Button
                 variant="outline"
@@ -556,17 +577,17 @@ export function Inspector() {
                 disabled={events.length === 0}
                 onClick={() => exportEventsCsv(events)}
               >
-                导出 CSV
+                {t("inspector.exportCsv")}
               </Button>
               <Button variant="outline" size="sm" onClick={() => void downloadServerExport("csv")}>
-                服务端导出 CSV
+                {t("inspector.serverExportCsv")}
               </Button>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => void downloadServerExport("jsonl")}
               >
-                服务端导出 JSONL
+                {t("inspector.serverExportJsonl")}
               </Button>
               <Button
                 variant="destructive"
@@ -574,38 +595,32 @@ export function Inspector() {
                 disabled={!canWrite || clearing || !data?.enabled}
                 onClick={() => void clearEvents()}
               >
-                {clearing ? "清空中…" : "清空事件"}
+                {clearing ? t("inspector.clearing") : t("inspector.clear")}
               </Button>
             </div>
           </div>
           {error && data ? (
             <div className="rounded-md border border-amber-500/40 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/20 dark:text-amber-300">
-              刷新失败（显示上次数据）：{error}
+              {t("inspector.staleError", { error })}
             </div>
           ) : null}
           {data && !data.enabled ? (
-            <Empty
-              title="请求观测未启用"
-              hint="在 server.toml 配置 [inspector] enabled=true 后重启服务；默认不捕获正文、query 与 Header。"
-            />
+            <Empty title={t("inspector.disabledTitle")} hint={t("inspector.disabledHint")} />
           ) : events.length === 0 ? (
-            <Empty
-              title="暂无请求事件"
-              hint="访问已注册的 HTTP/HTTPS 终结隧道后，事件会出现在这里。"
-            />
+            <Empty title={t("inspector.emptyTitle")} hint={t("inspector.emptyHint")} />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>time</TableHead>
-                  <TableHead>method</TableHead>
-                  <TableHead>host / path</TableHead>
-                  <TableHead>status</TableHead>
-                  <TableHead>decision</TableHead>
-                  <TableHead>latency</TableHead>
-                  <TableHead>client ip</TableHead>
-                  <TableHead>tunnel</TableHead>
-                  <TableHead>request id</TableHead>
+                  <TableHead>{t("inspector.colTime")}</TableHead>
+                  <TableHead>{t("inspector.colMethod")}</TableHead>
+                  <TableHead>{t("inspector.colHostPath")}</TableHead>
+                  <TableHead>{t("inspector.colStatus")}</TableHead>
+                  <TableHead>{t("inspector.colDecision")}</TableHead>
+                  <TableHead>{t("inspector.colLatency")}</TableHead>
+                  <TableHead>{t("inspector.colClientIp")}</TableHead>
+                  <TableHead>{t("inspector.colTunnel")}</TableHead>
+                  <TableHead>{t("inspector.colRequestId")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -644,7 +659,7 @@ export function Inspector() {
       <Sheet open={!!selected} onOpenChange={(open) => (!open ? setSelected(null) : undefined)}>
         <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
           <SheetHeader>
-            <SheetTitle>请求详情</SheetTitle>
+            <SheetTitle>{t("inspector.detailTitle")}</SheetTitle>
             <SheetDescription>
               {selected ? `${selected.method} ${selected.host}${selected.path}` : ""}
             </SheetDescription>
@@ -653,27 +668,30 @@ export function Inspector() {
             <div className="flex flex-col gap-4 p-4">
               <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
                 <DetailField label="request_id" value={selected.request_id} />
-                <DetailField label="status" value={selected.status ?? "—"} />
-                <DetailField label="decision" value={selected.decision} />
-                <DetailField label="tunnel" value={selected.tunnel} />
-                <DetailField label="scheme" value={selected.scheme} />
-                <DetailField label="method" value={selected.method} />
-                <DetailField label="host" value={selected.host} />
-                <DetailField label="path" value={selected.path} />
+                <DetailField label={t("inspector.detailStatus")} value={selected.status ?? "—"} />
+                <DetailField label={t("inspector.detailDecision")} value={selected.decision} />
+                <DetailField label={t("inspector.detailTunnel")} value={selected.tunnel} />
+                <DetailField label={t("inspector.detailScheme")} value={selected.scheme} />
+                <DetailField label={t("inspector.detailMethod")} value={selected.method} />
+                <DetailField label={t("inspector.detailHost")} value={selected.host} />
+                <DetailField label={t("inspector.detailPath")} value={selected.path} />
                 <DetailField
-                  label="query stripped"
-                  value={selected.query_stripped ? "yes" : "no"}
+                  label={t("inspector.detailQueryStripped")}
+                  value={selected.query_stripped ? t("common.yes") : t("common.no")}
                 />
-                <DetailField label="client_ip" value={selected.client_ip} />
+                <DetailField label={t("inspector.detailClientIp")} value={selected.client_ip} />
                 <DetailField
-                  label="latency"
+                  label={t("inspector.detailLatency")}
                   value={selected.latency_ms != null ? `${selected.latency_ms} ms` : "—"}
                 />
                 <DetailField label="request_bytes" value={selected.request_bytes} />
                 <DetailField label="response_bytes" value={selected.response_bytes} />
-                <DetailField label="time" value={formatTs(selected.ts)} />
+                <DetailField label={t("inspector.detailTime")} value={formatTs(selected.ts)} />
                 <DetailField label="user_agent" value={selected.user_agent ?? "—"} />
-                <DetailField label="protocol" value={selected.protocol ?? "—"} />
+                <DetailField
+                  label={t("inspector.detailProtocol")}
+                  value={selected.protocol ?? "—"}
+                />
                 <DetailField label="trace_id" value={selected.trace_id ?? "—"} />
                 <DetailField
                   label="upstream_reused"
@@ -687,11 +705,11 @@ export function Inspector() {
                 </div>
               ) : null}
               <div className="flex flex-col gap-2">
-                <span className="text-sm font-medium">request headers</span>
+                <span className="text-sm font-medium">{t("inspector.detailRequestHeaders")}</span>
                 <HeadersView headers={selected.request_headers} />
               </div>
               <div className="flex flex-col gap-2">
-                <span className="text-sm font-medium">response headers</span>
+                <span className="text-sm font-medium">{t("inspector.detailResponseHeaders")}</span>
                 <HeadersView headers={selected.response_headers} />
               </div>
             </div>

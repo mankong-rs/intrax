@@ -9,6 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 
 export interface Column<T> {
   key: string;
@@ -36,7 +37,8 @@ export function DataTable<T extends { id: string }>({
   onSort?: (key: string) => void;
   emptyTitle?: string;
 }) {
-  if (rows.length === 0) return <Empty title={emptyTitle ?? "暂无数据"} />;
+  const { t } = useI18n();
+  if (rows.length === 0) return <Empty title={emptyTitle ?? t("common.noData")} />;
   return (
     <Table>
       <TableHeader>

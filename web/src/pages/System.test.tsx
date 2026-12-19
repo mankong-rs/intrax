@@ -180,8 +180,8 @@ describe("System page", () => {
     const { unmount } = render(<System />);
     expect(await screen.findByText("版本与构建")).toBeInTheDocument();
     expect(await screen.findByText("aarch64-unknown-linux-gnu")).toBeInTheDocument();
-    expect(await screen.findByText("online rekey: unavailable")).toBeInTheDocument();
-    expect(await screen.findByText("kTLS basic: available")).toBeInTheDocument();
+    expect(await screen.findByText("在线换钥: 不可用")).toBeInTheDocument();
+    expect(await screen.findByText("kTLS 基础: 可用")).toBeInTheDocument();
     expect(
       await screen.findByText("online key update unsupported (EBUSY/EKEYEXPIRED)"),
     ).toBeInTheDocument();
@@ -189,29 +189,29 @@ describe("System page", () => {
     expect(await screen.findByText("/tmp/server.toml")).toBeInTheDocument();
     expect(await screen.findByText("0.3.1")).toBeInTheDocument();
     expect(await screen.findByText("64 MiB × 5")).toBeInTheDocument();
-    expect(await screen.findByText("fallback ktls_unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("回退 ktls_unavailable")).toBeInTheDocument();
     expect(await screen.findByText("数据面多路复用 (TCP)")).toBeInTheDocument();
     expect(await screen.findByText("data_mux=auto")).toBeInTheDocument();
-    expect(await screen.findByText("pool=4 conns × 512 streams")).toBeInTheDocument();
-    expect(await screen.findByText("auth failures")).toBeInTheDocument();
+    expect(await screen.findByText("pool=4 连接 × 512 流")).toBeInTheDocument();
+    expect(await screen.findByText("认证失败")).toBeInTheDocument();
     expect(await screen.findByText("CN=intrax-test-server")).toBeInTheDocument();
     expect(await screen.findByText("剩余 10 天")).toBeInTheDocument();
     expect(await screen.findByText("即将到期")).toBeInTheDocument();
     expect(await screen.findByText("账本与审计存储")).toBeInTheDocument();
     expect(await screen.findByText("ACME 自动证书")).toBeInTheDocument();
     expect(await screen.findByText("app.example.com")).toBeInTheDocument();
-    expect(await screen.findByText("2 ok / 0 failed")).toBeInTheDocument();
+    expect(await screen.findByText("2 成功 / 0 失败")).toBeInTheDocument();
     expect(await screen.findByText("check=3600s timeout=120s")).toBeInTheDocument();
     expect(await screen.findByText("EAB")).toBeInTheDocument();
     expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
     expect(await screen.findByText("http://127.0.0.1:4318")).toBeInTheDocument();
-    expect(await screen.findByText("OTEL_EXPORTER_OTLP_HEADERS (configured)")).toBeInTheDocument();
-    expect(await screen.findByText("4 ok / 0 failed")).toBeInTheDocument();
+    expect(await screen.findByText("OTEL_EXPORTER_OTLP_HEADERS（已配置）")).toBeInTheDocument();
+    expect(await screen.findByText("4 成功 / 0 失败")).toBeInTheDocument();
     expect(await screen.findByText("请求观测 Inspector")).toBeInTheDocument();
     expect(await screen.findByText("12 / 500")).toBeInTheDocument();
     expect(await screen.findByText("访客 OIDC/SSO")).toBeInTheDocument();
     expect(await screen.findByText("https://idp.example.com")).toBeInTheDocument();
-    expect(await screen.findByText("1 emails / 2 domains / 3 groups")).toBeInTheDocument();
+    expect(await screen.findByText("1 邮箱 / 2 域名 / 3 组")).toBeInTheDocument();
     expect(await screen.findByText("4 / 1000")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "立即检查/续期" }));
     await waitFor(() =>
@@ -316,7 +316,7 @@ describe("System page", () => {
     expect(await screen.findByText(/primary → backup/)).toBeInTheDocument();
     expect(await screen.findByText("data_mux=auto")).toBeInTheDocument();
     expect(await screen.findByText("OpenTelemetry 导出")).toBeInTheDocument();
-    expect(await screen.findByText("disabled")).toBeInTheDocument();
+    expect(await screen.findByText("已禁用")).toBeInTheDocument();
     unmount();
   });
 

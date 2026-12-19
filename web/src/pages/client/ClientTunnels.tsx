@@ -12,6 +12,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useI18n } from "@/i18n";
 import {
   addTunnel,
   fetchClientTunnels,
@@ -45,17 +46,24 @@ function TunnelForm({
 }) {
   const [form, setForm] = useState<TunnelInput>(initial);
   const [error, setError] = useState<string | null>(null);
+  const { t } = useI18n();
   const isDomain = form.type === "http" || form.type === "https";
 
   const submit = async () => {
     setError(null);
-    if (form.local_port <= 0) return setError("local_port 必填");
-    if (!isDomain && !form.public_port) return setError("tcp/udp 需要 public_port");
-    if (isDomain && !form.domain) return setError("http/https 需要 domain");
+    if (form.local_port <= 0) return setError(t("clientTunnels.localPortRequired"));
+    if (!isDomain && !form.public_port) {
+      return setError(t("clientTunnels.publicPortRequired"));
+    }
+    if (isDomain && !form.domain) return setError(t("clientTunnels.domainRequired"));
     try {
       await onSubmit(form);
     } catch (e) {
-      setError(e instanceof Error && e.message === "unauthorized" ? "未授权" : String(e));
+      setError(
+        e instanceof Error && e.message === "unauthorized"
+          ? t("error.unauthorizedShort")
+          : String(e),
+      );
     }
   };
 
@@ -71,9 +79,9 @@ function TunnelForm({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {["tcp", "udp", "http", "https"].map((t) => (
-                <SelectItem key={t} value={t}>
-                  {t}
+              {["tcp", "udp", "http", "https"].map((tunnelType) => (
+                <SelectItem key={tunnelType} value={tunnelType}>
+                  {tunnelType}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -115,7 +123,7 @@ function TunnelForm({
               onChange={(e) => setForm({ ...form, domain: e.target.value })}
             />
             <span className="max-w-64 text-xs text-muted-foreground">
-              支持路径前缀 app.example.com/docs 与通配符 *.example.com（HTTPS 透传不支持路径前缀）
+              {t("clientTunnels.domainHint")}
             </span>
           </div>
         ) : (
@@ -139,7 +147,7 @@ function TunnelForm({
           <Input
             id="tunnel-group"
             className="w-32"
-            placeholder="可选"
+            placeholder={t("clientTunnels.groupPlaceholder")}
             value={form.group ?? ""}
             onChange={(e) => setForm({ ...form, group: e.target.value.trim() || null })}
           />
@@ -154,9 +162,9 @@ function TunnelForm({
             tls_terminate
           </Label>
         </div>
-        <Button onClick={submit}>保存</Button>
+        <Button onClick={submit}>{t("common.save")}</Button>
         <Button variant="outline" onClick={onCancel}>
-          取消
+          {t("common.cancel")}
         </Button>
         {error ? <span className="text-destructive">{error}</span> : null}
       </CardContent>
@@ -168,6 +176,7 @@ export function ClientTunnels() {
   const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const [tunnels, setTunnels] = useState<ClientTunnel[]>([]);
   const [editing, setEditing] = useState<{ id: string | null; form: TunnelInput } | null>(null);
+  const { t } = useI18n();
 
   const refresh = () =>
     fetchClientTunnels()
@@ -180,68 +189,86 @@ export function ClientTunnels() {
     return () => clearInterval(h);
   }, []);
 
-  const toInput = (t: ClientTunnel): TunnelInput => ({
-    type: t.tunnel_type,
-    local_host: t.local_host,
-    local_port: t.local_port,
-    public_port: t.public_port,
-    domain: t.domain,
-    tls_terminate: t.tls_terminate,
-    group: t.group ?? null,
+  const toInput = (tunnel: ClientTunnel): TunnelInput => ({
+    type: tunnel.tunnel_type,
+    local_host: tunnel.local_host,
+    local_port: tunnel.local_port,
+    public_port: tunnel.public_port,
+    domain: tunnel.domain,
+    tls_terminate: tunnel.tls_terminate,
+    group: tunnel.group ?? null,
   });
 
   const columns: Column<ClientTunnel>[] = [
-    { key: "id", header: "id", render: (t) => <span className="font-medium">{t.id}</span> },
-    { key: "type", header: "type", render: (t) => t.tunnel_type },
+    {
+      key: "id",
+      header: t("overview.colId"),
+      render: (tunnel) => <span className="font-medium">{tunnel.id}</span>,
+    },
+    { key: "type", header: t("clientTunnels.colType"), render: (tunnel) => tunnel.tunnel_type },
     {
       key: "local",
-      header: "local target",
-      render: (t) => `${t.local_host}:${t.local_port}`,
+      header: t("clientTunnels.colLocalTarget"),
+      render: (tunnel) => `${tunnel.local_host}:${tunnel.local_port}`,
     },
     {
       key: "public",
-      header: "public route",
-      render: (t) => (
+      header: t("clientTunnels.colPublicRoute"),
+      render: (tunnel) => (
         <div className="flex flex-col">
-          <span>{t.domain ?? t.public_port ?? "—"}</span>
-          {t.tunnel_type === "https" && t.tls_terminate ? (
-            <span className="text-xs text-muted-foreground">server TLS terminate</span>
+          <span>{tunnel.domain ?? tunnel.public_port ?? "—"}</span>
+          {tunnel.tunnel_type === "https" && tunnel.tls_terminate ? (
+            <span className="text-xs text-muted-foreground">
+              {t("clientTunnels.serverTlsTerminate")}
+            </span>
           ) : null}
-          {t.group ? <span className="text-xs text-muted-foreground">group {t.group}</span> : null}
+          {tunnel.group ? (
+            <span className="text-xs text-muted-foreground">
+              {t("clientTunnels.groupLabel", { group: tunnel.group })}
+            </span>
+          ) : null}
         </div>
       ),
     },
-    { key: "up", header: "up total", render: (t) => formatBytes(t.bytes_egress) },
-    { key: "down", header: "down total", render: (t) => formatBytes(t.bytes_ingress) },
+    {
+      key: "up",
+      header: t("clientTunnels.colUpTotal"),
+      render: (tunnel) => formatBytes(tunnel.bytes_egress),
+    },
+    {
+      key: "down",
+      header: t("clientTunnels.colDownTotal"),
+      render: (tunnel) => formatBytes(tunnel.bytes_ingress),
+    },
     {
       key: "flows",
-      header: "active / total",
-      render: (t) => `${t.active_flows} / ${t.total_flows}`,
+      header: t("clientTunnels.colActiveTotal"),
+      render: (tunnel) => `${tunnel.active_flows} / ${tunnel.total_flows}`,
     },
-    { key: "errors", header: "errors", render: (t) => t.errors },
+    { key: "errors", header: t("clientTunnels.colErrors"), render: (tunnel) => tunnel.errors },
     {
       key: "actions",
-      header: "actions",
-      render: (t) => (
+      header: t("clientTunnels.colActions"),
+      render: (tunnel) => (
         <div className="flex gap-2">
           <Button
             variant="outline"
             size="sm"
             disabled={!canWrite}
-            onClick={() => setEditing({ id: t.id, form: toInput(t) })}
+            onClick={() => setEditing({ id: tunnel.id, form: toInput(tunnel) })}
           >
-            编辑
+            {t("clientTunnels.edit")}
           </Button>
           <Button
             variant="destructive"
             size="sm"
             disabled={!canWrite}
             onClick={async () => {
-              await removeTunnel(t.id).catch(() => {});
+              await removeTunnel(tunnel.id).catch(() => {});
               refresh();
             }}
           >
-            删除
+            {t("clientTunnels.delete")}
           </Button>
         </div>
       ),
@@ -252,7 +279,7 @@ export function ClientTunnels() {
     <div className="flex flex-col gap-3">
       <div className="flex gap-2">
         <Button onClick={() => setEditing({ id: null, form: emptyForm })} disabled={!canWrite}>
-          新增隧道
+          {t("clientTunnels.add")}
         </Button>
         <Button
           variant="outline"
@@ -261,7 +288,7 @@ export function ClientTunnels() {
             await reconnectClient().catch(() => {});
           }}
         >
-          重连
+          {t("clientTunnels.reconnect")}
         </Button>
       </div>
 
@@ -279,7 +306,7 @@ export function ClientTunnels() {
         />
       ) : null}
 
-      <DataTable rows={tunnels} columns={columns} emptyTitle="暂无隧道" />
+      <DataTable rows={tunnels} columns={columns} emptyTitle={t("clientTunnels.empty")} />
     </div>
   );
 }

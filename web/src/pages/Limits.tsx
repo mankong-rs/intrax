@@ -14,6 +14,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 import {
   fetchLimits,
   fetchLimitsConfig,
@@ -26,12 +27,6 @@ import { useAppStore } from "@/store/app";
 import { usePolling } from "@/lib/hooks";
 
 const FIELDS: (keyof LimitSpec)[] = ["daily_egress_bytes", "egress_bps", "burst_bytes"];
-
-const LABELS: Record<keyof LimitSpec, string> = {
-  daily_egress_bytes: "daily egress bytes",
-  egress_bps: "egress bps",
-  burst_bytes: "burst bytes",
-};
 
 const CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -46,12 +41,18 @@ function LimitRow({
   onChange: (patch: Partial<LimitSpec>) => void;
   onRemove?: () => void;
 }) {
+  const { t } = useI18n();
+  const labels: Record<keyof LimitSpec, string> = {
+    daily_egress_bytes: t("limits.dailyEgressBytes"),
+    egress_bps: t("limits.egressBps"),
+    burst_bytes: t("limits.burstBytes"),
+  };
   return (
     <div className="flex flex-wrap items-center gap-3">
       <span className="w-56 truncate font-medium">{title}</span>
       {FIELDS.map((f) => (
         <Label key={f} className="gap-1 text-xs font-normal text-muted-foreground">
-          {LABELS[f]}
+          {labels[f]}
           <Input
             type="number"
             min={0}
@@ -63,7 +64,7 @@ function LimitRow({
       ))}
       {onRemove ? (
         <Button type="button" variant="outline" size="sm" onClick={onRemove}>
-          移除
+          {t("limits.remove")}
         </Button>
       ) : null}
     </div>
@@ -77,6 +78,7 @@ export function Limits() {
   const [saved, setSaved] = useState(false);
   const [newClientId, setNewClientId] = useState("");
   const { data: statuses } = usePolling(fetchLimits, 5000, Boolean(cfg));
+  const { t } = useI18n();
 
   useEffect(() => {
     fetchLimitsConfig()
@@ -86,7 +88,7 @@ export function Limits() {
 
   if (!cfg) {
     if (error) return <ErrorState message={error} />;
-    return <div className="text-sm text-muted-foreground">加载中…</div>;
+    return <div className="text-sm text-muted-foreground">{t("limits.loading")}</div>;
   }
 
   const save = async () => {
@@ -98,7 +100,7 @@ export function Limits() {
       setSaved(true);
     } catch (e) {
       setError(
-        e instanceof Error && e.message === "unauthorized" ? "未授权：请设置 token" : String(e),
+        e instanceof Error && e.message === "unauthorized" ? t("error.unauthorized") : String(e),
       );
     }
   };
@@ -106,11 +108,11 @@ export function Limits() {
   const addClientOverride = () => {
     const id = newClientId.trim();
     if (!CLIENT_ID_RE.test(id)) {
-      setError("client_id 需以字母/数字开头，仅允许字母、数字、.、_、-（1..64 字节）");
+      setError(t("limits.clientIdInvalid"));
       return;
     }
     if (cfg.clients[id]) {
-      setError(`客户端 ${id} 已存在覆盖项`);
+      setError(t("limits.clientExists", { id }));
       return;
     }
     setError(null);
@@ -135,18 +137,18 @@ export function Limits() {
       {statuses && statuses.length > 0 ? (
         <Card>
           <CardHeader>
-            <CardTitle>实时用量</CardTitle>
+            <CardTitle>{t("limits.realtimeTitle")}</CardTitle>
           </CardHeader>
           <CardContent>
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>scope</TableHead>
-                  <TableHead>quota</TableHead>
-                  <TableHead>used</TableHead>
-                  <TableHead>reserved</TableHead>
-                  <TableHead>remaining</TableHead>
-                  <TableHead>limited</TableHead>
+                  <TableHead>{t("limits.colScope")}</TableHead>
+                  <TableHead>{t("limits.colQuota")}</TableHead>
+                  <TableHead>{t("limits.colUsed")}</TableHead>
+                  <TableHead>{t("limits.colReserved")}</TableHead>
+                  <TableHead>{t("limits.colRemaining")}</TableHead>
+                  <TableHead>{t("limits.colLimited")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -154,13 +156,17 @@ export function Limits() {
                   <TableRow key={id}>
                     <TableCell className="font-medium">{id}</TableCell>
                     <TableCell>
-                      {st.daily_quota ? formatBytes(st.daily_quota) : "unlimited"}
+                      {st.daily_quota ? formatBytes(st.daily_quota) : t("common.unlimited")}
                     </TableCell>
                     <TableCell>{formatBytes(st.used_today)}</TableCell>
                     <TableCell>{formatBytes(st.reserved ?? 0)}</TableCell>
                     <TableCell>{st.daily_quota ? formatBytes(st.remaining) : "—"}</TableCell>
                     <TableCell>
-                      {st.limited ? <Badge variant="destructive">limited</Badge> : "ok"}
+                      {st.limited ? (
+                        <Badge variant="destructive">{t("limits.limited")}</Badge>
+                      ) : (
+                        t("limits.ok")
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -172,7 +178,7 @@ export function Limits() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Default limits</CardTitle>
+          <CardTitle>{t("limits.defaultTitle")}</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <LimitRow
@@ -185,14 +191,11 @@ export function Limits() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Per-tunnel overrides</CardTitle>
+          <CardTitle>{t("limits.tunnelsTitle")}</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {Object.entries(cfg.tunnels).length === 0 ? (
-            <div className="text-sm text-muted-foreground">
-              暂无覆盖项。在 <code>server.toml</code> 的 <code>[limits.tunnels]</code>{" "}
-              中新增后在此编辑。
-            </div>
+            <div className="text-sm text-muted-foreground">{t("limits.noTunnelsHint")}</div>
           ) : (
             Object.entries(cfg.tunnels).map(([id, spec]) => (
               <LimitRow
@@ -213,7 +216,7 @@ export function Limits() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Client limits（仅稳定 client_id 生效）</CardTitle>
+          <CardTitle>{t("limits.clientTitle")}</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <LimitRow
@@ -244,7 +247,7 @@ export function Limits() {
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="w-64"
-              placeholder="client_id，例如 office-nas"
+              placeholder={t("limits.clientPlaceholder")}
               value={newClientId}
               onChange={(e) => setNewClientId(e.target.value)}
               onKeyDown={(e) => {
@@ -257,7 +260,7 @@ export function Limits() {
               onClick={addClientOverride}
               disabled={!canWrite}
             >
-              新增客户端覆盖
+              {t("limits.addClient")}
             </Button>
           </div>
         </CardContent>
@@ -265,14 +268,14 @@ export function Limits() {
 
       <div className="flex items-center gap-3">
         <Button onClick={save} disabled={!canWrite}>
-          保存
+          {t("common.save")}
         </Button>
         {saved ? (
           <Badge
             variant="outline"
             className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
           >
-            已保存并热应用
+            {t("limits.saved")}
           </Badge>
         ) : null}
       </div>

@@ -19,6 +19,10 @@ Object.defineProperty(globalThis, "localStorage", {
   writable: true,
 });
 
+// 测试默认固定 zh-CN 以兼容既有中文界面断言；i18n 专项测试自行切换并恢复。
+memoryStorage.setItem("intrax_locale", "zh-CN");
+document.documentElement.lang = "zh-CN";
+
 // Radix 弹层组件（Select 等）在 jsdom 中依赖的浏览器 API 补齐。
 if (!Element.prototype.hasPointerCapture) {
   Element.prototype.hasPointerCapture = () => false;

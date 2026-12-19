@@ -727,6 +727,7 @@ tls_terminate = true
 ### 4.1 通用
 
 - 地址：`http://<host>:<dashboard_port>`。
+- **界面语言（v0.14.0）**：服务端与客户端面板均支持简体中文（`zh-CN`）与英文（`en`）；首次访问按浏览器语言自动选择（`zh*`→`zh-CN`、`en*`→`en`，其余回退英文），可通过 Header 右侧语言按钮即时切换，选择保存在 `localStorage["intrax_locale"]` 并同步 `<html lang>`。配置键/API 字段名、`action`/`outcome` 等枚举值与 CSV 列名保持原样，其余界面文案与无障碍标签全部本地化。
 - **鉴权**：`dashboard_bind` 为 loopback 时免登录；非 loopback 必须在配置里设置
   `dashboard_token`，否则进程拒绝启动。配置了 token 时，`/api/*`、`/ws`、`/metrics`
   都需要 `Authorization: Bearer <token>`。

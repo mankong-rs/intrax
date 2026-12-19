@@ -39,7 +39,7 @@ describe("v0.11 ACME card", () => {
     );
     expect(screen.getByText("dns-01")).toBeInTheDocument();
     expect(screen.getByText("dns hook")).toBeInTheDocument();
-    expect(screen.getByText(/dns hook configured/)).toBeInTheDocument();
+    expect(screen.getByText(/已配置 dns hook/)).toBeInTheDocument();
   });
 });
 
@@ -130,16 +130,16 @@ describe("v0.11 Tunnels group and members", () => {
     });
     const { unmount } = render(<Tunnels />);
     expect(await screen.findByText("web")).toBeInTheDocument();
-    const summary = await screen.findByRole("button", { name: "1/2 healthy" });
+    const summary = await screen.findByRole("button", { name: "1/2 健康" });
     fireEvent.click(summary);
     expect(await screen.findByText("成员与健康状态")).toBeInTheDocument();
     expect(screen.getAllByText(/edge-a/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/edge-b/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/health probe failed/)).toBeInTheDocument();
-    expect(screen.getByText("unhealthy")).toBeInTheDocument();
+    expect(screen.getByText("不健康")).toBeInTheDocument();
     // v0.12：成员 Sheet 显示最近健康转换（按当前隧道过滤）
     expect(await screen.findByText("最近健康转换")).toBeInTheDocument();
-    expect(await screen.findByText("unhealthy → healthy")).toBeInTheDocument();
+    expect(await screen.findByText("不健康 → 健康")).toBeInTheDocument();
     expect(screen.queryByText("other tunnel event")).not.toBeInTheDocument();
     unmount();
   });
@@ -339,9 +339,9 @@ describe("v0.13 HTTP/3 card", () => {
       />,
     );
     expect(screen.getByText("HTTP/3")).toBeInTheDocument();
-    expect(screen.getAllByText("listening").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("监听中").length).toBeGreaterThan(0);
     expect(screen.getByText("8443")).toBeInTheDocument();
-    expect(screen.getByText("rejected connections")).toBeInTheDocument();
+    expect(screen.getByText("拒绝连接")).toBeInTheDocument();
   });
 
   it("shows disabled and old-backend states", () => {
@@ -363,7 +363,7 @@ describe("v0.13 HTTP/3 card", () => {
         }}
       />,
     );
-    expect(screen.getByText("disabled")).toBeInTheDocument();
+    expect(screen.getByText("已禁用")).toBeInTheDocument();
     rerender(<Http3Card http3={null} />);
     expect(screen.getByText(/当前后端未提供 HTTP\/3 状态/)).toBeInTheDocument();
   });

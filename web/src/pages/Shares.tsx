@@ -22,6 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 import {
   createShare,
   fetchShares,
@@ -58,23 +59,39 @@ export function Shares() {
   const [creating, setCreating] = useState(false);
   const [revoking, setRevoking] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedShare | null>(null);
+  const { t } = useI18n();
 
   const shares: ShareView[] = data?.shares ?? [];
+
+  const statusLabel = (status: string) => {
+    switch (status) {
+      case "active":
+        return t("shares.statusActive");
+      case "revoked":
+        return t("shares.statusRevoked");
+      case "expired":
+        return t("shares.statusExpired");
+      case "exhausted":
+        return t("shares.statusExhausted");
+      default:
+        return status;
+    }
+  };
 
   const submitCreate = async () => {
     if (creating) return;
     const trimmedTunnel = tunnel.trim();
     if (!trimmedTunnel) {
-      toast.error("请填写隧道（如 https:app.example.com）");
+      toast.error(t("shares.tunnelRequired"));
       return;
     }
     if (ttlSecs <= 0) {
-      toast.error("TTL 必须大于 0 秒");
+      toast.error(t("shares.ttlPositive"));
       return;
     }
     const parsedMax = maxUses.trim() === "" ? null : Number(maxUses);
     if (parsedMax !== null && (!Number.isInteger(parsedMax) || parsedMax <= 0)) {
-      toast.error("max uses 必须为正整数或留空");
+      toast.error(t("shares.maxUsesInvalid"));
       return;
     }
     setCreating(true);
@@ -92,9 +109,13 @@ export function Shares() {
       setPathPrefix("");
       setMaxUses("");
       refresh();
-      toast.success("分享链接已创建（链接仅显示一次）");
+      toast.success(t("shares.createdToast"));
     } catch (e) {
-      toast.error(`创建分享失败: ${e instanceof Error ? e.message : String(e)}`);
+      toast.error(
+        t("shares.createFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
     } finally {
       setCreating(false);
     }
@@ -106,18 +127,22 @@ export function Shares() {
     try {
       await revokeShare(id);
       refresh();
-      toast.success("分享已撤销");
+      toast.success(t("shares.revokedToast"));
     } catch (e) {
-      toast.error(`撤销失败: ${e instanceof Error ? e.message : String(e)}`);
+      toast.error(
+        t("shares.revokeFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
     } finally {
       setRevoking(null);
     }
   };
 
-  if (loading && !data) return <Empty title="加载分享链接…" />;
+  if (loading && !data) return <Empty title={t("shares.loading")} />;
   if (error && !data) {
     if (error.includes("404") || error.includes("not found")) {
-      return <Empty title="当前后端不支持分享链接" hint="请升级服务端到 v0.9.0+。" />;
+      return <Empty title={t("shares.unsupportedTitle")} hint={t("shares.unsupportedHint")} />;
     }
     return <ErrorState message={error} />;
   }
@@ -127,10 +152,11 @@ export function Shares() {
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
           <div className="flex flex-col gap-1">
-            <CardTitle>临时分享链接</CardTitle>
+            <CardTitle>{t("shares.title")}</CardTitle>
             <CardDescription>
-              为启用 <code>require_share=true</code> 的 HTTP/HTTPS
-              终结隧道生成带有效期/次数上限的访客会话链接，Token 仅创建时显示一次。
+              {t("shares.descPrefix")}
+              <code>require_share=true</code>
+              {t("shares.descSuffix")}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -138,45 +164,39 @@ export function Shares() {
               variant="outline"
               className={data?.enabled ? undefined : "text-muted-foreground"}
             >
-              {data?.enabled ? "enabled" : "disabled"}
+              {data?.enabled ? t("common.enabled") : t("common.disabled")}
             </Badge>
-            <Badge variant="outline">{shares.length} links</Badge>
+            <Badge variant="outline">{t("shares.linksBadge", { count: shares.length })}</Badge>
             <Button variant="outline" size="sm" onClick={refresh}>
-              刷新
+              {t("common.refresh")}
             </Button>
             <Button
               size="sm"
               disabled={!canWrite || !data?.enabled}
               onClick={() => setShowCreate(true)}
             >
-              新建分享
+              {t("shares.new")}
             </Button>
           </div>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {data && !data.enabled ? (
-            <Empty
-              title="分享功能未启用"
-              hint="在 server.toml 配置 [share] enabled=true，并为目标隧道的 [access.tunnels] 设置 require_share=true 后重启服务。"
-            />
+            <Empty title={t("shares.disabledTitle")} hint={t("shares.disabledHint")} />
           ) : shares.length === 0 ? (
-            <Empty
-              title="暂无分享链接"
-              hint="点击「新建分享」为受分享保护的隧道创建一次性访客链接。"
-            />
+            <Empty title={t("shares.emptyTitle")} hint={t("shares.emptyHint")} />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>id</TableHead>
-                  <TableHead>tunnel</TableHead>
-                  <TableHead>path</TableHead>
-                  <TableHead>label</TableHead>
-                  <TableHead>status</TableHead>
-                  <TableHead>expires</TableHead>
-                  <TableHead>uses</TableHead>
-                  <TableHead>created_by</TableHead>
-                  <TableHead>actions</TableHead>
+                  <TableHead>{t("shares.colId")}</TableHead>
+                  <TableHead>{t("shares.colTunnel")}</TableHead>
+                  <TableHead>{t("shares.colPath")}</TableHead>
+                  <TableHead>{t("shares.colLabel")}</TableHead>
+                  <TableHead>{t("shares.colStatus")}</TableHead>
+                  <TableHead>{t("shares.colExpires")}</TableHead>
+                  <TableHead>{t("shares.colUses")}</TableHead>
+                  <TableHead>{t("shares.colCreatedBy")}</TableHead>
+                  <TableHead>{t("shares.colActions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -188,7 +208,7 @@ export function Shares() {
                     <TableCell>{s.label || "—"}</TableCell>
                     <TableCell>
                       <Badge variant="outline" className={STATUS_BADGE[s.status]}>
-                        {s.status}
+                        {statusLabel(s.status)}
                       </Badge>
                     </TableCell>
                     <TableCell className="whitespace-nowrap text-xs">
@@ -205,7 +225,7 @@ export function Shares() {
                         disabled={!canWrite || s.status !== "active" || revoking === s.id}
                         onClick={() => void revoke(s.id)}
                       >
-                        {revoking === s.id ? "撤销中…" : "撤销"}
+                        {revoking === s.id ? t("shares.revoking") : t("shares.revoke")}
                       </Button>
                     </TableCell>
                   </TableRow>
@@ -219,14 +239,16 @@ export function Shares() {
       <Sheet open={showCreate} onOpenChange={setShowCreate}>
         <SheetContent className="w-full sm:max-w-md">
           <SheetHeader>
-            <SheetTitle>新建分享链接</SheetTitle>
+            <SheetTitle>{t("shares.createTitle")}</SheetTitle>
             <SheetDescription>
-              目标隧道需已配置 <code>require_share=true</code>；创建后链接只显示一次。
+              {t("shares.createDescPrefix")}
+              <code>require_share=true</code>
+              {t("shares.createDescSuffix")}
             </SheetDescription>
           </SheetHeader>
           <div className="flex flex-col gap-4 p-4">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="share-tunnel">tunnel</Label>
+              <Label htmlFor="share-tunnel">{t("shares.formTunnel")}</Label>
               <Input
                 id="share-tunnel"
                 placeholder="https:app.example.com"
@@ -235,11 +257,11 @@ export function Shares() {
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="share-label">label（可选）</Label>
+              <Label htmlFor="share-label">{t("shares.formLabel")}</Label>
               <Input id="share-label" value={label} onChange={(e) => setLabel(e.target.value)} />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="share-path-prefix">path_prefix（可选，默认全路径）</Label>
+              <Label htmlFor="share-path-prefix">{t("shares.formPathPrefix")}</Label>
               <Input
                 id="share-path-prefix"
                 placeholder="/docs"
@@ -248,7 +270,7 @@ export function Shares() {
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="share-ttl">ttl_secs</Label>
+              <Label htmlFor="share-ttl">{t("shares.formTtl")}</Label>
               <Input
                 id="share-ttl"
                 type="number"
@@ -258,22 +280,22 @@ export function Shares() {
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="share-max-uses">max_uses（可选，留空不限）</Label>
+              <Label htmlFor="share-max-uses">{t("shares.formMaxUses")}</Label>
               <Input
                 id="share-max-uses"
                 type="number"
                 min={1}
-                placeholder="unlimited"
+                placeholder={t("shares.formMaxUsesPlaceholder")}
                 value={maxUses}
                 onChange={(e) => setMaxUses(e.target.value)}
               />
             </div>
             <div className="flex gap-2">
               <Button disabled={!canWrite || creating} onClick={() => void submitCreate()}>
-                {creating ? "创建中…" : "创建"}
+                {creating ? t("shares.creating") : t("shares.create")}
               </Button>
               <Button variant="outline" onClick={() => setShowCreate(false)}>
-                取消
+                {t("common.cancel")}
               </Button>
             </div>
           </div>
@@ -283,10 +305,8 @@ export function Shares() {
       <Sheet open={!!created} onOpenChange={(open) => (!open ? setCreated(null) : undefined)}>
         <SheetContent className="w-full sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>分享链接已创建</SheetTitle>
-            <SheetDescription>
-              链接中的 Token 仅显示一次，请立即复制并安全发送给访客。
-            </SheetDescription>
+            <SheetTitle>{t("shares.createdTitle")}</SheetTitle>
+            <SheetDescription>{t("shares.createdDesc")}</SheetDescription>
           </SheetHeader>
           {created ? (
             <div className="flex flex-col gap-4 p-4">
@@ -297,13 +317,13 @@ export function Shares() {
                 <Button
                   onClick={() => {
                     void navigator.clipboard?.writeText(created.url);
-                    toast.success("已复制链接");
+                    toast.success(t("common.copied"));
                   }}
                 >
-                  复制链接
+                  {t("common.copyLink")}
                 </Button>
                 <Button variant="outline" onClick={() => setCreated(null)}>
-                  关闭
+                  {t("common.close")}
                 </Button>
               </div>
               <div className="grid grid-cols-2 gap-3 text-sm">
@@ -312,7 +332,7 @@ export function Shares() {
                   <div className="font-mono">{created.share.id}</div>
                 </div>
                 <div>
-                  <div className="text-xs text-muted-foreground">tunnel</div>
+                  <div className="text-xs text-muted-foreground">{t("shares.colTunnel")}</div>
                   <div className="font-mono">{created.share.tunnel}</div>
                 </div>
                 <div>
@@ -320,12 +340,12 @@ export function Shares() {
                   <div className="font-mono">{created.share.path_prefix ?? "/"}</div>
                 </div>
                 <div>
-                  <div className="text-xs text-muted-foreground">expires</div>
+                  <div className="text-xs text-muted-foreground">{t("shares.createdExpires")}</div>
                   <div>{formatTime(created.share.expires_at)}</div>
                 </div>
                 <div>
-                  <div className="text-xs text-muted-foreground">max_uses</div>
-                  <div>{created.share.max_uses ?? "unlimited"}</div>
+                  <div className="text-xs text-muted-foreground">{t("shares.createdMaxUses")}</div>
+                  <div>{created.share.max_uses ?? t("common.unlimited")}</div>
                 </div>
               </div>
             </div>

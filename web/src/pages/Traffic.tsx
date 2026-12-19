@@ -20,19 +20,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 import { fetchReport, type Report } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
-
-const trafficChartConfig = {
-  egress: {
-    label: "Egress",
-    color: "var(--chart-1)",
-  },
-  ingress: {
-    label: "Ingress",
-    color: "var(--chart-2)",
-  },
-} satisfies ChartConfig;
 
 function todayStart(): number {
   const now = Math.floor(Date.now() / 1000);
@@ -57,11 +47,23 @@ function downloadCsv(report: Report) {
 }
 
 export function Traffic() {
+  const { t } = useI18n();
   const [from, setFrom] = useState<number>(todayStart());
   const [to, setTo] = useState<number>(Math.floor(Date.now() / 1000));
   const [report, setReport] = useState<Report | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const trafficChartConfig = {
+    egress: {
+      label: t("traffic.chartEgress"),
+      color: "var(--chart-1)",
+    },
+    ingress: {
+      label: t("traffic.chartIngress"),
+      color: "var(--chart-2)",
+    },
+  } satisfies ChartConfig;
 
   useEffect(() => {
     let alive = true;
@@ -85,9 +87,7 @@ export function Traffic() {
   };
 
   if (!enabled) {
-    return (
-      <Empty title="未启用流量账本" hint="在 server.toml 配置 ledger_dir 后可查看区间报表。" />
-    );
+    return <Empty title={t("traffic.disabledTitle")} hint={t("traffic.disabledHint")} />;
   }
   if (error) return <ErrorState message={error} />;
 
@@ -109,14 +109,26 @@ export function Traffic() {
     .map(([id, acc]) => ({ id, egress: acc.egress, ingress: acc.ingress }));
 
   const summary = [
-    { title: "Total egress", value: formatBytes(totals.egress), hint: `${rows.length} tunnels` },
     {
-      title: "Total ingress",
-      value: formatBytes(totals.ingress),
-      hint: `${clientRows.length} clients`,
+      title: t("traffic.totalEgress"),
+      value: formatBytes(totals.egress),
+      hint: t("traffic.tunnelsHint", { count: rows.length }),
     },
-    { title: "Total flows", value: String(totals.flows), hint: "ledger interval" },
-    { title: "Errors", value: String(totals.errors), hint: "failed flows" },
+    {
+      title: t("traffic.totalIngress"),
+      value: formatBytes(totals.ingress),
+      hint: t("traffic.clientsHint", { count: clientRows.length }),
+    },
+    {
+      title: t("traffic.totalFlows"),
+      value: String(totals.flows),
+      hint: t("traffic.ledgerInterval"),
+    },
+    {
+      title: t("traffic.errors"),
+      value: String(totals.errors),
+      hint: t("traffic.failedFlows"),
+    },
   ];
 
   return (
@@ -124,7 +136,7 @@ export function Traffic() {
       <Card>
         <CardContent className="flex flex-wrap items-end gap-3 text-sm">
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="traffic-from">From</Label>
+            <Label htmlFor="traffic-from">{t("traffic.from")}</Label>
             <Input
               id="traffic-from"
               type="date"
@@ -136,7 +148,7 @@ export function Traffic() {
             />
           </div>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="traffic-to">To</Label>
+            <Label htmlFor="traffic-to">{t("traffic.to")}</Label>
             <Input
               id="traffic-to"
               type="date"
@@ -148,20 +160,20 @@ export function Traffic() {
             />
           </div>
           <Button variant="outline" onClick={() => setPreset(1)}>
-            今日
+            {t("traffic.today")}
           </Button>
           <Button variant="outline" onClick={() => setPreset(7)}>
-            近 7 天
+            {t("traffic.last7")}
           </Button>
           <Button variant="outline" onClick={() => setPreset(30)}>
-            近 30 天
+            {t("traffic.last30")}
           </Button>
           <Button variant="outline" onClick={() => setPreset(0)}>
-            重置结束到当前
+            {t("traffic.resetEnd")}
           </Button>
           {report ? (
             <Button variant="outline" className="ml-auto" onClick={() => downloadCsv(report)}>
-              导出 CSV
+              {t("traffic.exportCsv")}
             </Button>
           ) : null}
         </CardContent>
@@ -181,7 +193,7 @@ export function Traffic() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Egress / Ingress by tunnel (top 10)</CardTitle>
+          <CardTitle>{t("traffic.chartTitle")}</CardTitle>
         </CardHeader>
         <CardContent>
           {chart.length > 0 ? (
@@ -214,7 +226,7 @@ export function Traffic() {
               </BarChart>
             </ChartContainer>
           ) : (
-            <Empty title="该区间无流量" />
+            <Empty title={t("traffic.emptyRange")} />
           )}
         </CardContent>
       </Card>
@@ -222,17 +234,17 @@ export function Traffic() {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Tunnels</CardTitle>
+            <CardTitle>{t("traffic.tunnelsTitle")}</CardTitle>
           </CardHeader>
           <CardContent>
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>id</TableHead>
-                  <TableHead>egress</TableHead>
-                  <TableHead>ingress</TableHead>
-                  <TableHead>flows</TableHead>
-                  <TableHead>errors</TableHead>
+                  <TableHead>{t("traffic.colId")}</TableHead>
+                  <TableHead>{t("traffic.colEgress")}</TableHead>
+                  <TableHead>{t("traffic.colIngress")}</TableHead>
+                  <TableHead>{t("traffic.colFlows")}</TableHead>
+                  <TableHead>{t("traffic.colErrors")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -252,20 +264,20 @@ export function Traffic() {
 
         <Card>
           <CardHeader>
-            <CardTitle>Clients</CardTitle>
+            <CardTitle>{t("traffic.clientsTitle")}</CardTitle>
           </CardHeader>
           <CardContent>
             {clientRows.length === 0 ? (
-              <Empty title="该区间无客户端记录" />
+              <Empty title={t("traffic.emptyClients")} />
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>client</TableHead>
-                    <TableHead>egress</TableHead>
-                    <TableHead>ingress</TableHead>
-                    <TableHead>flows</TableHead>
-                    <TableHead>errors</TableHead>
+                    <TableHead>{t("traffic.colClient")}</TableHead>
+                    <TableHead>{t("traffic.colEgress")}</TableHead>
+                    <TableHead>{t("traffic.colIngress")}</TableHead>
+                    <TableHead>{t("traffic.colFlows")}</TableHead>
+                    <TableHead>{t("traffic.colErrors")}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>

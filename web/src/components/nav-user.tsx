@@ -17,6 +17,7 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { useI18n } from "@/i18n";
 import { useThemeStore } from "@/store/theme";
 
 export function NavUser({
@@ -29,6 +30,7 @@ export function NavUser({
   };
 }) {
   const { isMobile } = useSidebar();
+  const { t } = useI18n();
   const theme = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
   const dark = theme === "dark";
@@ -75,12 +77,12 @@ export function NavUser({
             <DropdownMenuItem asChild>
               <NavLink to="/settings">
                 <IconSettings />
-                设置
+                {t("nav.settings")}
               </NavLink>
             </DropdownMenuItem>
             <DropdownMenuItem onClick={toggleTheme}>
               {dark ? <Sun /> : <Moon />}
-              切换到{dark ? "亮色" : "暗色"}主题
+              {dark ? t("header.switchToLight") : t("header.switchToDark")}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

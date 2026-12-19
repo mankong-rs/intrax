@@ -26,37 +26,46 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
+import { useI18n } from "@/i18n";
 import { useAppStore } from "@/store/app";
 
 const serverNav = [
-  { title: "Overview", url: "/", icon: IconDashboard, end: true },
-  { title: "Tunnels", url: "/tunnels", icon: IconListDetails },
-  { title: "Clients", url: "/clients", icon: IconUsers },
-  { title: "Shares", url: "/shares", icon: IconShare },
-  { title: "Inspector", url: "/inspector", icon: IconActivity },
-  { title: "Traffic", url: "/traffic", icon: IconChartBar },
-  { title: "Limits", url: "/limits", icon: IconGauge },
-  { title: "Audit", url: "/audit", icon: IconFileDescription },
-  { title: "System", url: "/system", icon: IconStack2 },
-  { title: "Settings", url: "/settings", icon: IconSettings },
-];
+  { titleKey: "nav.overview", url: "/", icon: IconDashboard, end: true },
+  { titleKey: "nav.tunnels", url: "/tunnels", icon: IconListDetails },
+  { titleKey: "nav.clients", url: "/clients", icon: IconUsers },
+  { titleKey: "nav.shares", url: "/shares", icon: IconShare },
+  { titleKey: "nav.inspector", url: "/inspector", icon: IconActivity },
+  { titleKey: "nav.traffic", url: "/traffic", icon: IconChartBar },
+  { titleKey: "nav.limits", url: "/limits", icon: IconGauge },
+  { titleKey: "nav.audit", url: "/audit", icon: IconFileDescription },
+  { titleKey: "nav.system", url: "/system", icon: IconStack2 },
+  { titleKey: "nav.settings", url: "/settings", icon: IconSettings },
+] as const;
 
 const clientNav = [
-  { title: "Overview", url: "/", icon: IconDashboard, end: true },
-  { title: "Tunnels", url: "/tunnels", icon: IconListDetails },
-  { title: "Logs", url: "/logs", icon: IconFileDescription },
-  { title: "System", url: "/system", icon: IconStack2 },
-  { title: "Settings", url: "/settings", icon: IconSettings },
-];
+  { titleKey: "nav.overview", url: "/", icon: IconDashboard, end: true },
+  { titleKey: "nav.tunnels", url: "/tunnels", icon: IconListDetails },
+  { titleKey: "nav.logs", url: "/logs", icon: IconFileDescription },
+  { titleKey: "nav.system", url: "/system", icon: IconStack2 },
+  { titleKey: "nav.settings", url: "/settings", icon: IconSettings },
+] as const;
 
-const navSecondary = [{ title: "Metrics", url: "/metrics", icon: IconReport }];
+const navSecondary = [{ titleKey: "nav.metrics", url: "/metrics", icon: IconReport }] as const;
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const role = useAppStore((s) => s.role);
-  const items = role === "client" ? clientNav : serverNav;
+  const { t } = useI18n();
+  const items = (role === "client" ? clientNav : serverNav).map(({ titleKey, ...item }) => ({
+    ...item,
+    title: t(titleKey),
+  }));
+  const secondaryItems = navSecondary.map(({ titleKey, ...item }) => ({
+    ...item,
+    title: t(titleKey),
+  }));
   const user = {
     name: "intrax",
-    email: role === "client" ? "client dashboard" : "server dashboard",
+    email: role === "client" ? t("nav.clientDashboard") : t("nav.serverDashboard"),
     avatar: "",
   };
 
@@ -76,7 +85,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={items} />
-        <NavSecondary items={navSecondary} className="mt-auto" />
+        <NavSecondary items={secondaryItems} className="mt-auto" />
       </SidebarContent>
       <SidebarFooter>
         <NavUser user={user} />

@@ -24,23 +24,25 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useI18n } from "@/i18n";
 import { formatBps } from "@/lib/format";
 import type { SeriesPoint } from "@/store/live";
 
-const chartConfig = {
-  egress: {
-    label: "Egress",
-    color: "var(--chart-1)",
-  },
-  ingress: {
-    label: "Ingress",
-    color: "var(--chart-2)",
-  },
-} satisfies ChartConfig;
-
 export function ChartAreaInteractive({ data }: { data: SeriesPoint[] }) {
   const isMobile = useIsMobile();
+  const { t } = useI18n();
   const [timeRange, setTimeRange] = React.useState("5m");
+
+  const chartConfig = {
+    egress: {
+      label: t("chart.egress"),
+      color: "var(--chart-1)",
+    },
+    ingress: {
+      label: t("chart.ingress"),
+      color: "var(--chart-2)",
+    },
+  } satisfies ChartConfig;
 
   React.useEffect(() => {
     if (isMobile) {
@@ -63,10 +65,10 @@ export function ChartAreaInteractive({ data }: { data: SeriesPoint[] }) {
   return (
     <Card className="@container/card">
       <CardHeader>
-        <CardTitle>Throughput (live)</CardTitle>
+        <CardTitle>{t("chart.title")}</CardTitle>
         <CardDescription>
-          <span className="hidden @[540px]/card:block">Egress / ingress over time</span>
-          <span className="@[540px]/card:hidden">Live throughput</span>
+          <span className="hidden @[540px]/card:block">{t("chart.description")}</span>
+          <span className="@[540px]/card:hidden">{t("chart.descriptionShort")}</span>
         </CardDescription>
         <CardAction>
           <ToggleGroup
@@ -76,27 +78,27 @@ export function ChartAreaInteractive({ data }: { data: SeriesPoint[] }) {
             variant="outline"
             className="hidden *:data-[slot=toggle-group-item]:px-4! @[767px]/card:flex"
           >
-            <ToggleGroupItem value="5m">Last 5 min</ToggleGroupItem>
-            <ToggleGroupItem value="1m">Last 1 min</ToggleGroupItem>
-            <ToggleGroupItem value="30s">Last 30s</ToggleGroupItem>
+            <ToggleGroupItem value="5m">{t("chart.range5m")}</ToggleGroupItem>
+            <ToggleGroupItem value="1m">{t("chart.range1m")}</ToggleGroupItem>
+            <ToggleGroupItem value="30s">{t("chart.range30s")}</ToggleGroupItem>
           </ToggleGroup>
           <Select value={timeRange} onValueChange={setTimeRange}>
             <SelectTrigger
               className="flex w-40 **:data-[slot=select-value]:block **:data-[slot=select-value]:truncate @[767px]/card:hidden"
               size="sm"
-              aria-label="Select a time range"
+              aria-label={t("chart.selectRange")}
             >
-              <SelectValue placeholder="Last 5 min" />
+              <SelectValue placeholder={t("chart.range5m")} />
             </SelectTrigger>
             <SelectContent className="rounded-xl">
               <SelectItem value="5m" className="rounded-lg">
-                Last 5 min
+                {t("chart.range5m")}
               </SelectItem>
               <SelectItem value="1m" className="rounded-lg">
-                Last 1 min
+                {t("chart.range1m")}
               </SelectItem>
               <SelectItem value="30s" className="rounded-lg">
-                Last 30s
+                {t("chart.range30s")}
               </SelectItem>
             </SelectContent>
           </Select>
@@ -165,7 +167,7 @@ export function ChartAreaInteractive({ data }: { data: SeriesPoint[] }) {
           </ChartContainer>
         ) : (
           <div className="flex h-[250px] items-center justify-center rounded-md border border-dashed text-sm text-muted-foreground">
-            等待数据…
+            {t("chart.waiting")}
           </div>
         )}
       </CardContent>

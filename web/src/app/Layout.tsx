@@ -4,21 +4,26 @@ import { AppSidebar } from "@/components/app-sidebar";
 import { ConnBar } from "@/components/ConnBar";
 import { SiteHeader } from "@/components/site-header";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
+import { useI18n, type MessageKey } from "@/i18n";
 
-const titles: Record<string, string> = {
-  "/": "Overview",
-  "/tunnels": "Tunnels",
-  "/clients": "Clients",
-  "/traffic": "Traffic",
-  "/limits": "Limits",
-  "/audit": "Audit",
-  "/logs": "Logs",
-  "/settings": "Settings",
-  "/system": "System",
+const titles: Record<string, MessageKey> = {
+  "/": "nav.overview",
+  "/tunnels": "nav.tunnels",
+  "/clients": "nav.clients",
+  "/shares": "nav.shares",
+  "/inspector": "nav.inspector",
+  "/traffic": "nav.traffic",
+  "/limits": "nav.limits",
+  "/audit": "nav.audit",
+  "/logs": "nav.logs",
+  "/settings": "nav.settings",
+  "/system": "nav.system",
 };
 
 export function Layout() {
   const { pathname } = useLocation();
+  const { t } = useI18n();
+  const titleKey = titles[pathname];
   return (
     <SidebarProvider
       style={
@@ -30,7 +35,7 @@ export function Layout() {
     >
       <AppSidebar variant="inset" />
       <SidebarInset>
-        <SiteHeader title={titles[pathname] ?? "intrax"} />
+        <SiteHeader title={titleKey ? t(titleKey) : "intrax"} />
         <ConnBar />
         <div className="@container/main flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-4 py-4 md:py-6 lg:px-6">
           <Outlet />

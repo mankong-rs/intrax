@@ -177,7 +177,7 @@ describe("Inspector page", () => {
     expect(await screen.findByText("app.example.com/hello")).toBeInTheDocument();
     expect(await screen.findByText("200")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("tunnel"), {
+    fireEvent.change(screen.getByLabelText("隧道"), {
       target: { value: "https:app.example.com" },
     });
     await waitFor(() =>
@@ -187,7 +187,7 @@ describe("Inspector page", () => {
         ),
       ).toBe(true),
     );
-    fireEvent.change(screen.getByLabelText("status code"), {
+    fireEvent.change(screen.getByLabelText("状态码"), {
       target: { value: "200" },
     });
     await waitFor(() =>

@@ -3,6 +3,7 @@ import { CircleAlert } from "lucide-react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Layout } from "@/app/Layout";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { useI18n } from "@/i18n";
 import { useAppStore } from "@/store/app";
 
 const Audit = lazy(() => import("@/pages/Audit").then((m) => ({ default: m.Audit })));
@@ -27,17 +28,18 @@ const Tunnels = lazy(() => import("@/pages/Tunnels").then((m) => ({ default: m.T
 
 export function App() {
   const role = useAppStore((s) => s.role);
+  const { t } = useI18n();
   if (!role) {
-    return <div className="p-6 text-sm text-muted-foreground">loading…</div>;
+    return <div className="p-6 text-sm text-muted-foreground">{t("app.loading")}</div>;
   }
   if (role === "unknown") {
     return (
       <div className="p-6">
         <Alert className="border-amber-500/50 bg-amber-50 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-300">
           <CircleAlert className="h-4 w-4" />
-          <AlertTitle>无法连接面板 API</AlertTitle>
+          <AlertTitle>{t("app.apiUnavailableTitle")}</AlertTitle>
           <AlertDescription className="text-amber-800/90 dark:text-amber-200/90">
-            无法连接面板 API（`/api/v1/meta`），请在 Settings 检查地址与 token。
+            {t("app.apiUnavailableDesc")}
           </AlertDescription>
         </Alert>
       </div>
@@ -45,7 +47,9 @@ export function App() {
   }
   return (
     <BrowserRouter>
-      <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">loading…</div>}>
+      <Suspense
+        fallback={<div className="p-6 text-sm text-muted-foreground">{t("app.loading")}</div>}
+      >
         <Routes>
           <Route element={<Layout />}>
             {role === "server" ? (

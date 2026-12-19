@@ -1,6 +1,18 @@
 import { CircleAlert } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { useI18n } from "@/i18n";
+
+function BoundaryAlert({ message }: { message: string }) {
+  const { t } = useI18n();
+  return (
+    <Alert variant="destructive">
+      <CircleAlert className="h-4 w-4" />
+      <AlertTitle>{t("error.boundaryTitle")}</AlertTitle>
+      <AlertDescription>{message}</AlertDescription>
+    </Alert>
+  );
+}
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state = { error: null as Error | null };
@@ -17,11 +29,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: E
     if (this.state.error) {
       return (
         <div className="m-6">
-          <Alert variant="destructive">
-            <CircleAlert className="h-4 w-4" />
-            <AlertTitle>页面渲染出错</AlertTitle>
-            <AlertDescription>{this.state.error.message}</AlertDescription>
-          </Alert>
+          <BoundaryAlert message={this.state.error.message} />
         </div>
       );
     }

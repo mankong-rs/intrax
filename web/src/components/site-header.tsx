@@ -1,9 +1,11 @@
 import { IconMoon, IconSun } from "@tabler/icons-react";
+import { LocaleSwitcher } from "@/components/locale-switcher";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { VersionBadge } from "@/components/version-badge";
+import { useI18n } from "@/i18n";
 import { useAppStore } from "@/store/app";
 import { useConnectionStore } from "@/store/connection";
 import { useThemeStore } from "@/store/theme";
@@ -14,7 +16,9 @@ export function SiteHeader({ title }: { title: string }) {
   const role = useAppStore((s) => s.role);
   const principal = useAppStore((s) => s.principal);
   const connected = useConnectionStore((s) => s.connected);
+  const { t } = useI18n();
   const dark = theme === "dark";
+  const themeLabel = dark ? t("header.switchToLight") : t("header.switchToDark");
 
   return (
     <header className="flex h-(--header-height) shrink-0 items-center gap-2 border-b transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-(--header-height)">
@@ -30,7 +34,7 @@ export function SiteHeader({ title }: { title: string }) {
                   connected ? "bg-emerald-500" : "bg-amber-500"
                 }`}
               />
-              {connected ? "live" : "reconnecting"}
+              {connected ? t("common.live") : t("common.reconnecting")}
             </Badge>
           ) : null}
           {principal ? (
@@ -39,13 +43,14 @@ export function SiteHeader({ title }: { title: string }) {
             </Badge>
           ) : null}
           <VersionBadge className="hidden md:inline-flex" />
+          <LocaleSwitcher />
           <Button
             type="button"
             variant="ghost"
             size="icon"
             onClick={toggleTheme}
-            aria-label={dark ? "切换到亮色主题" : "切换到暗色主题"}
-            title={dark ? "切换到亮色主题" : "切换到暗色主题"}
+            aria-label={themeLabel}
+            title={themeLabel}
           >
             {dark ? <IconSun /> : <IconMoon />}
           </Button>

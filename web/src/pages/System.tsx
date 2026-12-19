@@ -21,6 +21,7 @@ import {
 } from "@/components/system-panels";
 import { Empty } from "@/components/Empty";
 import { ErrorState } from "@/components/ErrorState";
+import { useI18n } from "@/i18n";
 import { fetchSystem, renewAcme } from "@/lib/api";
 import { usePolling } from "@/lib/hooks";
 import { useAppStore } from "@/store/app";
@@ -31,33 +32,38 @@ export function System() {
   const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const [renewing, setRenewing] = useState(false);
   const { data, error, loading, updatedAt } = usePolling(fetchSystem, 5000, true);
+  const { t } = useI18n();
 
   const requestAcmeRenew = async () => {
     if (renewing) return;
     setRenewing(true);
     try {
       await renewAcme();
-      toast.success("已请求 ACME 检查/续期");
+      toast.success(t("systemPage.renewRequested"));
     } catch (e) {
-      toast.error(`ACME 续期请求失败: ${e instanceof Error ? e.message : String(e)}`);
+      toast.error(
+        t("systemPage.renewFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
     } finally {
       setRenewing(false);
     }
   };
 
   if (loading && !data) {
-    return <Empty title="加载系统信息…" />;
+    return <Empty title={t("systemPage.loading")} />;
   }
   if (error && !data) {
     const unsupported = error.includes("404") || error.includes("501");
     return unsupported ? (
-      <Empty title="当前后端不支持系统信息" hint="请升级服务端/客户端到 v0.4.0+。" />
+      <Empty title={t("systemPage.unsupportedTitle")} hint={t("systemPage.unsupportedHint")} />
     ) : (
       <ErrorState message={error} />
     );
   }
   if (!data) {
-    return <Empty title="暂无系统信息" />;
+    return <Empty title={t("systemPage.empty")} />;
   }
 
   return (
@@ -65,32 +71,34 @@ export function System() {
       {error ? (
         <Card className="border-amber-500/40 bg-amber-50/60 dark:bg-amber-950/20">
           <CardHeader className="flex flex-row items-center gap-2 space-y-0">
-            <CardTitle className="text-sm">数据陈旧</CardTitle>
-            <Badge variant="outline">stale</Badge>
+            <CardTitle className="text-sm">{t("systemPage.stale")}</CardTitle>
+            <Badge variant="outline">{t("systemPage.staleBadge")}</Badge>
             <span className="text-xs text-muted-foreground">{error}</span>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            最近成功更新：{updatedAt ? new Date(updatedAt).toLocaleTimeString() : "—"}
+            {t("systemPage.lastUpdated", {
+              time: updatedAt ? new Date(updatedAt).toLocaleTimeString() : "—",
+            })}
           </CardContent>
         </Card>
       ) : null}
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         <span>
-          {role === "client" ? "Client" : "Server"} · v
-          {meta?.version ?? data.build?.version ?? "unknown"}
+          {role === "client" ? t("common.client") : t("common.server")} · v
+          {meta?.version ?? data.build?.version ?? t("common.unknown")}
         </span>
         {data.build ? (
           <>
             <Badge variant="outline" className="font-mono">
-              proto {data.build.protocol_version}
+              {t("systemPage.protoBadge", { version: data.build.protocol_version })}
             </Badge>
             <Button
               variant="outline"
               size="sm"
               onClick={() => void navigator.clipboard?.writeText(data.build?.version ?? "")}
-              title="复制版本号"
+              title={t("systemPage.copyVersionTitle")}
             >
-              复制 v{data.build.version}
+              {t("systemPage.copyVersion", { version: data.build.version })}
             </Button>
           </>
         ) : null}

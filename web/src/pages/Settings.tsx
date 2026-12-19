@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useI18n } from "@/i18n";
 import { reloadConfig, type ReloadReport } from "@/lib/api";
 import { useAppStore } from "@/store/app";
 
@@ -17,6 +18,7 @@ export function Settings() {
   const [reload, setReload] = useState<ReloadReport | null>(null);
   const [reloadError, setReloadError] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
+  const { t } = useI18n();
 
   const doReload = async () => {
     setReloading(true);
@@ -27,7 +29,7 @@ export function Settings() {
       setReload(report);
     } catch (e) {
       setReloadError(
-        e instanceof Error && e.message === "unauthorized" ? "未授权：请设置 token" : String(e),
+        e instanceof Error && e.message === "unauthorized" ? t("error.unauthorized") : String(e),
       );
     } finally {
       setReloading(false);
@@ -38,17 +40,17 @@ export function Settings() {
     <div className="flex flex-col gap-4">
       <Card>
         <CardHeader>
-          <CardTitle>版本与构建</CardTitle>
-          <CardDescription>
-            当前面板后端版本信息；完整主机与配置摘要见 System 页面。
-          </CardDescription>
+          <CardTitle>{t("settings.versionTitle")}</CardTitle>
+          <CardDescription>{t("settings.versionDesc")}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-2 text-sm">
           <Badge variant="outline" className="font-mono">
-            v{meta?.version ?? "unknown"}
+            v{meta?.version ?? t("common.unknown")}
           </Badge>
           <Badge variant="outline" className="font-mono">
-            proto {meta?.protocol_version ?? "unknown"}
+            {t("systemPage.protoBadge", {
+              version: meta?.protocol_version ?? t("common.unknown"),
+            })}
           </Badge>
           {meta?.build ? (
             <>
@@ -66,21 +68,23 @@ export function Settings() {
             </>
           ) : null}
           <Button variant="outline" size="sm" asChild className="ml-auto">
-            <a href="/system">System 详情</a>
+            <a href="/system">{t("settings.systemDetails")}</a>
           </Button>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>Dashboard token</CardTitle>
+          <CardTitle>{t("settings.tokenTitle")}</CardTitle>
           <CardDescription>
-            面板绑定非 loopback 时需填写 `dashboard_token`；保存后刷新页面生效。
+            {t("settings.tokenDescPrefix")}
+            <code>dashboard_token</code>
+            {t("settings.tokenDescSuffix")}
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="dashboard-token">Token</Label>
+            <Label htmlFor="dashboard-token">{t("settings.tokenLabel")}</Label>
             <Input
               id="dashboard-token"
               type="password"
@@ -98,14 +102,14 @@ export function Settings() {
                 setSaved(true);
               }}
             >
-              保存
+              {t("common.save")}
             </Button>
             {saved ? (
               <Badge
                 variant="outline"
                 className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
               >
-                已保存（刷新后生效）
+                {t("settings.saved")}
               </Badge>
             ) : null}
           </div>
@@ -115,19 +119,16 @@ export function Settings() {
       {role === "server" ? (
         <Card>
           <CardHeader>
-            <CardTitle>重载配置</CardTitle>
-            <CardDescription>
-              重新读取 `server.toml`，热应用 `[limits]` 与
-              `dashboard_token`；其余字段变更需重启服务。
-            </CardDescription>
+            <CardTitle>{t("settings.reloadTitle")}</CardTitle>
+            <CardDescription>{t("settings.reloadDesc")}</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-center gap-3">
               <Button variant="outline" onClick={doReload} disabled={reloading || !canWrite}>
-                {reloading ? "重载中…" : "重载配置"}
+                {reloading ? t("settings.reloading") : t("settings.reloadButton")}
               </Button>
               {!canWrite ? (
-                <span className="text-xs text-muted-foreground">当前角色为 viewer，仅可查看</span>
+                <span className="text-xs text-muted-foreground">{t("common.viewerReadOnly")}</span>
               ) : null}
             </div>
             {reloadError ? (
@@ -139,14 +140,14 @@ export function Settings() {
               <div className="text-sm">
                 {reload.changed.length > 0 ? (
                   <div className="text-emerald-600 dark:text-emerald-400">
-                    已热应用：{reload.changed.join(", ")}
+                    {t("settings.hotApplied", { list: reload.changed.join(", ") })}
                   </div>
                 ) : (
-                  <div className="text-muted-foreground">没有可热应用的变更</div>
+                  <div className="text-muted-foreground">{t("settings.noChanges")}</div>
                 )}
                 {reload.warnings.length > 0 ? (
                   <div className="mt-1 text-amber-600 dark:text-amber-400">
-                    需重启后生效：{reload.warnings.join(", ")}
+                    {t("settings.restartRequired", { list: reload.warnings.join(", ") })}
                   </div>
                 ) : null}
               </div>

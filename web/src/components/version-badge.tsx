@@ -1,16 +1,18 @@
 import { Badge } from "@/components/ui/badge";
+import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { displayVersion, versionRelation } from "@/lib/version";
 import { useAppStore } from "@/store/app";
 
 export function VersionBadge({ className }: { className?: string }) {
   const meta = useAppStore((s) => s.meta);
+  const { t } = useI18n();
   if (!meta) return null;
   const role = meta.role === "client" ? "client" : meta.role === "server" ? "server" : "unknown";
   return (
     <a
       href="/system"
-      title="查看版本与系统信息"
+      title={t("version.badgeTitle")}
       className={cn(
         "inline-flex items-center gap-1 rounded-md border border-border/60 px-2 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
         className,
@@ -20,7 +22,11 @@ export function VersionBadge({ className }: { className?: string }) {
       <span>·</span>
       <span>v{displayVersion(meta.version)}</span>
       <span>·</span>
-      <span>proto {meta.protocol_version ?? "unknown"}</span>
+      <span>
+        {t("overview.protoBadge", {
+          version: meta.protocol_version ?? t("common.unknown"),
+        })}
+      </span>
     </a>
   );
 }
@@ -34,11 +40,12 @@ export function VersionSkewBadge({
   remoteVersion?: string | null;
   className?: string;
 }) {
+  const { t } = useI18n();
   const relation = versionRelation(localVersion, remoteVersion);
   if (relation === "unknown") {
     return (
       <Badge variant="secondary" className={className}>
-        version unknown
+        {t("version.unknown")}
       </Badge>
     );
   }
@@ -51,14 +58,14 @@ export function VersionSkewBadge({
           className,
         )}
       >
-        versions match
+        {t("version.match")}
       </Badge>
     );
   }
   if (relation === "patch") {
     return (
       <Badge variant="outline" className={className}>
-        patch differs
+        {t("version.patch")}
       </Badge>
     );
   }
@@ -70,7 +77,7 @@ export function VersionSkewBadge({
         className,
       )}
     >
-      version skew
+      {t("version.skew")}
     </Badge>
   );
 }

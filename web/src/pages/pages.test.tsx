@@ -82,7 +82,7 @@ describe("Clients registry credentials", () => {
     fireEvent.pointerDown(tab, { button: 0, ctrlKey: false });
     fireEvent.mouseDown(tab, { button: 0 });
     fireEvent.click(tab);
-    fireEvent.change(await screen.findByLabelText("client id"), {
+    fireEvent.change(await screen.findByLabelText("客户端 ID"), {
       target: { value: "office-nas" },
     });
     fireEvent.click(screen.getByText("创建"));
@@ -145,7 +145,7 @@ describe("Audit page", () => {
     );
     const { unmount } = render(<Audit />);
     expect(await screen.findByText("session.connect")).toBeInTheDocument();
-    const trigger = screen.getByRole("combobox", { name: "action filter" });
+    const trigger = screen.getByRole("combobox", { name: "action 过滤" });
     fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
     fireEvent.click(await screen.findByRole("option", { name: "tunnel.open" }));
     await waitFor(() =>

@@ -19,6 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useI18n } from "@/i18n";
 import { fetchAudit, fetchAuditExport, type AuditEvent } from "@/lib/api";
 
 const ALL_ACTIONS = "all";
@@ -47,6 +48,7 @@ const ACTIONS = [
 const PAGE_SIZE = 100;
 
 export function Audit() {
+  const { t } = useI18n();
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [action, setAction] = useState(ALL_ACTIONS);
   const [outcome, setOutcome] = useState("all");
@@ -106,14 +108,14 @@ export function Audit() {
   return (
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-        <CardTitle>审计日志</CardTitle>
+        <CardTitle>{t("audit.title")}</CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <Select value={action} onValueChange={setAction}>
-            <SelectTrigger className="w-[200px]" aria-label="action filter">
-              <SelectValue placeholder="全部 action" />
+            <SelectTrigger className="w-[200px]" aria-label={t("audit.actionFilter")}>
+              <SelectValue placeholder={t("audit.allActions")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ALL_ACTIONS}>全部 action</SelectItem>
+              <SelectItem value={ALL_ACTIONS}>{t("audit.allActions")}</SelectItem>
               {ACTIONS.map((a) => (
                 <SelectItem key={a} value={a}>
                   {a}
@@ -122,38 +124,38 @@ export function Audit() {
             </SelectContent>
           </Select>
           <Select value={outcome} onValueChange={setOutcome}>
-            <SelectTrigger className="w-[140px]" aria-label="outcome filter">
-              <SelectValue placeholder="全部 outcome" />
+            <SelectTrigger className="w-[140px]" aria-label={t("audit.outcomeFilter")}>
+              <SelectValue placeholder={t("audit.allOutcomes")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">全部 outcome</SelectItem>
+              <SelectItem value="all">{t("audit.allOutcomes")}</SelectItem>
               <SelectItem value="ok">ok</SelectItem>
               <SelectItem value="denied">denied</SelectItem>
               <SelectItem value="error">error</SelectItem>
             </SelectContent>
           </Select>
-          <Badge variant="outline">{visible.length} events</Badge>
+          <Badge variant="outline">{t("audit.eventsBadge", { count: visible.length })}</Badge>
           <Button variant="outline" onClick={() => void load(true)} disabled={loading}>
-            刷新
+            {t("common.refresh")}
           </Button>
           <Button variant="outline" onClick={() => void exportCsv()} disabled={exporting}>
-            {exporting ? "导出中…" : "导出 CSV"}
+            {exporting ? t("audit.exporting") : t("audit.exportCsv")}
           </Button>
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         {visible.length === 0 ? (
-          <Empty title={loading ? "加载中…" : "暂无审计事件"} />
+          <Empty title={loading ? t("common.loading") : t("audit.empty")} />
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>time</TableHead>
-                <TableHead>action</TableHead>
-                <TableHead>actor</TableHead>
-                <TableHead>target</TableHead>
-                <TableHead>outcome</TableHead>
-                <TableHead>detail</TableHead>
+                <TableHead>{t("audit.colTime")}</TableHead>
+                <TableHead>{t("audit.colAction")}</TableHead>
+                <TableHead>{t("audit.colActor")}</TableHead>
+                <TableHead>{t("audit.colTarget")}</TableHead>
+                <TableHead>{t("audit.colOutcome")}</TableHead>
+                <TableHead>{t("audit.colDetail")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -184,7 +186,7 @@ export function Audit() {
               onClick={() => void load(false, events[events.length - 1]?.ts)}
               disabled={loading}
             >
-              {loading ? "加载中…" : "加载更多"}
+              {loading ? t("common.loading") : t("audit.loadMore")}
             </Button>
           </div>
         ) : null}
