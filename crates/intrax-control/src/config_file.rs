@@ -729,6 +729,8 @@ pub struct TunnelAccessToml {
   pub upstream_pool: Option<String>,
   #[serde(default)]
   pub connect_hosts: Vec<String>,
+  #[serde(default)]
+  pub proxy_protocol: Option<bool>,
 }
 
 fn parse_upstream_pool_toggle(value: Option<String>) -> Result<UpstreamPoolToggle, String> {
@@ -783,6 +785,7 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
           upstream_ca_cert_path: r.upstream_ca_cert_path,
           upstream_pool,
           connect_hosts: r.connect_hosts,
+          proxy_protocol: r.proxy_protocol,
         },
       ))
     })
@@ -1651,6 +1654,20 @@ dashboard_bind = "0.0.0.0"
     let disabled = format!("{SERVER_TOML}\n[access]\nproxy_protocol = false\n");
     let (cfg, _) = parse_server_toml(&disabled).unwrap();
     assert!(!cfg.access.proxy_protocol);
+
+    let per_tunnel = format!(
+      "{SERVER_TOML}\n[access]\ntrusted_proxies = [\"127.0.0.1/32\"]\n[access.tunnels.\"tcp:2222\"]\nproxy_protocol = true\n[access.tunnels.\"tcp:3333\"]\nproxy_protocol = false\n"
+    );
+    let (cfg, _) = parse_server_toml(&per_tunnel).unwrap();
+    assert_eq!(cfg.access.tunnels["tcp:2222"].proxy_protocol, Some(true));
+    assert_eq!(cfg.access.tunnels["tcp:3333"].proxy_protocol, Some(false));
+    let bad_http = format!(
+      "{SERVER_TOML}\n[access]\ntrusted_proxies = [\"127.0.0.1/32\"]\n[access.tunnels.\"http:app.example.com\"]\nproxy_protocol = true\n"
+    );
+    assert!(parse_server_toml(&bad_http).is_err());
+    let no_trusted_override =
+      format!("{SERVER_TOML}\n[access.tunnels.\"tcp:2222\"]\nproxy_protocol = true\n");
+    assert!(parse_server_toml(&no_trusted_override).is_err());
   }
 
   #[test]

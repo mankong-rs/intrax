@@ -559,13 +559,17 @@ intrax-client config validate --config client.toml [--check-files]
 
 [access]
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
-proxy_protocol = false       # true：TCP 隧道要求可信代理发送 PROXY protocol v2
+proxy_protocol = false       # true：TCP 隧道默认要求可信代理发送 PROXY protocol v2
+
+# v0.16：按 TCP 隧道覆盖全局 proxy_protocol（None 继承全局）
+# [access.tunnels."tcp:16443"]
+# proxy_protocol = true
 ```
 
 - **独立监听地址**：`control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 仅影响服务端监听，修改需重启（reload warnings 提示）；`[enrollment].bind` 与 `dashboard_bind` 保持独立。`tunnel_bind` 缺省仍为 `0.0.0.0` 以兼容既有配置。`http_bind` 也作用于 ACME HTTP-01 启动临时监听；启用 HTTP-01 时需保证对应地址可达，或改用 DNS-01/外部 nginx 证书。
 - **可信 `X-Forwarded-Proto`**：仅当直连对端属于 `trusted_proxies` 时读取，取最右侧逗号分隔 token（仅接受 `http`/`https`，大小写不敏感）；否则回退监听器协议。有效协议用于上游 `X-Forwarded-Proto`、Inspector/审计 `scheme`、OIDC 登录回调 `redirect_uri` 与 Secure Cookie 自动判断；**路由仍按监听器协议**（`http_port` 匹配 `http:*`，`https_port` 匹配 `https:*`）。明文监听器上的可信 `X-Forwarded-Proto: https` 不会注入 `Alt-Svc`。非可信来源的 XFP 始终忽略并在转发前剥离。
 - **可信 `X-Request-Id`**：仅可信代理传入且值为 1..=128 个 `[A-Za-z0-9._:-]` 字符时沿用，用于上游/响应 `X-Request-Id`、Inspector 与审计关联（即使 Inspector 禁用也会透传）；否则保持旧行为。非可信来源伪造值会被剥离。
-- **PROXY protocol v2（TCP 隧道）**：`[access] proxy_protocol = true` 时校验 `trusted_proxies` 非空；所有 TCP 隧道连接必须来自可信代理，并在 5 秒内携带合法 PROXY v2 头（支持 PROXY IPv4/IPv6 TCP 与 LOCAL；TLV 跳过，单头长度上限 1024 字节），提取的源 IP 用于 `[access.tunnels] allow_cidrs/deny_cidrs`、访问拒绝审计与指标。非可信来源、缺失/损坏头会以 `access.denied` reason=`proxy_protocol` 拒绝并计数。UDP 隧道不支持；启用后所有 TCP 隧道都必须经代理，直接暴露的 TCP 隧道需拆分部署或先关闭该开关。
+- **PROXY protocol v2（TCP 隧道）**：`[access] proxy_protocol = true` 时校验 `trusted_proxies` 非空；所有 TCP 隧道默认要求连接来自可信代理，并在 5 秒内携带合法 PROXY v2 头（支持 PROXY IPv4/IPv6 TCP 与 LOCAL；TLV 跳过，单头长度上限 1024 字节），提取的源 IP 用于 `[access.tunnels] allow_cidrs/deny_cidrs`、访问拒绝审计与指标。非可信来源、缺失/损坏头会以 `access.denied` reason=`proxy_protocol` 拒绝并计数。UDP 隧道不支持。v0.16 起可在 `[access.tunnels."tcp:<port>"]` 用 `proxy_protocol = true|false` 覆盖全局值（仅 tcp 规则允许；任一全局/隧道规则为 `true` 都要求 `trusted_proxies` 非空）：全局开启时可用 `false` 为直连 TCP 隧道豁免；全局关闭时可为单个代理隧道显式开启 `true`。
 - **安全边界**：`trusted_proxies` 是唯一信任来源；不要将公网来源加入该列表。反向代理转发 `X-Forwarded-For` 时应覆盖客户端自带值（如 nginx `proxy_set_header X-Forwarded-For $remote_addr`），否则仅能依赖 intrax 的右向左解析规则。
 
 nginx 前置示例（HTTP Web 入口 + K8s API stream）：
@@ -593,7 +597,7 @@ stream {
 }
 ```
 
-对应服务端 `http_port = 18080`，客户端 HTTP 隧道保持 `type = "http"`（`http_port` 按监听器协议匹配 `http:*`）；intrax 会把上游看到的 `X-Forwarded-Proto` 设为 `https`。nginx 侧 `X-Forwarded-For`/`X-Request-Id` 仅作为可信代理头生效，需把 nginx 回环或内网地址加入 `trusted_proxies`。若 nginx `stream` 配置了 `proxy_protocol on`，服务端对应启用 `[access] proxy_protocol = true`。可直接参考 [packaging/nginx/README.md](../packaging/nginx/README.md) 与 `packaging/nginx/intrax-{http,stream}.conf.example`。
+对应服务端 `http_port = 18080`，客户端 HTTP 隧道保持 `type = "http"`（`http_port` 按监听器协议匹配 `http:*`）；intrax 会把上游看到的 `X-Forwarded-Proto` 设为 `https`。nginx 侧 `X-Forwarded-For`/`X-Request-Id` 仅作为可信代理头生效，需把 nginx 回环或内网地址加入 `trusted_proxies`。若 nginx `stream` 配置了 `proxy_protocol on`，服务端对应启用 `[access] proxy_protocol = true`（或仅对相应 TCP 隧道规则设置 `proxy_protocol = true`）。可直接参考 [packaging/nginx/README.md](../packaging/nginx/README.md) 与 `packaging/nginx/intrax-{http,stream}.conf.example`。
 
 #### 数据面多路复用（v0.7，可选，默认关闭）
 
@@ -1065,7 +1069,9 @@ curl -s -H "Authorization: Bearer <token>" \
 | OIDC 登录 400/401/403/502/429 | 400：state 过期/重放、`next` 非法、缺少 code/state 或 IdP 返回 error；401：ID Token 验签/iss/aud/exp/nonce 失败或 token endpoint 拒绝（检查 `client_secret_env` 环境变量、client_id 与 PKCE）；403：邮箱/域名/组白名单不匹配；502：Discovery/JWKS/Token 拉取失败（查看 `oidc.metadata_error` 审计/告警与 `/api/v1/system.oidc`）；429：失败过多等待 `Retry-After`；确认 IdP 登记了 `<scheme>://<host>/.well-known/intrax/oidc/callback` |
 | OIDC 始终跳转登录/会话失效 | 会话仅存内存：服务端重启后需重新登录；超过 `session_ttl_secs` 或点击 logout 后失效；Cookie 为 host-only，访问不同域名需分别登录；ID Token 校验通过后不再逐请求回源 IdP |
 | 分享/OIDC 配置校验失败 | `require_share` 支持根精确与路径前缀隧道（通配符拒绝，需具体主机）；`require_oidc` 支持根精确/路径前缀/通配符；两者同时启用时两个 Cookie 都需具备，带隧道前缀的保留路径彼此豁免；`path_prefix` 输入必须位于隧道路径前缀内 |
-| 分享链接端口/路径不对 | 确认隧道 domain 是否含路径前缀（保留路径为 `<prefix>/.well-known/intrax/share/<token>`）；非 80/443 端口请配置 `[share] public_http_port`/`public_https_port`；反向代理场景同时核对公开主机/端口与 Host 头 |
+| 分享链接端口/路径不对 | 确认隧道 domain 是否含路径前缀（保留路径为 `<prefix>/.well-known/intrax/share/<token>`）；非 80/443 端口请配置 `[share] public_http_port`/`public_https_port`；反向代理场景同时核对公开主机/端口与 Host 头（v0.16 起可信 `X-Forwarded-Proto: https` 会使 Secure Cookie 自动带上 `Secure`） |
+| 反向代理后上游仍看到 `http` 或丢失 `X-Request-Id` | 确认直连对端 IP 属于 `[access] trusted_proxies`；`X-Forwarded-Proto` 取值仅接受 `http`/`https`（多段取最右）；nginx 未覆盖客户端自带 `X-Forwarded-For`；路由仍按监听器类型匹配（`http_port` 使用 `type=http` 隧道） |
+| TCP 隧道连接立即关闭/审计 reason=`proxy_protocol` | 确认代理地址在 `trusted_proxies` 且 nginx `stream` 已配置 `proxy_protocol on`；服务端 `[access] proxy_protocol=true` 后若某 TCP 隧道需要直连，为该隧道设置 `[access.tunnels."tcp:<port>"] proxy_protocol = false`（或仅对代理隧道单独开启 true） |
 | 上游看不到 OIDC 用户信息 | 确认隧道启用 `require_oidc=true` 且访问带有效 `intrax_oidc` 会话；注入头为 `X-Intrax-Oidc-Subject/Email/Groups`，访客伪造值会被剥离；subject/email/groups 仅可打印 ASCII 值注入（非 ASCII 跳过）；Header 策略不能设置/移除这些头 |
 
 - **HTTP/3 无法连接**：确认 `[http3] enabled=true` 且 `http3.port == https_port`、防火墙放行 UDP `https_port`；检查启动日志是否有 `bind http3 udp ...` 失败；客户端需信任签发该终结证书的 CA（启用 ACME 时使用 ACME 证书）；curl 需支持 HTTP/3 并加 `--http3-only`。

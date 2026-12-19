@@ -1691,13 +1691,14 @@ impl ServerCore {
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
 
-  /// v0.16：TCP 隧道是否要求可信代理 PROXY protocol v2。
-  pub(crate) fn proxy_protocol_enabled(&self) -> bool {
-    self
-      .access
-      .read()
-      .unwrap_or_else(|e| e.into_inner())
-      .proxy_protocol
+  /// v0.16：指定 TCP 隧道是否要求可信代理 PROXY protocol v2（按隧道规则覆盖全局）。
+  pub(crate) fn tunnel_proxy_protocol_enabled(&self, key: &TunnelKey) -> bool {
+    let access_cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    access_cfg
+      .tunnels
+      .get(&metrics_id(key))
+      .map(|rule| rule.proxy_protocol_enabled(access_cfg.proxy_protocol))
+      .unwrap_or(access_cfg.proxy_protocol)
   }
 
   /// v0.16：直连对端是否属于可信代理。
@@ -3216,7 +3217,7 @@ impl ServerCore {
           let mut socket = socket;
           // 与 HTTP/HTTPS 入口一致：访客侧小帧（请求-应答）不被 Nagle 延迟。
           let _ = socket.set_nodelay(true);
-          let visitor_ip = if core.proxy_protocol_enabled() {
+          let visitor_ip = if core.tunnel_proxy_protocol_enabled(&key) {
             if !core.is_trusted_proxy_ip(peer.ip()) {
               core.record_access_denied(&key, peer.ip(), "proxy_protocol");
               return;

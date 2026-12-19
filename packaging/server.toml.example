@@ -58,6 +58,8 @@ dashboard_bind = "127.0.0.1"
 # [access]
 # trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
 # proxy_protocol = false  # true：TCP 隧道要求来自 trusted_proxies 的 PROXY protocol v2（需 nginx stream proxy_protocol on）
+# [access.tunnels."tcp:16443"]
+# proxy_protocol = true   # v0.16：按隧道覆盖全局值（仅 tcp 规则允许；false 可用于直连隧道豁免）
 # [access.tunnels."tcp:2222"]
 # allow_cidrs = ["10.0.0.0/8", "192.168.0.0/16"]
 # deny_cidrs = ["10.1.0.0/16"]   # deny 优先；v4/v6 CIDR

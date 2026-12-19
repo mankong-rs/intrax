@@ -20,6 +20,10 @@
    [access]
    trusted_proxies = ["127.0.0.1/32", "::1/128"]
    proxy_protocol = true   # 仅当 nginx stream 启用 proxy_protocol on 时开启
+
+   # 也可按 TCP 隧道覆盖：只对 nginx stream 接入的隧道开启（直连隧道不受影响）
+   # [access.tunnels."tcp:16443"]
+   # proxy_protocol = true
    ```
 
 3. nginx `stream` 转发目标（如 `127.0.0.1:16443`）对应客户端隧道 `public_port`；HTTP 隧道在客户端配置为 `type = "http"`，由 nginx 终结公网 TLS，intrax 根据可信 `X-Forwarded-Proto: https` 向上游传递正确协议与 Secure Cookie。

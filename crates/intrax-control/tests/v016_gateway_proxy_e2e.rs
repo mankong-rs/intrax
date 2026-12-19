@@ -7,7 +7,10 @@ use std::time::Duration;
 use intrax_control::client::Client;
 use intrax_control::inspector::{Inspector, InspectorQuery};
 use intrax_control::server::Server;
-use intrax_core::config::{AccessConfig, InspectorConfig, TunnelAccessRule};
+use intrax_control::share::{CreateShareInput, ShareService};
+use intrax_core::config::{
+  AccessConfig, CookieSecureMode, InspectorConfig, ShareConfig, TunnelAccessRule,
+};
 use intrax_core::{ClientConfig, ServerConfig, Transport, TunnelSpec, TunnelType};
 use intrax_io::cert::{
   ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
@@ -326,11 +329,21 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
     }
   });
   let public_port = free_port().await;
+  let direct_port = free_port().await;
   let mut tunnels = BTreeMap::new();
   tunnels.insert(
     format!("tcp:{public_port}"),
     TunnelAccessRule {
       allow_cidrs: vec!["203.0.113.9/32".into()],
+      ..Default::default()
+    },
+  );
+  // 全局 proxy_protocol=true 时，可按隧道关闭（直接暴露的 TCP 隧道）。
+  tunnels.insert(
+    format!("tcp:{direct_port}"),
+    TunnelAccessRule {
+      allow_cidrs: vec!["127.0.0.1/32".into()],
+      proxy_protocol: Some(false),
       ..Default::default()
     },
   );
@@ -361,16 +374,28 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
     client_key_path: "k.pem".into(),
     ca_cert_path: "ca.pem".into(),
     transport: Transport::Tcp,
-    tunnels: vec![TunnelSpec {
-      tunnel_type: TunnelType::Tcp,
-      local_host: "127.0.0.1".into(),
-      local_port: backend_addr.port(),
-      public_port: Some(public_port),
-      domain: None,
-      tls_terminate: false,
-      group: None,
-      extra: vec![],
-    }],
+    tunnels: vec![
+      TunnelSpec {
+        tunnel_type: TunnelType::Tcp,
+        local_host: "127.0.0.1".into(),
+        local_port: backend_addr.port(),
+        public_port: Some(public_port),
+        domain: None,
+        tls_terminate: false,
+        group: None,
+        extra: vec![],
+      },
+      TunnelSpec {
+        tunnel_type: TunnelType::Tcp,
+        local_host: "127.0.0.1".into(),
+        local_port: backend_addr.port(),
+        public_port: Some(direct_port),
+        domain: None,
+        tls_terminate: false,
+        group: None,
+        extra: vec![],
+      },
+    ],
     ..Default::default()
   };
   let task = tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
@@ -406,7 +431,34 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
     "proxy protocol tunnel did not register/echo in time"
   );
   assert_eq!(got, b"ping");
-  assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+  // 全局开启 proxy_protocol 时，per-tunnel proxy_protocol=false 的隧道允许直连。
+  let mut direct_ok = false;
+  for _ in 0..300 {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", direct_port)).await else {
+      tokio::time::sleep(Duration::from_millis(20)).await;
+      continue;
+    };
+    if s.write_all(b"direct").await.is_err() {
+      continue;
+    }
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(1), s.read(&mut buf))
+      .await
+      .ok()
+      .and_then(|r| r.ok())
+      .unwrap_or(0);
+    if n == 6 && &buf[..n] == b"direct" {
+      direct_ok = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(
+    direct_ok,
+    "proxy protocol override=false tunnel did not allow direct connection"
+  );
+  assert_eq!(accepted.load(Ordering::Relaxed), 2);
 
   // 非法的 PROXY v2 头：应关闭连接且不触达后端。
   let mut bad = TcpStream::connect(("127.0.0.1", public_port))
@@ -438,7 +490,7 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
   tokio::time::sleep(Duration::from_millis(100)).await;
   assert_eq!(
     accepted.load(Ordering::Relaxed),
-    1,
+    2,
     "rejected connections must not reach backend"
   );
   let prom = runtime.render_prometheus();
@@ -455,4 +507,122 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
     "metrics={prom}"
   );
   task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_proxy_https_scheme_marks_share_cookie_secure() {
+  let certs = generate_test_certs();
+  let server_tls = server_tls_config(&certs).unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+  let backend = spawn_http_backend().await;
+  let http_port = free_port().await;
+  let dir = std::env::temp_dir().join(format!(
+    "intrax-v016-share-{}-{}",
+    std::process::id(),
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos()
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  let registry = dir.join("shares.json");
+  let share_cfg = ShareConfig {
+    enabled: true,
+    registry_file: registry.to_string_lossy().into_owned(),
+    cookie_secure: CookieSecureMode::Auto,
+    ..ShareConfig::default()
+  };
+  let service = Arc::new(ShareService::open(share_cfg.clone()).unwrap());
+  let created = service
+    .create(
+      CreateShareInput {
+        tunnel: "http:app.example.com".into(),
+        label: Some("proxy".into()),
+        path_prefix: None,
+        ttl_secs: 600,
+        max_uses: Some(1),
+        created_by: "admin".into(),
+      },
+      intrax_control::state::now_unix(),
+    )
+    .unwrap();
+  let token = created.url.rsplit('/').next().unwrap().to_string();
+  let mut tunnels = BTreeMap::new();
+  tunnels.insert(
+    "http:app.example.com".to_string(),
+    TunnelAccessRule {
+      require_share: true,
+      ..Default::default()
+    },
+  );
+  let server_cfg = ServerConfig {
+    token: "share-token".into(),
+    http_port: Some(http_port),
+    http_bind: Some("127.0.0.1".into()),
+    access: AccessConfig {
+      tunnels,
+      trusted_proxies: vec!["127.0.0.1/32".into()],
+      ..Default::default()
+    },
+    share: share_cfg,
+    ..ServerConfig::default()
+  };
+  let server = Server::new(server_cfg).with_share_service(service.clone());
+  let core = server.core_handle();
+  tokio::spawn(server.run(Box::new(c_acc), Box::new(d_acc)));
+  let dialer = TcpDialer {
+    server_addr: ctrl_addr,
+    control_config: client_tls_config(&certs, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
+  };
+  let client_cfg = ClientConfig {
+    token: "share-token".into(),
+    client_cert_path: "c.pem".into(),
+    client_key_path: "k.pem".into(),
+    ca_cert_path: "ca.pem".into(),
+    transport: Transport::Tcp,
+    tunnels: vec![TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: backend.addr.port(),
+      public_port: None,
+      domain: Some("app.example.com".into()),
+      tls_terminate: false,
+      group: None,
+      extra: vec![],
+    }],
+    ..Default::default()
+  };
+  let task = tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
+  let mut ready = false;
+  for _ in 0..300 {
+    if core
+      .route_for_host("http", "app.example.com")
+      .await
+      .is_some()
+    {
+      ready = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(ready, "http tunnel did not register in time");
+
+  let redeem = format!(
+    "GET /.well-known/intrax/share/{token} HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n"
+  );
+  let resp = http_exchange(http_port, redeem.as_bytes()).await;
+  assert!(resp.starts_with("HTTP/1.1 302 Found"), "resp={resp}");
+  let cookie_line = resp
+    .lines()
+    .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+    .expect("Set-Cookie");
+  assert!(
+    cookie_line.contains("Secure"),
+    "trusted X-Forwarded-Proto=https must mark cookie Secure: {cookie_line}"
+  );
+  task.abort();
+  let _ = std::fs::remove_dir_all(&dir);
 }

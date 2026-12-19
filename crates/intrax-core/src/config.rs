@@ -2313,6 +2313,15 @@ pub struct TunnelAccessRule {
   pub upstream_pool: UpstreamPoolToggle,
   /// v0.12：允许 h2/h1 CONNECT 进入该 TCP 隧道的目标主机列表（精确或 `*.` 通配）。
   pub connect_hosts: Vec<String>,
+  /// v0.16：覆盖全局 `[access] proxy_protocol`（仅 tcp 隧道规则允许；None 继承全局）。
+  pub proxy_protocol: Option<bool>,
+}
+
+impl TunnelAccessRule {
+  /// v0.16：解析该隧道最终是否要求 PROXY protocol v2。
+  pub fn proxy_protocol_enabled(&self, global: bool) -> bool {
+    self.proxy_protocol.unwrap_or(global)
+  }
 }
 
 fn valid_http_method(method: &str) -> bool {
@@ -2562,6 +2571,11 @@ impl TunnelAccessRule {
         "access.tunnels.{id}: connect_hosts is only valid for tcp tunnels"
       )));
     }
+    if self.proxy_protocol.is_some() && !id.starts_with("tcp:") {
+      return Err(IntraxError::InvalidData(format!(
+        "access.tunnels.{id}: proxy_protocol is only valid for tcp tunnels"
+      )));
+    }
     for host in &self.connect_hosts {
       if !valid_connect_host(host) {
         return Err(IntraxError::InvalidData(format!(
@@ -2731,9 +2745,13 @@ impl AccessConfig {
         )));
       }
     }
-    if self.proxy_protocol && self.trusted_proxies.is_empty() {
+    let any_tunnel_proxy = self
+      .tunnels
+      .values()
+      .any(|rule| rule.proxy_protocol == Some(true));
+    if (self.proxy_protocol || any_tunnel_proxy) && self.trusted_proxies.is_empty() {
       return Err(IntraxError::InvalidData(
-        "access.proxy_protocol requires access.trusted_proxies".into(),
+        "access.proxy_protocol (global or per-tunnel) requires access.trusted_proxies".into(),
       ));
     }
     for (id, rule) in &self.tunnels {
@@ -3254,6 +3272,37 @@ mod tests {
     assert!(c.validate().is_ok());
     c.trusted_proxies = vec!["not-a-cidr".into()];
     assert!(c.validate().is_err());
+  }
+
+  #[test]
+  fn access_tunnel_proxy_protocol_override_validation_and_resolution() {
+    let mut c = AccessConfig::default();
+    let rule = TunnelAccessRule {
+      proxy_protocol: Some(true),
+      ..Default::default()
+    };
+    c.tunnels.insert("tcp:2222".into(), rule.clone());
+    assert!(
+      c.validate().is_err(),
+      "trusted_proxies required for tcp override"
+    );
+    c.trusted_proxies = vec!["127.0.0.1/32".into()];
+    assert!(c.validate().is_ok());
+    c.tunnels
+      .insert("http:app.example.com".into(), rule.clone());
+    assert!(c.validate().is_err(), "override only allowed for tcp rules");
+    c.tunnels.remove("http:app.example.com");
+
+    assert!(rule.proxy_protocol_enabled(false));
+    assert!(rule.proxy_protocol_enabled(true));
+    let off = TunnelAccessRule {
+      proxy_protocol: Some(false),
+      ..Default::default()
+    };
+    assert!(!off.proxy_protocol_enabled(true));
+    let inherit = TunnelAccessRule::default();
+    assert!(inherit.proxy_protocol_enabled(true));
+    assert!(!inherit.proxy_protocol_enabled(false));
   }
 
   #[test]

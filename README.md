@@ -51,7 +51,7 @@ intrax 由两个二进制组成：
 - **HTTP/2/gRPC 与 WebSocket**：HTTPS ALPN 默认支持 `h2` + `http/1.1`；支持 h2c 上游（`upstream_http2`）、RFC 8441 h2 WebSocket 与固定目标 CONNECT 隧道；`enable_h2c`、WebSocket、CONNECT 隧道默认关闭。
 - **HTTP/3 终结**：`[http3] enabled=true` 时在 `https_port` 绑定 UDP（QUIC/h3，默认关闭，需与 `https_port` 同端口）。
 - **上游 TLS 与连接复用**：`[access.tunnels]` 支持 `upstream_scheme="https"`、`upstream_sni`、`upstream_ca_cert_path`；可选上游连接池（`upstream_pool="on"`，默认 `off`）。
-- **反向代理前置（v0.16）**：可选 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 独立监听地址；`[access] trusted_proxies` 决定是否信任 `X-Forwarded-Proto`/`X-Request-Id`；`[access] proxy_protocol=true` 让 TCP 隧道接受来自可信代理的 PROXY protocol v2 并据此执行 IP ACL。
+- **反向代理前置（v0.16）**：可选 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 独立监听地址；`[access] trusted_proxies` 决定是否信任 `X-Forwarded-Proto`/`X-Request-Id`；`[access] proxy_protocol=true` 让 TCP 隧道默认接受来自可信代理的 PROXY protocol v2，并可按隧道 `[access.tunnels."tcp:<port>"] proxy_protocol` 覆盖。
 
 ### 安全与访问控制
 
@@ -255,7 +255,7 @@ curl -s http://127.0.0.1:7500/readyz    # 200/503：深度检查 JSON {ready, ch
 | `data_mux` / `data_mux_connections` / `data_mux_streams` | `off` / `4` / `512` | TCP 数据面多路复用（`off|auto`，需两端同时启用） |
 | `[limits]` | table? | 默认/按隧道/按客户端的每日 egress 字节配额与令牌桶速率 |
 | `[enrollment]` | table? | 客户端注册与证书轮换端点（默认关闭；详见 [使用指南](docs/usage.md)） |
-| `[auth]` / `[identity]` / `[access]` | table? | 客户端凭据注册表、证书指纹绑定、访客访问策略；`[access] trusted_proxies` 同时约束可信 `X-Forwarded-Proto`/`X-Request-Id`，`proxy_protocol=true` 启用 TCP PROXY protocol v2（仅可信代理） |
+| `[auth]` / `[identity]` / `[access]` | table? | 客户端凭据注册表、证书指纹绑定、访客访问策略；`[access] trusted_proxies` 同时约束可信 `X-Forwarded-Proto`/`X-Request-Id`，`proxy_protocol=true` 启用 TCP PROXY protocol v2（仅可信代理，可按 TCP 隧道规则覆盖） |
 | `[lb]` / `[upstream_pool]` | table? | 隧道分组负载均衡/健康探测、上游连接复用池 |
 | `[http2]` / `[http3]` | table? | HTTP/2/gRPC/WebSocket/CONNECT 与 HTTP/3 终结 |
 | `[share]` / `[oidc]` / `[inspector]` | table? | 分享链接/访客会话、访客 OIDC、请求观测 Inspector |

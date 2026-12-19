@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1115,12 +1115,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       };
       #[cfg(not(target_os = "linux"))]
       let data_cfg = None;
-      let bind: SocketAddr = format!(
-        "{}:{}",
-        config.effective_control_bind(),
-        config.control_port
-      )
-      .parse()?;
+      let bind = resolve_control_bind_addr(config.effective_control_bind(), config.control_port)?;
       data_tls_enabled = data_cfg.is_some();
       let tls_reload = intrax_io::tcp::ReloadableTls::new(cfg, data_cfg);
       tcp_tls_reload = Some(tls_reload.clone());
@@ -1139,12 +1134,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         Path::new(&config.tls_cert_path),
         Path::new(&config.tls_key_path),
       )?;
-      let bind: SocketAddr = format!(
-        "{}:{}",
-        config.effective_control_bind(),
-        config.control_port
-      )
-      .parse()?;
+      let bind = resolve_control_bind_addr(config.effective_control_bind(), config.control_port)?;
       let (c, d, a, qreload) = intrax_io::quic::QuicAcceptor::bind_with_reload(bind, cfg).await?;
       quic_tls_reload = Some(qreload);
       (
@@ -1385,9 +1375,34 @@ fn build_linux_probe_detail(
   intrax_control::state::LinuxProbeDetail::not_applicable("not linux")
 }
 
+fn resolve_control_bind_addr(
+  bind: &str,
+  port: u16,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+  if let Ok(ip) = bind.parse::<IpAddr>() {
+    return Ok(SocketAddr::new(ip, port));
+  }
+  let mut addrs = (bind, port).to_socket_addrs()?;
+  addrs
+    .next()
+    .ok_or_else(|| format!("resolve control bind {bind}:{port}: no address").into())
+}
+
 #[cfg(test)]
 mod cli_tests {
   use super::*;
+
+  #[test]
+  fn control_bind_resolves_ipv4_and_ipv6_literals() {
+    assert_eq!(
+      resolve_control_bind_addr("127.0.0.1", 7000).unwrap(),
+      "127.0.0.1:7000".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+      resolve_control_bind_addr("::1", 7000).unwrap(),
+      "[::1]:7000".parse::<SocketAddr>().unwrap()
+    );
+  }
 
   fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("intrax-server-cli-{tag}-{}", std::process::id()));
