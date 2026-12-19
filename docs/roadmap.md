@@ -2,7 +2,7 @@
 
 - 日期：2026-09-11
 - 定位回顾：**把内网服务安全地暴露给外部访客**的反向隧道（ngrok/frp 类），**不做 P2P**（对端是任意公网访客，无法打洞）。
-- 最近更新：2026-12-19（v0.13.0 实现与验证：HTTP/3 QUIC/h3 访客终结、RFC 2136 DNS-01 provider、告警 webhook HMAC 签名、`intrax-bench` h3 target/load；v0.12 M1 完整性能门禁/soak 与默认值决策仍按用户要求挂起）
+- 最近更新：2026-12-19（v0.13.0 已发布（tag `v0.13.0`→`b93dc1e`）：HTTP/3 QUIC/h3 访客终结、RFC 2136 DNS-01 provider、告警 webhook HMAC 签名、`intrax-bench` h3 target/load；v0.12 M1 完整性能门禁/soak 与默认值决策仍按用户要求挂起）
 - 关联文档：[使用指南](usage.md) · [协议参考](protocol.md) · 加固整改设计 `docs/superpowers/specs/2026-09-11-hardening-remediation-design.md` · [v0.2.0 可运营基础设计](superpowers/specs/2026-12-18-v0.2-operability-design.md) · [v0.3.0 Linux 数据面加速设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [v0.4.0 可观测性与 Web 设计](superpowers/specs/2026-12-18-v0.4-observability-web-design.md) · [v0.5.0 生产可靠性与运维加固设计](superpowers/specs/2026-12-18-v0.5-reliability-ops-design.md) · [v0.6.0 安全边界、热轮换与性能门禁设计](superpowers/specs/2026-12-18-v0.6-security-perf-design.md) · [v0.7.0 高速多路复用与零信任多租户设计](superpowers/specs/2026-12-18-v0.7-mux-zerotrust-design.md) · [v0.8.0 生产收口、ACME 与可观测设计](superpowers/specs/2026-12-18-v0.8-production-acme-design.md) · [v0.9.0 访客分享、访问策略与请求观测设计](superpowers/specs/2026-12-18-v0.9-access-inspector-design.md) · [v0.10 竞品差距分析与规划参考](superpowers/specs/2026-12-18-v0.10-competitor-gap-analysis.md) · [v0.10.0 身份感知访客认证与完整 HTTP/1.1 代理设计](superpowers/specs/2026-12-18-v0.10-oidc-http-proxy-design.md) · [v0.10.0 验证记录](experiments/2026-12-18-v0.10-oidc-http-proxy-validation.md) · [v0.11.0 HTTP/2、隧道分组与自动化设计](superpowers/specs/2026-12-18-v0.11-http2-tunnel-groups-design.md) · [v0.11.0 验证记录](experiments/2026-12-18-v0.11-http2-tunnel-groups-validation.md) · [v0.12.0 性能门禁收口与 HTTP 数据面补全设计](superpowers/specs/2026-12-19-v0.12-perf-gate-dataplane-design.md) · [v0.13.0 HTTP/3 与运维补强设计（草案）](superpowers/specs/2026-12-19-v0.13-http3-ops-design.md)
 
 ---
@@ -153,7 +153,7 @@
   2. LB 可观测补强：OTLP `intrax.lb.*`、h2c/TLS/gRPC health 主动探测、成员健康转换告警；
   3. ACME DNS-01 收口：进程内 mock CA + DNS 全流程 e2e、内置 Cloudflare/阿里云/DNSPod provider；
   4. HTTP 数据面补全：上游 TLS、上游连接复用池、h2 WebSocket（RFC 8441）、固定目标 CONNECT 隧道；协议保持 v1.4。
-- **v0.13.0（已实现/验证中）**：HTTP/3 终结与运维补强（`[http3]` QUIC/h3、ACME RFC 2136 provider、告警 webhook HMAC 签名、`intrax-bench` h3），详见 [v0.13.0 设计](superpowers/specs/2026-12-19-v0.13-http3-ops-design.md) 与 [验证记录](experiments/2026-12-19-v0.13-http3-ops-validation.md)；默认 `[http3] enabled=false`、`data_mux/[linux]/upstream_pool` 仍 `off`；未做真实 BIND/Windows DNS 验收
+- **v0.13.0（已发布，tag `v0.13.0`→`b93dc1e`）**：HTTP/3 终结与运维补强（`[http3]` QUIC/h3、ACME RFC 2136 provider、告警 webhook HMAC 签名、`intrax-bench` h3），详见 [v0.13.0 设计](superpowers/specs/2026-12-19-v0.13-http3-ops-design.md) 与 [验证记录](experiments/2026-12-19-v0.13-http3-ops-validation.md)；默认 `[http3] enabled=false`、`data_mux/[linux]/upstream_pool` 仍 `off`；未做真实 BIND/Windows DNS 验收
   1. HTTP/3（默认关闭，`[http3]`）：`h3` 0.0.9 依赖门禁、共享 HTTP 访客流抽象、QUIC/TLS1.3 监听、普通请求/流式 body/trailers 复用策略/Share/OIDC/Inspector/上游池、Alt-Svc、证书热替换、连接上限/空闲超时/优雅关闭、h3 短基准；协议仍 v1.4；不做 h3 上游/WebSocket/CONNECT；
   2. ACME DNS-01 新增 `rfc2136` provider（UDP + TSIG，凭据仅环境变量，本地 mock DNS UPDATE 测试）；
   3. 告警 webhook 可选 HMAC-SHA256 签名（`webhook_secret_env`）；M1 长测/soak 与默认值决策保持挂起，默认仍 `off`/`false`。
