@@ -88,6 +88,7 @@ ca_cert_path = {{ printf "%s/%s" $mount .Values.certs.caKey | quote }}
 client_cert_path = {{ printf "%s/%s" $mount .Values.certs.clientKey | quote }}
 client_key_path = {{ printf "%s/%s" $mount .Values.certs.keyKey | quote }}
 transport = {{ $transport | quote }}
+tunnels = []
 {{- if .Values.dashboard.enabled }}
 dashboard_port = {{ .Values.dashboard.port }}
 dashboard_bind = {{ .Values.dashboard.bind | quote }}

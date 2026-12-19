@@ -2,6 +2,15 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.17.1（2026-12-20）
+
+v0.17.0 补丁：修复纯远程托管客户端（无本地静态 `[[tunnels]]`）配置解析失败，导致 Kubernetes Connector Pod CrashLoop 的问题（线协议仍 v1.4；默认值不变）：
+
+- **客户端配置解析**：`crates/intrax-control/src/config_file.rs` 的 `ClientToml.tunnels` 增加 `#[serde(default)]`，允许配置省略 `[[tunnels]]` 或写 `tunnels = []`；本地静态隧道解析/写入与校验行为不变。新增单测 `parse_client_toml_allows_no_local_tunnels` 覆盖省略与显式空列表两种写法。
+- **Helm Chart**：生成 `client.toml` 显式写入 `tunnels = []`（同时兼容 v0.17.0 客户端）；Chart `version`/`appVersion`、`values-production.yaml` 镜像标签与文档示例更新为 `0.17.1`。
+- **文档**：`docs/usage.md` 补充远程托管客户端可省略 `[[tunnels]]`，以及 `client`/`service` CLI 离线语义与运行用户（避免 root 原子重写 `clients.json`/`services.json` 后服务端无法读取/热加载）说明；README/roadmap/验证记录同步。
+- **发现与验证**：v0.17.0 发布后在 homelab K8s 部署 Connector Helm Chart（导入非 root 静态测试镜像到 `k8s-w6`）时发现 Pod 报 `missing field tunnels`；临时在 Secret 配置追加 `tunnels = []` 验证了 Connector 连接、`/readyz`、服务目录远程下发/删除与 ClusterIP `icu-api.default.svc.cluster.local:8080` 路由均正常。v0.17.1 重新构建镜像/升级并复验，详见 `docs/experiments/2026-12-20-v0.17.1-connector-empty-tunnels-validation.md`。
+
 ## v0.17.0（2026-12-20）
 
 服务目录、远程客户端配置与 Kubernetes Connector（线协议仍 v1.4，新增可选能力扩展 `EXT_REMOTE_CONFIG`；所有既有配置默认值不变）：

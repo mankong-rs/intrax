@@ -1059,6 +1059,8 @@ pub struct ClientToml {
   pub ca_cert_path: String,
   #[serde(default = "default_transport")]
   pub transport: String,
+  /// v0.17.1：远程托管客户端可以没有本地静态隧道（省略或 `tunnels = []`）。
+  #[serde(default)]
   pub tunnels: Vec<TunnelToml>,
   #[serde(default)]
   pub dashboard_port: Option<u16>,
@@ -1814,6 +1816,19 @@ burst_bytes = 1000
     assert_eq!(transport, Transport::Tcp);
     assert_eq!(cfg.tunnels.len(), 1);
     assert_eq!(cfg.tunnels[0].public_port, Some(2222));
+  }
+
+  #[test]
+  fn parse_client_toml_allows_no_local_tunnels() {
+    let minimal = "client_id = \"k8s-connector\"\nserver_addr = \"s\"\nserver_port = 7000\ntoken = \"t\"\nca_cert_path = \"ca.crt\"\nclient_cert_path = \"client.crt\"\nclient_key_path = \"client.key\"\ntransport = \"tcp\"\ndashboard_port = 7600\ndashboard_bind = \"0.0.0.0\"\ndashboard_token = \"panel\"\n";
+    let (cfg, transport) = parse_client_toml(minimal).unwrap();
+    assert_eq!(transport, Transport::Tcp);
+    assert!(cfg.tunnels.is_empty());
+    assert_eq!(cfg.client_id.as_deref(), Some("k8s-connector"));
+
+    let explicit = format!("{minimal}\ntunnels = []\n");
+    let (cfg, _) = parse_client_toml(&explicit).unwrap();
+    assert!(cfg.tunnels.is_empty());
   }
 
   #[test]

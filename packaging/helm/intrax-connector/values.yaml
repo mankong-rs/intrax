@@ -1,4 +1,4 @@
-# intrax Connector Helm values (v0.17.0)
+# intrax Connector Helm values (v0.17.1)
 # One Deployment/replica per clientId. Services are usually managed from the
 # server Services page after the connector is online; in-cluster targets use
 # Kubernetes Service DNS (e.g. my-service.namespace.svc.cluster.local:8080).

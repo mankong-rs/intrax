@@ -2,7 +2,7 @@
 
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
-- 当前发布：`v0.17.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前发布：`v0.17.1`（变更见 [CHANGELOG.md](CHANGELOG.md)）
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
 

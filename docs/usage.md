@@ -754,6 +754,8 @@ failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写�
   intrax-server service --config server.toml import services.json
   ```
   `--file` 接受完整 `ManagedService` JSON；`update` 未提供的字段沿用现有值；`--allow`/`--deny` 可重复或逗号分隔；`--proxy-protocol inherit|true|false`。
+- CLI 运行注意：`service` 子命令离线读写 `<config_dir>/services.json`，运行中的服务端只在启动时加载该文件并在内存中维护目录；需要在线生效请使用面板/API（`POST/PUT/DELETE /api/v1/services`），或停止/重启服务端后再用 CLI。`client`/`service` CLI 应使用与服务端进程相同的运行用户（如 `runuser -u intrax -- intrax-server ...`），避免 root 原子重写 `clients.json`/`services.json` 后权限为 `root:root 0600` 导致服务端无法读取/热加载。
+- 客户端配置兼容（v0.17.1）：纯远程托管客户端可以省略本地 `[[tunnels]]`（或写 `tunnels = []`）；Helm 生成的 `client.toml` 会显式包含 `tunnels = []`。本地静态隧道仍按原格式配置。
 
 ### 2.2 启动
 
@@ -820,7 +822,7 @@ local_port = 22
 public_port = 2222
 ```
 
-- `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。
+- `client_id` 跨重连保持一致，用于客户端维度计量、配额与审计；未配置时按 `session-N` 计量且重连会分段（启动日志会 warning 提示）。v0.17.1 起纯远程托管客户端可省略 `[[tunnels]]`（默认空列表）。
 - 同一服务端上相同 `client_id` 的新连接会**接管**旧会话：旧会话被踢并完成账本落账/资源清理后新会话才注册；接管超时返回错误码 `9`（客户端按退避重试）。请勿在多台设备复用同一 `client_id`。
 - 可选 `data_mux` / `data_mux_connections` / `data_mux_streams`（TCP 数据面多路复用，默认 `off`，需服务端同时 `auto`）、多服务端 `[[servers]]` 与 `failover_*`/`failback`（见下文）、`[telemetry]`（v0.8 OTLP 导出，默认关闭）以及 `[linux]` 表；其中 `data_mux*`/`[[servers]]`/failover 可经 SIGHUP 热更新并在重连后生效，`transport`/`[linux]`/`[telemetry]` 仍需重启。说明见第 2.1 节与第 5 节。
 
