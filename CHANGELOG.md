@@ -2,6 +2,17 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.15.2（2026-12-19）
+
+v0.15 轮换可靠性与可观测性补强（协议仍 v1.4；默认值与配置结构不变）：
+
+- **多服务端证书续期回退**：`intrax-client renew` 与 `[rotation]` 后台任务改为按 `[[servers]]` priority 顺序尝试所有已配置服务端，每个服务端使用自身 `token`（或顶层 token），`[rotation].server_name` 可选覆盖全部；主服务端续期失败自动尝试备用服务端，全部失败才返回错误（错误不含 token/私钥/CSR）；旧证书在成功前保持不动。
+- **失败快速重试**：轮换失败保留旧文件后，下次检查最多等待 60 秒（`min(check_interval_secs, 60)`），成功后恢复配置检查周期；`[rotation]` SIGHUP/状态行为保持。
+- **客户端轮换指标**：`/metrics` 与 OTLP 新增 `intrax_client_cert_rotation_enabled`、`_failed`、`_last_check_timestamp_seconds`、`_last_success_timestamp_seconds`、`_cert_not_after_timestamp_seconds`（OTLP `intrax.client.cert_rotation.*`），与面板 `rotation` 状态同源。
+- **服务端 Enrollment 摘要与指标**：`/api/v1/system.enrollment` 新增 `cert_validity_days`/`token_default_ttl_secs`/`max_tokens`/`max_connections`，System Enrollment 卡片展示这些策略字段；Prometheus 新增 `intrax_enrollment_clients_with_cert` 与 `intrax_enrollment_clients_expiring_soon`。
+- **测试**：新增多服务端 token 失效回退 E2E（自动轮换与手动 `renew` CLI）、客户端轮换 Prometheus/OTLP 指标单测、失败重试间隔单测、Enrollment 摘要策略字段与 gauge 断言；本地 Rust `cargo test --workspace --locked --no-fail-fast` **546 passed / 0 failed / 2 ignored**（ignored 为真实外部 DNS/RFC2136 验收），前端 **20 files / 69 tests**（`npm run check`/`test`/`build` 通过），fmt/clippy/deny/dist/配置归档确定性通过（归档 SHA-256 `4b233f19bee821a9af1dd707360ac8395606abaf88b45f6f78c2d7cd120bf34d`，`VERSION=0.15.2`）；分支/main CI、preflight 与 Release 验收结果在发布后回填验证记录。
+- **未改变/未执行**：协议保持 v1.4；`[enrollment]`/`[rotation]` 默认关闭、`[http3]`/`data_mux`/`[linux]`/`upstream_pool` 默认不变；M1 完整性能门禁/30 分钟 soak/双源与默认值决策继续挂起；不做多边缘/外部 CA/HSM 等；真实外部 DNS/IdP/公网多机未执行。
+
 ## v0.15.1（2026-12-19）
 
 v0.15 收口补强：Enrollment 连接层可观测/限速、算法与安全测试、客户端轮换面板可见性与 CLI/面板细节完善（协议仍 v1.4；`[enrollment]`/`[rotation]` 默认仍关闭，其余默认值不变）：
