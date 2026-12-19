@@ -930,6 +930,29 @@ export function EnrollmentCard({ enrollment }: { enrollment?: EnrollmentSummary 
           label={t("system.enrollment.clientsExpiring")}
           value={String(enrollment.clients_expiring_soon)}
         />
+        {enrollment.cert_validity_days != null && enrollment.cert_validity_days > 0 ? (
+          <Field
+            label={t("system.enrollment.certValidity")}
+            value={t("system.enrollment.daysValue", {
+              days: enrollment.cert_validity_days,
+            })}
+          />
+        ) : null}
+        {enrollment.token_default_ttl_secs != null && enrollment.token_default_ttl_secs > 0 ? (
+          <Field
+            label={t("system.enrollment.tokenTtl")}
+            value={`${enrollment.token_default_ttl_secs}s`}
+          />
+        ) : null}
+        {enrollment.max_tokens != null && enrollment.max_tokens > 0 ? (
+          <Field label={t("system.enrollment.maxTokens")} value={String(enrollment.max_tokens)} />
+        ) : null}
+        {enrollment.max_connections != null && enrollment.max_connections > 0 ? (
+          <Field
+            label={t("system.enrollment.maxConnections")}
+            value={String(enrollment.max_connections)}
+          />
+        ) : null}
       </CardContent>
     </Card>
   );

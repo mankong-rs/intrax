@@ -388,6 +388,10 @@ export interface EnrollmentSummary {
   total_tokens: number;
   clients_with_cert: number;
   clients_expiring_soon: number;
+  cert_validity_days?: number;
+  token_default_ttl_secs?: number;
+  max_tokens?: number;
+  max_connections?: number;
 }
 
 export interface SystemInfo {

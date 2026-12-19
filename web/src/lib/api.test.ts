@@ -154,6 +154,10 @@ describe("v0.15 enrollment API and system/clients fields", () => {
             total_tokens: 5,
             clients_with_cert: 3,
             clients_expiring_soon: 1,
+            cert_validity_days: 90,
+            token_default_ttl_secs: 1800,
+            max_tokens: 1000,
+            max_connections: 64,
           },
           rotation: {
             enabled: true,

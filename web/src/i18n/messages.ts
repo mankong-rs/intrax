@@ -275,6 +275,11 @@ const en = {
   "system.enrollment.tokensValue": "{active} active / {total} total",
   "system.enrollment.clientsWithCert": "Clients with cert",
   "system.enrollment.clientsExpiring": "Expiring soon",
+  "system.enrollment.certValidity": "Certificate validity",
+  "system.enrollment.daysValue": "{days} days",
+  "system.enrollment.tokenTtl": "Default token TTL",
+  "system.enrollment.maxTokens": "Max tokens",
+  "system.enrollment.maxConnections": "Max connections",
 
   "system.rotation.title": "Client certificate rotation",
   "system.rotation.desc":
@@ -1076,6 +1081,11 @@ const zhCN: Record<MessageKey, string> = {
   "system.enrollment.tokensValue": "{active} 活跃 / {total} 总数",
   "system.enrollment.clientsWithCert": "已签发证书客户端",
   "system.enrollment.clientsExpiring": "即将到期客户端",
+  "system.enrollment.certValidity": "证书有效期",
+  "system.enrollment.daysValue": "{days} 天",
+  "system.enrollment.tokenTtl": "默认令牌 TTL",
+  "system.enrollment.maxTokens": "最大令牌数",
+  "system.enrollment.maxConnections": "最大连接数",
 
   "system.rotation.title": "客户端证书自动轮换",
   "system.rotation.desc":

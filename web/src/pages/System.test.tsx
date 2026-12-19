@@ -377,6 +377,10 @@ describe("v0.15 Enrollment system card", () => {
           total_tokens: 5,
           clients_with_cert: 3,
           clients_expiring_soon: 1,
+          cert_validity_days: 90,
+          token_default_ttl_secs: 1800,
+          max_tokens: 1000,
+          max_connections: 64,
         }}
       />,
     );
@@ -386,6 +390,10 @@ describe("v0.15 Enrollment system card", () => {
     expect(screen.getByText("2 活跃 / 5 总数")).toBeInTheDocument();
     expect(screen.getByText("已签发证书客户端")).toBeInTheDocument();
     expect(screen.getByText("即将到期客户端")).toBeInTheDocument();
+    expect(screen.getByText("90 天")).toBeInTheDocument();
+    expect(screen.getByText("1800s")).toBeInTheDocument();
+    expect(screen.getByText("1000")).toBeInTheDocument();
+    expect(screen.getByText("64")).toBeInTheDocument();
     unmount();
 
     const disabled = render(
