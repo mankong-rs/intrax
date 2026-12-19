@@ -684,6 +684,8 @@ pub struct AccessToml {
   pub tunnels: std::collections::BTreeMap<String, TunnelAccessToml>,
   #[serde(default)]
   pub trusted_proxies: Vec<String>,
+  #[serde(default)]
+  pub proxy_protocol: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -788,6 +790,7 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
   let cfg = AccessConfig {
     tunnels,
     trusted_proxies: t.trusted_proxies,
+    proxy_protocol: t.proxy_protocol,
   };
   cfg.validate().map_err(|e| e.to_string())?;
   Ok(cfg)
@@ -797,6 +800,14 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
 #[serde(deny_unknown_fields)]
 pub struct ServerToml {
   pub bind: String,
+  #[serde(default)]
+  pub control_bind: Option<String>,
+  #[serde(default)]
+  pub http_bind: Option<String>,
+  #[serde(default)]
+  pub https_bind: Option<String>,
+  #[serde(default)]
+  pub tunnel_bind: Option<String>,
   pub control_port: u16,
   pub tls_cert_path: String,
   pub tls_key_path: String,
@@ -1174,6 +1185,10 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
   let identity = parse_identity(t.identity)?;
   let config = ServerConfig {
     bind: t.bind,
+    control_bind: t.control_bind,
+    http_bind: t.http_bind,
+    https_bind: t.https_bind,
+    tunnel_bind: t.tunnel_bind,
     control_port: t.control_port,
     tls_cert_path: t.tls_cert_path,
     tls_key_path: t.tls_key_path,
@@ -1615,6 +1630,27 @@ dashboard_bind = "0.0.0.0"
       "{SERVER_TOML}\n[[dashboard_tokens]]\nname = \"x\"\nrole = \"admin\"\ntoken = \"t\"\n[[dashboard_tokens]]\nname = \"y\"\nrole = \"viewer\"\ntoken = \"t\"\n"
     );
     assert!(parse_server_toml(&dup).is_err());
+  }
+
+  #[test]
+  fn parse_server_bind_overrides_and_access_proxy_protocol() {
+    let toml = format!(
+      "{SERVER_TOML}\ncontrol_bind = \"192.0.2.1\"\nhttp_bind = \"127.0.0.1\"\nhttps_bind = \"127.0.0.1\"\ntunnel_bind = \"127.0.0.1\"\n[access]\ntrusted_proxies = [\"127.0.0.1/32\"]\nproxy_protocol = true\n"
+    );
+    let (cfg, _) = parse_server_toml(&toml).unwrap();
+    assert_eq!(cfg.effective_control_bind(), "192.0.2.1");
+    assert_eq!(cfg.effective_http_bind(), "127.0.0.1");
+    assert_eq!(cfg.effective_tunnel_bind(), "127.0.0.1");
+    assert!(cfg.access.proxy_protocol);
+    assert_eq!(cfg.access.trusted_proxies, vec!["127.0.0.1/32"]);
+
+    let no_trusted = format!("{SERVER_TOML}\n[access]\nproxy_protocol = true\n");
+    assert!(parse_server_toml(&no_trusted).is_err());
+    let empty_bind = format!("{SERVER_TOML}\nhttp_bind = \" \"\n");
+    assert!(parse_server_toml(&empty_bind).is_err());
+    let disabled = format!("{SERVER_TOML}\n[access]\nproxy_protocol = false\n");
+    let (cfg, _) = parse_server_toml(&disabled).unwrap();
+    assert!(!cfg.access.proxy_protocol);
   }
 
   #[test]

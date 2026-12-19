@@ -407,7 +407,9 @@ pub struct ServerCore {
   terminator: Option<ReloadableTerminator>,
   limiter: Option<Arc<Limiter>>,
   listeners: Arc<Mutex<HashMap<TunnelKey, tokio::task::AbortHandle>>>,
-  bind: String,
+  http_bind: String,
+  https_bind: String,
+  tunnel_bind: String,
   client_slots: Arc<tokio::sync::Semaphore>,
   max_flows_per_client: usize,
   active_flows: Arc<std::sync::Mutex<HashMap<String, u32>>>,
@@ -1689,6 +1691,38 @@ impl ServerCore {
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
 
+  /// v0.16：TCP 隧道是否要求可信代理 PROXY protocol v2。
+  pub(crate) fn proxy_protocol_enabled(&self) -> bool {
+    self
+      .access
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .proxy_protocol
+  }
+
+  /// v0.16：直连对端是否属于可信代理。
+  pub(crate) fn is_trusted_proxy_ip(&self, ip: IpAddr) -> bool {
+    let access_cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    access::is_trusted_proxy(&access_cfg.trusted_proxies, ip)
+  }
+
+  /// v0.16：按可信代理边界解析有效外部协议（`http`/`https`）；非可信来源回退监听器协议。
+  pub(crate) fn effective_scheme(
+    &self,
+    listener_scheme: &'static str,
+    peer: IpAddr,
+    head: &[u8],
+  ) -> &'static str {
+    let access_cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    access::resolve_forwarded_scheme(&access_cfg.trusted_proxies, peer, listener_scheme, head)
+  }
+
+  /// v0.16：解析可信代理传入的合法 `X-Request-Id`；非可信/非法返回 None。
+  pub(crate) fn trusted_request_id(&self, peer: IpAddr, head: &[u8]) -> Option<String> {
+    let access_cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
+    access::resolve_request_id(&access_cfg.trusted_proxies, peer, head)
+  }
+
   /// 访客 IP CIDR 策略（按隧道键查找；无规则默认允许）。
   pub fn visitor_ip_allowed(&self, key: &TunnelKey, ip: IpAddr) -> bool {
     let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
@@ -1807,7 +1841,7 @@ impl ServerCore {
     }
     crate::http3::bind_http3_endpoint(
       &self.http3_state,
-      &self.bind,
+      &self.https_bind,
       &self.https_cert_path,
       &self.https_key_path,
     )
@@ -3159,10 +3193,15 @@ impl ServerCore {
   }
 
   async fn spawn_tcp_listener(&self, key: TunnelKey, port: u16) -> Result<(), IoError> {
-    let listener = TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| {
-      tracing::warn!("bind tunnel port {port} failed: {e}");
-      IoError::Io(e)
-    })?;
+    let listener = TcpListener::bind((self.tunnel_bind.as_str(), port))
+      .await
+      .map_err(|e| {
+        tracing::warn!(
+          "bind tunnel port {port} on {} failed: {e}",
+          self.tunnel_bind
+        );
+        IoError::Io(e)
+      })?;
     let core = self.clone();
     let k = key.clone();
     let handle = tokio::spawn(async move {
@@ -3171,15 +3210,36 @@ impl ServerCore {
           Ok(v) => v,
           Err(_) => continue,
         };
-        // 与 HTTP/HTTPS 入口一致：访客侧小帧（请求-应答）不被 Nagle 延迟。
-        let _ = socket.set_nodelay(true);
-        if !core.visitor_ip_allowed(&k, peer.ip()) {
-          core.record_access_denied(&k, peer.ip(), "ip");
-          continue;
-        }
         let core = core.clone();
         let key = k.clone();
         tokio::spawn(async move {
+          let mut socket = socket;
+          // 与 HTTP/HTTPS 入口一致：访客侧小帧（请求-应答）不被 Nagle 延迟。
+          let _ = socket.set_nodelay(true);
+          let visitor_ip = if core.proxy_protocol_enabled() {
+            if !core.is_trusted_proxy_ip(peer.ip()) {
+              core.record_access_denied(&key, peer.ip(), "proxy_protocol");
+              return;
+            }
+            match tokio::time::timeout(
+              Duration::from_secs(5),
+              crate::proxy_protocol::read_proxy_v2(&mut socket, peer.ip()),
+            )
+            .await
+            {
+              Ok(Ok(ip)) => ip,
+              _ => {
+                core.record_access_denied(&key, peer.ip(), "proxy_protocol");
+                return;
+              }
+            }
+          } else {
+            peer.ip()
+          };
+          if !core.visitor_ip_allowed(&key, visitor_ip) {
+            core.record_access_denied(&key, visitor_ip, "ip");
+            return;
+          }
           core.handle_flow_tcp(key, socket, Vec::new()).await;
         });
       }
@@ -3190,10 +3250,12 @@ impl ServerCore {
   }
 
   async fn spawn_udp_listener(&self, key: TunnelKey, port: u16) -> Result<(), IoError> {
-    let udp = UdpSocket::bind(("0.0.0.0", port)).await.map_err(|e| {
-      tracing::warn!("bind udp port {port} failed: {e}");
-      IoError::Io(e)
-    })?;
+    let udp = UdpSocket::bind((self.tunnel_bind.as_str(), port))
+      .await
+      .map_err(|e| {
+        tracing::warn!("bind udp port {port} on {} failed: {e}", self.tunnel_bind);
+        IoError::Io(e)
+      })?;
     let core = self.clone();
     let k = key.clone();
     let join = tokio::spawn(async move {
@@ -3310,6 +3372,9 @@ impl Server {
     let config_max_flows = config.max_connections_per_client;
     let https_cert_path = config.effective_https_cert_path();
     let https_key_path = config.effective_https_key_path();
+    let http_bind = config.effective_http_bind().to_string();
+    let https_bind = config.effective_https_bind().to_string();
+    let tunnel_bind = config.effective_tunnel_bind().to_string();
     Ok(Self {
       core: ServerCore {
         control: ControlReload::new(config.token, config.identity),
@@ -3332,7 +3397,9 @@ impl Server {
         terminator: None,
         limiter: None,
         listeners: Arc::new(Mutex::new(HashMap::new())),
-        bind: config.bind.clone(),
+        http_bind,
+        https_bind,
+        tunnel_bind,
         client_slots: Arc::new(tokio::sync::Semaphore::new(config_max_clients)),
         max_flows_per_client: config_max_flows,
         active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3600,14 +3667,14 @@ impl Server {
     }
     if let Some(port) = self.core.http_port {
       let core = self.core.clone();
-      let bind = self.core.bind.clone();
+      let bind = self.core.http_bind.clone();
       tokio::spawn(async move {
         crate::http::http_router(port, bind, core).await;
       });
     }
     if let Some(port) = self.core.https_port {
       let core = self.core.clone();
-      let bind = self.core.bind.clone();
+      let bind = self.core.https_bind.clone();
       tokio::spawn(async move {
         crate::https::https_router(port, bind, core).await;
       });
@@ -3680,7 +3747,9 @@ mod session_tests {
       terminator: None,
       limiter: None,
       listeners: Arc::new(Mutex::new(HashMap::new())),
-      bind: "0.0.0.0".into(),
+      http_bind: "0.0.0.0".into(),
+      https_bind: "0.0.0.0".into(),
+      tunnel_bind: "0.0.0.0".into(),
       client_slots: Arc::new(tokio::sync::Semaphore::new(1000)),
       max_flows_per_client: 10_000,
       active_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),

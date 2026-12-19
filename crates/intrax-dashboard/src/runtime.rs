@@ -381,6 +381,26 @@ impl RuntimeConfig {
     };
     warn(new.bind != stored.bind, "bind", &mut report.warnings);
     warn(
+      new.control_bind != stored.control_bind,
+      "control_bind",
+      &mut report.warnings,
+    );
+    warn(
+      new.http_bind != stored.http_bind,
+      "http_bind",
+      &mut report.warnings,
+    );
+    warn(
+      new.https_bind != stored.https_bind,
+      "https_bind",
+      &mut report.warnings,
+    );
+    warn(
+      new.tunnel_bind != stored.tunnel_bind,
+      "tunnel_bind",
+      &mut report.warnings,
+    );
+    warn(
       new.control_port != stored.control_port,
       "control_port",
       &mut report.warnings,

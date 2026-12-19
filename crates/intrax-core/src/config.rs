@@ -1743,6 +1743,12 @@ impl RotationConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
   pub bind: String,
+  /// 可选独立监听地址；缺省使用 `bind`（控制面/HTTP/HTTPS）或 `0.0.0.0`（TCP/UDP 隧道）。
+  pub control_bind: Option<String>,
+  pub http_bind: Option<String>,
+  pub https_bind: Option<String>,
+  /// TCP/UDP 隧道 public_port 监听地址；缺省 `0.0.0.0` 保持旧行为。
+  pub tunnel_bind: Option<String>,
   pub control_port: u16,
   pub tls_cert_path: String,
   pub tls_key_path: String,
@@ -1816,6 +1822,10 @@ impl Default for ServerConfig {
   fn default() -> Self {
     Self {
       bind: "0.0.0.0".into(),
+      control_bind: None,
+      http_bind: None,
+      https_bind: None,
+      tunnel_bind: None,
       control_port: 7000,
       tls_cert_path: String::new(),
       tls_key_path: String::new(),
@@ -1861,6 +1871,26 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+  /// 控制面监听地址；未配置 `control_bind` 时沿用顶层 `bind`。
+  pub fn effective_control_bind(&self) -> &str {
+    self.control_bind.as_deref().unwrap_or(&self.bind)
+  }
+
+  /// HTTP 入口（含 ACME HTTP-01 启动监听）地址；缺省沿用 `bind`。
+  pub fn effective_http_bind(&self) -> &str {
+    self.http_bind.as_deref().unwrap_or(&self.bind)
+  }
+
+  /// HTTPS 入口（含 HTTP/3 UDP）地址；缺省沿用 `bind`。
+  pub fn effective_https_bind(&self) -> &str {
+    self.https_bind.as_deref().unwrap_or(&self.bind)
+  }
+
+  /// TCP/UDP 隧道 public_port 监听地址；缺省 `0.0.0.0`（兼容旧版本）。
+  pub fn effective_tunnel_bind(&self) -> &str {
+    self.tunnel_bind.as_deref().unwrap_or("0.0.0.0")
+  }
+
   /// HTTPS 访客终结模式实际使用的证书路径；启用 ACME 时由 ACME 存储目录托管。
   pub fn effective_https_cert_path(&self) -> String {
     if self.acme.enabled {
@@ -2024,6 +2054,20 @@ impl ServerConfig {
       return Err(IntraxError::InvalidData(
         "server: audit_max_files must be 1..=100".into(),
       ));
+    }
+    for (name, value) in [
+      ("control_bind", self.control_bind.as_deref()),
+      ("http_bind", self.http_bind.as_deref()),
+      ("https_bind", self.https_bind.as_deref()),
+      ("tunnel_bind", self.tunnel_bind.as_deref()),
+    ] {
+      if let Some(v) = value
+        && v.trim().is_empty()
+      {
+        return Err(IntraxError::InvalidData(format!(
+          "server: {name} must not be empty"
+        )));
+      }
     }
     if self.control_port == 0 {
       return Err(IntraxError::InvalidPort {
@@ -2671,8 +2715,11 @@ impl TunnelAccessRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessConfig {
   pub tunnels: BTreeMap<String, TunnelAccessRule>,
-  /// v0.9：可信反向代理/CDN 的 CIDR 列表；仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For。
+  /// v0.9：可信反向代理/CDN 的 CIDR 列表；仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For，
+  /// v0.16 起同时决定是否信任 X-Forwarded-Proto / X-Request-Id 与 PROXY protocol 来源。
   pub trusted_proxies: Vec<String>,
+  /// v0.16：TCP 隧道要求来自可信代理的 PROXY protocol v2 头；默认关闭。
+  pub proxy_protocol: bool,
 }
 
 impl AccessConfig {
@@ -2683,6 +2730,11 @@ impl AccessConfig {
           "access.trusted_proxies contains invalid CIDR entry {cidr}"
         )));
       }
+    }
+    if self.proxy_protocol && self.trusted_proxies.is_empty() {
+      return Err(IntraxError::InvalidData(
+        "access.proxy_protocol requires access.trusted_proxies".into(),
+      ));
     }
     for (id, rule) in &self.tunnels {
       rule.validate(id)?;
@@ -3153,6 +3205,55 @@ mod tests {
   #[test]
   fn server_valid_config_passes() {
     assert!(server().validate().is_ok());
+  }
+
+  #[test]
+  fn server_bind_overrides_defaults_and_reject_empty() {
+    let mut c = server();
+    assert_eq!(c.effective_control_bind(), "0.0.0.0");
+    assert_eq!(c.effective_http_bind(), "0.0.0.0");
+    assert_eq!(c.effective_https_bind(), "0.0.0.0");
+    assert_eq!(c.effective_tunnel_bind(), "0.0.0.0");
+
+    c.bind = "127.0.0.1".into();
+    assert_eq!(c.effective_control_bind(), "127.0.0.1");
+    assert_eq!(c.effective_http_bind(), "127.0.0.1");
+    assert_eq!(c.effective_https_bind(), "127.0.0.1");
+    // tunnel_bind 缺省保持旧版本 0.0.0.0 语义。
+    assert_eq!(c.effective_tunnel_bind(), "0.0.0.0");
+
+    c.control_bind = Some("192.0.2.1".into());
+    c.http_bind = Some("127.0.0.1".into());
+    c.https_bind = Some("127.0.0.2".into());
+    c.tunnel_bind = Some("127.0.0.3".into());
+    assert!(c.validate().is_ok());
+    assert_eq!(c.effective_control_bind(), "192.0.2.1");
+    assert_eq!(c.effective_http_bind(), "127.0.0.1");
+    assert_eq!(c.effective_https_bind(), "127.0.0.2");
+    assert_eq!(c.effective_tunnel_bind(), "127.0.0.3");
+
+    for field in 0..4 {
+      let mut bad = c.clone();
+      match field {
+        0 => bad.control_bind = Some("  ".into()),
+        1 => bad.http_bind = Some(String::new()),
+        2 => bad.https_bind = Some("\t".into()),
+        _ => bad.tunnel_bind = Some("".into()),
+      }
+      assert!(bad.validate().is_err(), "field {field}");
+    }
+  }
+
+  #[test]
+  fn access_proxy_protocol_requires_trusted_proxies() {
+    let mut c = AccessConfig::default();
+    assert!(!c.proxy_protocol);
+    c.proxy_protocol = true;
+    assert!(c.validate().is_err());
+    c.trusted_proxies = vec!["127.0.0.1/32".into()];
+    assert!(c.validate().is_ok());
+    c.trusted_proxies = vec!["not-a-cidr".into()];
+    assert!(c.validate().is_err());
   }
 
   #[test]

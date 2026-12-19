@@ -601,6 +601,7 @@ async fn trusted_proxy_uses_forwarded_for_for_acl_and_inspector() {
     access: AccessConfig {
       tunnels,
       trusted_proxies: vec!["127.0.0.1/32".into()],
+      ..AccessConfig::default()
     },
     inspector: InspectorConfig {
       enabled: true,

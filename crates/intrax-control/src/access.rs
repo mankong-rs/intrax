@@ -149,6 +149,51 @@ pub fn resolve_visitor_ip(trusted: &[String], peer: IpAddr, head: &[u8]) -> IpAd
   chain[0]
 }
 
+/// 解析有效的外部协议 scheme：仅当直连对端属于可信代理时读取 `X-Forwarded-Proto`，
+/// 取最右侧（最后一段）合法取值 `http`/`https`；否则回退到监听器协议。
+pub fn resolve_forwarded_scheme(
+  trusted: &[String],
+  peer: IpAddr,
+  listener_scheme: &'static str,
+  head: &[u8],
+) -> &'static str {
+  if trusted.is_empty() || !is_trusted_proxy(trusted, peer) {
+    return listener_scheme;
+  }
+  let Some(raw) = header_value(head, "x-forwarded-proto") else {
+    return listener_scheme;
+  };
+  let Some(last) = raw.rsplit(',').next().map(str::trim) else {
+    return listener_scheme;
+  };
+  if last.eq_ignore_ascii_case("https") {
+    "https"
+  } else if last.eq_ignore_ascii_case("http") {
+    "http"
+  } else {
+    listener_scheme
+  }
+}
+
+/// 解析可信代理传入的 `X-Request-Id`：仅当直连对端属于可信代理且值合法时接受。
+/// 合法值为 1..=128 个 `[A-Za-z0-9._:-]` 字符。
+pub fn resolve_request_id(trusted: &[String], peer: IpAddr, head: &[u8]) -> Option<String> {
+  if trusted.is_empty() || !is_trusted_proxy(trusted, peer) {
+    return None;
+  }
+  let raw = header_value(head, "x-request-id")?;
+  let value = raw.trim();
+  if value.is_empty()
+    || value.len() > 128
+    || !value
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+  {
+    return None;
+  }
+  Some(value.to_string())
+}
+
 /// 解析 HTTP 请求行（仅 HTTP/1.x 终结路径使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestTarget<'a> {
@@ -367,6 +412,58 @@ mod tests {
     let wrong = base64::engine::general_purpose::STANDARD.encode("guest:wrong");
     let head = format!("GET / HTTP/1.1\r\nAuthorization: Basic {wrong}\r\n\r\n");
     assert!(!basic_auth_ok(&r, head.as_bytes()));
+  }
+
+  #[test]
+  fn trusted_proxy_forwarded_scheme_and_request_id() {
+    let trusted = vec!["127.0.0.1/32".to_string(), "10.0.0.0/8".to_string()];
+    let peer: IpAddr = "127.0.0.1".parse().unwrap();
+    let untrusted: IpAddr = "198.51.100.5".parse().unwrap();
+
+    let https_head =
+      b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https\r\nX-Request-Id: req-123\r\n\r\n";
+    assert_eq!(
+      resolve_forwarded_scheme(&trusted, peer, "http", https_head),
+      "https"
+    );
+    assert_eq!(
+      resolve_forwarded_scheme(&trusted, peer, "http", b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
+      "http"
+    );
+    assert_eq!(
+      resolve_forwarded_scheme(&trusted, untrusted, "http", https_head),
+      "http"
+    );
+
+    // 多段 XFP 取最右（最接近 intrax 的可信代理追加的值）；非法值回退监听器协议。
+    let multi = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https, http\r\n\r\n";
+    assert_eq!(
+      resolve_forwarded_scheme(&trusted, peer, "http", multi),
+      "http"
+    );
+    let upper = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: HTTPS\r\n\r\n";
+    assert_eq!(
+      resolve_forwarded_scheme(&trusted, peer, "http", upper),
+      "https"
+    );
+    let invalid = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: ftp\r\n\r\n";
+    assert_eq!(
+      resolve_forwarded_scheme(&trusted, peer, "http", invalid),
+      "http"
+    );
+
+    assert_eq!(
+      resolve_request_id(&trusted, peer, https_head),
+      Some("req-123".to_string())
+    );
+    assert_eq!(resolve_request_id(&trusted, untrusted, https_head), None);
+    let bad_id = b"GET / HTTP/1.1\r\nHost: a\r\nX-Request-Id: bad id\r\n\r\n";
+    assert_eq!(resolve_request_id(&trusted, peer, bad_id), None);
+    let long_id = format!(
+      "GET / HTTP/1.1\r\nHost: a\r\nX-Request-Id: {}\r\n\r\n",
+      "a".repeat(129)
+    );
+    assert_eq!(resolve_request_id(&trusted, peer, long_id.as_bytes()), None);
   }
 
   #[test]

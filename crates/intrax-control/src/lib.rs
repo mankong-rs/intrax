@@ -23,6 +23,7 @@ pub mod lb;
 pub mod logbuf;
 pub mod oidc;
 mod outbound_http;
+pub mod proxy_protocol;
 pub mod registry;
 mod rfc2136;
 pub mod router;

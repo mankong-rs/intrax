@@ -4,6 +4,11 @@
 # 完整使用说明见 docs/usage.md。
 
 bind = "0.0.0.0"
+# v0.16：可选独立监听地址（缺省沿用 bind；tunnel_bind 缺省 0.0.0.0 保持兼容；修改需重启）
+# control_bind = "0.0.0.0"    # mTLS 控制面
+# http_bind = "127.0.0.1"     # http_port 与 ACME HTTP-01 启动监听
+# https_bind = "127.0.0.1"    # https_port 与 [http3] UDP
+# tunnel_bind = "127.0.0.1"   # TCP/UDP 隧道 public_port
 control_port = 7000
 
 # TLS：服务端证书/私钥 + 根 CA（用于校验客户端证书，强制 mTLS）。
@@ -48,8 +53,11 @@ dashboard_bind = "127.0.0.1"
 # v0.10：HTTP/HTTPS 隧道键支持路径前缀（http:app.example.com/docs，最长前缀优先）与通配符域名
 #        （http:*.example.com；精确 host 优先，裸域不匹配通配符）；HTTP 与 HTTPS 路由按端口隔离。
 # v0.9：可信反向代理/CDN 的 CIDR（仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For 作为访客 IP）
+# v0.16：同一列表同时作为可信代理边界：仅可信来源的 X-Forwarded-Proto / X-Request-Id 被采用，
+#        且 proxy_protocol=true 时仅可信来源可携带 PROXY protocol v2 头（仅 TCP 隧道）。
 # [access]
 # trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
+# proxy_protocol = false  # true：TCP 隧道要求来自 trusted_proxies 的 PROXY protocol v2（需 nginx stream proxy_protocol on）
 # [access.tunnels."tcp:2222"]
 # allow_cidrs = ["10.0.0.0/8", "192.168.0.0/16"]
 # deny_cidrs = ["10.1.0.0/16"]   # deny 优先；v4/v6 CIDR

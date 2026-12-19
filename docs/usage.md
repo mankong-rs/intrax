@@ -238,7 +238,7 @@ require_share = true                    # 需要有效分享链接会话（需�
 - 方法名大小写敏感且配置必须大写；`HEAD`/`OPTIONS` 不做隐式放行。`rate_limit_burst` 必须与 `rate_limit_rps` 成对（rps=0 时 burst 必须为 0）。
 - v0.10 起 HTTP/HTTPS 终结路径统一由完整 HTTP/1.1 代理逐请求处理（见下节）：访客连接可 keep-alive 复用，但每个请求都会重新执行上述检查顺序；每个上游请求使用独立 flow 并发送 `Connection: close`，避免上游跨请求身份/策略串扰。HTTP/HTTPS 终结不再进入 Linux splice 快路径（用户态代理转发）；TCP/UDP 与 HTTPS 透传路径不变。
 - 拒绝请求写 `access.denied` 审计（reason=`ip|method|rate_limit|basic_auth|share`），指标 `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`，并在 Inspector 开启时记录事件。
-- **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。
+- **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。v0.16 起同一列表还约束可信 `X-Forwarded-Proto`/`X-Request-Id` 与 PROXY protocol v2，详见下文「独立监听绑定与反向代理前置」。
 
 #### 临时分享链接与访客会话（v0.9，可选，默认关闭）
 
@@ -292,7 +292,7 @@ HTTP `http_port` 与 HTTPS 终结（`https_port`，需 `tls_terminate=true` 或 
 
 - **keep-alive 与逐请求治理**：HTTP/1.1 连接可连续发送多个请求（HTTP/1.0 需 `Connection: keep-alive`）；每个请求独立重新执行路由/IP/方法/限速/Basic/Share/OIDC/准入与 Inspector 检查。`Connection: close` 或不可复用响应（无分帧的 EOF body、Upgrade 请求）在响应后关闭连接；空闲 60 秒关闭。
 - **请求/响应分帧**：支持 `Content-Length`、`Transfer-Encoding: chunked`（含 chunk extension/trailers）流式转发与 `Expect: 100-continue`（代理在放行并建流后先回 `100 Continue`、剥离上游 `Expect`）；HEAD/1xx/204/304 无 body。请求头上限 16 KiB / 100 个 Header；严格拒绝同时携带 `Content-Length` 与 `Transfer-Encoding`、冲突的多个 `Content-Length`、非法 Header/折叠行、缺失或重复 `Host`（400；不支持 HTTP 版本 505；未知 `Expect` 417；非 chunked `Transfer-Encoding` 501）。
-- **上游改写**：每个上游请求独立 flow 并发送 `Connection: close`（移除 `Keep-Alive`/`Proxy-Connection`），剥离访客伪造的 `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto`/`X-Request-Id` 后注入服务端计算值（可信代理规则见访问策略 v0.9；Inspector 启用时生成 `X-Request-Id`）；响应头剥离上游逐跳头，按需注入本次 `X-Request-Id` 并改写 `Connection: keep-alive|close`。`101 Switching Protocols`（WebSocket 等 Upgrade）在策略放行后转发 101 头并进入双向原始字节透传（支持 half-close），Inspector 记录状态 101。
+- **上游改写**：每个上游请求独立 flow 并发送 `Connection: close`（移除 `Keep-Alive`/`Proxy-Connection`），剥离访客伪造的 `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto`/`X-Request-Id` 后注入服务端计算值（可信代理规则见访问策略 v0.9；v0.16 起可信代理的 `X-Forwarded-Proto` 决定有效外部协议，合法可信 `X-Request-Id` 直接沿用，否则 Inspector 启用时生成 `X-Request-Id`）；响应头剥离上游逐跳头，按需注入本次 `X-Request-Id` 并改写 `Connection: keep-alive|close`。`101 Switching Protocols`（WebSocket 等 Upgrade）在策略放行后转发 101 头并进入双向原始字节透传（支持 half-close），Inspector 记录状态 101。
 - **路径前缀与通配符路由**（隧道 `domain` / `[[tunnels]] domain`）：
   - `app.example.com/docs`：该隧道仅匹配 `/docs` 与 `/docs/...`（段边界，不匹配 `/docs2`）；同 host 多条路径按最长前缀优先；规范化尾斜杠，路径区分大小写；非法路径/`..`/query/fragment/反斜杠/控制字符在客户端/服务端配置校验拒绝。
   - `*.example.com`：匹配任意子域（`a.example.com`、`x.y.example.com`），不匹配裸域 `example.com`；精确 host 优先于通配符，通配符按最长后缀优先；精确 host 已存在但路径不匹配时不回退通配符（404）。
@@ -548,6 +548,53 @@ intrax-client config validate --config client.toml [--check-files]
 - 严格解析 + `ServerConfig/ClientConfig::validate`，成功输出 `ok`，失败输出原因并以非 0 退出；不启动监听、不联网、不写配置、不输出 token/secret。
 - `--check-files` 检查证书/私钥/CA 可读与可解析、过期/临期警告、私钥权限非 0600 警告；`[acme]` 启用时检查 `storage_dir` 与（dns-01）`dns_hook` 可执行性（内置 dns_provider 检查所需环境变量是否设置）；不创建文件或目录。
 
+#### 独立监听绑定与反向代理前置（v0.16）
+
+```toml
+# 顶层服务端配置（均可选；缺省保持旧行为）
+# control_bind = "0.0.0.0"   # 缺省 = bind
+# http_bind = "127.0.0.1"    # 缺省 = bind；含 ACME HTTP-01 启动临时监听
+# https_bind = "127.0.0.1"   # 缺省 = bind；同时约束 [http3] UDP 监听
+# tunnel_bind = "127.0.0.1"  # 缺省 0.0.0.0；TCP/UDP 隧道 public_port
+
+[access]
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+proxy_protocol = false       # true：TCP 隧道要求可信代理发送 PROXY protocol v2
+```
+
+- **独立监听地址**：`control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 仅影响服务端监听，修改需重启（reload warnings 提示）；`[enrollment].bind` 与 `dashboard_bind` 保持独立。`tunnel_bind` 缺省仍为 `0.0.0.0` 以兼容既有配置。`http_bind` 也作用于 ACME HTTP-01 启动临时监听；启用 HTTP-01 时需保证对应地址可达，或改用 DNS-01/外部 nginx 证书。
+- **可信 `X-Forwarded-Proto`**：仅当直连对端属于 `trusted_proxies` 时读取，取最右侧逗号分隔 token（仅接受 `http`/`https`，大小写不敏感）；否则回退监听器协议。有效协议用于上游 `X-Forwarded-Proto`、Inspector/审计 `scheme`、OIDC 登录回调 `redirect_uri` 与 Secure Cookie 自动判断；**路由仍按监听器协议**（`http_port` 匹配 `http:*`，`https_port` 匹配 `https:*`）。明文监听器上的可信 `X-Forwarded-Proto: https` 不会注入 `Alt-Svc`。非可信来源的 XFP 始终忽略并在转发前剥离。
+- **可信 `X-Request-Id`**：仅可信代理传入且值为 1..=128 个 `[A-Za-z0-9._:-]` 字符时沿用，用于上游/响应 `X-Request-Id`、Inspector 与审计关联（即使 Inspector 禁用也会透传）；否则保持旧行为。非可信来源伪造值会被剥离。
+- **PROXY protocol v2（TCP 隧道）**：`[access] proxy_protocol = true` 时校验 `trusted_proxies` 非空；所有 TCP 隧道连接必须来自可信代理，并在 5 秒内携带合法 PROXY v2 头（支持 PROXY IPv4/IPv6 TCP 与 LOCAL；TLV 跳过，单头长度上限 1024 字节），提取的源 IP 用于 `[access.tunnels] allow_cidrs/deny_cidrs`、访问拒绝审计与指标。非可信来源、缺失/损坏头会以 `access.denied` reason=`proxy_protocol` 拒绝并计数。UDP 隧道不支持；启用后所有 TCP 隧道都必须经代理，直接暴露的 TCP 隧道需拆分部署或先关闭该开关。
+- **安全边界**：`trusted_proxies` 是唯一信任来源；不要将公网来源加入该列表。反向代理转发 `X-Forwarded-For` 时应覆盖客户端自带值（如 nginx `proxy_set_header X-Forwarded-For $remote_addr`），否则仅能依赖 intrax 的右向左解析规则。
+
+nginx 前置示例（HTTP Web 入口 + K8s API stream）：
+
+```nginx
+# nginx: 443 终结公网 TLS 后回源到 intrax http_port
+location / {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Request-Id $request_id;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+}
+# nginx stream: TCP 隧道（K8s API / 数据库）发送 PROXY v2
+stream {
+    server {
+        listen 6443;
+        proxy_pass 127.0.0.1:16443;
+        proxy_protocol on;
+    }
+}
+```
+
+对应服务端 `http_port = 18080`，客户端 HTTP 隧道保持 `type = "http"`（`http_port` 按监听器协议匹配 `http:*`）；intrax 会把上游看到的 `X-Forwarded-Proto` 设为 `https`。nginx 侧 `X-Forwarded-For`/`X-Request-Id` 仅作为可信代理头生效，需把 nginx 回环或内网地址加入 `trusted_proxies`。若 nginx `stream` 配置了 `proxy_protocol on`，服务端对应启用 `[access] proxy_protocol = true`。可直接参考 [packaging/nginx/README.md](../packaging/nginx/README.md) 与 `packaging/nginx/intrax-{http,stream}.conf.example`。
+
 #### 数据面多路复用（v0.7，可选，默认关闭）
 
 TCP 传输下可在两端同时配置（两端均为 `auto`、协商协议 v1.3 且双方支持 `EXT_DATA_MUX` 才启用）：
@@ -662,7 +709,7 @@ timeout_secs = 5                        # 1..=30
 `server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA/QUIC 证书、注册 token、identity、面板 tokens、
 `[limits]`、`[alerts]`、`[access]`、`clients.json` 注册表内容与 `ledger_flush_secs`；新连接/新请求生效、旧连接保持，
 失败保留旧运行态并写错误审计/告警。QUIC 证书通过 `quinn::Endpoint::set_server_config` 热替换且旧连接不断开；
-`auth` 模式/registry_file、`bind`/端口、审计日志路径/轮转参数、`data_mux*`、`ledger_dir`、`[linux]`、`[acme]`、`[telemetry]`、`[share]`、`[inspector]` 仍需重启
+`auth` 模式/registry_file、`bind`/`control_bind`/`http_bind`/`https_bind`/`tunnel_bind`/端口、审计日志路径/轮转参数、`data_mux*`、`ledger_dir`、`[linux]`、`[acme]`、`[telemetry]`、`[share]`、`[inspector]` 仍需重启
 （reload warnings 会明确列出）。客户端 SIGHUP 会重新读取证书/CA/token、多服务端 `[[servers]]` 列表、
 failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写日志；top-level `transport`/`[linux]`/`[telemetry]` 变更仍需重启。
 
@@ -994,7 +1041,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | 客户端计量每次重连分段 | 未配置 `client_id`：在 `client.toml` 设置稳定 `client_id` 并重启客户端 |
 | 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
-| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access/registry/ledger_flush_secs；bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/share/inspector/oidc 需重启 |
+| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access（含 proxy_protocol）/registry/ledger_flush_secs；bind/control_bind/http_bind/https_bind/tunnel_bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/share/inspector/oidc 需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
 | 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
 | 客户端握手错误码 10 / too many authentication failures | 同一对端 IP token 校验失败达到 10 次/60 秒被封禁 60 秒；确认客户端 token 正确，等待后重连（服务端重启会清空限速状态） |

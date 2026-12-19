@@ -304,10 +304,13 @@ pub(crate) fn record_route_not_found(
   head: &[u8],
   protocol: Option<&str>,
 ) -> Vec<u8> {
+  let effective_scheme = core.effective_scheme(scheme, peer, head);
   let visitor_ip = core.resolve_visitor_ip(peer, head);
   let inspector = core.inspector_handle();
   let enabled = inspector.enabled();
-  let request_id = enabled.then(generate_request_id);
+  let request_id = core
+    .trusted_request_id(peer, head)
+    .or_else(|| enabled.then(generate_request_id));
   let req_headers = if enabled && inspector.config().capture_headers {
     parse_headers_from_head(head, true)
   } else {
@@ -322,7 +325,16 @@ pub(crate) fn record_route_not_found(
     None => ("-".to_string(), "-".to_string(), true),
   };
   let meta = request_meta(
-    "unknown", scheme, host, visitor_ip, &method, path, stripped, protocol, None, None,
+    "unknown",
+    effective_scheme,
+    host,
+    visitor_ip,
+    &method,
+    path,
+    stripped,
+    protocol,
+    None,
+    None,
   );
   inspector.http.record_request("unknown", Some(404));
   if enabled {
@@ -491,11 +503,15 @@ pub(crate) async fn evaluate_terminated_request(
   head: &[u8],
   protocol: Option<&str>,
 ) -> HttpEvalOutcome {
+  let listener_scheme = scheme;
+  let scheme = core.effective_scheme(listener_scheme, peer, head);
   let tunnel = metrics_id(key);
   let visitor_ip = core.resolve_visitor_ip(peer, head);
   let inspector = core.inspector_handle();
   let inspector_enabled = inspector.enabled();
-  let request_id = inspector_enabled.then(generate_request_id);
+  let request_id = core
+    .trusted_request_id(peer, head)
+    .or_else(|| inspector_enabled.then(generate_request_id));
   let req_headers = if inspector_enabled && inspector.config().capture_headers {
     parse_headers_from_head(head, true)
   } else {
@@ -503,7 +519,7 @@ pub(crate) async fn evaluate_terminated_request(
   };
   let rule = core.access_rule(key);
   let alt_svc = if protocol != Some("h3") {
-    core.alt_svc_header(scheme, Some(&rule))
+    core.alt_svc_header(listener_scheme, Some(&rule))
   } else {
     None
   };

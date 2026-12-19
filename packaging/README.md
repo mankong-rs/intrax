@@ -48,6 +48,9 @@
 
 - 示例配置为严格模式（`deny_unknown_fields`）；字段、默认值、热更新与重启边界见 `docs/usage.md`
   与 `README.md`。
+- 云主机前置 nginx/反向代理时，可使用 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind`
+  独立监听，并通过 `[access] trusted_proxies`、`proxy_protocol` 信任代理头；修改监听地址需重启。
+  nginx 配置样例见 `packaging/nginx/README.md`（不随 `intrax-config-examples.tar.gz` 打包）。
 - Linux 平台加速（可选）见配置示例中的 `[linux]` 注释，默认关闭；`io-uring` feature 为实验模块，
   不参与生产数据面。
 - 启用 `[enrollment]` 前需配置 `[auth] mode="registry"`、`registry_file`、`token_file` 与

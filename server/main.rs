@@ -807,7 +807,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     None
   };
   let acme_config = config.acme.clone();
-  let acme_bind = config.bind.clone();
+  let acme_bind = config.effective_http_bind().to_string();
   let acme_http_port = config.http_port;
   let control_reload = intrax_control::server::ControlReload::from_config(&config);
   let metrics = Arc::new(intrax_metrics::MetricsRegistry::new());
@@ -1115,7 +1115,12 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       };
       #[cfg(not(target_os = "linux"))]
       let data_cfg = None;
-      let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
+      let bind: SocketAddr = format!(
+        "{}:{}",
+        config.effective_control_bind(),
+        config.control_port
+      )
+      .parse()?;
       data_tls_enabled = data_cfg.is_some();
       let tls_reload = intrax_io::tcp::ReloadableTls::new(cfg, data_cfg);
       tcp_tls_reload = Some(tls_reload.clone());
@@ -1134,7 +1139,12 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
         Path::new(&config.tls_cert_path),
         Path::new(&config.tls_key_path),
       )?;
-      let bind: SocketAddr = format!("{}:{}", config.bind, config.control_port).parse()?;
+      let bind: SocketAddr = format!(
+        "{}:{}",
+        config.effective_control_bind(),
+        config.control_port
+      )
+      .parse()?;
       let (c, d, a, qreload) = intrax_io::quic::QuicAcceptor::bind_with_reload(bind, cfg).await?;
       quic_tls_reload = Some(qreload);
       (
