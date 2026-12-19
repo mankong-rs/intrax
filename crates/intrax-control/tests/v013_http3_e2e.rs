@@ -63,8 +63,28 @@ fn write_cert_files(dir: &Path, certs: &TestCerts) -> (String, String) {
   )
 }
 
-async fn free_udp_port() -> u16 {
-  let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+static NEXT_PORT: AtomicU64 = AtomicU64::new(0);
+
+/// 进程内唯一端口分配：避免 Windows 上短时间释放后复用同一临时端口导致并发测试服务器撞端口。
+fn alloc_port() -> u16 {
+  let seed = 20_000u64 + ((std::process::id() as u64 * 37) % 20_000);
+  for _ in 0..2000 {
+    let n = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    let port = (seed + n) as u16;
+    if port < 1024 {
+      continue;
+    }
+    let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
+    let Ok(tcp) = tcp else {
+      continue;
+    };
+    let udp = std::net::UdpSocket::bind(("127.0.0.1", port));
+    if udp.is_ok() {
+      drop(tcp);
+      return port;
+    }
+  }
+  let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
   sock.local_addr().unwrap().port()
 }
 
@@ -266,7 +286,7 @@ async fn spawn_server_with(
   let (https_cert, https_key) = write_cert_files(&dir, &certs);
   let https_port = match maybe_https_port {
     Some(p) => p,
-    None => free_udp_port().await,
+    None => alloc_port(),
   };
   let http3 = Http3Config {
     port: https_port,
@@ -395,10 +415,20 @@ async fn open_h3_connection(
   let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
   endpoint.set_default_client_config(h3_client_config(ca));
   let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-  let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
-  let (driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-    .await
-    .unwrap();
+  let conn = tokio::time::timeout(
+    Duration::from_secs(10),
+    endpoint.connect(addr, "localhost").unwrap(),
+  )
+  .await
+  .expect("h3 connect timed out")
+  .unwrap();
+  let (driver, send_request) = tokio::time::timeout(
+    Duration::from_secs(10),
+    h3::client::new(h3_quinn::Connection::new(conn.clone())),
+  )
+  .await
+  .expect("h3 client init timed out")
+  .unwrap();
   (driver, send_request, endpoint, conn)
 }
 
@@ -415,58 +445,64 @@ async fn h3_exchange(
   let drive = tokio::spawn(async move {
     let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
   });
-  let mut req = http::Request::builder()
-    .method(method)
-    .uri(format!("https://localhost{path}"));
-  for (k, v) in headers {
-    req = req.header(*k, *v);
-  }
-  let req = req.body(()).unwrap();
-  let mut stream = send_request.send_request(req).await.unwrap();
-  for chunk in chunks {
-    stream
-      .send_data(Bytes::copy_from_slice(chunk))
-      .await
-      .unwrap();
-  }
-  if !trailers.is_empty() {
-    let mut map = http::HeaderMap::new();
-    for (k, v) in trailers {
-      map.insert(
-        http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-        http::HeaderValue::from_str(v).unwrap(),
-      );
+  let exchange = async {
+    let mut req = http::Request::builder()
+      .method(method)
+      .uri(format!("https://localhost{path}"));
+    for (k, v) in headers {
+      req = req.header(*k, *v);
     }
-    stream.send_trailers(map).await.unwrap();
-  }
-  stream.finish().await.unwrap();
-  let response = stream.recv_response().await.unwrap();
-  let status = response.status().as_u16();
-  let headers = response
-    .headers()
-    .iter()
-    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-    .collect();
-  let mut body = Vec::new();
-  while let Some(mut chunk) = stream.recv_data().await.unwrap() {
-    let len = chunk.remaining();
-    let bytes = chunk.copy_to_bytes(len);
-    body.extend_from_slice(&bytes);
-  }
-  let trailers = match stream.recv_trailers().await {
-    Ok(Some(map)) => map
+    let req = req.body(()).unwrap();
+    let mut stream = send_request.send_request(req).await.unwrap();
+    for chunk in chunks {
+      stream
+        .send_data(Bytes::copy_from_slice(chunk))
+        .await
+        .unwrap();
+    }
+    if !trailers.is_empty() {
+      let mut map = http::HeaderMap::new();
+      for (k, v) in trailers {
+        map.insert(
+          http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+          http::HeaderValue::from_str(v).unwrap(),
+        );
+      }
+      stream.send_trailers(map).await.unwrap();
+    }
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    let status = response.status().as_u16();
+    let headers = response
+      .headers()
       .iter()
       .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-      .collect(),
-    _ => Vec::new(),
+      .collect();
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+      let len = chunk.remaining();
+      let bytes = chunk.copy_to_bytes(len);
+      body.extend_from_slice(&bytes);
+    }
+    let trailers = match stream.recv_trailers().await {
+      Ok(Some(map)) => map
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect(),
+      _ => Vec::new(),
+    };
+    H3Resp {
+      status,
+      headers,
+      body,
+      trailers,
+    }
   };
+  let out = tokio::time::timeout(Duration::from_secs(15), exchange)
+    .await
+    .expect("h3_exchange timed out");
   drive.abort();
-  H3Resp {
-    status,
-    headers,
-    body,
-    trailers,
-  }
+  out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1068,21 +1104,26 @@ fn tls_client_config(ca: &TestCerts, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
 }
 
 async fn https_h1_raw(port: u16, ca: &TestCerts, host: &str, path: &str) -> String {
-  let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-  let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
-  let mut tls = tokio_rustls::TlsConnector::from(tls_client_config(ca, b"http/1.1"))
-    .connect(name, tcp)
+  let work = async {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(tls_client_config(ca, b"http/1.1"))
+      .connect(name, tcp)
+      .await
+      .unwrap();
+    tls
+      .write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+      )
+      .await
+      .unwrap();
+    let mut out = Vec::new();
+    tls.read_to_end(&mut out).await.unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+  };
+  tokio::time::timeout(Duration::from_secs(10), work)
     .await
-    .unwrap();
-  tls
-    .write_all(
-      format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
-    )
-    .await
-    .unwrap();
-  let mut out = Vec::new();
-  tls.read_to_end(&mut out).await.unwrap();
-  String::from_utf8_lossy(&out).into_owned()
+    .expect("https_h1_raw timed out")
 }
 
 async fn https_h2_headers(port: u16, ca: &TestCerts, path: &str) -> (u16, Vec<(String, String)>) {
@@ -1096,22 +1137,28 @@ async fn https_h2_headers(port: u16, ca: &TestCerts, path: &str) -> (u16, Vec<(S
   let conn_task = tokio::spawn(async move {
     let _ = conn.await;
   });
-  let mut ready = send_req.ready().await.unwrap();
-  let req = http::Request::builder()
-    .method("GET")
-    .uri(format!("https://localhost{path}"))
-    .body(())
-    .unwrap();
-  let (fut, _send) = ready.send_request(req, true).unwrap();
-  let resp = fut.await.unwrap();
-  let status = resp.status().as_u16();
-  let headers = resp
-    .headers()
-    .iter()
-    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-    .collect();
+  let work = async {
+    let mut ready = send_req.ready().await.unwrap();
+    let req = http::Request::builder()
+      .method("GET")
+      .uri(format!("https://localhost{path}"))
+      .body(())
+      .unwrap();
+    let (fut, _send) = ready.send_request(req, true).unwrap();
+    let resp = fut.await.unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp
+      .headers()
+      .iter()
+      .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+      .collect();
+    (status, headers)
+  };
+  let result = tokio::time::timeout(Duration::from_secs(10), work)
+    .await
+    .expect("https_h2_headers timed out");
   conn_task.abort();
-  (status, headers)
+  result
 }
 
 fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
@@ -1124,10 +1171,7 @@ fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h3_alt_svc_injection_conditions_and_preservation() {
   let backend = spawn_h1_backend().await;
-  let http_port = {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap().port()
-  };
+  let http_port = alloc_port();
   let plain_tunnel = TunnelSpec {
     tunnel_type: TunnelType::Http,
     local_host: "127.0.0.1".into(),
@@ -1185,14 +1229,19 @@ async fn h3_alt_svc_injection_conditions_and_preservation() {
 
   // plain HTTP 不追加
   {
-    let mut tcp = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
-    tcp
-      .write_all(b"GET /hello HTTP/1.1\r\nHost: plain.example.com\r\nConnection: close\r\n\r\n")
+    let work = async {
+      let mut tcp = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+      tcp
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: plain.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+      let mut out = Vec::new();
+      tcp.read_to_end(&mut out).await.unwrap();
+      String::from_utf8_lossy(&out).to_ascii_lowercase()
+    };
+    let text = tokio::time::timeout(Duration::from_secs(10), work)
       .await
-      .unwrap();
-    let mut out = Vec::new();
-    tcp.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+      .expect("plain http read timed out");
     assert!(text.contains("http/1.1 200"), "{text}");
     assert!(!text.contains("alt-svc"), "{text}");
   }
@@ -1232,7 +1281,7 @@ async fn h3_alt_svc_injection_conditions_and_preservation() {
   assert!(!raw.to_ascii_lowercase().contains("alt-svc"), "raw={raw}");
 
   // enabled=false 不绑定 UDP，也不追加
-  let disabled_port = free_udp_port().await;
+  let disabled_port = alloc_port();
   let ts_disabled = spawn_server(
     vec![https_tunnel("localhost", backend.port)],
     AccessConfig::default(),
@@ -1394,7 +1443,7 @@ async fn h3_bind_failure_and_graceful_shutdown_signal() {
   drop(occupied);
 
   // 2) 优雅关闭：停止监听并关闭 QUIC/HTTP3 连接
-  let port = free_udp_port().await;
+  let port = alloc_port();
   let server_tls = server_tls_config(&certs).unwrap();
   let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
     .await
