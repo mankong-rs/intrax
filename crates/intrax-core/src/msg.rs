@@ -1124,7 +1124,7 @@ mod tests {
       local_host: "127.0.0.1".into(),
       local_port: 8006,
       public_port: None,
-      domain: Some("pve.apps.mankong.icu".into()),
+      domain: Some("pve.apps.example.com".into()),
       tls_terminate: false,
       group: None,
       extra: vec![],
