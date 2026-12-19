@@ -192,6 +192,7 @@ impl ChildGuard {
       .expect("spawn intrax-client daemon");
     Self(child)
   }
+  #[cfg(unix)]
   fn pid(&self) -> u32 {
     self.0.id()
   }
