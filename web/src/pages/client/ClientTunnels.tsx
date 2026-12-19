@@ -203,7 +203,16 @@ export function ClientTunnels() {
     {
       key: "id",
       header: t("overview.colId"),
-      render: (tunnel) => <span className="font-medium">{tunnel.id}</span>,
+      render: (tunnel) => (
+        <div className="flex flex-col gap-0.5">
+          <span className="font-medium">{tunnel.id}</span>
+          {tunnel.managed ? (
+            <span className="text-xs text-sky-600 dark:text-sky-400">
+              {t("clientTunnels.managed")}
+            </span>
+          ) : null}
+        </div>
+      ),
     },
     { key: "type", header: t("clientTunnels.colType"), render: (tunnel) => tunnel.tunnel_type },
     {
@@ -254,7 +263,8 @@ export function ClientTunnels() {
           <Button
             variant="outline"
             size="sm"
-            disabled={!canWrite}
+            disabled={!canWrite || tunnel.managed}
+            title={tunnel.managed ? t("clientTunnels.managedReadOnly") : undefined}
             onClick={() => setEditing({ id: tunnel.id, form: toInput(tunnel) })}
           >
             {t("clientTunnels.edit")}
@@ -262,7 +272,8 @@ export function ClientTunnels() {
           <Button
             variant="destructive"
             size="sm"
-            disabled={!canWrite}
+            disabled={!canWrite || tunnel.managed}
+            title={tunnel.managed ? t("clientTunnels.managedReadOnly") : undefined}
             onClick={async () => {
               await removeTunnel(tunnel.id).catch(() => {});
               refresh();

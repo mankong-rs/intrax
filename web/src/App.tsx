@@ -26,6 +26,7 @@ const ClientTunnels = lazy(() =>
 );
 const Limits = lazy(() => import("@/pages/Limits").then((m) => ({ default: m.Limits })));
 const Overview = lazy(() => import("@/pages/Overview").then((m) => ({ default: m.Overview })));
+const Services = lazy(() => import("@/pages/Services").then((m) => ({ default: m.Services })));
 const Settings = lazy(() => import("@/pages/Settings").then((m) => ({ default: m.Settings })));
 const System = lazy(() => import("@/pages/System").then((m) => ({ default: m.System })));
 const Traffic = lazy(() => import("@/pages/Traffic").then((m) => ({ default: m.Traffic })));
@@ -99,6 +100,7 @@ export function App() {
               <>
                 <Route index element={<Overview />} />
                 <Route path="tunnels" element={<Tunnels />} />
+                <Route path="services" element={<Services />} />
                 <Route path="clients" element={<Clients />} />
                 <Route path="shares" element={<Shares />} />
                 <Route path="inspector" element={<Inspector />} />

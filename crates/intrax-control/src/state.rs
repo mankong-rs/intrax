@@ -1,6 +1,6 @@
 //! 客户端运行时状态：连接信息、计量、事件环。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -176,6 +176,8 @@ pub struct TunnelStatus {
   pub domain: Option<String>,
   pub tls_terminate: bool,
   pub group: Option<String>,
+  /// v0.17：该隧道由服务端服务目录远程下发（不写入本地 client.toml）。
+  pub managed: bool,
   pub active_flows: u64,
   pub total_flows: u64,
   pub bytes_egress: u64,
@@ -284,6 +286,7 @@ pub struct ClientState {
   failover_history: Mutex<VecDeque<FailoverEvent>>,
   failover_counts: Mutex<BTreeMap<(String, String, String), u64>>,
   specs: RwLock<BTreeMap<String, TunnelSpec>>,
+  managed_tunnels: RwLock<BTreeSet<String>>,
   events: Mutex<VecDeque<LogEntry>>,
   metrics: Arc<MetricsRegistry>,
 }
@@ -329,6 +332,7 @@ impl ClientState {
       failover_history: Mutex::new(VecDeque::new()),
       failover_counts: Mutex::new(BTreeMap::new()),
       specs: RwLock::new(BTreeMap::new()),
+      managed_tunnels: RwLock::new(BTreeSet::new()),
       events: Mutex::new(VecDeque::new()),
       metrics: Arc::new(MetricsRegistry::new()),
     }
@@ -706,6 +710,24 @@ impl ClientState {
       .write()
       .unwrap_or_else(|e| e.into_inner())
       .insert(id.to_string(), spec);
+    self
+      .managed_tunnels
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(id);
+  }
+
+  pub fn add_managed_tunnel(&self, id: &str, spec: TunnelSpec) {
+    self
+      .specs
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(id.to_string(), spec);
+    self
+      .managed_tunnels
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(id.to_string());
   }
 
   pub fn remove_tunnel(&self, id: &str) {
@@ -714,11 +736,21 @@ impl ClientState {
       .write()
       .unwrap_or_else(|e| e.into_inner())
       .remove(id);
+    self
+      .managed_tunnels
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(id);
   }
 
   pub fn clear_tunnels(&self) {
     self
       .specs
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .clear();
+    self
+      .managed_tunnels
       .write()
       .unwrap_or_else(|e| e.into_inner())
       .clear();
@@ -752,6 +784,10 @@ impl ClientState {
 
   pub fn snapshot(&self) -> ClientStatus {
     let specs = self.specs.read().unwrap_or_else(|e| e.into_inner());
+    let managed = self
+      .managed_tunnels
+      .read()
+      .unwrap_or_else(|e| e.into_inner());
     let metrics = self.metrics.snapshot();
     let tunnels = specs
       .iter()
@@ -773,6 +809,7 @@ impl ClientState {
           domain: spec.domain.clone(),
           tls_terminate: spec.tls_terminate,
           group: spec.group.clone(),
+          managed: managed.contains(id),
           active_flows: m.map(|t| t.active_flows).unwrap_or(0),
           total_flows: m.map(|t| t.total_flows).unwrap_or(0),
           bytes_egress: m.map(|t| t.bytes_egress).unwrap_or(0),

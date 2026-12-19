@@ -1,9 +1,10 @@
 # intrax 线路协议参考
 
-> 当前版本（v0.15.x）：控制/数据线路协议仍为 **v1.4**，未新增帧类型、TLV 或能力位。
+> 当前版本（v0.17.x）：控制/数据线路协议仍为 **v1.4**；v0.17 在既有能力协商框架内新增可选扩展 `EXT_REMOTE_CONFIG = 3` 与两条扩展消息（`0x0101`/`0x0102`），未改变帧格式或版本号。
 > - v0.15 客户端零信任接入/证书轮换使用独立 TLS 1.3 TCP 监听、ALPN `intrax-enroll` 与单请求/响应 JSON，不属于本文控制/数据面帧协议（不改变控制面协商）。
 > - HTTP/3 访客终结（QUIC/h3）、HTTP/2/h2c、上游 TLS/连接池、ACME DNS-01、OIDC、分享、Inspector、告警签名等均为服务端本地或 HTTP 层能力，线协议仍 v1.4。
 > - v0.16 反向代理适配（独立监听绑定、可信代理 X-Forwarded-Proto/X-Request-Id、TCP PROXY protocol v1/v2）同样只涉及服务端配置与本地 TCP/HTTP 行为，未新增帧/TLV/能力位。
+> - v0.17 服务目录远程配置使用扩展消息 `RemoteConfig`/`RemoteConfigResult` 与扩展 ID `3 = EXT_REMOTE_CONFIG`；仅双方能力交集包含该扩展时服务端才向稳定 `client_id` 会话下发，旧端不协商则不发送/不期待，静态隧道保持原行为。
 > - `FlowClosed` 复用既有消息类型（由 `HelloResponse.server_version >= 0.12.0` 门控）；旧客户端/旧服务端按 `v1.4` 协商规则保持兼容。
 
 本文件描述 intrax 控制面/数据面的线路格式。实现以 `crates/intrax-core` 为准。
@@ -56,6 +57,8 @@
 | 0x000A | `Pong` | 双向 | 保活应答 |
 | 0x000B | `Error` | 双向 | `code` + `message` |
 | 0x000C | `DataOpen` | C→S | 数据连接首帧：`stream_id`、`tunnel_key`、`tunnel_type` |
+| 0x0101 | `RemoteConfig` | S→C | v0.17（`EXT_REMOTE_CONFIG`）：`revision` + 服务目录条目（`service_id` + `TunnelSpec`，最多 128） |
+| 0x0102 | `RemoteConfigResult` | C→S | v0.17：`revision`、`applied` 服务 id 列表、`rejected[{service_id, reason}]` |
 
 关键 TLV tag 见 `crates/intrax-core/src/tags.rs`。
 
@@ -77,8 +80,14 @@
   - v1.3 新增可选数据面多路复用能力：`Capabilities.extensions` 扩展 ID `1 = EXT_DATA_MUX`；
     `HelloResponse` tag 8 `mux_token` 为 16 字节会话绑定 token（非 critical，仅双方协商 v1.3 且启用 mux 时下发）。
   - v1.4 新增可选隧道分组能力：`Capabilities.extensions` 扩展 ID `2 = EXT_TUNNEL_GROUP`；`TunnelSpec` 新增可选非 critical TLV tag `7 = SPEC_GROUP`（UTF-8 1..64 字节，`[A-Za-z0-9._-]`，UDP 隧道禁止使用）；带 `group` 的注册要求双方协商版本 ≥1.4 且具备该扩展，否则返回 `ERR_TUNNEL_GROUP=15`（fail-closed，不静默降级）；非分组隧道仍兼容 v1.3。
+  - v0.17 新增可选远程配置能力：`Capabilities.extensions` 扩展 ID `3 = EXT_REMOTE_CONFIG`（协议版本仍 `1.4`；能力交集不含该 ID 时服务端不发送 `RemoteConfig`，旧客户端/旧服务端行为不变）。
   - 空值、超长、非法字符/未知 transport 等非法可选字段按“未提供”忽略；TLV 结构损坏/重复 tag/未知 critical 仍按既有协议错误处理。v1.0/v1.1 对端忽略未知非 critical tag 并协商到较低 minor。
 - `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
+- 远程配置扩展消息 TLV（`0x0101`/`0x0102`，tags 见 `crates/intrax-core/src/tags.rs`）：
+  - `RemoteConfig`：`RC_REVISION=1`（u64）；重复 `RC_ENTRY=2`，值为嵌套 TLV（`RCE_SERVICE_ID=1` UTF-8 1..64 `[A-Za-z0-9._-]` + `RCE_SPEC=2` 编码后的 `TunnelSpec` 嵌套 TLV）。缺失/重复 `revision`、非法 id、缺失 id/spec、spec 校验失败、超过 128 条或未知 critical tag 返回 `InvalidData`/`UnsupportedField`。
+  - `RemoteConfigResult`：`RR_REVISION=1`（u64）；重复 `RR_APPLIED=2`（服务 id 字符串）；重复 `RR_REJECTED=3`，值为嵌套 TLV（`RRE_SERVICE_ID=1` + `RRE_REASON=2`，reason ≤256 字节，超长解码拒绝，编码截断）。各类列表最多 128 条。
+  - 语义：服务端在会话建立后下发当前 revision 全量列表，目录变更后向在线目标会话推送；客户端按 diff 发送 `OpenTunnel`/`TunnelClosed` 并回报结果（`applied` 含已存在且未变的条目；冲突/非法条目放 `rejected`，不影响其他条目与本地隧道）。客户端不持久化远程配置，重连后重新同步；服务端只在内存保留最近结果。详见 [usage.md](usage.md) 的「服务目录与远程客户端配置」。
+
 - `HelloResponse.error.code` 稳定值：`1` 认证失败、`2` 版本不匹配、`6` 客户端数超限、`7` 未知 critical 字段、`8` `client_id` 非法、`9` 同 `client_id` 接管等待旧会话清理超时、`10` 握手认证限速、`11` identity 绑定不匹配。v1.3 新增错误码常量 `12` `ERR_CLIENT_UNKNOWN`、`13` `ERR_CLIENT_REVOKED`（registry 模式对外统一返回 `1` 避免枚举，审计 `session.auth_failed` 细分原因，稳定码保留给测试/审计）、`14` `ERR_TUNNEL_ACL`（`TunnelOpened.error`，客户端 `allow_tunnels` 拒绝）、v1.4 新增 `15` `ERR_TUNNEL_GROUP`（`TunnelOpened.error`：协议/能力不支持分组、组名不一致、成员已满、同 owner 重复、TCP 分组缺显式 `public_port` 等）。其余错误沿用 `IntraxError::code()`（`100` 通用非法数据）。
 
 ## 6. ALPN

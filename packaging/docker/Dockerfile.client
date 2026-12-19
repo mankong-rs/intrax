@@ -1,0 +1,22 @@
+# intrax client connector image for Kubernetes / container deployments.
+# Build: docker build -f packaging/docker/Dockerfile.client -t intrax-client:0.17.0 .
+# Runtime: mount /etc/intrax/client.toml and /etc/intrax/certs/{ca.crt,client.crt,client.key}.
+FROM rust:1-slim AS build
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends nodejs npm \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p intrax-client
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && useradd -r -u 10001 -m -d /home/intrax intrax
+COPY --from=build /src/target/release/intrax-client /usr/local/bin/intrax-client
+WORKDIR /home/intrax
+USER intrax
+EXPOSE 7600
+ENTRYPOINT ["/usr/local/bin/intrax-client"]
+CMD ["/etc/intrax/client.toml"]

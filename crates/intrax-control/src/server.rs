@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use intrax_core::capability::{EXT_DATA_MUX, EXT_TUNNEL_GROUP};
+use intrax_core::capability::{EXT_DATA_MUX, EXT_REMOTE_CONFIG, EXT_TUNNEL_GROUP};
 use intrax_core::config::{
   AccessConfig, AuthMode, DataMuxMode, Http2Config, Http3Config, IdentityBind, IdentityConfig,
   LbConfig, LbStrategy, LinuxConfig, LinuxToggle, ServerConfig, TraceContextMode,
 };
 use intrax_core::msg::{
-  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed, TunnelOpened,
+  FlowClosed, HelloResponse, OpError, OpenFlow, OpenTunnel, Ping, Pong, RemoteConfig, TunnelClosed,
+  TunnelOpened,
 };
 use intrax_core::mux::{
   MUX_ERR_AUTH, MUX_ERR_CANCELLED, MUX_ERR_UNKNOWN_STREAM, MUX_INITIAL_CONNECTION_WINDOW,
@@ -138,6 +139,8 @@ pub struct Session {
   pub client_transport: Option<String>,
   /// TLS 对端客户端叶子证书 SHA-256 指纹（mTLS 服务端可见；warn 模式可能为不匹配值）。
   pub client_cert_fingerprint: Option<String>,
+  /// 本会话协商到 EXT_REMOTE_CONFIG（仅新客户端可接收服务目录下发）。
+  pub supports_remote_config: bool,
   pub connected_since: u64,
   pub outbound: mpsc::UnboundedSender<Message>,
   pub kick: Arc<tokio::sync::Notify>,
@@ -446,6 +449,8 @@ pub struct ServerCore {
   websocket_metrics: Arc<crate::websocket::WebsocketMetrics>,
   /// v0.12：LB 健康转换告警分发器（未启用告警时 None）。
   alerts: Option<crate::alerts::AlertDispatcher>,
+  /// v0.17：服务目录（None 表示未启用服务目录下发/合并）。
+  services: Option<Arc<crate::services::ServiceCatalog>>,
 }
 
 /// 会话活跃流计数守卫：Drop 时递减。
@@ -1693,12 +1698,12 @@ impl ServerCore {
 
   /// v0.16：指定 TCP 隧道是否要求可信代理 PROXY protocol（v1/v2，按隧道规则覆盖全局）。
   pub(crate) fn tunnel_proxy_protocol_enabled(&self, key: &TunnelKey) -> bool {
-    let access_cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
-    access_cfg
-      .tunnels
-      .get(&metrics_id(key))
-      .map(|rule| rule.proxy_protocol_enabled(access_cfg.proxy_protocol))
-      .unwrap_or(access_cfg.proxy_protocol)
+    let global = self
+      .access
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .proxy_protocol;
+    self.access_rule(key).proxy_protocol_enabled(global)
   }
 
   /// v0.16：直连对端是否属于可信代理。
@@ -1724,30 +1729,18 @@ impl ServerCore {
     access::resolve_request_id(&access_cfg.trusted_proxies, peer, head)
   }
 
-  /// 访客 IP CIDR 策略（按隧道键查找；无规则默认允许）。
+  /// 访客 IP CIDR 策略（服务目录/静态规则按隧道键查找；无规则默认允许）。
   pub fn visitor_ip_allowed(&self, key: &TunnelKey, ip: IpAddr) -> bool {
-    let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
-    match cfg.tunnels.get(&metrics_id(key)) {
-      Some(rule) => access::ip_allowed(rule, ip),
-      None => true,
-    }
+    access::ip_allowed(&self.access_rule(key), ip)
   }
 
   /// HTTP/HTTPS 终结模式访客 Basic Auth 策略（透传 HTTPS 无法解析，不调用）。
   pub fn visitor_basic_auth_ok(&self, key: &TunnelKey, head: &[u8]) -> bool {
-    let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
-    match cfg.tunnels.get(&metrics_id(key)) {
-      Some(rule) => access::basic_auth_ok(rule, head),
-      None => true,
-    }
+    access::basic_auth_ok(&self.access_rule(key), head)
   }
 
   pub fn visitor_basic_auth_enabled(&self, key: &TunnelKey) -> bool {
-    let cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
-    cfg
-      .tunnels
-      .get(&metrics_id(key))
-      .is_some_and(access::basic_auth_enabled)
+    access::basic_auth_enabled(&self.access_rule(key))
   }
 
   pub fn record_access_denied(&self, key: &TunnelKey, peer: IpAddr, reason: &str) {
@@ -1774,16 +1767,66 @@ impl ServerCore {
       .clone()
   }
 
-  /// 按隧道键读取当前访问规则（无规则返回默认放行）。
+  /// 按隧道键读取当前访问规则（服务目录规则优先，其次静态 [access.tunnels]；无规则返回默认放行）。
   pub fn access_rule(&self, key: &TunnelKey) -> intrax_core::config::TunnelAccessRule {
+    let id = metrics_id(key);
+    if let Some(services) = &self.services
+      && let Some(rule) = services.access_rule_for_key(&id)
+    {
+      return rule;
+    }
     self
       .access
       .read()
       .unwrap_or_else(|e| e.into_inner())
       .tunnels
-      .get(&metrics_id(key))
+      .get(&id)
       .cloned()
       .unwrap_or_default()
+  }
+
+  /// v0.17：当前服务目录句柄（供面板/CLI 使用）。
+  pub fn services_handle(&self) -> Option<Arc<crate::services::ServiceCatalog>> {
+    self.services.clone()
+  }
+
+  fn remote_config_message(&self, client_id: &str) -> Option<Message> {
+    let services = self.services.as_ref()?;
+    let (revision, services) = services.remote_config_for(client_id);
+    Some(Message::RemoteConfig(RemoteConfig { revision, services }))
+  }
+
+  /// v0.17：向指定 client_id 的在线会话推送当前服务目录（离线时重连握手会重新下发）。
+  pub async fn push_service_config(&self, client_id: &str) {
+    let Some(owner) = self.client_index.lock().await.get(client_id).cloned() else {
+      return;
+    };
+    let Some(msg) = self.remote_config_message(client_id) else {
+      return;
+    };
+    let session = self.clients.read().await.get(&owner).cloned();
+    if let Some(session) = session
+      && session.supports_remote_config
+    {
+      let _ = session.outbound.send(msg);
+    }
+  }
+
+  /// v0.17：向所有在线且支持远程配置的稳定客户端推送最新服务目录。
+  pub async fn push_all_service_configs(&self) {
+    let peers: Vec<(String, mpsc::UnboundedSender<Message>)> = {
+      let clients = self.clients.read().await;
+      clients
+        .values()
+        .filter(|s| s.supports_remote_config)
+        .filter_map(|s| s.client_id.clone().map(|cid| (cid, s.outbound.clone())))
+        .collect()
+    };
+    for (cid, outbound) in peers {
+      if let Some(msg) = self.remote_config_message(&cid) {
+        let _ = outbound.send(msg);
+      }
+    }
   }
 
   pub fn share_service_handle(&self) -> Option<Arc<ShareService>> {
@@ -2700,6 +2743,7 @@ impl ServerCore {
         client_platform,
         client_transport,
         client_cert_fingerprint: peer_fingerprint.clone(),
+        supports_remote_config: caps.supports_extension(EXT_REMOTE_CONFIG),
         connected_since: crate::state::now_unix(),
         outbound: outbound_tx.clone(),
         kick: kick.clone(),
@@ -2727,6 +2771,13 @@ impl ServerCore {
         "ok",
         Some(serde_json::json!({"old_owner": old_owner})),
       );
+    }
+    // v0.17：协商到 EXT_REMOTE_CONFIG 的稳定身份客户端在会话建立后立即收到当前服务目录。
+    if caps.supports_extension(EXT_REMOTE_CONFIG)
+      && let Some(cid) = client_id.as_deref()
+      && let Some(msg) = self.remote_config_message(cid)
+    {
+      let _ = outbound_tx.send(msg);
     }
     drop(attach_guard);
 
@@ -3052,6 +3103,25 @@ impl ServerCore {
                     );
                   }
                   None => {}
+                }
+              }
+              Message::RemoteConfigResult(result) => {
+                if let Some(cid) = client_id.as_deref()
+                  && let Some(services) = self.services.as_ref()
+                {
+                  let rejected_count = result.rejected.len();
+                  services.record_result(cid, &result);
+                  self.audit(
+                    "service.config.result",
+                    actor.clone(),
+                    format!("client:{cid}"),
+                    if rejected_count == 0 { "ok" } else { "warn" },
+                    Some(serde_json::json!({
+                      "revision": result.revision,
+                      "applied": result.applied.len(),
+                      "rejected": rejected_count,
+                    })),
+                  );
                 }
               }
               _ => {}
@@ -3431,8 +3501,15 @@ impl Server {
         websocket_metrics: Arc::new(crate::websocket::WebsocketMetrics::default()),
         alerts: None,
         trace_context: config.telemetry.trace_context,
+        services: None,
       },
     })
+  }
+
+  /// v0.17：挂载服务目录（与面板共享同一实例）。
+  pub fn with_services(mut self, services: Arc<crate::services::ServiceCatalog>) -> Self {
+    self.core.services = Some(services);
+    self
   }
 
   /// 挂载可选 OpenTelemetry span 导出句柄。
@@ -3781,6 +3858,7 @@ mod session_tests {
       websocket_metrics: Arc::new(crate::websocket::WebsocketMetrics::default()),
       alerts: None,
       trace_context: TraceContextMode::Off,
+      services: None,
     }
   }
 
@@ -4251,6 +4329,7 @@ mod session_tests {
       client_platform: None,
       client_transport: None,
       client_cert_fingerprint: None,
+      supports_remote_config: false,
       connected_since: 0,
       outbound: out_tx,
       kick,
@@ -4585,6 +4664,7 @@ mod session_tests {
         client_platform: None,
         client_transport: None,
         client_cert_fingerprint: None,
+        supports_remote_config: false,
         connected_since: 0,
         outbound: tx,
         kick: kick.clone(),

@@ -472,28 +472,38 @@ fn type_str(t: intrax_core::TunnelType) -> String {
 async fn tunnels_handler(State(s): State<AppState>) -> Json<Vec<TunnelStatus>> {
   let snap = s.client.snapshot();
   let list = match &s.manager {
-    Some(m) => m
-      .list()
-      .into_iter()
-      .map(|(id, spec)| {
-        let met = snap.tunnels.iter().find(|t| t.id == id);
-        TunnelStatus {
-          id,
-          tunnel_type: type_str(spec.tunnel_type),
-          local_host: spec.local_host.clone(),
-          local_port: spec.local_port,
-          public_port: spec.public_port,
-          domain: spec.domain.clone(),
-          tls_terminate: spec.tls_terminate,
-          group: spec.group.clone(),
-          active_flows: met.map(|x| x.active_flows).unwrap_or(0),
-          total_flows: met.map(|x| x.total_flows).unwrap_or(0),
-          bytes_egress: met.map(|x| x.bytes_egress).unwrap_or(0),
-          bytes_ingress: met.map(|x| x.bytes_ingress).unwrap_or(0),
-          errors: met.map(|x| x.errors).unwrap_or(0),
+    Some(m) => {
+      let mut list: Vec<TunnelStatus> = m
+        .list()
+        .into_iter()
+        .map(|(id, spec)| {
+          let met = snap.tunnels.iter().find(|t| t.id == id);
+          TunnelStatus {
+            id,
+            tunnel_type: type_str(spec.tunnel_type),
+            local_host: spec.local_host.clone(),
+            local_port: spec.local_port,
+            public_port: spec.public_port,
+            domain: spec.domain.clone(),
+            tls_terminate: spec.tls_terminate,
+            group: spec.group.clone(),
+            managed: false,
+            active_flows: met.map(|x| x.active_flows).unwrap_or(0),
+            total_flows: met.map(|x| x.total_flows).unwrap_or(0),
+            bytes_egress: met.map(|x| x.bytes_egress).unwrap_or(0),
+            bytes_ingress: met.map(|x| x.bytes_ingress).unwrap_or(0),
+            errors: met.map(|x| x.errors).unwrap_or(0),
+          }
+        })
+        .collect();
+      // v0.17：远程托管隧道不出现在本地 client.toml 中，但对面板可见且只读。
+      for t in &snap.tunnels {
+        if t.managed && !list.iter().any(|x| x.id == t.id) {
+          list.push(t.clone());
         }
-      })
-      .collect(),
+      }
+      list
+    }
     None => snap.tunnels,
   };
   Json(list)

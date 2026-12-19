@@ -8,6 +8,7 @@ import {
   IconInnerShadowTop,
   IconListDetails,
   IconReport,
+  IconServer2,
   IconSettings,
   IconShare,
   IconStack2,
@@ -32,6 +33,7 @@ import { useAppStore } from "@/store/app";
 const serverNav = [
   { titleKey: "nav.overview", url: "/", icon: IconDashboard, end: true },
   { titleKey: "nav.tunnels", url: "/tunnels", icon: IconListDetails },
+  { titleKey: "nav.services", url: "/services", icon: IconServer2 },
   { titleKey: "nav.clients", url: "/clients", icon: IconUsers },
   { titleKey: "nav.shares", url: "/shares", icon: IconShare },
   { titleKey: "nav.inspector", url: "/inspector", icon: IconActivity },

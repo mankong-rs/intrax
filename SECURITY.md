@@ -7,9 +7,9 @@ practical, the previous minor line:
 
 | Version | Supported |
 |---------|-----------|
-| 0.16.x  | Yes       |
-| 0.15.x  | Best effort |
-| < 0.15  | No        |
+| 0.17.x  | Yes       |
+| 0.16.x  | Best effort |
+| < 0.16  | No        |
 
 ## Reporting a Vulnerability
 
@@ -53,6 +53,15 @@ intrax is an mTLS-based reverse tunnel. Useful areas to review include:
   TCP PROXY protocol v1/v2 parsing (trusted source check, length/header bounds,
   malformed header rejection, per-tcp-tunnel override validation and ACL
   enforcement on extracted client IP).
+- Service catalog / remote client configuration (`v0.17`): `services.json`
+  permissions (`0600`) and atomic writes, service id/field validation, CA path
+  confinement to the server certificate directory, static `[access.tunnels]`
+  conflict rejection, capability-gated `RemoteConfig` delivery, client-side
+  conflict rejection (local tunnels are never overridden), and audit records
+  without token/key material.
+- Kubernetes connector packaging (`v0.17`): non-root container/Helm defaults,
+  read-only root filesystem, optional writable certificate rotation volume, and
+  no externally exposed dashboard Service.
 - Release artifacts, checksums (`sha256.sum`), GPG signatures when configured,
   and GitHub artifact attestations for public releases.
 

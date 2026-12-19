@@ -1,0 +1,694 @@
+import { useEffect, useMemo, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { useI18n } from "@/i18n";
+import {
+  createService,
+  deleteService,
+  exportServices,
+  fetchRegistryClients,
+  fetchServices,
+  fetchSessions,
+  importServices,
+  updateService,
+  type ManagedService,
+  type ServiceFile,
+  type ServiceView,
+} from "@/lib/api";
+import { usePolling } from "@/lib/hooks";
+import { useAppStore } from "@/store/app";
+
+function emptyService(): ManagedService {
+  return {
+    id: "",
+    name: "",
+    client_id: "",
+    tunnel_type: "http",
+    local_host: "127.0.0.1",
+    local_port: 0,
+    public_port: null,
+    domain: "",
+    tls_terminate: false,
+    group: null,
+    allow_cidrs: [],
+    deny_cidrs: [],
+    upstream_scheme: "http",
+    upstream_sni: null,
+    upstream_ca_cert_path: null,
+    proxy_protocol: null,
+  };
+}
+
+function parseCidrs(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function errorText(e: unknown, unauthorized: string): string {
+  if (e instanceof Error && e.message === "unauthorized") return unauthorized;
+  return e instanceof Error ? e.message : String(e);
+}
+
+function ServiceForm({
+  initial,
+  editingId,
+  clients,
+  onSubmit,
+  onCancel,
+}: {
+  initial: ManagedService;
+  editingId: string | null;
+  clients: string[];
+  onSubmit: (service: ManagedService) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [form, setForm] = useState<ManagedService>(initial);
+  const [allowText, setAllowText] = useState(initial.allow_cidrs.join(", "));
+  const [denyText, setDenyText] = useState(initial.deny_cidrs.join(", "));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const { t } = useI18n();
+  const isDomain = form.tunnel_type === "http" || form.tunnel_type === "https";
+  const isTcp = form.tunnel_type === "tcp";
+  const upstreamHttps = isDomain && form.upstream_scheme === "https";
+
+  const submit = async () => {
+    setError(null);
+    const id = form.id.trim();
+    if (!id) return setError(t("services.idRequired"));
+    if (!form.client_id.trim()) return setError(t("services.clientRequired"));
+    if (!form.local_host.trim()) return setError(t("services.localHostRequired"));
+    if (form.local_port <= 0) return setError(t("services.localPortRequired"));
+    if (isDomain && !form.domain?.trim()) return setError(t("services.domainRequired"));
+    if (isTcp && !form.public_port) return setError(t("services.publicPortRequired"));
+    const payload: ManagedService = {
+      ...form,
+      id,
+      name: form.name.trim(),
+      client_id: form.client_id.trim(),
+      local_host: form.local_host.trim(),
+      domain: isDomain ? form.domain?.trim() || null : null,
+      public_port: isTcp ? form.public_port : null,
+      tls_terminate: form.tunnel_type === "https" ? form.tls_terminate : false,
+      group: form.group?.trim() || null,
+      allow_cidrs: parseCidrs(allowText),
+      deny_cidrs: parseCidrs(denyText),
+      upstream_scheme: isDomain ? form.upstream_scheme : "http",
+      upstream_sni: upstreamHttps ? form.upstream_sni?.trim() || null : null,
+      upstream_ca_cert_path: upstreamHttps ? form.upstream_ca_cert_path?.trim() || null : null,
+      proxy_protocol: isTcp ? form.proxy_protocol : null,
+    };
+    setSaving(true);
+    try {
+      await onSubmit(payload);
+    } catch (e) {
+      setError(errorText(e, t("error.unauthorizedShort")));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{editingId ? t("services.editTitle") : t("services.addTitle")}</CardTitle>
+        <CardDescription>{t("services.formDesc")}</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-id" className="text-xs">
+              {t("services.id")}
+            </Label>
+            <Input
+              id="service-id"
+              value={form.id}
+              disabled={!!editingId}
+              placeholder="pve"
+              onChange={(e) => setForm({ ...form, id: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-name" className="text-xs">
+              {t("services.name")}
+            </Label>
+            <Input
+              id="service-name"
+              value={form.name}
+              placeholder={t("services.namePlaceholder")}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-client" className="text-xs">
+              {t("services.clientId")}
+            </Label>
+            <Input
+              id="service-client"
+              list="service-client-list"
+              value={form.client_id}
+              placeholder="pve-gw"
+              onChange={(e) => setForm({ ...form, client_id: e.target.value })}
+            />
+            <datalist id="service-client-list">
+              {clients.map((id) => (
+                <option key={id} value={id} />
+              ))}
+            </datalist>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-type" className="text-xs">
+              {t("services.type")}
+            </Label>
+            <Select
+              value={form.tunnel_type}
+              onValueChange={(value) =>
+                setForm({
+                  ...form,
+                  tunnel_type: value,
+                  public_port: value === "tcp" ? form.public_port : null,
+                  domain: value === "tcp" ? null : (form.domain ?? ""),
+                  upstream_scheme: value === "tcp" ? "http" : form.upstream_scheme,
+                })
+              }
+            >
+              <SelectTrigger id="service-type" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {["http", "https", "tcp"].map((kind) => (
+                  <SelectItem key={kind} value={kind}>
+                    {kind}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-local-host" className="text-xs">
+              {t("services.localHost")}
+            </Label>
+            <Input
+              id="service-local-host"
+              value={form.local_host}
+              onChange={(e) => setForm({ ...form, local_host: e.target.value })}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-local-port" className="text-xs">
+              {t("services.localPort")}
+            </Label>
+            <Input
+              id="service-local-port"
+              type="number"
+              value={form.local_port || ""}
+              onChange={(e) => setForm({ ...form, local_port: Number(e.target.value) || 0 })}
+            />
+          </div>
+          {isDomain ? (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="service-domain" className="text-xs">
+                {t("services.domain")}
+              </Label>
+              <Input
+                id="service-domain"
+                value={form.domain ?? ""}
+                placeholder="app.example.com"
+                onChange={(e) => setForm({ ...form, domain: e.target.value })}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="service-public-port" className="text-xs">
+                {t("services.publicPort")}
+              </Label>
+              <Input
+                id="service-public-port"
+                type="number"
+                value={form.public_port ?? ""}
+                onChange={(e) => setForm({ ...form, public_port: Number(e.target.value) || null })}
+              />
+            </div>
+          )}
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-group" className="text-xs">
+              {t("services.group")}
+            </Label>
+            <Input
+              id="service-group"
+              value={form.group ?? ""}
+              placeholder={t("services.optional")}
+              onChange={(e) => setForm({ ...form, group: e.target.value || null })}
+            />
+          </div>
+        </div>
+
+        {isDomain ? (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="service-upstream" className="text-xs">
+                {t("services.upstreamScheme")}
+              </Label>
+              <Select
+                value={form.upstream_scheme}
+                onValueChange={(value) => setForm({ ...form, upstream_scheme: value })}
+              >
+                <SelectTrigger id="service-upstream" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["http", "https"].map((scheme) => (
+                    <SelectItem key={scheme} value={scheme}>
+                      {scheme}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {form.tunnel_type === "https" ? (
+              <div className="flex items-center gap-2 pt-5">
+                <Checkbox
+                  id="service-tls-terminate"
+                  checked={form.tls_terminate}
+                  onCheckedChange={(checked) =>
+                    setForm({ ...form, tls_terminate: checked === true })
+                  }
+                />
+                <Label htmlFor="service-tls-terminate" className="text-xs">
+                  {t("services.tlsTerminate")}
+                </Label>
+              </div>
+            ) : null}
+            {upstreamHttps ? (
+              <>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="service-sni" className="text-xs">
+                    {t("services.upstreamSni")}
+                  </Label>
+                  <Input
+                    id="service-sni"
+                    value={form.upstream_sni ?? ""}
+                    placeholder="pve.example.com"
+                    onChange={(e) => setForm({ ...form, upstream_sni: e.target.value || null })}
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="service-ca" className="text-xs">
+                    {t("services.upstreamCa")}
+                  </Label>
+                  <Input
+                    id="service-ca"
+                    value={form.upstream_ca_cert_path ?? ""}
+                    placeholder="/etc/intrax/certs/ca.pem"
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        upstream_ca_cert_path: e.target.value || null,
+                      })
+                    }
+                  />
+                </div>
+              </>
+            ) : null}
+          </div>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="service-proxy-protocol" className="text-xs">
+                {t("services.proxyProtocol")}
+              </Label>
+              <Select
+                value={
+                  form.proxy_protocol === null ? "inherit" : form.proxy_protocol ? "true" : "false"
+                }
+                onValueChange={(value) =>
+                  setForm({
+                    ...form,
+                    proxy_protocol: value === "inherit" ? null : value === "true",
+                  })
+                }
+              >
+                <SelectTrigger id="service-proxy-protocol" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="inherit">{t("services.proxyInherit")}</SelectItem>
+                  <SelectItem value="true">{t("services.proxyTrue")}</SelectItem>
+                  <SelectItem value="false">{t("services.proxyFalse")}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-allow" className="text-xs">
+              {t("services.allowCidrs")}
+            </Label>
+            <Input
+              id="service-allow"
+              value={allowText}
+              placeholder="203.0.113.0/24"
+              onChange={(e) => setAllowText(e.target.value)}
+            />
+            <span className="text-xs text-muted-foreground">{t("services.allowHint")}</span>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-deny" className="text-xs">
+              {t("services.denyCidrs")}
+            </Label>
+            <Input
+              id="service-deny"
+              value={denyText}
+              placeholder={t("services.optional")}
+              onChange={(e) => setDenyText(e.target.value)}
+            />
+            <span className="text-xs text-muted-foreground">{t("services.denyHint")}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <Button onClick={submit} disabled={saving}>
+            {t("common.save")}
+          </Button>
+          <Button variant="outline" onClick={onCancel}>
+            {t("common.cancel")}
+          </Button>
+          {error ? <span className="text-sm text-destructive">{error}</span> : null}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+const STATUS_OK =
+  "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300";
+const STATUS_WARN =
+  "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300";
+
+export function Services() {
+  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
+  const { data, refresh } = usePolling(fetchServices, 3000, true);
+  const [editing, setEditing] = useState<{ id: string | null; form: ManagedService } | null>(null);
+  const [clients, setClients] = useState<string[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { t } = useI18n();
+
+  useEffect(() => {
+    let alive = true;
+    Promise.allSettled([fetchSessions(), fetchRegistryClients()]).then((results) => {
+      if (!alive) return;
+      const ids = new Set<string>();
+      const sessions = results[0];
+      if (sessions.status === "fulfilled") {
+        for (const s of sessions.value) {
+          if (s.client_id) ids.add(s.client_id);
+        }
+      }
+      const registry = results[1];
+      if (registry.status === "fulfilled") {
+        for (const c of registry.value) ids.add(c.client_id);
+      }
+      setClients([...ids].sort());
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const services = data?.services ?? [];
+  const revision = data?.revision ?? 0;
+  const knownClients = useMemo(
+    () => [...new Set([...clients, ...services.map((s) => s.client_id)])].sort(),
+    [clients, services],
+  );
+
+  const statusBadge = (svc: ServiceView) => {
+    const label =
+      svc.status === "applied"
+        ? t("services.statusApplied")
+        : svc.status === "rejected"
+          ? t("services.statusRejected")
+          : svc.status === "offline"
+            ? t("services.statusOffline")
+            : t("services.statusPending");
+    const variant =
+      svc.status === "applied"
+        ? "outline"
+        : svc.status === "rejected"
+          ? "destructive"
+          : "secondary";
+    const cls =
+      svc.status === "applied" ? STATUS_OK : svc.status === "pending" ? STATUS_WARN : undefined;
+    return (
+      <div className="flex flex-col gap-1">
+        <Badge variant={variant} className={cls}>
+          {label}
+        </Badge>
+        {svc.reject_reason ? (
+          <span className="max-w-64 break-words text-xs text-destructive">{svc.reject_reason}</span>
+        ) : null}
+      </div>
+    );
+  };
+
+  const copyService = async (svc: ServiceView) => {
+    const route = svc.domain ?? `:${svc.public_port ?? ""}`;
+    const text = `${svc.name || svc.id} (${svc.tunnel_type}) ${route} -> ${svc.local_host}:${svc.local_port}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(t("services.copied"));
+      setTimeout(() => setNotice(null), 2000);
+    } catch {
+      setError(t("services.copyFailed"));
+    }
+  };
+
+  const doExport = async () => {
+    setError(null);
+    try {
+      const text = await exportServices();
+      const blob = new Blob([text], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "services.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice(t("services.exported"));
+      setTimeout(() => setNotice(null), 2000);
+    } catch (e) {
+      setError(errorText(e, t("error.unauthorizedShort")));
+    }
+  };
+
+  const doImport = async (file: File) => {
+    setError(null);
+    setNotice(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as ServiceFile;
+      await importServices(parsed);
+      refresh();
+      setNotice(t("services.imported"));
+    } catch (e) {
+      setError(errorText(e, t("error.unauthorizedShort")));
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground">
+          {t("services.revision", { revision })}
+        </span>
+        <Button
+          className="ml-auto"
+          disabled={!canWrite}
+          onClick={() => setEditing({ id: null, form: emptyService() })}
+        >
+          {t("services.add")}
+        </Button>
+        <Button variant="outline" disabled={!canWrite} onClick={() => void doExport()}>
+          {t("services.export")}
+        </Button>
+        <Label
+          htmlFor="services-import"
+          className="inline-flex h-9 cursor-pointer items-center rounded-md border px-3 text-sm font-medium hover:bg-accent"
+        >
+          {t("services.import")}
+          <Input
+            id="services-import"
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            disabled={!canWrite}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void doImport(file);
+              e.target.value = "";
+            }}
+          />
+        </Label>
+      </div>
+
+      {notice ? (
+        <span className="text-sm text-emerald-600 dark:text-emerald-400">{notice}</span>
+      ) : null}
+      {error ? <span className="text-sm text-destructive">{error}</span> : null}
+
+      {editing ? (
+        <ServiceForm
+          key={editing.id ?? "new"}
+          initial={editing.form}
+          editingId={editing.id}
+          clients={knownClients}
+          onCancel={() => setEditing(null)}
+          onSubmit={async (service) => {
+            if (editing.id) await updateService(editing.id, service);
+            else await createService(service);
+            setEditing(null);
+            refresh();
+          }}
+        />
+      ) : null}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{t("services.listTitle")}</CardTitle>
+          <CardDescription>{t("services.listDesc")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {services.length === 0 ? (
+            <span className="text-sm text-muted-foreground">{t("services.empty")}</span>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t("services.colName")}</TableHead>
+                  <TableHead>{t("services.colClient")}</TableHead>
+                  <TableHead>{t("services.colType")}</TableHead>
+                  <TableHead>{t("services.colRoute")}</TableHead>
+                  <TableHead>{t("services.colTarget")}</TableHead>
+                  <TableHead>{t("services.colPolicy")}</TableHead>
+                  <TableHead>{t("services.colStatus")}</TableHead>
+                  <TableHead>{t("services.colActions")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {services.map((svc) => (
+                  <TableRow key={svc.id}>
+                    <TableCell>
+                      <div className="flex flex-col">
+                        <span className="font-medium">{svc.name || svc.id}</span>
+                        <span className="font-mono text-xs text-muted-foreground">{svc.id}</span>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-1">
+                        <span className="font-mono text-xs">{svc.client_id}</span>
+                        <Badge
+                          variant={svc.client_online ? "outline" : "secondary"}
+                          className={svc.client_online ? STATUS_OK : undefined}
+                        >
+                          {svc.client_online
+                            ? t("services.clientOnline")
+                            : t("services.clientOffline")}
+                        </Badge>
+                      </div>
+                    </TableCell>
+                    <TableCell>{svc.tunnel_type}</TableCell>
+                    <TableCell>
+                      <span className="font-mono text-xs">
+                        {svc.domain || (svc.public_port ? `:${svc.public_port}` : "—")}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      <span className="font-mono text-xs">
+                        {svc.local_host}:{svc.local_port}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex max-w-64 flex-col gap-1 text-xs text-muted-foreground">
+                        <span>
+                          {svc.allow_cidrs.length
+                            ? svc.allow_cidrs.join(", ")
+                            : t("services.anySource")}
+                        </span>
+                        {(svc.tunnel_type === "http" || svc.tunnel_type === "https") &&
+                        svc.upstream_scheme === "https" ? (
+                          <span>
+                            upstream https
+                            {svc.upstream_sni ? ` · ${svc.upstream_sni}` : ""}
+                          </span>
+                        ) : null}
+                        {svc.proxy_protocol != null ? (
+                          <span>proxy_protocol={String(svc.proxy_protocol)}</span>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                    <TableCell>{statusBadge(svc)}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button variant="outline" size="sm" onClick={() => void copyService(svc)}>
+                          {t("services.copy")}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={!canWrite}
+                          onClick={() => setEditing({ id: svc.id, form: { ...svc } })}
+                        >
+                          {t("services.editAction")}
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={!canWrite}
+                          onClick={async () => {
+                            setError(null);
+                            try {
+                              await deleteService(svc.id);
+                              refresh();
+                            } catch (e) {
+                              setError(errorText(e, t("error.unauthorizedShort")));
+                            }
+                          }}
+                        >
+                          {t("services.delete")}
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

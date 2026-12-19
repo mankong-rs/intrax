@@ -2,6 +2,20 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.17.0（2026-12-20）
+
+服务目录、远程客户端配置与 Kubernetes Connector（线协议仍 v1.4，新增可选能力扩展 `EXT_REMOTE_CONFIG`；所有既有配置默认值不变）：
+
+- **服务目录**：新增 `intrax-control/src/services.rs`，在 `<server.toml 同目录>/services.json`（version=1，0600 原子写）维护 `ManagedService`（`id`/`name`/`client_id`/`tunnel_type`(仅 tcp/http/https)/`local_host`/`local_port`/`public_port`/`domain`/`tls_terminate`/`group`/`allow_cidrs`/`deny_cidrs`/`upstream_scheme`/`upstream_sni`/`upstream_ca_cert_path`/`proxy_protocol`）；复用 `TunnelSpec` 与 `TunnelAccessRule` 校验，`upstream_ca_cert_path` 限制在 `tls_cert_path` 所在证书目录内且可解析；同一 id/隧道键唯一，与静态 `[access.tunnels]` 同键的创建/更新返回 400；每次成功变更递增 `revision`，写盘失败不修改内存。
+- **协议扩展（兼容旧端）**：新增 `EXT_REMOTE_CONFIG=3`、消息 `MTYPE_REMOTE_CONFIG=0x0101`（`revision` + ≤128 条 `service_id`/`TunnelSpec`）与 `MTYPE_REMOTE_CONFIG_RESULT=0x0102`（`revision`/`applied`/`rejected[{service_id,reason}]`）及 TLV codec/非法输入拒绝；仅当客户端与服务端能力交集包含该扩展时服务端在会话建立后下发当前配置，变更后推送给在线目标客户端，离线客户端重连重新同步；旧客户端/旧服务端不协商，静态隧道行为不变。
+- **客户端应用**：初始注册期间暂存的 `RemoteConfig` 在本地隧道注册完成后统一应用；远程与本地 `client.toml` 隧道并存，本地/远程同键冲突、远程条目间冲突或非法条目计入 `rejected` 且保留本地隧道；其余按 diff 发送 `OpenTunnel`/`TunnelClosed`（未变更条目保持不中断流），不写回 `client.toml`；回报结果并把远程托管隧道在 `ClientState`/客户端面板标记 `managed`（Tunnels 页「服务端托管」、编辑/删除禁用，本地面板修改托管隧道被拒绝）。
+- **服务端访问策略与结果**：`ServerCore::access_rule` 优先合并服务目录规则（访客 CIDR/上游 HTTPS/SNI/CA/`proxy_protocol`）；现有 mTLS/token/`allow_tunnels` 仍在 `OpenTunnel` 阶段生效；`RemoteConfigResult` 记录每客户端最近结果并审计 `service.config.result`。
+- **面板 API/CLI/审计**：`GET/POST /api/v1/services`、`PUT/DELETE /api/v1/services/{id}`、`GET /api/v1/services/export`、`POST /api/v1/services/import`（Bearer 鉴权，viewer 只读/admin 可写；返回 `key`/`client_online`/`status`(offline/applied/pending/rejected)/`reject_reason`/`last_result`）；写操作审计 `service.create`/`service.update`/`service.delete`/`service.import`；新增 `intrax-server service list|get|add|update|remove|export|import` CLI（`--file` JSON 或关键参数，支持 `--config`/`--out`）。服务端启动时加载服务目录并注入 `ServerCore` 与 dashboard。
+- **前端 Services 页**：服务端侧边栏新增 Services 页面（列表/客户端在线状态/类型入口/目标/ACL 与上游 TLS 摘要/应用状态与拒绝原因），支持新建/编辑/删除、复制连接摘要、导出/导入 JSON 与错误提示；admin 写、viewer 只读；中英文完整覆盖；客户端 Tunnels 页展示托管只读标记。
+- **Kubernetes Connector**：新增 `packaging/docker/Dockerfile.client`（多阶段构建非 root UID 10001 客户端镜像，暴露 7600）与 `packaging/helm/intrax-connector/` Helm Chart（单个 clientId 单副本、Deployment `Recreate`、`/healthz`/`/readyz` 探针、非 root/只读根文件系统、可选 ClusterIP Service 与 ServiceMonitor Bearer 抓取、`existingSecret`/`clientToml` 兼容旧服务端、`rotation.enabled` 需 `certs.writable=true` 可写卷/可选 PVC、`values-production.yaml` 示例与 README）。
+- **测试**：新增 core 远程配置 codec/上限测试、`ServiceCatalog` 校验/CRUD/原子写/权限/导入导出/冲突测试、握手能力协商测试、`v017_services_e2e`（远程 HTTP 服务初始下发、更新/ACL/上游切换、删除、重连重发与本地冲突拒绝）、dashboard services API/审计测试、前端 Services/ClientTunnels 托管测试；Helm lint/template 校验与生成 `client.toml` 核对。验证记录见 `docs/experiments/2026-12-20-v0.17-managed-services-validation.md`。
+- **文档**：README、`docs/usage.md`（服务目录/远程配置/CLI/Kubernetes Connector/排障）、`docs/protocol.md`（扩展消息 TLV/能力位）、`docs/roadmap.md`、`SECURITY.md`、`packaging/README.md`、客户端示例与设计文档同步；线协议值保持 v1.4，`data_mux`/`[linux]`/`upstream_pool` 默认仍关闭。
+
 ## v0.16.2（2026-12-20）
 
 v0.16.1 补丁：修复面板 `dashboard_token` 首屏无输入入口，以及 HTTP 隧道请求结束时客户端日志刷 `relay failed` WARN 的问题（线协议仍 v1.4；配置默认值不变）：

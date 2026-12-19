@@ -47,6 +47,37 @@ describe("ClientTunnels page", () => {
     unmount();
   });
 
+  it("shows remote-managed tunnels as read-only", async () => {
+    useAppStore.setState({
+      role: "client",
+      principal: { name: "admin", role: "admin" },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse([
+        {
+          id: "http:pve.apps.mankong.icu",
+          tunnel_type: "http",
+          local_host: "192.168.1.6",
+          local_port: 8006,
+          public_port: null,
+          domain: "pve.apps.mankong.icu",
+          tls_terminate: false,
+          active_flows: 0,
+          total_flows: 0,
+          bytes_egress: 0,
+          bytes_ingress: 0,
+          errors: 0,
+          managed: true,
+        },
+      ]),
+    );
+    const { unmount } = render(<ClientTunnels />);
+    expect(await screen.findByText("服务端托管")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "编辑" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "删除" })).toBeDisabled();
+    unmount();
+  });
+
   it("allows admin to open and submit new tunnel form", async () => {
     useAppStore.setState({
       role: "client",

@@ -1,0 +1,28 @@
+intrax Connector {{ .Chart.AppVersion }} deployed as {{ include "intrax-connector.fullname" . }}.
+
+1. Check readiness:
+   kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "intrax-connector.fullname" . }}
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. On the intrax server Services page add a service:
+   - client: {{ if .Values.clientId }}{{ .Values.clientId }}{{ else }}<your clientId>{{ end }}
+   - target: <service>.<namespace>.svc.cluster.local:<port> (or localhost for same-pod)
+
+   The server pushes the tunnel spec to this connector; no Helm upgrade is needed.
+
+{{- if .Values.dashboard.enabled }}
+
+3. Probes use /healthz and /readyz on port {{ .Values.dashboard.port }}.
+   The dashboard API is not exposed by this chart; /metrics stays token-protected.
+{{- if not .Values.existingSecret }}
+
+   Read the generated dashboard token:
+   kubectl -n {{ .Release.Namespace }} get secret {{ include "intrax-connector.fullname" . }} -o jsonpath='{.data.dashboard-token}' | base64 -d
+{{- end }}
+{{- end }}
+
+{{- if .Values.rotation.enabled }}
+
+Rotation is enabled. For renewed certificates to survive pod restarts, set
+certs.existingClaim to a writable PersistentVolumeClaim.
+{{- end }}

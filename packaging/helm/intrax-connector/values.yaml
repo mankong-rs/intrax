@@ -1,0 +1,113 @@
+# intrax Connector Helm values (v0.17.0)
+# One Deployment/replica per clientId. Services are usually managed from the
+# server Services page after the connector is online; in-cluster targets use
+# Kubernetes Service DNS (e.g. my-service.namespace.svc.cluster.local:8080).
+
+image:
+  repository: ghcr.io/mankong-rs/intrax-client
+  # Defaults to the chart appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# intrax control server endpoint (legacy server_addr/server_port keys).
+server:
+  addr: ""
+  port: 7000
+  # tcp | quic
+  transport: tcp
+
+# Stable client identity required for remote service config (1..=64, [A-Za-z0-9._-]).
+clientId: ""
+
+# Legacy shared token used when existingSecret is empty.
+# Prefer existingSecret in production; if set here it is stored in the chart Secret.
+token: ""
+
+# Use an existing Secret instead of the chart-managed client.toml Secret.
+# The Secret must contain key `client.toml` matching this chart's dashboard port
+# (default 7600) and bind (0.0.0.0) when dashboard.enabled=true.
+existingSecret: ""
+
+# Optional raw client.toml text. When set, server/clientId/token/certs/dashboard
+# generation is skipped except the dashboard-token key generated for ServiceMonitor
+# unless dashboard.token is set. Raw text must configure dashboard_port/bind,
+# or set dashboard.enabled=false.
+clientToml: ""
+
+certs:
+  # Secret containing ca.crt, client.crt, client.key.
+  secretName: intrax-client-certs
+  caKey: ca.crt
+  clientKey: client.crt
+  keyKey: client.key
+  # Container mount path; must match paths in the generated client.toml.
+  mountPath: /etc/intrax/certs
+  # Set true when using [rotation] (in-process certificate renewal).
+  # The chart seeds the cert files from certs.secretName into a writable volume.
+  writable: false
+  # Optional PVC name for writable cert storage (recommended with rotation so
+  # renewed certificates survive pod restarts). Empty uses an emptyDir volume.
+  existingClaim: ""
+
+# Client dashboard serves /healthz, /readyz and token-protected /metrics.
+# Probes are attached only when enabled. On non-loopback bind a token is required.
+dashboard:
+  enabled: true
+  port: 7600
+  bind: "0.0.0.0"
+  # Explicit token; when empty the chart generates one and preserves it across
+  # upgrades via Helm lookup (when the release Secret already exists).
+  token: ""
+
+# Optional in-process certificate rotation (requires server [enrollment] and
+# certs.writable=true).
+rotation:
+  enabled: false
+  port: 7443
+  serverName: ""
+  renewBeforeDays: 14
+  checkIntervalSecs: 3600
+
+# Internal ClusterIP Service for /metrics scraping only (never expose dashboard
+# or control traffic outside the cluster).
+service:
+  enabled: false
+  port: 7600
+  type: ClusterIP
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+  # Prometheus Operator authorization credentials for protected /metrics.
+  authorization:
+    # Defaults to the chart config Secret or existingSecret.
+    secretName: ""
+    key: dashboard-token
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 32Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+logLevel: info

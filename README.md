@@ -2,7 +2,7 @@
 
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
-- 当前发布：`v0.16.2`（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前发布：`v0.17.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
 
@@ -52,6 +52,8 @@ intrax 由两个二进制组成：
 - **HTTP/3 终结**：`[http3] enabled=true` 时在 `https_port` 绑定 UDP（QUIC/h3，默认关闭，需与 `https_port` 同端口）。
 - **上游 TLS 与连接复用**：`[access.tunnels]` 支持 `upstream_scheme="https"`、`upstream_sni`、`upstream_ca_cert_path`；可选上游连接池（`upstream_pool="on"`，默认 `off`）。
 - **反向代理前置（v0.16）**：可选 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 独立监听地址；`[access] trusted_proxies` 决定是否信任 `X-Forwarded-Proto`/`X-Request-Id`；`[access] proxy_protocol=true` 让 TCP 隧道默认接受来自可信代理的 PROXY protocol（v1/v2，兼容 nginx 默认 v1），并可按隧道 `[access.tunnels."tcp:<port>"] proxy_protocol` 覆盖。
+- **服务目录与远程配置（v0.17）**：服务端面板 **Services** 页 / API / CLI 统一管理 HTTP/TCP 服务（目标客户端、域名或端口、本地目标、访客 ACL、上游 HTTPS/SNI/CA、`proxy_protocol`），保存到 `<config_dir>/services.json`（`0600` 原子写）；通过协议 v1.4 可选扩展 `EXT_REMOTE_CONFIG`（消息 `0x0101`/`0x0102`）向目标客户端下发 `RemoteConfig` 并回报 applied/rejected，客户端按 diff 增删改托管隧道且不写回 `client.toml`，本地静态隧道冲突时整条拒绝并保留本地配置；旧版客户端/服务端不协商该扩展，行为不变。
+- **Kubernetes Connector（v0.17）**：`packaging/docker/Dockerfile.client` 客户端镜像与 `packaging/helm/intrax-connector/` Helm Chart（非 root、探针、可选 ServiceMonitor、证书自动轮换可写卷、`clientToml` 兼容旧服务端），可在集群内运行 connector 直接访问 ClusterIP/Service DNS，配合服务目录由服务端下发隧道，无需 NodePort 或重启 Pod。
 
 ### 安全与访问控制
 
@@ -81,7 +83,7 @@ intrax 由两个二进制组成：
 
 | 能力 | 默认 | 说明 |
 | --- | --- | --- |
-| 线协议 | v1.4 | 未更改帧/TLV/能力位 |
+| 线协议 | v1.4 | 未更改帧/TLV 版本；v0.17 新增可选能力扩展 `EXT_REMOTE_CONFIG`（不协商则该功能不启用） |
 | `[enrollment]` / `[rotation]` | 关闭 | 需显式启用并配置 CA 私钥/服务端端口 |
 | `data_mux` | `off` | 两端同时 `auto` 且协议 v1.3 协商成功才启用 |
 | `[linux] ktls/zero_copy` | `off` | 需真实 Linux 探针；性能基准与默认值决策仍挂起 |
@@ -105,6 +107,7 @@ intrax 由两个二进制组成：
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献流程、分支/提交规范与 PR 前检查 |
 | [packaging/README.md](packaging/README.md) | 配置示例包内容与 Linux 部署步骤 |
 | [packaging/nginx/README.md](packaging/nginx/README.md) | v0.16 nginx 反向代理/stream 样例说明（`http_bind`、可信代理头、PROXY protocol v1/v2） |
+| [packaging/helm/intrax-connector/README.md](packaging/helm/intrax-connector/README.md) | v0.17 Kubernetes Connector Helm Chart、镜像构建与 `clientToml`/证书轮换说明 |
 | [packaging/server.toml.example](packaging/server.toml.example) / [packaging/client.toml.example](packaging/client.toml.example) | 带注释的服务端/客户端配置示例 |
 | [AGENTS.md](AGENTS.md) | 仓库开发与发布约束（面向自动化代理与维护者） |
 
@@ -261,6 +264,7 @@ curl -s http://127.0.0.1:7500/readyz    # 200/503：深度检查 JSON {ready, ch
 | `[share]` / `[oidc]` / `[inspector]` | table? | 分享链接/访客会话、访客 OIDC、请求观测 Inspector |
 | `[acme]` / `[alerts]` / `[telemetry]` | table? | ACME 自动证书、Webhook/SMTP 告警、OTLP 导出 |
 | `[linux]` | table? | Linux kTLS/splice 加速（默认 `off`；需重启） |
+| `<config_dir>/services.json` | 文件? | v0.17 服务目录（与 `server.toml` 同目录；面板/API/CLI 首次写入时创建，`0600` 原子写；与静态 `[access.tunnels]` 同键时报错） |
 
 > 可选能力速查见 [packaging/server.toml.example](packaging/server.toml.example) 的带注释示例；各能力的状态/指标/排障详见 [docs/usage.md](docs/usage.md)。
 
@@ -392,12 +396,13 @@ npm run test:e2e  # Playwright（首次需 npx playwright install chromium）
 
 ### 7.2 页面与能力
 
-- **服务端面板**：Overview / Tunnels / Clients / Shares / Inspector / Traffic / Limits / Audit / System / Settings。
+- **服务端面板**：Overview / Tunnels / **Services** / Clients / Shares / Inspector / Traffic / Limits / Audit / System / Settings。
+  - Services（v0.17）：托管服务列表（客户端在线状态、类型/入口/目标/ACL/上游 TLS/最近应用状态）；新建/编辑/删除、复制连接摘要、导出/导入 `services.json`；写操作需 admin，viewer 只读。
   - Clients：在线会话断开、稳定 `client_id`/版本/平台/协议/传输/流量；「客户端凭据」tab（创建/吊销/轮换 token/绑定指纹）；「注册令牌」tab（v0.15 一次性注册令牌、`allow_tunnels`/`client_expires_at`、复制反馈、证书剩余天数）。
   - System：版本/构建、主机/进程、配置摘要、Linux 探针与回退计数、证书有效期与剩余天数、账本/审计存储、ACME/Telemetry/Inspector/OIDC/Enrollment 卡片（含策略字段）。
   - Shares / Inspector / Limits / Audit / Settings：分享管理、请求观测过滤/导出/SSE、限额实时用量与编辑（热写回）、审计过滤/CSV 导出、面板 token 与配置重载。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings。
-  - Overview：连接状态/服务端版本/平台/协议/重连/uptime/mux/事件；Tunnels 支持增删改并写回 `client.toml`；Logs 支持级别/关键词过滤与暂停刷新；System 展示证书有效期与「客户端证书自动轮换」卡片（v0.15.1+：配置、最近检查/成功/错误、证书到期；错误脱敏）。
+  - Overview：连接状态/服务端版本/平台/协议/重连/uptime/mux/事件；Tunnels 支持增删改并写回 `client.toml`（服务器下发的托管隧道显示「服务端托管」且只读）；Logs 支持级别/关键词过滤与暂停刷新；System 展示证书有效期与「客户端证书自动轮换」卡片（v0.15.1+：配置、最近检查/成功/错误、证书到期；错误脱敏）。
 - **鉴权与语言**：默认面板仅监听 `127.0.0.1`；绑定非 loopback 时必须配置 token。配置 token 后首屏未授权会直接显示 token 输入框（保存后自动重试并进入面板），进入后可在 Settings 修改；支持 `viewer`/`admin` 角色与 `localStorage["intrax_locale"]` 语言切换（`zh-CN`/`en`，首次按浏览器语言自动选择）。面板鉴权失败与控制端口握手失败均按来源 IP 限速（60s/10 次 → 封禁 60s）。
 - **健康检查**：`/healthz` 返回 200；`/readyz` 深度检查配置/存储/证书等依赖，状态见 JSON `{ready, checks, errors}`（状态码 200/503）。
 

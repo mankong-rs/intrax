@@ -1,0 +1,17 @@
+{{- if .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "intrax-connector.fullname" . }}
+  labels:
+    {{- include "intrax-connector.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "intrax-connector.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.service.port }}
+      targetPort: {{ if .Values.dashboard.enabled }}dashboard{{ else }}{{ .Values.dashboard.port }}{{ end }}
+      protocol: TCP
+{{- end }}

@@ -495,6 +495,104 @@ export function fetchServerTunnels(): Promise<ServerTunnelInfo[]> {
   return getJson("/api/v1/tunnels");
 }
 
+export interface ManagedService {
+  id: string;
+  name: string;
+  client_id: string;
+  tunnel_type: string;
+  local_host: string;
+  local_port: number;
+  public_port: number | null;
+  domain: string | null;
+  tls_terminate: boolean;
+  group: string | null;
+  allow_cidrs: string[];
+  deny_cidrs: string[];
+  upstream_scheme: string;
+  upstream_sni: string | null;
+  upstream_ca_cert_path: string | null;
+  proxy_protocol: boolean | null;
+}
+
+export interface RemoteRejectionInfo {
+  service_id: string;
+  reason: string;
+}
+
+export interface RemoteConfigResultInfo {
+  revision: number;
+  applied: string[];
+  rejected: RemoteRejectionInfo[];
+  received_at: number;
+}
+
+export interface ServiceView extends ManagedService {
+  key: string;
+  client_online: boolean;
+  status: string;
+  reject_reason?: string | null;
+  last_result?: RemoteConfigResultInfo | null;
+}
+
+export interface ServicesList {
+  revision: number;
+  services: ServiceView[];
+}
+
+export interface ServiceFile {
+  version: number;
+  revision: number;
+  services: ManagedService[];
+}
+
+async function serviceRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `${method} ${path} -> ${res.status}`);
+  }
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+export function fetchServices(): Promise<ServicesList> {
+  return getJson("/api/v1/services");
+}
+
+export function createService(
+  service: ManagedService,
+): Promise<{ revision: number; service: ManagedService }> {
+  return serviceRequest("POST", "/api/v1/services", service);
+}
+
+export function updateService(
+  id: string,
+  service: ManagedService,
+): Promise<{ revision: number; service: ManagedService }> {
+  return serviceRequest("PUT", `/api/v1/services/${encodeURIComponent(id)}`, service);
+}
+
+export function deleteService(id: string): Promise<{ revision: number; deleted: string }> {
+  return serviceRequest("DELETE", `/api/v1/services/${encodeURIComponent(id)}`);
+}
+
+export async function exportServices(): Promise<string> {
+  const res = await fetch("/api/v1/services/export", { headers: authHeaders() });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`export services -> ${res.status}`);
+  return res.text();
+}
+
+export function importServices(file: ServiceFile): Promise<{ revision: number }> {
+  return serviceRequest("POST", "/api/v1/services/import", file);
+}
+
 export interface ClientConnection {
   state: "connecting" | "connected" | "reconnecting";
   session_id?: number;
@@ -512,6 +610,8 @@ export interface ClientTunnel {
   domain: string | null;
   tls_terminate: boolean;
   group?: string | null;
+  /** v0.17：由服务端服务目录远程下发（本地只读）。 */
+  managed?: boolean;
   active_flows: number;
   total_flows: number;
   bytes_egress: number;

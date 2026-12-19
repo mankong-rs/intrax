@@ -9,6 +9,7 @@ import { useI18n, type MessageKey } from "@/i18n";
 const titles: Record<string, MessageKey> = {
   "/": "nav.overview",
   "/tunnels": "nav.tunnels",
+  "/services": "nav.services",
   "/clients": "nav.clients",
   "/shares": "nav.shares",
   "/inspector": "nav.inspector",

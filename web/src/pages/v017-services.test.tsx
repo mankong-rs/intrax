@@ -1,0 +1,216 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Services } from "./Services";
+import { useAppStore } from "@/store/app";
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  useAppStore.setState({ role: null, meta: null, principal: null });
+});
+
+const HTTP_SERVICE = {
+  id: "pve",
+  name: "PVE 面板",
+  client_id: "pve-gw",
+  tunnel_type: "http",
+  local_host: "10.0.0.6",
+  local_port: 8006,
+  public_port: null,
+  domain: "pve.apps.example.com",
+  tls_terminate: false,
+  group: "infra",
+  allow_cidrs: [],
+  deny_cidrs: [],
+  upstream_scheme: "https",
+  upstream_sni: "pve.apps.example.com",
+  upstream_ca_cert_path: "/etc/intrax/certs/pve-root-ca.pem",
+  proxy_protocol: null,
+  key: "http:pve.apps.example.com",
+  client_online: true,
+  status: "applied",
+  reject_reason: null,
+};
+
+const TCP_SERVICE = {
+  id: "redis",
+  name: "Redis",
+  client_id: "pve-gw",
+  tunnel_type: "tcp",
+  local_host: "127.0.0.1",
+  local_port: 6379,
+  public_port: 26379,
+  domain: null,
+  tls_terminate: false,
+  group: null,
+  allow_cidrs: ["203.0.113.0/24"],
+  deny_cidrs: [],
+  upstream_scheme: "http",
+  upstream_sni: null,
+  upstream_ca_cert_path: null,
+  proxy_protocol: null,
+  key: "tcp:26379",
+  client_online: true,
+  status: "rejected",
+  reject_reason: "route conflict with local tunnel",
+};
+
+function mockCommon(fetchMock: ReturnType<typeof vi.spyOn>) {
+  fetchMock.mockImplementation(async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    if (url === "/api/v1/services" && method === "GET") {
+      return jsonResponse({ revision: 5, services: [HTTP_SERVICE, TCP_SERVICE] });
+    }
+    if (url === "/api/v1/sessions") return jsonResponse([]);
+    if (url === "/api/v1/clients") return jsonResponse([]);
+    return jsonResponse({});
+  });
+}
+
+describe("Services page", () => {
+  it("lists managed services with client status and apply result", async () => {
+    useAppStore.setState({
+      role: "server",
+      principal: { name: "admin", role: "admin" },
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    mockCommon(fetchMock);
+    const { unmount } = render(<Services />);
+    expect(await screen.findByText("服务目录 revision 5")).toBeInTheDocument();
+    expect(await screen.findByText("PVE 面板")).toBeInTheDocument();
+    expect(screen.getByText("Redis")).toBeInTheDocument();
+    expect(screen.getByText("已应用")).toBeInTheDocument();
+    expect(screen.getByText("被拒绝")).toBeInTheDocument();
+    expect(screen.getByText("route conflict with local tunnel")).toBeInTheDocument();
+    expect(screen.getByText("pve.apps.example.com")).toBeInTheDocument();
+    expect(screen.getByText("upstream https · pve.apps.example.com")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "新增服务" })).not.toBeDisabled();
+    unmount();
+  });
+
+  it("creates a managed service from the form", async () => {
+    useAppStore.setState({
+      role: "server",
+      principal: { name: "admin", role: "admin" },
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    mockCommon(fetchMock);
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/v1/services" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        expect(body).toMatchObject({
+          id: "docs",
+          name: "Docs",
+          client_id: "pve-gw",
+          tunnel_type: "http",
+          local_host: "127.0.0.1",
+          local_port: 8080,
+          domain: "docs.apps.example.com",
+          allow_cidrs: ["203.0.113.0/24", "198.51.100.0/24"],
+          deny_cidrs: [],
+        });
+        return jsonResponse({ revision: 6, service: body }, 201);
+      }
+      return baseImpl(input, init);
+    });
+    const { unmount } = render(<Services />);
+    fireEvent.click(await screen.findByRole("button", { name: "新增服务" }));
+    fireEvent.change(screen.getByLabelText("服务 id"), { target: { value: "docs" } });
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Docs" } });
+    fireEvent.change(screen.getByLabelText("客户端 ID"), { target: { value: "pve-gw" } });
+    fireEvent.change(screen.getByLabelText("target port"), { target: { value: "8080" } });
+    fireEvent.change(screen.getByLabelText("访问域名"), {
+      target: { value: "docs.apps.example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("允许来源 CIDR（逗号分隔）"), {
+      target: { value: "203.0.113.0/24, 198.51.100.0/24" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([input, init]) => String(input) === "/api/v1/services" && init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    unmount();
+  });
+
+  it("disables writes for viewer and supports delete for admin", async () => {
+    useAppStore.setState({
+      role: "server",
+      principal: { name: "viewer", role: "viewer" },
+    });
+    let fetchMock = vi.spyOn(globalThis, "fetch");
+    mockCommon(fetchMock);
+    const first = render(<Services />);
+    expect(await screen.findByText("PVE 面板")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "新增服务" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "导出 JSON" })).toBeDisabled();
+    for (const button of screen.getAllByRole("button", { name: "删除" })) {
+      expect(button).toBeDisabled();
+    }
+    expect(screen.getAllByRole("button", { name: "复制" })[0]).not.toBeDisabled();
+    first.unmount();
+    vi.restoreAllMocks();
+
+    useAppStore.setState({
+      role: "server",
+      principal: { name: "admin", role: "admin" },
+    });
+    fetchMock = vi.spyOn(globalThis, "fetch");
+    mockCommon(fetchMock);
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/v1/services/redis" && init?.method === "DELETE") {
+        return jsonResponse({ revision: 6, deleted: "redis" });
+      }
+      return baseImpl(input, init);
+    });
+    const second = render(<Services />);
+    expect(await screen.findByText("Redis")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[1]);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([input, init]) =>
+            String(input) === "/api/v1/services/redis" && init?.method === "DELETE",
+        ),
+      ).toBe(true),
+    );
+    second.unmount();
+  });
+
+  it("exports service catalog JSON", async () => {
+    useAppStore.setState({
+      role: "server",
+      principal: { name: "admin", role: "admin" },
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    mockCommon(fetchMock);
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/v1/services/export") {
+        return jsonResponse({ version: 1, revision: 5, services: [HTTP_SERVICE] });
+      }
+      return baseImpl(input, init);
+    });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:services");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const { unmount } = render(<Services />);
+    fireEvent.click(await screen.findByRole("button", { name: "导出 JSON" }));
+    expect(await screen.findByText("服务目录已导出")).toBeInTheDocument();
+    expect(clickSpy).toHaveBeenCalled();
+    expect(createUrl).toHaveBeenCalled();
+    unmount();
+  });
+});

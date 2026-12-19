@@ -12,6 +12,10 @@ pub const MTYPE_PONG: u16 = 0x000A;
 pub const MTYPE_ERROR: u16 = 0x000B;
 pub const MTYPE_DATA_OPEN: u16 = 0x000C;
 pub const MTYPE_EXT_BASE: u16 = 0x0100;
+/// v0.17（协议 v1.4 扩展能力 EXT_REMOTE_CONFIG）：服务端下发远程服务配置。
+pub const MTYPE_REMOTE_CONFIG: u16 = 0x0101;
+/// v0.17（协议 v1.4 扩展能力 EXT_REMOTE_CONFIG）：客户端返回应用结果。
+pub const MTYPE_REMOTE_CONFIG_RESULT: u16 = 0x0102;
 
 // Hello
 pub const HELLO_VERSION: u16 = 1;
@@ -84,3 +88,19 @@ pub const SPEC_GROUP: u16 = 7;
 pub const KEY_TYPE: u16 = 1;
 pub const KEY_PORT: u16 = 2;
 pub const KEY_DOMAIN: u16 = 3;
+
+// RemoteConfig（v0.17）
+pub const RC_REVISION: u16 = 1;
+/// 重复 TLV：每个服务条目为嵌套 TLV 列表（RCE_SERVICE_ID + RCE_SPEC）。
+pub const RC_ENTRY: u16 = 2;
+pub const RCE_SERVICE_ID: u16 = 1;
+pub const RCE_SPEC: u16 = 2;
+
+// RemoteConfigResult（v0.17）
+pub const RR_REVISION: u16 = 1;
+/// 重复 TLV：已应用的服务 id（UTF-8 字符串）。
+pub const RR_APPLIED: u16 = 2;
+/// 重复 TLV：被拒绝的服务条目（嵌套：RRE_SERVICE_ID + RRE_REASON）。
+pub const RR_REJECTED: u16 = 3;
+pub const RRE_SERVICE_ID: u16 = 1;
+pub const RRE_REASON: u16 = 2;

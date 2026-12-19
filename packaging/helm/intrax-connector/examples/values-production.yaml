@@ -1,0 +1,62 @@
+# Example production values for intrax-connector (v0.17.0).
+# Create the certificate Secret first:
+#   kubectl -n intrax create secret generic intrax-client-certs \
+#     --from-file=ca.crt=/etc/intrax/certs/ca.pem \
+#     --from-file=client.crt=/etc/intrax/certs/client.crt \
+#     --from-file=client.key=/etc/intrax/certs/client.key
+# Create the client config Secret (recommended; keeps token out of Helm values):
+# The Secret must contain key `client.toml`; use the chart Secret output or:
+#   kubectl -n intrax create secret generic k8s-connector-config \
+#     --from-file=client.toml=./client.toml
+# When dashboard.enabled=true and ServiceMonitor is used, add `dashboard-token`
+# containing the same dashboard_token as client.toml.
+
+image:
+  repository: registry.example.com/platform/intrax-client
+  tag: "0.17.0"
+  pullPolicy: IfNotPresent
+
+server:
+  addr: intrax.example.com
+  port: 7000
+  transport: tcp
+
+clientId: k8s-connector
+# token is only used when existingSecret is empty.
+token: ""
+existingSecret: k8s-connector-config
+
+certs:
+  secretName: intrax-client-certs
+  mountPath: /etc/intrax/certs
+  writable: false
+
+dashboard:
+  enabled: true
+  port: 7600
+  bind: "0.0.0.0"
+  # token is only used when existingSecret is empty / chart-generated config.
+  token: ""
+
+service:
+  enabled: true
+  port: 7600
+  type: ClusterIP
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  authorization:
+    # If using existingSecret, set key dashboard-token in that Secret.
+    key: dashboard-token
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 32Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+logLevel: info

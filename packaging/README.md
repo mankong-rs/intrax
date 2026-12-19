@@ -58,6 +58,13 @@
   `[share]`/`[inspector]`/`[oidc]`/`[acme]`/`[enrollment]` 等配置变更需重启；可热更新字段见
   `docs/usage.md`。
 
+## Kubernetes Connector（v0.17+）
+
+- 客户端镜像 Dockerfile：`packaging/docker/Dockerfile.client`（本目录文件不随 `intrax-config-examples.tar.gz` 打包）。
+- Helm Chart：`packaging/helm/intrax-connector/`，含 `values.yaml`、`examples/values-production.yaml` 与 README；
+  可在集群内运行 connector 直接访问 ClusterIP/Service DNS，并由服务端 v0.17 服务目录远程下发隧道。
+  详见 [helm/intrax-connector/README.md](helm/intrax-connector/README.md)。
+
 ## 更多文档
 
 - 仓库文档：`docs/usage.md`（使用指南）、`docs/protocol.md`（协议参考）、`docs/development-workflow.md`（开发与发布流程）、`docs/roadmap.md`（路线图）、`CHANGELOG.md`、`SECURITY.md`、`README.md`。

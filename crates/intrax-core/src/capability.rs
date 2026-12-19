@@ -13,6 +13,8 @@ pub const TAG_CAP_EXTENSIONS: u16 = 3;
 pub const EXT_DATA_MUX: u16 = 1;
 /// 扩展能力 ID：隧道分组/多成员负载均衡（协议 v1.4）。
 pub const EXT_TUNNEL_GROUP: u16 = 2;
+/// 扩展能力 ID：服务端下发远程服务配置（v0.17，协议 v1.4 可选扩展）。
+pub const EXT_REMOTE_CONFIG: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TunnelType {

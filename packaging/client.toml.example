@@ -67,6 +67,7 @@ transport = "tcp"            # tcp 或 quic
 # role = "viewer"
 # token = "change-me-viewer"
 
+# v0.17：服务端 Services 页下发的托管隧道无需写入本文件；本地 [[tunnels]] 与托管隧道并存（同键冲突时保留本地）。
 [[tunnels]]
 type = "tcp"                 # tcp | udp | http | https
 local_host = "127.0.0.1"

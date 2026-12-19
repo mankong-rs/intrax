@@ -49,6 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     handle_config_validate(&args[3..])?;
     return Ok(());
   }
+  if args.len() >= 2 && args[1] == "service" {
+    handle_service_cli(&args[2..])?;
+    return Ok(());
+  }
   if args.len() >= 2 && args[1] == "client" {
     handle_client_cli(&args[2..])?;
     return Ok(());
@@ -789,10 +793,326 @@ fn handle_share_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
   Ok(())
 }
 
+fn service_cli_paths(
+  config_path: &str,
+  cfg: &intrax_core::ServerConfig,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+  let config_dir = Path::new(config_path)
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."))
+    .to_path_buf();
+  let cert_dir = Path::new(&cfg.tls_cert_path)
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .map(Path::to_path_buf)
+    .unwrap_or_else(|| config_dir.clone());
+  (config_dir.join("services.json"), cert_dir)
+}
+
+fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+  use intrax_control::services::{ManagedService, ServiceCatalog};
+
+  let mut config_path = "server.toml".to_string();
+  let mut file: Option<String> = None;
+  let mut out: Option<String> = None;
+  let mut id_flag: Option<String> = None;
+  let mut name_flag: Option<String> = None;
+  let mut client_flag: Option<String> = None;
+  let mut type_flag: Option<String> = None;
+  let mut local_host_flag: Option<String> = None;
+  let mut local_port_flag: Option<String> = None;
+  let mut domain_flag: Option<String> = None;
+  let mut public_port_flag: Option<String> = None;
+  let mut tls_terminate_flag: Option<bool> = None;
+  let mut group_flag: Option<String> = None;
+  let mut allow_flags: Vec<String> = Vec::new();
+  let mut deny_flags: Vec<String> = Vec::new();
+  let mut upstream_scheme_flag: Option<String> = None;
+  let mut upstream_sni_flag: Option<String> = None;
+  let mut upstream_ca_flag: Option<String> = None;
+  let mut proxy_protocol_flag: Option<String> = None;
+  let mut positional: Vec<String> = Vec::new();
+  let mut i = 0usize;
+  let take_value = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+    *i += 1;
+    args
+      .get(*i)
+      .cloned()
+      .ok_or(format!("{flag} requires a value"))
+  };
+  while i < args.len() {
+    match args[i].as_str() {
+      "--config" => config_path = take_value(args, &mut i, "--config")?,
+      "--file" => file = Some(take_value(args, &mut i, "--file")?),
+      "--out" => out = Some(take_value(args, &mut i, "--out")?),
+      "--id" => id_flag = Some(take_value(args, &mut i, "--id")?),
+      "--name" => name_flag = Some(take_value(args, &mut i, "--name")?),
+      "--client" | "--client-id" => client_flag = Some(take_value(args, &mut i, "--client")?),
+      "--type" => type_flag = Some(take_value(args, &mut i, "--type")?),
+      "--local-host" => local_host_flag = Some(take_value(args, &mut i, "--local-host")?),
+      "--local-port" => local_port_flag = Some(take_value(args, &mut i, "--local-port")?),
+      "--domain" => domain_flag = Some(take_value(args, &mut i, "--domain")?),
+      "--public-port" => public_port_flag = Some(take_value(args, &mut i, "--public-port")?),
+      "--tls-terminate" => tls_terminate_flag = Some(true),
+      "--no-tls-terminate" => tls_terminate_flag = Some(false),
+      "--group" => group_flag = Some(take_value(args, &mut i, "--group")?),
+      "--allow" => allow_flags.push(take_value(args, &mut i, "--allow")?),
+      "--deny" => deny_flags.push(take_value(args, &mut i, "--deny")?),
+      "--upstream-scheme" => {
+        upstream_scheme_flag = Some(take_value(args, &mut i, "--upstream-scheme")?)
+      }
+      "--upstream-sni" => upstream_sni_flag = Some(take_value(args, &mut i, "--upstream-sni")?),
+      "--upstream-ca" => upstream_ca_flag = Some(take_value(args, &mut i, "--upstream-ca")?),
+      "--proxy-protocol" => {
+        proxy_protocol_flag = Some(take_value(args, &mut i, "--proxy-protocol")?)
+      }
+      other if other.starts_with("--") => {
+        return Err(format!("unknown service option {other}").into());
+      }
+      other => positional.push(other.to_string()),
+    }
+    i += 1;
+  }
+  let text = std::fs::read_to_string(&config_path)?;
+  let (cfg, _) = intrax_control::config_file::parse_server_toml(&text)?;
+  let (services_path, cert_dir) = service_cli_paths(&config_path, &cfg);
+  let static_keys: std::collections::BTreeSet<String> =
+    cfg.access.tunnels.keys().cloned().collect();
+  let catalog = ServiceCatalog::open(services_path, cert_dir)?;
+  let read_json = |path: Option<String>| -> Result<String, Box<dyn std::error::Error>> {
+    let path = path.ok_or("this command requires --file <json>")?;
+    Ok(std::fs::read_to_string(path)?)
+  };
+  let service_from_flags =
+    |base: Option<ManagedService>| -> Result<ManagedService, Box<dyn std::error::Error>> {
+      let mut svc = base.unwrap_or(ManagedService {
+        id: String::new(),
+        name: String::new(),
+        client_id: String::new(),
+        tunnel_type: "http".into(),
+        local_host: "127.0.0.1".into(),
+        local_port: 0,
+        public_port: None,
+        domain: None,
+        tls_terminate: false,
+        group: None,
+        allow_cidrs: Vec::new(),
+        deny_cidrs: Vec::new(),
+        upstream_scheme: "http".into(),
+        upstream_sni: None,
+        upstream_ca_cert_path: None,
+        proxy_protocol: None,
+      });
+      if let Some(v) = &id_flag {
+        svc.id = v.trim().to_string();
+      }
+      if let Some(v) = &name_flag {
+        svc.name = v.clone();
+      }
+      if let Some(v) = &client_flag {
+        svc.client_id = v.trim().to_string();
+      }
+      if let Some(v) = &type_flag {
+        svc.tunnel_type = v.trim().to_string();
+      }
+      if let Some(v) = &local_host_flag {
+        svc.local_host = v.trim().to_string();
+      }
+      if let Some(v) = &local_port_flag {
+        svc.local_port = v.parse().map_err(|_| format!("invalid --local-port {v}"))?;
+      }
+      if let Some(v) = &domain_flag {
+        svc.domain = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+      }
+      if let Some(v) = &public_port_flag {
+        svc.public_port = Some(
+          v.parse()
+            .map_err(|_| format!("invalid --public-port {v}"))?,
+        );
+      }
+      if let Some(v) = tls_terminate_flag {
+        svc.tls_terminate = v;
+      }
+      if let Some(v) = &group_flag {
+        svc.group = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+      }
+      let split_cidrs = |values: &[String]| -> Vec<String> {
+        values
+          .iter()
+          .flat_map(|raw| raw.split([',', ' ']))
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string)
+          .collect()
+      };
+      if !allow_flags.is_empty() {
+        svc.allow_cidrs = split_cidrs(&allow_flags);
+      }
+      if !deny_flags.is_empty() {
+        svc.deny_cidrs = split_cidrs(&deny_flags);
+      }
+      if let Some(v) = &upstream_scheme_flag {
+        svc.upstream_scheme = v.trim().to_string();
+      }
+      if let Some(v) = &upstream_sni_flag {
+        svc.upstream_sni = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+      }
+      if let Some(v) = &upstream_ca_flag {
+        svc.upstream_ca_cert_path = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+      }
+      if let Some(v) = &proxy_protocol_flag {
+        svc.proxy_protocol = match v.as_str() {
+          "inherit" | "" => None,
+          "true" => Some(true),
+          "false" => Some(false),
+          other => {
+            return Err(format!("invalid --proxy-protocol {other} (inherit|true|false)").into());
+          }
+        };
+      }
+      Ok(svc)
+    };
+  let audit_service = |action: &str, target: String, detail: serde_json::Value| {
+    if let Some(path) = &cfg.audit_log
+      && let Ok(audit) = intrax_control::audit::AuditLog::open_with_rotation(
+        path,
+        None,
+        cfg.audit_max_bytes,
+        cfg.audit_max_files,
+      )
+    {
+      let _ = audit.record(
+        intrax_control::audit::AuditEvent::new(action, "cli", target, "ok").with_detail(detail),
+      );
+    }
+  };
+  match positional.first().map(String::as_str) {
+    Some("list") => {
+      println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+          "revision": catalog.revision(),
+          "services": catalog.list(),
+        }))?
+      );
+    }
+    Some("get") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server service get <id>")?;
+      let svc = catalog
+        .get(id)
+        .ok_or_else(|| format!("service {id} not found"))?;
+      println!("{}", serde_json::to_string_pretty(&svc)?);
+    }
+    Some("export") => {
+      let json = catalog.export_json()?;
+      if let Some(path) = out {
+        std::fs::write(&path, &json)?;
+        #[cfg(unix)]
+        {
+          use std::os::unix::fs::PermissionsExt;
+          let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!("services exported to {path}");
+      } else {
+        println!("{json}");
+      }
+    }
+    Some("add") => {
+      let svc = if let Some(json) = file.as_ref() {
+        serde_json::from_str::<ManagedService>(&read_json(Some(json.clone()))?)
+          .map_err(|e| format!("parse service JSON: {e}"))?
+      } else {
+        service_from_flags(None)?
+      };
+      let (svc, revision) = catalog.create(svc, &static_keys)?;
+      audit_service(
+        "service.create",
+        format!("service:{}", svc.id),
+        serde_json::json!({"client_id": svc.client_id, "revision": revision}),
+      );
+      println!("service {} created (revision {revision})", svc.id);
+    }
+    Some("update") => {
+      let id = positional
+        .get(1)
+        .cloned()
+        .or_else(|| id_flag.clone())
+        .ok_or("usage: intrax-server service update <id> --file <json>")?;
+      let svc = if let Some(json) = file.as_ref() {
+        serde_json::from_str::<ManagedService>(&read_json(Some(json.clone()))?)
+          .map_err(|e| format!("parse service JSON: {e}"))?
+      } else {
+        let base = catalog
+          .get(&id)
+          .ok_or_else(|| format!("service {id} not found"))?;
+        service_from_flags(Some(base))?
+      };
+      let (svc, revision) = catalog.update(&id, svc, &static_keys)?;
+      audit_service(
+        "service.update",
+        format!("service:{}", svc.id),
+        serde_json::json!({"client_id": svc.client_id, "revision": revision}),
+      );
+      println!("service {} updated (revision {revision})", svc.id);
+    }
+    Some("remove") | Some("delete") => {
+      let id = positional
+        .get(1)
+        .ok_or("usage: intrax-server service remove <id>")?;
+      let (old, revision) = catalog.delete(id)?;
+      audit_service(
+        "service.delete",
+        format!("service:{id}"),
+        serde_json::json!({"client_id": old.client_id, "revision": revision}),
+      );
+      println!("service {id} removed (revision {revision})");
+    }
+    Some("import") => {
+      let path = positional
+        .get(1)
+        .cloned()
+        .or(file)
+        .ok_or("usage: intrax-server service import <services.json>")?;
+      let json = std::fs::read_to_string(path)?;
+      let revision = catalog.import_json(&json, &static_keys)?;
+      audit_service(
+        "service.import",
+        "services".into(),
+        serde_json::json!({"revision": revision}),
+      );
+      println!("services imported (revision {revision})");
+    }
+    _ => {
+      return Err(
+        "usage: intrax-server service [--config server.toml] list | get <id> | add --file <json> | update <id> --file <json> | remove <id> | export [--out file] | import <file>"
+          .into(),
+      );
+    }
+  }
+  Ok(())
+}
+
 async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let input = std::fs::read_to_string(config_path)?;
   #[allow(unused_mut)]
   let (mut config, transport) = intrax_control::config_file::parse_server_toml(&input)?;
+  let config_dir = Path::new(config_path)
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."))
+    .to_path_buf();
+  let cert_dir = Path::new(&config.tls_cert_path)
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .map(Path::to_path_buf)
+    .unwrap_or_else(|| config_dir.clone());
+  let service_catalog = Arc::new(
+    intrax_control::services::ServiceCatalog::open(config_dir.join("services.json"), cert_dir)
+      .map_err(|e| -> Box<dyn std::error::Error> { format!("service catalog: {e}").into() })?,
+  );
   let started_at = now_unix();
   #[cfg(target_os = "linux")]
   let probe_report = intrax_io::linux::probe::probe_report().await;
@@ -1159,6 +1479,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     .with_share_service(share_service.clone())
     .with_inspector(inspector.clone())
     .with_oidc_service(oidc_service.clone())
+    .with_services(service_catalog.clone())
     .with_alerts_opt(alerts.clone());
   let _ = lb_telemetry_core.set(server.core_handle());
   if let Some(ledger) = &ledger {
@@ -1263,6 +1584,7 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
       inspector: Some(inspector.clone()),
       oidc: Some(oidc_service.clone()),
       enrollment: enrollment_service.clone(),
+      services: Some(service_catalog.clone()),
     };
     let sr = shutdown_rx.clone();
     tokio::spawn(async move {

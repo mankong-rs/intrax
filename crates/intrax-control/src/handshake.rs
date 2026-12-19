@@ -1,5 +1,5 @@
 use intrax_core::capability::{
-  Capabilities, EXT_DATA_MUX, EXT_TUNNEL_GROUP, Transport, TunnelType, negotiate,
+  Capabilities, EXT_DATA_MUX, EXT_REMOTE_CONFIG, EXT_TUNNEL_GROUP, Transport, TunnelType, negotiate,
 };
 use intrax_core::msg::Hello;
 use intrax_core::{IntraxError, ProtocolVersion, constant_time_eq};
@@ -18,6 +18,7 @@ pub fn server_capabilities() -> Capabilities {
   }
   caps.extensions.insert(EXT_DATA_MUX);
   caps.extensions.insert(EXT_TUNNEL_GROUP);
+  caps.extensions.insert(EXT_REMOTE_CONFIG);
   caps
 }
 
@@ -99,6 +100,27 @@ mod tests {
     assert_eq!(decoded.client_transport, None);
     let r = negotiate_hello("secret", &decoded).unwrap();
     assert_eq!(r.version, ProtocolVersion { major: 1, minor: 1 });
+  }
+
+  #[test]
+  fn remote_config_extension_is_negotiated_only_when_peer_advertises_it() {
+    let modern = hello_with("secret", ProtocolVersion::CURRENT);
+    let negotiated = negotiate_hello("secret", &modern).unwrap();
+    assert!(
+      negotiated
+        .capabilities
+        .supports_extension(EXT_REMOTE_CONFIG)
+    );
+
+    let mut legacy = hello_with("secret", ProtocolVersion::CURRENT);
+    legacy.capabilities.extensions.remove(&EXT_REMOTE_CONFIG);
+    let negotiated = negotiate_hello("secret", &legacy).unwrap();
+    assert!(
+      !negotiated
+        .capabilities
+        .supports_extension(EXT_REMOTE_CONFIG)
+    );
+    assert!(negotiated.capabilities.supports_extension(EXT_DATA_MUX));
   }
 
   #[test]

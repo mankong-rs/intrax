@@ -7,11 +7,12 @@ use crate::tags::{
   HELLO_CLIENT_VERSION, HELLO_TOKEN, HELLO_VERSION, HR_ERR_CODE, HR_ERR_MSG, HR_MUX_TOKEN,
   HR_NEGOTIATED_VERSION, HR_SERVER_PLATFORM, HR_SERVER_VERSION, HR_SESSION_ID, MTYPE_DATA_OPEN,
   MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE,
-  MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_TUNNEL_CLOSED,
-  MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID, OT_SPEC, PING_SEQ, PONG_SEQ, TC_KEY, TO_ERR_CODE,
-  TO_ERR_MSG, TO_KEY,
+  MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_REMOTE_CONFIG,
+  MTYPE_REMOTE_CONFIG_RESULT, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID,
+  OT_SPEC, PING_SEQ, PONG_SEQ, RC_ENTRY, RC_REVISION, RCE_SERVICE_ID, RCE_SPEC, RR_APPLIED,
+  RR_REJECTED, RR_REVISION, RRE_REASON, RRE_SERVICE_ID, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
 };
-use crate::tlv::{Tlv, find_tlv};
+use crate::tlv::{Tlv, decode_tlvs, encode_tlvs, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
 use crate::version::ProtocolVersion;
 use crate::wire::{Reader, vec_str, vec_u8, vec_u64};
@@ -561,6 +562,239 @@ impl FromTlvs for Pong {
   }
 }
 
+pub const MAX_REMOTE_SERVICES: usize = 128;
+pub const MAX_REMOTE_SERVICE_ID_LEN: usize = 64;
+pub const MAX_REMOTE_REASON_LEN: usize = 256;
+
+/// 服务目录/远程配置中的稳定服务 id：1..=64 ASCII `[A-Za-z0-9._-]`。
+pub fn valid_remote_service_id(id: &str) -> bool {
+  !id.is_empty()
+    && id.len() <= MAX_REMOTE_SERVICE_ID_LEN
+    && id
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTunnel {
+  pub service_id: String,
+  pub spec: TunnelSpec,
+}
+
+/// 服务端 → 客户端：某客户端的完整期望服务列表（revision 单调递增）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+  pub revision: u64,
+  pub services: Vec<RemoteTunnel>,
+}
+
+impl ToTlvs for RemoteConfig {
+  fn to_tlvs(&self) -> Vec<Tlv> {
+    let mut out = vec![Tlv::new(RC_REVISION, vec_u64(self.revision))];
+    for svc in self.services.iter().take(MAX_REMOTE_SERVICES) {
+      if !valid_remote_service_id(&svc.service_id) {
+        continue;
+      }
+      let inner = [
+        Tlv::new(RCE_SERVICE_ID, vec_str(&svc.service_id)),
+        svc.spec.to_tlv(RCE_SPEC),
+      ];
+      let mut bytes = Vec::new();
+      encode_tlvs(&inner, &mut bytes);
+      out.push(Tlv::new(RC_ENTRY, bytes));
+    }
+    out
+  }
+}
+
+impl FromTlvs for RemoteConfig {
+  fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+    let mut revision = None;
+    let mut services = Vec::new();
+    for tlv in tlvs {
+      match tlv.tag {
+        RC_REVISION => {
+          if revision.is_some() {
+            return Err(IntraxError::InvalidData(
+              "remote config duplicate revision".into(),
+            ));
+          }
+          revision = Some(Reader::new(&tlv.value).read_u64()?);
+        }
+        RC_ENTRY => {
+          if services.len() >= MAX_REMOTE_SERVICES {
+            return Err(IntraxError::InvalidData(
+              "remote config too many services".into(),
+            ));
+          }
+          let mut r = Reader::new(&tlv.value);
+          let inner = decode_tlvs(&mut r)?;
+          let service_id = match find_tlv(&inner, RCE_SERVICE_ID)? {
+            Some(t) => Reader::new(&t.value).read_str()?.to_string(),
+            None => {
+              return Err(IntraxError::InvalidData(
+                "remote config entry missing service id".into(),
+              ));
+            }
+          };
+          if !valid_remote_service_id(&service_id) {
+            return Err(IntraxError::InvalidData(
+              "remote config invalid service id".into(),
+            ));
+          }
+          let spec = match find_tlv(&inner, RCE_SPEC)? {
+            Some(t) => TunnelSpec::from_tlv(t)?,
+            None => {
+              return Err(IntraxError::InvalidData(
+                "remote config entry missing tunnel spec".into(),
+              ));
+            }
+          };
+          services.push(RemoteTunnel { service_id, spec });
+        }
+        _ if tlv.critical => {
+          return Err(IntraxError::UnsupportedField { tag: tlv.tag });
+        }
+        _ => {}
+      }
+    }
+    let revision =
+      revision.ok_or_else(|| IntraxError::InvalidData("remote config missing revision".into()))?;
+    Ok(RemoteConfig { revision, services })
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfigRejection {
+  pub service_id: String,
+  pub reason: String,
+}
+
+impl ToTlvs for RemoteConfigRejection {
+  fn to_tlvs(&self) -> Vec<Tlv> {
+    vec![
+      Tlv::new(RRE_SERVICE_ID, vec_str(&self.service_id)),
+      Tlv::new(RRE_REASON, vec_str(&self.reason)),
+    ]
+  }
+}
+
+impl FromTlvs for RemoteConfigRejection {
+  fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+    let service_id = match find_tlv(tlvs, RRE_SERVICE_ID)? {
+      Some(t) => Reader::new(&t.value).read_str()?.to_string(),
+      None => {
+        return Err(IntraxError::InvalidData(
+          "remote config rejection missing service id".into(),
+        ));
+      }
+    };
+    if !valid_remote_service_id(&service_id) {
+      return Err(IntraxError::InvalidData(
+        "remote config rejection invalid service id".into(),
+      ));
+    }
+    let reason = match find_tlv(tlvs, RRE_REASON)? {
+      Some(t) => Reader::new(&t.value).read_str()?.to_string(),
+      None => String::new(),
+    };
+    if reason.len() > MAX_REMOTE_REASON_LEN {
+      return Err(IntraxError::InvalidData(
+        "remote config rejection reason too long".into(),
+      ));
+    }
+    Ok(RemoteConfigRejection { service_id, reason })
+  }
+}
+
+/// 客户端 → 服务端：某次 RemoteConfig 的应用结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfigResult {
+  pub revision: u64,
+  pub applied: Vec<String>,
+  pub rejected: Vec<RemoteConfigRejection>,
+}
+
+impl ToTlvs for RemoteConfigResult {
+  fn to_tlvs(&self) -> Vec<Tlv> {
+    let mut out = vec![Tlv::new(RR_REVISION, vec_u64(self.revision))];
+    for id in self.applied.iter().take(MAX_REMOTE_SERVICES) {
+      if valid_remote_service_id(id) {
+        out.push(Tlv::new(RR_APPLIED, vec_str(id)));
+      }
+    }
+    for r in self.rejected.iter().take(MAX_REMOTE_SERVICES) {
+      if !valid_remote_service_id(&r.service_id) {
+        continue;
+      }
+      let reason: String = r.reason.chars().take(MAX_REMOTE_REASON_LEN).collect();
+      let inner = [
+        Tlv::new(RRE_SERVICE_ID, vec_str(&r.service_id)),
+        Tlv::new(RRE_REASON, vec_str(&reason)),
+      ];
+      let mut bytes = Vec::new();
+      encode_tlvs(&inner, &mut bytes);
+      out.push(Tlv::new(RR_REJECTED, bytes));
+    }
+    out
+  }
+}
+
+impl FromTlvs for RemoteConfigResult {
+  fn from_tlvs(tlvs: &[Tlv]) -> Result<Self, IntraxError> {
+    let mut revision = None;
+    let mut applied = Vec::new();
+    let mut rejected = Vec::new();
+    for tlv in tlvs {
+      match tlv.tag {
+        RR_REVISION => {
+          if revision.is_some() {
+            return Err(IntraxError::InvalidData(
+              "remote config result duplicate revision".into(),
+            ));
+          }
+          revision = Some(Reader::new(&tlv.value).read_u64()?);
+        }
+        RR_APPLIED => {
+          if applied.len() >= MAX_REMOTE_SERVICES {
+            return Err(IntraxError::InvalidData(
+              "remote config result too many applied entries".into(),
+            ));
+          }
+          let id = Reader::new(&tlv.value).read_str()?.to_string();
+          if !valid_remote_service_id(&id) {
+            return Err(IntraxError::InvalidData(
+              "remote config result invalid service id".into(),
+            ));
+          }
+          applied.push(id);
+        }
+        RR_REJECTED => {
+          if rejected.len() >= MAX_REMOTE_SERVICES {
+            return Err(IntraxError::InvalidData(
+              "remote config result too many rejected entries".into(),
+            ));
+          }
+          let mut r = Reader::new(&tlv.value);
+          let inner = decode_tlvs(&mut r)?;
+          rejected.push(RemoteConfigRejection::from_tlvs(&inner)?);
+        }
+        _ if tlv.critical => {
+          return Err(IntraxError::UnsupportedField { tag: tlv.tag });
+        }
+        _ => {}
+      }
+    }
+    let revision = revision
+      .ok_or_else(|| IntraxError::InvalidData("remote config result missing revision".into()))?;
+    Ok(RemoteConfigResult {
+      revision,
+      applied,
+      rejected,
+    })
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
   Hello(Hello),
@@ -575,6 +809,8 @@ pub enum Message {
   Ping(Ping),
   Pong(Pong),
   Error(OpError),
+  RemoteConfig(RemoteConfig),
+  RemoteConfigResult(RemoteConfigResult),
 }
 
 impl Message {
@@ -592,6 +828,8 @@ impl Message {
       Message::Ping(_) => MTYPE_PING,
       Message::Pong(_) => MTYPE_PONG,
       Message::Error(_) => MTYPE_ERROR,
+      Message::RemoteConfig(_) => MTYPE_REMOTE_CONFIG,
+      Message::RemoteConfigResult(_) => MTYPE_REMOTE_CONFIG_RESULT,
     }
   }
 
@@ -609,6 +847,8 @@ impl Message {
       Message::Ping(m) => m.to_tlvs(),
       Message::Pong(m) => m.to_tlvs(),
       Message::Error(m) => m.to_tlvs(),
+      Message::RemoteConfig(m) => m.to_tlvs(),
+      Message::RemoteConfigResult(m) => m.to_tlvs(),
     }
   }
 
@@ -626,6 +866,10 @@ impl Message {
       MTYPE_PING => Message::Ping(Ping::from_tlvs(&env.tlvs)?),
       MTYPE_PONG => Message::Pong(Pong::from_tlvs(&env.tlvs)?),
       MTYPE_ERROR => Message::Error(OpError::from_tlvs(&env.tlvs)?),
+      MTYPE_REMOTE_CONFIG => Message::RemoteConfig(RemoteConfig::from_tlvs(&env.tlvs)?),
+      MTYPE_REMOTE_CONFIG_RESULT => {
+        Message::RemoteConfigResult(RemoteConfigResult::from_tlvs(&env.tlvs)?)
+      }
       other => return Err(IntraxError::UnsupportedMessage { mtype: other }),
     };
     Ok(m)
@@ -871,5 +1115,62 @@ mod tests {
       Hello::from_tlvs(&tlvs),
       Err(IntraxError::UnsupportedField { tag: 0x7FFF })
     );
+  }
+
+  #[test]
+  fn remote_config_messages_round_trip() {
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 8006,
+      public_port: None,
+      domain: Some("pve.apps.mankong.icu".into()),
+      tls_terminate: false,
+      group: None,
+      extra: vec![],
+    };
+    round_trip(Message::RemoteConfig(RemoteConfig {
+      revision: 7,
+      services: vec![RemoteTunnel {
+        service_id: "pve".into(),
+        spec,
+      }],
+    }));
+    round_trip(Message::RemoteConfigResult(RemoteConfigResult {
+      revision: 7,
+      applied: vec!["pve".into()],
+      rejected: vec![RemoteConfigRejection {
+        service_id: "bad".into(),
+        reason: "conflict".into(),
+      }],
+    }));
+  }
+
+  #[test]
+  fn remote_config_decode_rejects_too_many_entries() {
+    let mut tlvs = vec![Tlv::new(RC_REVISION, vec_u64(1))];
+    for i in 0..(MAX_REMOTE_SERVICES + 1) {
+      let inner = [
+        Tlv::new(RCE_SERVICE_ID, vec_str(&format!("s{i}"))),
+        TunnelSpec {
+          tunnel_type: TunnelType::Tcp,
+          local_host: "127.0.0.1".into(),
+          local_port: 1,
+          public_port: Some(2000 + i as u16),
+          domain: None,
+          tls_terminate: false,
+          group: None,
+          extra: vec![],
+        }
+        .to_tlv(RCE_SPEC),
+      ];
+      let mut bytes = Vec::new();
+      encode_tlvs(&inner, &mut bytes);
+      tlvs.push(Tlv::new(RC_ENTRY, bytes));
+    }
+    assert!(matches!(
+      RemoteConfig::from_tlvs(&tlvs),
+      Err(IntraxError::InvalidData(_))
+    ));
   }
 }

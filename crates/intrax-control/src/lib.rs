@@ -28,6 +28,7 @@ pub mod registry;
 mod rfc2136;
 pub mod router;
 pub mod server;
+pub mod services;
 pub mod share;
 pub mod state;
 pub mod telemetry;

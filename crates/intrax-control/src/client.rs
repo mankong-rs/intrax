@@ -1,18 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use intrax_core::capability::EXT_DATA_MUX;
 use intrax_core::config::{DataMuxMode, FailbackMode, ServerEndpoint};
-use intrax_core::msg::{FlowClosed, Hello, OpenFlow, OpenTunnel, Ping, Pong, TunnelClosed};
+use intrax_core::msg::{
+  FlowClosed, Hello, OpenFlow, OpenTunnel, Ping, Pong, RemoteConfig, RemoteConfigRejection,
+  RemoteConfigResult, TunnelClosed, valid_remote_service_id,
+};
 use intrax_core::{
   ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelSpec,
   TunnelType,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
-use intrax_io::transport::{DataRead, DataWrite, Dialer};
+use intrax_io::transport::{ControlChannel, DataRead, DataWrite, Dialer};
 use intrax_metrics::{CountingRead, CountingWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -691,6 +694,7 @@ impl Client {
 
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     let all_specs = self.desired_specs.lock().unwrap().clone();
+    let mut remote_pending: Option<RemoteConfig> = None;
     for spec in &all_specs {
       if spec.group.is_some() && !supports_groups {
         tracing::warn!(
@@ -738,6 +742,10 @@ impl Client {
           Message::Ping(Ping { seq }) => {
             control.send(&Message::Pong(Pong { seq })).await?;
           }
+          // v0.17：服务端可能在本地隧道注册完成前下发 RemoteConfig，暂存后统一应用。
+          Message::RemoteConfig(rc) => {
+            remote_pending = Some(rc);
+          }
           _ => {}
         }
       }
@@ -759,6 +767,21 @@ impl Client {
     let mut seq = 0u64;
     let mut ping_at: Option<tokio::time::Instant> = None;
     let mut pending_specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
+    let local_keys: HashSet<TunnelKey> = all_specs.iter().filter_map(spec_id).collect();
+    let mut remote_specs: BTreeMap<String, TunnelSpec> = BTreeMap::new();
+    if let Some(rc) = remote_pending.take() {
+      let result = apply_remote_config(
+        &mut control,
+        rc,
+        &mut remote_specs,
+        &local_keys,
+        &mut specs,
+        &mut pending_specs,
+        &self.state,
+      )
+      .await?;
+      control.send(&Message::RemoteConfigResult(result)).await?;
+    }
     let mut next_failback_at = tokio::time::Instant::now() + self.failback_after;
     // v0.11.3：本地拨号结果通道；发送端随会话存活，任务句柄克隆给每个拨号任务。
     let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<LocalDial>();
@@ -911,7 +934,14 @@ impl Client {
                   if let Some(s) = &self.state {
                     let id = metrics_id(&key);
                     s.metrics().register_tunnel(&id);
-                    s.add_tunnel(&id, spec);
+                    if remote_specs
+                      .values()
+                      .any(|rs| spec_id(rs).as_ref() == Some(&key))
+                    {
+                      s.add_managed_tunnel(&id, spec);
+                    } else {
+                      s.add_tunnel(&id, spec);
+                    }
                   }
                 }
                 tracing::info!("tunnel registered: {key:?}");
@@ -923,6 +953,19 @@ impl Client {
             },
             Message::Ping(ping) => {
               control.send(&Message::Pong(Pong { seq: ping.seq })).await?;
+            }
+            Message::RemoteConfig(rc) => {
+              let result = apply_remote_config(
+                &mut control,
+                rc,
+                &mut remote_specs,
+                &local_keys,
+                &mut specs,
+                &mut pending_specs,
+                &self.state,
+              )
+              .await?;
+              control.send(&Message::RemoteConfigResult(result)).await?;
             }
             _ => {}
           }
@@ -1063,6 +1106,19 @@ impl Client {
                 }
                 continue;
               }
+              if let Some(k) = spec_id(&spec)
+                && remote_specs.values().any(|s| spec_id(s).as_ref() == Some(&k))
+              {
+                tracing::warn!("AddTunnel rejected: tunnel {} is managed by server", metrics_id(&k));
+                if let Some(s) = &self.state {
+                  s.push_event(
+                    "error",
+                    "tunnel",
+                    format!("tunnel {} is managed by server service catalog", metrics_id(&k)),
+                  );
+                }
+                continue;
+              }
               if let Some(k) = spec_id(&spec) {
                 pending_specs.insert(k.clone(), spec.clone());
                 let mut desired = self.desired_specs.lock().unwrap();
@@ -1072,6 +1128,17 @@ impl Client {
               control.send(&Message::OpenTunnel(OpenTunnel { spec })).await?;
             }
             Some(ClientCommand::RemoveTunnel(key)) => {
+              if remote_specs.values().any(|s| spec_id(s).as_ref() == Some(&key)) {
+                tracing::warn!("RemoveTunnel ignored: tunnel {} is managed by server", metrics_id(&key));
+                if let Some(s) = &self.state {
+                  s.push_event(
+                    "error",
+                    "tunnel",
+                    format!("tunnel {} is managed by server service catalog", metrics_id(&key)),
+                  );
+                }
+                continue;
+              }
               self.desired_specs.lock().unwrap().retain(|s| spec_id(s).as_ref() != Some(&key));
               control
                 .send(&Message::TunnelClosed(TunnelClosed {
@@ -1085,6 +1152,17 @@ impl Client {
               }
             }
             Some(ClientCommand::UpdateTunnel(key, spec)) => {
+              if remote_specs.values().any(|s| spec_id(s).as_ref() == Some(&key)) {
+                tracing::warn!("UpdateTunnel ignored: tunnel {} is managed by server", metrics_id(&key));
+                if let Some(s) = &self.state {
+                  s.push_event(
+                    "error",
+                    "tunnel",
+                    format!("tunnel {} is managed by server service catalog", metrics_id(&key)),
+                  );
+                }
+                continue;
+              }
               if spec.group.is_some() && !supports_groups {
                 tracing::warn!("UpdateTunnel rejected: tunnel group requires protocol v1.4 server");
                 if let Some(s) = &self.state {
@@ -1117,6 +1195,148 @@ impl Client {
       }
     }
   }
+}
+
+/// v0.17：应用服务端下发的 RemoteConfig，返回 applied/rejected 结果。
+/// 远程托管隧道与本地 client.toml 隧道并存；冲突条目整条拒绝且不影响其他条目。
+async fn apply_remote_config(
+  control: &mut Box<dyn ControlChannel>,
+  rc: RemoteConfig,
+  remote_specs: &mut BTreeMap<String, TunnelSpec>,
+  local_keys: &HashSet<TunnelKey>,
+  specs: &mut HashMap<TunnelKey, TunnelSpec>,
+  pending_specs: &mut HashMap<TunnelKey, TunnelSpec>,
+  state: &Option<Arc<ClientState>>,
+) -> Result<RemoteConfigResult, IoError> {
+  let revision = rc.revision;
+  let mut desired: BTreeMap<String, (TunnelSpec, TunnelKey)> = BTreeMap::new();
+  let mut rejected: Vec<RemoteConfigRejection> = Vec::new();
+  let mut seen_keys: HashMap<TunnelKey, String> = HashMap::new();
+  for entry in rc.services {
+    let id = entry.service_id;
+    if !valid_remote_service_id(&id) {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: "invalid service id".into(),
+      });
+      continue;
+    }
+    if desired.contains_key(&id) {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: "duplicate service id".into(),
+      });
+      continue;
+    }
+    if let Err(e) = entry.spec.validate() {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: e.to_string().chars().take(256).collect(),
+      });
+      continue;
+    }
+    if !matches!(
+      entry.spec.tunnel_type,
+      TunnelType::Tcp | TunnelType::Http | TunnelType::Https
+    ) {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: "unsupported tunnel type for managed service".into(),
+      });
+      continue;
+    }
+    let Some(key) = spec_id(&entry.spec) else {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: "invalid tunnel route (missing public_port/domain)".into(),
+      });
+      continue;
+    };
+    if local_keys.contains(&key) {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: format!("conflicts with local tunnel {}", metrics_id(&key)),
+      });
+      continue;
+    }
+    if let Some(other) = seen_keys.get(&key) {
+      rejected.push(RemoteConfigRejection {
+        service_id: id,
+        reason: format!("tunnel key conflicts with service {other}"),
+      });
+      continue;
+    }
+    seen_keys.insert(key.clone(), id.clone());
+    desired.insert(id, (entry.spec, key));
+  }
+
+  let mut applied = Vec::new();
+  // 删除已不在期望列表中的旧远程服务。
+  let old_ids: Vec<String> = remote_specs.keys().cloned().collect();
+  for id in old_ids {
+    if desired.contains_key(&id) {
+      continue;
+    }
+    if let Some(old_spec) = remote_specs.remove(&id)
+      && let Some(old_key) = spec_id(&old_spec)
+    {
+      control
+        .send(&Message::TunnelClosed(TunnelClosed {
+          tunnel_key: old_key.clone(),
+        }))
+        .await?;
+      specs.remove(&old_key);
+      pending_specs.remove(&old_key);
+      if let Some(st) = state {
+        st.remove_tunnel(&metrics_id(&old_key));
+      }
+    }
+  }
+  for (id, (spec, key)) in desired {
+    let unchanged = remote_specs
+      .get(&id)
+      .is_some_and(|old| old == &spec && spec_id(old).as_ref() == Some(&key));
+    if unchanged {
+      applied.push(id);
+      continue;
+    }
+    if let Some(old_spec) = remote_specs.remove(&id)
+      && let Some(old_key) = spec_id(&old_spec)
+    {
+      control
+        .send(&Message::TunnelClosed(TunnelClosed {
+          tunnel_key: old_key.clone(),
+        }))
+        .await?;
+      specs.remove(&old_key);
+      pending_specs.remove(&old_key);
+      if let Some(st) = state {
+        st.remove_tunnel(&metrics_id(&old_key));
+      }
+    }
+    control
+      .send(&Message::OpenTunnel(OpenTunnel { spec: spec.clone() }))
+      .await?;
+    specs.insert(key.clone(), spec.clone());
+    pending_specs.insert(key.clone(), spec.clone());
+    remote_specs.insert(id.clone(), spec.clone());
+    if let Some(st) = state {
+      let id_key = metrics_id(&key);
+      st.metrics().register_tunnel(&id_key);
+      st.add_managed_tunnel(&id_key, spec);
+    }
+    applied.push(id);
+  }
+  tracing::info!(
+    "remote config applied revision={revision} applied={} rejected={}",
+    applied.len(),
+    rejected.len()
+  );
+  Ok(RemoteConfigResult {
+    revision,
+    applied,
+    rejected,
+  })
 }
 
 #[cfg(test)]

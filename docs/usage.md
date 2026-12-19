@@ -720,6 +720,41 @@ timeout_secs = 5                        # 1..=30
 （reload warnings 会明确列出）。客户端 SIGHUP 会重新读取证书/CA/token、多服务端 `[[servers]]` 列表、
 failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写日志；top-level `transport`/`[linux]`/`[telemetry]` 变更仍需重启。
 
+#### 服务目录与远程客户端配置（v0.17）
+
+服务端可将 HTTP/TCP 服务集中保存为「服务目录」，并按客户端下发远程配置，免去逐台修改 `client.toml`/重启客户端：
+
+- **存储**：`<server.toml 所在目录>/services.json`（version=1，权限 0600，原子写并 fsync；首次写入时创建）。不修改 `server.toml` 字段，也不引入新配置键。
+- **字段**（每条服务）：`id`（1..=64 `[A-Za-z0-9._-]`）、`name`、`client_id`、`tunnel_type`（仅 `tcp`/`http`/`https`；UDP 不在服务目录范围）、`local_host`、`local_port`、`public_port`（tcp 必填，http/https 必须为空）、`domain`（http/https 必填，支持路径前缀与通配符）、`tls_terminate`、`group`、`allow_cidrs`/`deny_cidrs`、`upstream_scheme`（`http|https`）、`upstream_sni`、`upstream_ca_cert_path`、`proxy_protocol`（`null` 继承全局 / `true` / `false`）。
+- **校验**：复用 `TunnelSpec` 与 `[access.tunnels]` 访问策略校验；`upstream_ca_cert_path` 必须为绝对路径、位于 `tls_cert_path` 所在证书目录内、不含 `./..`、存在且可被 PEM 解析（防止任意文件读取）；同一 id/隧道键唯一；若与静态 `[access.tunnels]` 规则同键，创建/更新返回 400（静态规则保持原优先级）；校验或写盘失败不改变内存状态。每次成功增删改/导入 `revision` 递增。
+- **访问策略合并**：`ServerCore::access_rule` 优先读取服务目录中该隧道键的规则（含访客 IP CIDR、上游 HTTPS/SNI/CA、`proxy_protocol`）；现有客户端注册表 `allow_tunnels`/mTLS/token 校验仍在 `OpenTunnel` 阶段生效，不被绕过。
+- **远程下发协议**：线协议仍为 v1.4，新增可选能力扩展 `EXT_REMOTE_CONFIG=3`；仅当客户端与服务端在 `Hello` 能力交集中同时声明该扩展时才启用。消息类型 `0x0101 RemoteConfig`（`revision` + 最多 128 条 `service_id`/`TunnelSpec`）与 `0x0102 RemoteConfigResult`（`revision`、`applied`、`rejected[{service_id,reason}]`）。
+  - 服务端在握手完成时向对应稳定 `client_id` 的会话下发当前列表；目录变更后向在线目标客户端推送（变更 `client_id` 时旧/新客户端都推送）；离线客户端重连后自动重新下发。
+  - 客户端在初始本地隧道注册期间收到 `RemoteConfig` 会暂存，注册完成后统一应用：与本地 `client.toml` 隧道同键、远程条目间同键、非法 id/spec/类型均在结果中 `rejected` 且不影响其他条目；本地隧道永不覆盖。其余条目按 diff 发送 `OpenTunnel`/`TunnelClosed`（已存在且未变的条目保持，不中断现有流）。
+  - 客户端**不写回** `client.toml`；远程状态不持久化到磁盘，重连后由服务端重新下发。客户端面板 Tunnels 页将远程托管隧道标为「服务端托管」并禁用编辑/删除；通过本地面板 API 修改/删除托管隧道会被拒绝并记录事件。
+  - 服务端仅在内存保存每客户端最近一次回报；面板 `status` 为 `offline`（客户端离线）/`applied`（最近回报 revision 等于当前且包含该 id）/`rejected`（最近同 revision 回报拒绝并展示原因）/`pending`（等待回报）。服务端重启后需客户端重新连接/回报才恢复为 `applied`。
+  - 不协商该扩展的旧客户端不会收到 `RemoteConfig`，其静态隧道完全保持原行为；旧服务端也不会要求该能力。
+- **HTTP API**（服务端面板 Bearer 鉴权；viewer 只读，写操作需 admin）：
+  - `GET /api/v1/services` → `{revision, services:[{...service, key, client_online, status, reject_reason?, last_result?}]}`
+  - `POST /api/v1/services`、`PUT /api/v1/services/{id}`、`DELETE /api/v1/services/{id}`
+  - `GET /api/v1/services/export`（下载 `services.json`）、`POST /api/v1/services/import`（整表 JSON 原子替换，revision 递增）
+  - 写操作审计：`service.create`/`service.update`/`service.delete`/`service.import`（target 为 `service:<id>` 或 `services`，detail 不含 token/密钥）。
+- **CLI**（读取 `server.toml` 同目录 `services.json`，复用同一校验/原子写与审计）：
+  ```bash
+  intrax-server service --config server.toml list
+  intrax-server service --config server.toml get pve
+  intrax-server service --config server.toml add --file service.json
+  intrax-server service --config server.toml add --id pve --client pve-gw --type http \
+    --local-host 10.0.0.6 --local-port 8006 --domain pve.apps.example.com \
+    --upstream-scheme https --upstream-sni pve.example.com \
+    --upstream-ca /etc/intrax/certs/pve-root-ca.pem --allow 203.0.113.0/24
+  intrax-server service --config server.toml update pve --local-port 8443 --allow 203.0.113.0/24
+  intrax-server service --config server.toml remove pve
+  intrax-server service --config server.toml export --out services.json
+  intrax-server service --config server.toml import services.json
+  ```
+  `--file` 接受完整 `ManagedService` JSON；`update` 未提供的字段沿用现有值；`--allow`/`--deny` 可重复或逗号分隔；`--proxy-protocol inherit|true|false`。
+
 ### 2.2 启动
 
 ```bash
@@ -883,6 +918,7 @@ tls_terminate = true
 |------|------|-----------|
 | **Overview** | 4 个 KPI（egress/s、ingress/s、活跃流/在线会话、真实进程 uptime）、构建/系统摘要、Linux fastpath 探针与计数、吞吐曲线、Top 隧道（速率/流量/配额/错误）、客户端摘要（版本） | 观察实时负载，跳转 System |
 | **Tunnels** | 全部隧道：类型/路由/本地目标/owner/client 版本/流/速率/累计流量/配额/错误/`limited` 状态 | 排序、按 id/type/route/client 过滤 |
+| **Services**（v0.17） | 服务目录托管服务：名称/id、客户端与在线状态、类型、入口（域名或端口）、目标、ACL/上游 TLS 摘要、最近应用状态（applied/pending/rejected/offline 与拒绝原因） | 新建/编辑/删除、复制连接摘要、导出/导入 `services.json`；admin 写、viewer 只读；旧后端显示空列表/不支持提示 |
 | **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown）；另有「客户端凭据」tab（含 v0.15 证书到期列/徽标）与「注册令牌」tab（一次性令牌创建/状态/撤销） | 过滤、刷新、**断开**某会话（踢下线）；注册令牌 admin 创建/撤销（token 仅创建时展示一次），viewer 只读；旧后端显示不支持提示 |
 | **Shares** | v0.9 临时分享链接列表（id/tunnel/label/status/expires/uses/created_by）；创建后一次性展示完整链接与复制按钮 | 新建分享（需 admin 且 `[share] enabled=true`）、撤销；viewer 只读；未启用/旧后端显示明确提示 |
 | **Inspector** | v0.9/v0.10 HTTP 请求事件表（时间/方法/host+path/状态/decision/延迟/客户端 IP/tunnel/request_id）、buffer/evicted 状态；详情 Sheet 展示脱敏 Header 与字节数 | 按 tunnel/method/status class/精确 status code/decision/path 搜索过滤、刷新/暂停自动刷新、当前结果导出 JSON/CSV、admin 清空；viewer 只读 |
@@ -918,8 +954,30 @@ dashboard_bind = "127.0.0.1"
 | **Settings** | 版本与构建摘要、dashboard token 设置 | 保存 |
 
 - 增删改隧道会**热应用**（走现有控制通道，无需重启）并**写回 `client.toml`**，重启后仍生效。
+- v0.17：服务端服务目录下发的托管隧道在 Tunnels 页显示「服务端托管」且编辑/删除按钮禁用，不写回 `client.toml`，重连后由服务端重新下发。
 - 校验：`tcp`/`udp` 需 `public_port`；`http`/`https` 需 `domain`（v0.10 支持 `app.example.com/docs` 路径前缀与 `*.example.com` 通配符，HTTPS 透传 `tls_terminate=false` 不支持路径前缀）；端口/域名（规范化后）冲突会被拒绝。
 - 断开/重连：Tunnels 页「重连」立即结束当前会话并重连。
+
+### 4.4 Kubernetes Connector（v0.17）
+
+在 Kubernetes 集群内运行 `intrax-client` connector，目标直接使用集群 Service DNS（如 `my-service.default.svc.cluster.local:8080`）：
+
+- 镜像：`packaging/docker/Dockerfile.client`（多阶段构建 `intrax-client`，Debian bookworm-slim 运行，非 root UID 10001，入口 `/usr/local/bin/intrax-client /etc/intrax/client.toml`，暴露 7600 供健康探针）。
+- Helm：`packaging/helm/intrax-connector/`（`values.yaml`、`examples/values-production.yaml` 与 [chart README](../packaging/helm/intrax-connector/README.md)）。
+  - 必填：`server.addr`、`server.port`、`clientId`、`token`（或 `existingSecret` 提供含 `client.toml` 的 Secret）；证书 Secret 提供 `ca.crt`/`client.crt`/`client.key` 并挂载到 `/etc/intrax/certs`。
+  - Deployment 固定 1 副本（相同 `clientId` 多副本会互相接管会话）、`Recreate` 策略、非 root/只读根文件系统；启用 dashboard 时自动附加 `/healthz` liveness 与 `/readyz` readiness 探针（端口 7600）。
+  - 可选 `service.enabled=true` 创建 ClusterIP Service 供 `/metrics` 抓取，`serviceMonitor.enabled=true` 生成 `ServiceMonitor`（需集群 Prometheus Operator CRD），使用 Secret 中 `dashboard-token` key 作为 Bearer 凭证；chart 不暴露面板到集群外。
+  - 证书自动轮换：`rotation.enabled=true` 需同时 `certs.writable=true`（initContainer 将证书 Secret 复制到可写卷），建议设置 `certs.existingClaim` 持久化续期结果；需要服务端 `[enrollment]`。默认关闭。
+  - 兼容旧服务端：可设置 `clientToml` 直接提供完整原始配置（支持 `[[servers]]`/`[[tunnels]]`/rotation 等）；此时须自行配置 dashboard 端口/绑定/token 以匹配探针。
+- 验证：
+  ```bash
+  helm lint packaging/helm/intrax-connector
+  helm template k8s-connector packaging/helm/intrax-connector \
+    --set server.addr=intrax.example.com --set clientId=k8s-connector --set token=test >/dev/null
+  kubectl -n intrax port-forward deploy/k8s-connector 7600:7600
+  curl -s http://127.0.0.1:7600/readyz
+  ```
+- 工作流：部署 connector 后，在服务端 Services 页添加/修改服务，目标填集群内 Service DNS 与端口；服务端下发后 connector 自动注册，无需 NodePort 或重启 Pod。
 
 ## 5. 常见任务速查
 
@@ -1045,6 +1103,11 @@ curl -s -H "Authorization: Bearer <token>" \
 | 客户端一直重连 | 服务端 `control_port` 可达？token 一致？证书/CA 正确？ |
 | 新客户端报接管超时（code=9） | 旧会话被其他设备占用/清理慢；确认 `client_id` 唯一并稍后重试（旧会话清理通常 <5s） |
 | 客户端计量每次重连分段 | 未配置 `client_id`：在 `client.toml` 设置稳定 `client_id` 并重启客户端 |
+| Services 页显示 `pending` | 目标客户端离线、尚未协商 `EXT_REMOTE_CONFIG` 或尚未回报；确认客户端版本 >= v0.17、`client_id` 一致且在线，等待下一次回报/重连 |
+| Services 页显示 `rejected` 并提示 conflicts with local tunnel | 远程服务与客户端本地 `client.toml` 隧道键相同（或远程条目间重复）；修改客户端本地隧道或服务目录配置，本地隧道始终优先保留 |
+| 创建服务返回 400 `already has a static [access.tunnels] rule` | 先在 `server.toml` 删除同键静态规则并 reload/重启服务端，或在客户端本地保留该隧道并移除对应服务 |
+| 服务 `upstream_ca_cert_path` 校验失败 | 必须为绝对路径、位于 `tls_cert_path` 所在目录内、不含 `..` 且文件存在可解析；可复制到 `/etc/intrax/certs/`（权限 0644）后重试 |
+| 旧后端访问 `/api/v1/services` 返回 404/501 | 服务端版本低于 v0.17 或目录服务未初始化；升级服务端并确认 `server.toml` 可读、同目录可写 |
 | 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
 | 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access（含 proxy_protocol）/registry/ledger_flush_secs；bind/control_bind/http_bind/https_bind/tunnel_bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/share/inspector/oidc 需重启 |

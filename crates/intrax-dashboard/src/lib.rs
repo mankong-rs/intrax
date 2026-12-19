@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
-use axum::extract::{Extension, Query, State, WebSocketUpgrade};
+use axum::extract::{Extension, Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -25,6 +25,9 @@ use intrax_control::inspector::{
   event_matches_query,
 };
 use intrax_control::oidc::{OidcService, OidcStatusSnapshot};
+use intrax_control::services::{
+  ManagedService, RemoteConfigResultInfo, ServiceCatalog, ServiceFile,
+};
 use intrax_control::share::{CreateShareInput, ShareService};
 use intrax_control::state::LinuxProbeDetail;
 use intrax_control::telemetry::{TelemetryHandle, TelemetryStatusSnapshot};
@@ -81,6 +84,7 @@ struct AppState {
   inspector: Option<Arc<Inspector>>,
   oidc: Option<OidcService>,
   enrollment: Option<Arc<EnrollmentService>>,
+  services: Option<Arc<ServiceCatalog>>,
 }
 
 fn now_ts() -> u64 {
@@ -112,6 +116,7 @@ pub struct DashboardCtx {
   pub inspector: Option<Arc<Inspector>>,
   pub oidc: Option<OidcService>,
   pub enrollment: Option<Arc<EnrollmentService>>,
+  pub services: Option<Arc<ServiceCatalog>>,
 }
 
 /// 启动仪表盘 HTTP 服务（阻塞至进程退出）。
@@ -149,6 +154,7 @@ pub async fn serve(
     inspector: ctx.inspector,
     oidc: ctx.oidc,
     enrollment: ctx.enrollment,
+    services: ctx.services,
   };
 
   let hs = state.clone();
@@ -189,6 +195,19 @@ pub async fn serve(
       .route("/api/v1/tunnels", get(tunnels_handler))
       .route("/api/v1/history", get(history_handler))
       .route("/api/v1/ledger/report", get(report_handler))
+      .route(
+        "/api/v1/services",
+        get(services_list_handler).post(create_service_handler),
+      )
+      .route("/api/v1/services/export", get(services_export_handler))
+      .route(
+        "/api/v1/services/import",
+        axum::routing::post(services_import_handler),
+      )
+      .route(
+        "/api/v1/services/{id}",
+        axum::routing::put(update_service_handler).delete(delete_service_handler),
+      )
       .route("/api/v1/limits", get(limits_handler))
       .route("/api/v1/lb/events", get(lb_events_handler))
       .route(
@@ -636,6 +655,262 @@ async fn report_handler(State(state): State<AppState>, Query(q): Query<ReportQue
     Ok(Ok(report)) => Json(report).into_response(),
     Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+#[derive(Serialize)]
+struct ServiceView {
+  #[serde(flatten)]
+  service: ManagedService,
+  key: String,
+  client_online: bool,
+  status: String,
+  reject_reason: Option<String>,
+  last_result: Option<RemoteConfigResultInfo>,
+}
+
+#[derive(Serialize)]
+struct ServicesListView {
+  revision: u64,
+  services: Vec<ServiceView>,
+}
+
+fn static_tunnel_keys(state: &AppState) -> std::collections::BTreeSet<String> {
+  state
+    .core
+    .as_ref()
+    .map(|c| c.access_config().tunnels.keys().cloned().collect())
+    .unwrap_or_default()
+}
+
+fn service_audit(
+  state: &AppState,
+  principal: &Principal,
+  action: &str,
+  target: String,
+  detail: serde_json::Value,
+) {
+  if let Some(audit) = &state.audit {
+    let _ =
+      audit.record(AuditEvent::new(action, &principal.name, target, "ok").with_detail(detail));
+  }
+}
+
+async fn service_views(state: &AppState) -> Option<ServicesListView> {
+  let catalog = state.services.as_ref()?;
+  let revision = catalog.revision();
+  let online: std::collections::BTreeSet<String> = match &state.core {
+    Some(core) => core
+      .sessions()
+      .await
+      .into_iter()
+      .filter_map(|s| s.client_id)
+      .collect(),
+    None => std::collections::BTreeSet::new(),
+  };
+  let services = catalog
+    .list()
+    .into_iter()
+    .map(|service| {
+      let client_online = online.contains(&service.client_id);
+      let last_result = catalog.last_result(&service.client_id);
+      let reject_reason = last_result
+        .as_ref()
+        .filter(|r| r.revision == revision)
+        .and_then(|r| {
+          r.rejected
+            .iter()
+            .find(|x| x.service_id == service.id)
+            .map(|x| x.reason.clone())
+        });
+      let status = if !client_online {
+        "offline"
+      } else if reject_reason.is_some() {
+        "rejected"
+      } else if last_result
+        .as_ref()
+        .is_some_and(|r| r.revision == revision && r.applied.iter().any(|id| id == &service.id))
+      {
+        "applied"
+      } else {
+        "pending"
+      };
+      let key = service.key_id().unwrap_or_default();
+      ServiceView {
+        service,
+        key,
+        client_online,
+        status: status.into(),
+        reject_reason,
+        last_result,
+      }
+    })
+    .collect();
+  Some(ServicesListView { revision, services })
+}
+
+async fn services_list_handler(State(state): State<AppState>) -> Response {
+  match service_views(&state).await {
+    Some(view) => Json(view).into_response(),
+    None => Json(ServicesListView {
+      revision: 0,
+      services: Vec::new(),
+    })
+    .into_response(),
+  }
+}
+
+async fn create_service_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(service): Json<ManagedService>,
+) -> Response {
+  let Some(catalog) = &state.services else {
+    return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
+  };
+  let keys = static_tunnel_keys(&state);
+  match catalog.create(service, &keys) {
+    Ok((svc, revision)) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.create",
+        format!("service:{}", svc.id),
+        serde_json::json!({
+          "client_id": svc.client_id,
+          "key": svc.key_id().unwrap_or_default(),
+          "tunnel_type": svc.tunnel_type,
+          "revision": revision,
+        }),
+      );
+      if let Some(core) = &state.core {
+        core.push_service_config(&svc.client_id).await;
+      }
+      (
+        StatusCode::CREATED,
+        Json(serde_json::json!({"revision": revision, "service": svc})),
+      )
+        .into_response()
+    }
+    Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+  }
+}
+
+async fn update_service_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+  Json(service): Json<ManagedService>,
+) -> Response {
+  let Some(catalog) = &state.services else {
+    return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
+  };
+  let Some(old) = catalog.get(&id) else {
+    return (StatusCode::NOT_FOUND, format!("service {id} not found")).into_response();
+  };
+  let keys = static_tunnel_keys(&state);
+  match catalog.update(&id, service, &keys) {
+    Ok((svc, revision)) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.update",
+        format!("service:{}", svc.id),
+        serde_json::json!({
+          "client_id": svc.client_id,
+          "key": svc.key_id().unwrap_or_default(),
+          "tunnel_type": svc.tunnel_type,
+          "revision": revision,
+        }),
+      );
+      if let Some(core) = &state.core {
+        if old.client_id != svc.client_id {
+          core.push_service_config(&old.client_id).await;
+        }
+        core.push_service_config(&svc.client_id).await;
+      }
+      Json(serde_json::json!({"revision": revision, "service": svc})).into_response()
+    }
+    Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+  }
+}
+
+async fn delete_service_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  let Some(catalog) = &state.services else {
+    return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
+  };
+  match catalog.delete(&id) {
+    Ok((old, revision)) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.delete",
+        format!("service:{id}"),
+        serde_json::json!({
+          "client_id": old.client_id,
+          "key": old.key_id().unwrap_or_default(),
+          "revision": revision,
+        }),
+      );
+      if let Some(core) = &state.core {
+        core.push_service_config(&old.client_id).await;
+      }
+      Json(serde_json::json!({"revision": revision, "deleted": id})).into_response()
+    }
+    Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, e).into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+  }
+}
+
+async fn services_export_handler(State(state): State<AppState>) -> Response {
+  let Some(catalog) = &state.services else {
+    return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
+  };
+  match catalog.export_json() {
+    Ok(json) => Response::builder()
+      .status(StatusCode::OK)
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"services.json\"",
+      )
+      .body(Body::from(json))
+      .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+  }
+}
+
+async fn services_import_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(file): Json<ServiceFile>,
+) -> Response {
+  let Some(catalog) = &state.services else {
+    return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
+  };
+  let Ok(text) = serde_json::to_string(&file) else {
+    return (StatusCode::BAD_REQUEST, "invalid service file").into_response();
+  };
+  let keys = static_tunnel_keys(&state);
+  match catalog.import_json(&text, &keys) {
+    Ok(revision) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.import",
+        "services".to_string(),
+        serde_json::json!({"revision": revision, "services": file.services.len()}),
+      );
+      if let Some(core) = &state.core {
+        core.push_all_service_configs().await;
+      }
+      Json(serde_json::json!({"revision": revision})).into_response()
+    }
+    Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
   }
 }
 
@@ -2443,6 +2718,7 @@ mod tests {
       inspector: None,
       oidc: None,
       enrollment: None,
+      services: None,
     };
     let body = LimitsDto {
       default: LimitDto {
@@ -2506,6 +2782,7 @@ mod tests {
       inspector: None,
       oidc: None,
       enrollment: None,
+      services: None,
     }
   }
 
@@ -3428,5 +3705,185 @@ mod tests {
     assert_eq!(sys["enrollment"]["enabled"], false);
     assert_eq!(sys["enrollment"]["port"], serde_json::Value::Null);
     assert_eq!(sys["enrollment"]["active_tokens"], 0);
+  }
+
+  fn dashboard_service(id: &str, client_id: &str) -> ManagedService {
+    ManagedService {
+      id: id.into(),
+      name: id.into(),
+      client_id: client_id.into(),
+      tunnel_type: "http".into(),
+      local_host: "127.0.0.1".into(),
+      local_port: 8080,
+      public_port: None,
+      domain: Some(format!("{id}.apps.example.com")),
+      tls_terminate: false,
+      group: None,
+      allow_cidrs: Vec::new(),
+      deny_cidrs: Vec::new(),
+      upstream_scheme: "http".into(),
+      upstream_sni: None,
+      upstream_ca_cert_path: None,
+      proxy_protocol: None,
+    }
+  }
+
+  async fn response_json(resp: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+  }
+
+  #[tokio::test]
+  async fn services_api_crud_export_import_and_audit() {
+    let tmp = TempDir::new("services");
+    let catalog =
+      Arc::new(ServiceCatalog::open(tmp.0.join("services.json"), tmp.0.join("certs")).unwrap());
+    let mut s = state(None, None);
+    s.services = Some(catalog.clone());
+    s.audit = Some(AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap());
+    let server = intrax_control::server::Server::new(ServerConfig {
+      token: "t".into(),
+      tls_cert_path: "c.pem".into(),
+      tls_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      ..ServerConfig::default()
+    })
+    .with_services(catalog.clone());
+    s.core = Some(server.core_handle());
+
+    let created = create_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(dashboard_service("pve", "gw")),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let v = response_json(created).await;
+    assert_eq!(v["revision"], 1);
+    assert_eq!(v["service"]["id"], "pve");
+
+    let duplicate = create_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(dashboard_service("pve", "gw")),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+
+    let list = services_list_handler(State(s.clone())).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let v = response_json(list).await;
+    assert_eq!(v["revision"], 1);
+    assert_eq!(v["services"][0]["id"], "pve");
+    assert_eq!(v["services"][0]["status"], "offline");
+    assert_eq!(v["services"][0]["client_online"], false);
+    assert_eq!(v["services"][0]["key"], "http:pve.apps.example.com");
+
+    let mut updated = dashboard_service("pve", "gw");
+    updated.local_port = 8443;
+    updated.allow_cidrs = vec!["127.0.0.1/32".into()];
+    let resp = update_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      AxumPath("pve".into()),
+      Json(updated.clone()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await["revision"], 2);
+    assert_eq!(catalog.get("pve").unwrap().local_port, 8443);
+
+    let missing = update_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      AxumPath("missing".into()),
+      Json(updated),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let exported = services_export_handler(State(s.clone())).await;
+    assert_eq!(exported.status(), StatusCode::OK);
+    assert!(
+      exported
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("services.json"))
+    );
+    let bytes = axum::body::to_bytes(exported.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let file: ServiceFile = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(file.version, 1);
+    assert_eq!(file.services.len(), 1);
+
+    let imported = services_import_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(ServiceFile {
+        version: 1,
+        revision: 9,
+        services: vec![dashboard_service("docs", "gw")],
+      }),
+    )
+    .await;
+    assert_eq!(imported.status(), StatusCode::OK);
+    let v = response_json(imported).await;
+    assert_eq!(v["revision"], 10);
+    assert!(catalog.get("pve").is_none());
+    assert!(catalog.get("docs").is_some());
+
+    let deleted = delete_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      AxumPath("docs".into()),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(response_json(deleted).await["revision"], 11);
+    let missing = delete_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      AxumPath("docs".into()),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let audit = std::fs::read_to_string(tmp.0.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("service.create"));
+    assert!(audit.contains("service.update"));
+    assert!(audit.contains("service.import"));
+    assert!(audit.contains("service.delete"));
+
+    let v = response_json(services_list_handler(State(s)).await).await;
+    assert_eq!(v["revision"], 11);
+    assert_eq!(v["services"].as_array().unwrap().len(), 0);
+  }
+
+  #[tokio::test]
+  async fn services_api_disabled_returns_501() {
+    let s = state(None, None);
+    let resp = services_list_handler(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await["revision"], 0);
+    let resp = create_service_handler(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(dashboard_service("pve", "gw")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let resp = services_export_handler(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let resp = delete_service_handler(
+      State(s),
+      Extension(Principal::anonymous_admin()),
+      AxumPath("pve".into()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

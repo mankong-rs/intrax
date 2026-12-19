@@ -1,0 +1,157 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "intrax-connector.fullname" . }}
+  labels:
+    {{- include "intrax-connector.labels" . | nindent 4 }}
+spec:
+  # One connector per clientId. Extra replicas would take over the same client session.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "intrax-connector.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "intrax-connector.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if not .Values.existingSecret }}
+        checksum/config: {{ include "intrax-connector.clientToml" . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "intrax-connector.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if .Values.certs.writable }}
+      initContainers:
+        - name: seed-certs
+          image: {{ include "intrax-connector.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              seed() {
+                src="$1"; dst="$2"; mode="$3"
+                if [ ! -f "$dst" ]; then
+                  cp "$src" "$dst"
+                  chmod "$mode" "$dst"
+                fi
+              }
+              seed {{ printf "/certs-seed/%s" .Values.certs.caKey | quote }} {{ printf "%s/%s" .Values.certs.mountPath .Values.certs.caKey | quote }} 0644
+              seed {{ printf "/certs-seed/%s" .Values.certs.clientKey | quote }} {{ printf "%s/%s" .Values.certs.mountPath .Values.certs.clientKey | quote }} 0644
+              seed {{ printf "/certs-seed/%s" .Values.certs.keyKey | quote }} {{ printf "%s/%s" .Values.certs.mountPath .Values.certs.keyKey | quote }} 0600
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: certs-seed
+              mountPath: /certs-seed
+              readOnly: true
+            - name: certs
+              mountPath: {{ .Values.certs.mountPath | quote }}
+      {{- end }}
+      containers:
+        - name: connector
+          image: {{ include "intrax-connector.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["/etc/intrax/config/client.toml"]
+          env:
+            - name: RUST_LOG
+              value: {{ default "info" .Values.logLevel | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- if .Values.dashboard.enabled }}
+          ports:
+            - name: dashboard
+              containerPort: {{ .Values.dashboard.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: dashboard
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: dashboard
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/intrax/config
+              readOnly: true
+            - name: certs
+              mountPath: {{ .Values.certs.mountPath | quote }}
+              readOnly: {{ not .Values.certs.writable }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ include "intrax-connector.configSecretName" . }}
+            defaultMode: 0444
+        - name: certs
+          {{- if .Values.certs.writable }}
+          {{- if .Values.certs.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.certs.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+          {{- else }}
+          secret:
+            secretName: {{ required "certs.secretName is required" .Values.certs.secretName }}
+            defaultMode: 0444
+          {{- end }}
+        {{- if .Values.certs.writable }}
+        - name: certs-seed
+          secret:
+            secretName: {{ required "certs.secretName is required" .Values.certs.secretName }}
+            defaultMode: 0444
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
