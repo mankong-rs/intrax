@@ -12,7 +12,12 @@ const en = {
   "app.loading": "Loading…",
   "app.apiUnavailableTitle": "Cannot reach dashboard API",
   "app.apiUnavailableDesc":
-    "Cannot reach the dashboard API (`/api/v1/meta`). Check the address and token in Settings.",
+    "Cannot reach the dashboard API (`/api/v1/meta`). If the backend has `dashboard_token` configured, enter the token below; otherwise check the network and service status.",
+  "app.tokenTitle": "Dashboard token required",
+  "app.tokenDesc":
+    "Enter the `dashboard_token` configured in server.toml or client.toml. It is stored only in this browser.",
+  "app.saveTokenRetry": "Save and retry",
+  "app.retrying": "Verifying…",
   "error.title": "Something went wrong",
   "error.boundaryTitle": "Page render error",
   "error.unauthorized": "Unauthorized: set a token",
@@ -828,7 +833,13 @@ export type MessageKey = keyof typeof en;
 const zhCN: Record<MessageKey, string> = {
   "app.loading": "加载中…",
   "app.apiUnavailableTitle": "无法连接面板 API",
-  "app.apiUnavailableDesc": "无法连接面板 API（`/api/v1/meta`），请在 Settings 检查地址与 token。",
+  "app.apiUnavailableDesc":
+    "无法访问面板 API（`/api/v1/meta`）。若后端配置了 `dashboard_token`，请在下方输入 token；否则请检查网络与服务状态。",
+  "app.tokenTitle": "需要面板 Token",
+  "app.tokenDesc":
+    "输入 server.toml 或 client.toml 中配置的 `dashboard_token`，仅保存在当前浏览器。",
+  "app.saveTokenRetry": "保存并重试",
+  "app.retrying": "验证中…",
   "error.title": "出错了",
   "error.boundaryTitle": "页面渲染出错",
   "error.unauthorized": "未授权：请设置 token",

@@ -2,7 +2,7 @@
 
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
-- 当前发布：`v0.16.1`（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前发布：`v0.16.2`（变更见 [CHANGELOG.md](CHANGELOG.md)）
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
 
@@ -398,7 +398,7 @@ npm run test:e2e  # Playwright（首次需 npx playwright install chromium）
   - Shares / Inspector / Limits / Audit / Settings：分享管理、请求观测过滤/导出/SSE、限额实时用量与编辑（热写回）、审计过滤/CSV 导出、面板 token 与配置重载。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings。
   - Overview：连接状态/服务端版本/平台/协议/重连/uptime/mux/事件；Tunnels 支持增删改并写回 `client.toml`；Logs 支持级别/关键词过滤与暂停刷新；System 展示证书有效期与「客户端证书自动轮换」卡片（v0.15.1+：配置、最近检查/成功/错误、证书到期；错误脱敏）。
-- **鉴权与语言**：默认面板仅监听 `127.0.0.1`；绑定非 loopback 时必须配置 token。支持 `viewer`/`admin` 角色与 `localStorage["intrax_locale"]` 语言切换（`zh-CN`/`en`，首次按浏览器语言自动选择）。面板鉴权失败与控制端口握手失败均按来源 IP 限速（60s/10 次 → 封禁 60s）。
+- **鉴权与语言**：默认面板仅监听 `127.0.0.1`；绑定非 loopback 时必须配置 token。配置 token 后首屏未授权会直接显示 token 输入框（保存后自动重试并进入面板），进入后可在 Settings 修改；支持 `viewer`/`admin` 角色与 `localStorage["intrax_locale"]` 语言切换（`zh-CN`/`en`，首次按浏览器语言自动选择）。面板鉴权失败与控制端口握手失败均按来源 IP 限速（60s/10 次 → 封禁 60s）。
 - **健康检查**：`/healthz` 返回 200；`/readyz` 深度检查配置/存储/证书等依赖，状态见 JSON `{ready, checks, errors}`（状态码 200/503）。
 
 ---

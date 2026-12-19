@@ -874,8 +874,7 @@ tls_terminate = true
   控制端口握手 token 失败同样按对端 IP 限速：60 秒内 10 次 `AuthFailed` 后封禁 60 秒，期间
   `HelloResponse` 返回稳定错误码 `10`（`too many authentication failures; retry in Ns`），并计入
   `intrax_handshake_failures_total{reason="rate_limit"}`。
-- 浏览器里设置 token：进入 **Settings** 页填写并保存（存于 `localStorage`，刷新后生效）。
-  未授权时接口返回 401，页面会提示。
+- 浏览器里设置 token：配置了 token 时，首次打开面板若 `/api/v1/meta` 返回 401，启动页会直接显示 `dashboard_token` 输入框，填写后点击「保存并重试」即可进入面板（存入 `localStorage["intrax_token"]`）；进入后也可在 **Settings** 页修改（刷新当前页生效）。未授权时接口返回 401，页面提示并保留输入框。
 - 健康检查：`/healthz`、`/readyz`（公开，无需 token）。`/healthz` 仅表示进程存活；`/readyz` 深度检查依赖——服务端检查 config 可读、ledger 目录可写、audit 父目录可写/已有文件可追加、证书未过期/可解析，客户端检查 config 可读、`server_addr`/`server_port` 有效与证书未过期/可解析；失败返回 503 与 `{ready:false, checks:{...}, errors:[...]}`。
 
 ### 4.2 服务端面板（server）
@@ -1049,7 +1048,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
 | 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access（含 proxy_protocol）/registry/ledger_flush_secs；bind/control_bind/http_bind/https_bind/tunnel_bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/share/inspector/oidc 需重启 |
-| 面板 401 | 配置了 `dashboard_token`；在 Settings 填 token 或请求带 `Authorization` |
+| 面板 401 | 配置了 `dashboard_token`；在启动页或 Settings 填 token（浏览器 `localStorage`），或请求带 `Authorization: Bearer <token>` |
 | 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
 | 客户端握手错误码 10 / too many authentication failures | 同一对端 IP token 校验失败达到 10 次/60 秒被封禁 60 秒；确认客户端 token 正确，等待后重连（服务端重启会清空限速状态） |
 | `/readyz` 503 且 `checks.certificates=false` | 证书已过期或无法解析；更新证书文件并重启进程，查看启动日志/System 证书表 |
