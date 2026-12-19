@@ -1691,7 +1691,7 @@ impl ServerCore {
     let _ = outbound.send(Message::FlowClosed(FlowClosed { stream_id: sid }));
   }
 
-  /// v0.16：指定 TCP 隧道是否要求可信代理 PROXY protocol v2（按隧道规则覆盖全局）。
+  /// v0.16：指定 TCP 隧道是否要求可信代理 PROXY protocol（v1/v2，按隧道规则覆盖全局）。
   pub(crate) fn tunnel_proxy_protocol_enabled(&self, key: &TunnelKey) -> bool {
     let access_cfg = self.access.read().unwrap_or_else(|e| e.into_inner());
     access_cfg
@@ -3224,7 +3224,7 @@ impl ServerCore {
             }
             match tokio::time::timeout(
               Duration::from_secs(5),
-              crate::proxy_protocol::read_proxy_v2(&mut socket, peer.ip()),
+              crate::proxy_protocol::read_proxy_header(&mut socket, peer.ip()),
             )
             .await
             {

@@ -2318,7 +2318,7 @@ pub struct TunnelAccessRule {
 }
 
 impl TunnelAccessRule {
-  /// v0.16：解析该隧道最终是否要求 PROXY protocol v2。
+  /// v0.16：解析该隧道最终是否要求 PROXY protocol（v1/v2，nginx 默认发送 v1）。
   pub fn proxy_protocol_enabled(&self, global: bool) -> bool {
     self.proxy_protocol.unwrap_or(global)
   }
@@ -2732,7 +2732,7 @@ pub struct AccessConfig {
   /// v0.9：可信反向代理/CDN 的 CIDR 列表；仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For，
   /// v0.16 起同时决定是否信任 X-Forwarded-Proto / X-Request-Id 与 PROXY protocol 来源。
   pub trusted_proxies: Vec<String>,
-  /// v0.16：TCP 隧道要求来自可信代理的 PROXY protocol v2 头；默认关闭。
+  /// v0.16：TCP 隧道要求来自可信代理的 PROXY protocol v1/v2 头；默认关闭。
   pub proxy_protocol: bool,
 }
 

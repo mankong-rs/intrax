@@ -54,10 +54,10 @@ dashboard_bind = "127.0.0.1"
 #        （http:*.example.com；精确 host 优先，裸域不匹配通配符）；HTTP 与 HTTPS 路由按端口隔离。
 # v0.9：可信反向代理/CDN 的 CIDR（仅来自这些地址的 HTTP(S) 请求信任 X-Forwarded-For 作为访客 IP）
 # v0.16：同一列表同时作为可信代理边界：仅可信来源的 X-Forwarded-Proto / X-Request-Id 被采用，
-#        且 proxy_protocol=true 时仅可信来源可携带 PROXY protocol v2 头（仅 TCP 隧道）。
+#        且 proxy_protocol=true 时仅可信来源可携带 PROXY protocol v1/v2 头（仅 TCP 隧道；nginx 默认发送 v1）。
 # [access]
 # trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
-# proxy_protocol = false  # true：TCP 隧道要求来自 trusted_proxies 的 PROXY protocol v2（需 nginx stream proxy_protocol on）
+# proxy_protocol = false  # true：TCP 隧道要求来自 trusted_proxies 的 PROXY protocol v1/v2（需 nginx stream proxy_protocol on）
 # [access.tunnels."tcp:16443"]
 # proxy_protocol = true   # v0.16：按隧道覆盖全局值（仅 tcp 规则允许；false 可用于直连隧道豁免）
 # [access.tunnels."tcp:2222"]

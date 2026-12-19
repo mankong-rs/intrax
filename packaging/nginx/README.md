@@ -5,7 +5,7 @@
 ## 文件
 
 - `intrax-http.conf.example`：nginx 80/443 终结公网 TLS 后回源到 intrax `http_port`（示例端口 `18080`），传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 与 `X-Request-Id`。
-- `intrax-stream.conf.example`：nginx `stream` 转发 Kubernetes API/数据库等 TCP 隧道到 intrax 内网 `public_port`，启用 `proxy_protocol on`。
+- `intrax-stream.conf.example`：nginx `stream` 转发 Kubernetes API/数据库等 TCP 隧道到 intrax 内网 `public_port`，启用 `proxy_protocol on`（nginx 默认发送 PROXY v1；intrax v0.16.1 兼容 v1/v2）。
 
 ## 使用前提
 

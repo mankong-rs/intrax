@@ -238,7 +238,7 @@ require_share = true                    # 需要有效分享链接会话（需�
 - 方法名大小写敏感且配置必须大写；`HEAD`/`OPTIONS` 不做隐式放行。`rate_limit_burst` 必须与 `rate_limit_rps` 成对（rps=0 时 burst 必须为 0）。
 - v0.10 起 HTTP/HTTPS 终结路径统一由完整 HTTP/1.1 代理逐请求处理（见下节）：访客连接可 keep-alive 复用，但每个请求都会重新执行上述检查顺序；每个上游请求使用独立 flow 并发送 `Connection: close`，避免上游跨请求身份/策略串扰。HTTP/HTTPS 终结不再进入 Linux splice 快路径（用户态代理转发）；TCP/UDP 与 HTTPS 透传路径不变。
 - 拒绝请求写 `access.denied` 审计（reason=`ip|method|rate_limit|basic_auth|share`），指标 `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`，并在 Inspector 开启时记录事件。
-- **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。v0.16 起同一列表还约束可信 `X-Forwarded-Proto`/`X-Request-Id` 与 PROXY protocol v2，详见下文「独立监听绑定与反向代理前置」。
+- **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。v0.16 起同一列表还约束可信 `X-Forwarded-Proto`/`X-Request-Id` 与 PROXY protocol（v1/v2），详见下文「独立监听绑定与反向代理前置」。
 
 #### 临时分享链接与访客会话（v0.9，可选，默认关闭）
 
@@ -559,7 +559,7 @@ intrax-client config validate --config client.toml [--check-files]
 
 [access]
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
-proxy_protocol = false       # true：TCP 隧道默认要求可信代理发送 PROXY protocol v2
+proxy_protocol = false       # true：TCP 隧道默认要求可信代理发送 PROXY protocol（v1/v2）
 
 # v0.16：按 TCP 隧道覆盖全局 proxy_protocol（None 继承全局）
 # [access.tunnels."tcp:16443"]
@@ -569,7 +569,10 @@ proxy_protocol = false       # true：TCP 隧道默认要求可信代理发送 P
 - **独立监听地址**：`control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 仅影响服务端监听，修改需重启（reload warnings 提示）；`[enrollment].bind` 与 `dashboard_bind` 保持独立。`tunnel_bind` 缺省仍为 `0.0.0.0` 以兼容既有配置。`http_bind` 也作用于 ACME HTTP-01 启动临时监听；启用 HTTP-01 时需保证对应地址可达，或改用 DNS-01/外部 nginx 证书。
 - **可信 `X-Forwarded-Proto`**：仅当直连对端属于 `trusted_proxies` 时读取，取最右侧逗号分隔 token（仅接受 `http`/`https`，大小写不敏感）；否则回退监听器协议。有效协议用于上游 `X-Forwarded-Proto`、Inspector/审计 `scheme`、OIDC 登录回调 `redirect_uri` 与 Secure Cookie 自动判断；**路由仍按监听器协议**（`http_port` 匹配 `http:*`，`https_port` 匹配 `https:*`）。明文监听器上的可信 `X-Forwarded-Proto: https` 不会注入 `Alt-Svc`。非可信来源的 XFP 始终忽略并在转发前剥离。
 - **可信 `X-Request-Id`**：仅可信代理传入且值为 1..=128 个 `[A-Za-z0-9._:-]` 字符时沿用，用于上游/响应 `X-Request-Id`、Inspector 与审计关联（即使 Inspector 禁用也会透传）；否则保持旧行为。非可信来源伪造值会被剥离。
-- **PROXY protocol v2（TCP 隧道）**：`[access] proxy_protocol = true` 时校验 `trusted_proxies` 非空；所有 TCP 隧道默认要求连接来自可信代理，并在 5 秒内携带合法 PROXY v2 头（支持 PROXY IPv4/IPv6 TCP 与 LOCAL；TLV 跳过，单头长度上限 1024 字节），提取的源 IP 用于 `[access.tunnels] allow_cidrs/deny_cidrs`、访问拒绝审计与指标。非可信来源、缺失/损坏头会以 `access.denied` reason=`proxy_protocol` 拒绝并计数。UDP 隧道不支持。v0.16 起可在 `[access.tunnels."tcp:<port>"]` 用 `proxy_protocol = true|false` 覆盖全局值（仅 tcp 规则允许；任一全局/隧道规则为 `true` 都要求 `trusted_proxies` 非空）：全局开启时可用 `false` 为直连 TCP 隧道豁免；全局关闭时可为单个代理隧道显式开启 `true`。
+- **PROXY protocol v1/v2（TCP 隧道）**：`[access] proxy_protocol = true` 时校验 `trusted_proxies` 非空；所有 TCP 隧道默认要求连接来自可信代理，并在 5 秒内携带合法 PROXY 头，提取的源 IP 用于 `[access.tunnels] allow_cidrs/deny_cidrs`、访问拒绝审计与指标。非可信来源、缺失/损坏头会以 `access.denied` reason=`proxy_protocol` 拒绝并计数。UDP 隧道不支持。支持：
+  - **v1 文本头**（nginx 开源版 `stream` 的 `proxy_protocol on` 默认发送）：`PROXY TCP4|TCP6 <src> <dst> <sport> <dport>\r\n` 或 `PROXY UNKNOWN\r\n`，单行上限 108 字节；
+  - **v2 二进制头**：PROXY IPv4/IPv6 TCP 与 LOCAL，TLV 跳过，单头长度上限 1024 字节。
+  - v0.16.1 修复 v0.16.0 只接受 v2 与 nginx 默认 v1 不兼容的问题；`[access.tunnels."tcp:<port>"]` 可用 `proxy_protocol = true|false` 覆盖全局值（仅 tcp 规则允许；任一全局/隧道规则为 `true` 都要求 `trusted_proxies` 非空）：全局开启时可用 `false` 为直连 TCP 隧道豁免；全局关闭时可为单个代理隧道显式开启 `true`。
 - **安全边界**：`trusted_proxies` 是唯一信任来源；不要将公网来源加入该列表。反向代理转发 `X-Forwarded-For` 时应覆盖客户端自带值（如 nginx `proxy_set_header X-Forwarded-For $remote_addr`），否则仅能依赖 intrax 的右向左解析规则。
 
 nginx 前置示例（HTTP Web 入口 + K8s API stream）：
@@ -587,7 +590,7 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;
 }
-# nginx stream: TCP 隧道（K8s API / 数据库）发送 PROXY v2
+# nginx stream: TCP 隧道（K8s API / 数据库）发送 PROXY v1（nginx proxy_protocol on 默认）
 stream {
     server {
         listen 6443;

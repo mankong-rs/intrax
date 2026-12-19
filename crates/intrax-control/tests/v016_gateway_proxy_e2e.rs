@@ -432,6 +432,21 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
   );
   assert_eq!(got, b"ping");
 
+  // 同一隧道也接受 nginx `proxy_protocol on` 默认发送的 PROXY v1 文本头。
+  let mut v1 = TcpStream::connect(("127.0.0.1", public_port))
+    .await
+    .unwrap();
+  let v1_payload = b"PROXY TCP4 203.0.113.9 10.0.0.1 12345 443\r\nv1".to_vec();
+  v1.write_all(&v1_payload).await.unwrap();
+  let mut v1_buf = [0u8; 8];
+  let n = tokio::time::timeout(Duration::from_secs(2), v1.read(&mut v1_buf))
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(0);
+  assert_eq!(&v1_buf[..n], b"v1");
+  assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
   // 全局开启 proxy_protocol 时，per-tunnel proxy_protocol=false 的隧道允许直连。
   let mut direct_ok = false;
   for _ in 0..300 {
@@ -458,7 +473,7 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
     direct_ok,
     "proxy protocol override=false tunnel did not allow direct connection"
   );
-  assert_eq!(accepted.load(Ordering::Relaxed), 2);
+  assert_eq!(accepted.load(Ordering::Relaxed), 3);
 
   // 非法的 PROXY v2 头：应关闭连接且不触达后端。
   let mut bad = TcpStream::connect(("127.0.0.1", public_port))
@@ -490,7 +505,7 @@ async fn tcp_proxy_protocol_v2_sets_visitor_ip_and_rejects_invalid() {
   tokio::time::sleep(Duration::from_millis(100)).await;
   assert_eq!(
     accepted.load(Ordering::Relaxed),
-    2,
+    3,
     "rejected connections must not reach backend"
   );
   let prom = runtime.render_prometheus();

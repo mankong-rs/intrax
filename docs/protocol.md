@@ -3,7 +3,7 @@
 > 当前版本（v0.15.x）：控制/数据线路协议仍为 **v1.4**，未新增帧类型、TLV 或能力位。
 > - v0.15 客户端零信任接入/证书轮换使用独立 TLS 1.3 TCP 监听、ALPN `intrax-enroll` 与单请求/响应 JSON，不属于本文控制/数据面帧协议（不改变控制面协商）。
 > - HTTP/3 访客终结（QUIC/h3）、HTTP/2/h2c、上游 TLS/连接池、ACME DNS-01、OIDC、分享、Inspector、告警签名等均为服务端本地或 HTTP 层能力，线协议仍 v1.4。
-> - v0.16 反向代理适配（独立监听绑定、可信代理 X-Forwarded-Proto/X-Request-Id、TCP PROXY protocol v2）同样只涉及服务端配置与本地 TCP/HTTP 行为，未新增帧/TLV/能力位。
+> - v0.16 反向代理适配（独立监听绑定、可信代理 X-Forwarded-Proto/X-Request-Id、TCP PROXY protocol v1/v2）同样只涉及服务端配置与本地 TCP/HTTP 行为，未新增帧/TLV/能力位。
 > - `FlowClosed` 复用既有消息类型（由 `HelloResponse.server_version >= 0.12.0` 门控）；旧客户端/旧服务端按 `v1.4` 协商规则保持兼容。
 
 本文件描述 intrax 控制面/数据面的线路格式。实现以 `crates/intrax-core` 为准。

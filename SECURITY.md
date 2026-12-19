@@ -50,7 +50,7 @@ intrax is an mTLS-based reverse tunnel. Useful areas to review include:
 - Reverse-proxy trust boundary (`v0.16`): independent listener binds
   (`control_bind`/`http_bind`/`https_bind`/`tunnel_bind`), `trusted_proxies`
   gating of `X-Forwarded-For`/`X-Forwarded-Proto`/`X-Request-Id`, and optional
-  TCP PROXY protocol v2 parsing (trusted source check, length/header bounds,
+  TCP PROXY protocol v1/v2 parsing (trusted source check, length/header bounds,
   malformed header rejection, per-tcp-tunnel override validation and ACL
   enforcement on extracted client IP).
 - Release artifacts, checksums (`sha256.sum`), GPG signatures when configured,

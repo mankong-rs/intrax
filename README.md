@@ -2,7 +2,7 @@
 
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
-- 当前发布：`v0.16.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前发布：`v0.16.1`（变更见 [CHANGELOG.md](CHANGELOG.md)）
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
 
@@ -51,7 +51,7 @@ intrax 由两个二进制组成：
 - **HTTP/2/gRPC 与 WebSocket**：HTTPS ALPN 默认支持 `h2` + `http/1.1`；支持 h2c 上游（`upstream_http2`）、RFC 8441 h2 WebSocket 与固定目标 CONNECT 隧道；`enable_h2c`、WebSocket、CONNECT 隧道默认关闭。
 - **HTTP/3 终结**：`[http3] enabled=true` 时在 `https_port` 绑定 UDP（QUIC/h3，默认关闭，需与 `https_port` 同端口）。
 - **上游 TLS 与连接复用**：`[access.tunnels]` 支持 `upstream_scheme="https"`、`upstream_sni`、`upstream_ca_cert_path`；可选上游连接池（`upstream_pool="on"`，默认 `off`）。
-- **反向代理前置（v0.16）**：可选 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 独立监听地址；`[access] trusted_proxies` 决定是否信任 `X-Forwarded-Proto`/`X-Request-Id`；`[access] proxy_protocol=true` 让 TCP 隧道默认接受来自可信代理的 PROXY protocol v2，并可按隧道 `[access.tunnels."tcp:<port>"] proxy_protocol` 覆盖。
+- **反向代理前置（v0.16）**：可选 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 独立监听地址；`[access] trusted_proxies` 决定是否信任 `X-Forwarded-Proto`/`X-Request-Id`；`[access] proxy_protocol=true` 让 TCP 隧道默认接受来自可信代理的 PROXY protocol（v1/v2，兼容 nginx 默认 v1），并可按隧道 `[access.tunnels."tcp:<port>"] proxy_protocol` 覆盖。
 
 ### 安全与访问控制
 
@@ -104,7 +104,7 @@ intrax 由两个二进制组成：
 | [SECURITY.md](SECURITY.md) | 支持版本、漏洞报告方式与安全模型范围 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献流程、分支/提交规范与 PR 前检查 |
 | [packaging/README.md](packaging/README.md) | 配置示例包内容与 Linux 部署步骤 |
-| [packaging/nginx/README.md](packaging/nginx/README.md) | v0.16 nginx 反向代理/stream 样例说明（`http_bind`、可信代理头、PROXY protocol v2） |
+| [packaging/nginx/README.md](packaging/nginx/README.md) | v0.16 nginx 反向代理/stream 样例说明（`http_bind`、可信代理头、PROXY protocol v1/v2） |
 | [packaging/server.toml.example](packaging/server.toml.example) / [packaging/client.toml.example](packaging/client.toml.example) | 带注释的服务端/客户端配置示例 |
 | [AGENTS.md](AGENTS.md) | 仓库开发与发布约束（面向自动化代理与维护者） |
 
@@ -255,7 +255,7 @@ curl -s http://127.0.0.1:7500/readyz    # 200/503：深度检查 JSON {ready, ch
 | `data_mux` / `data_mux_connections` / `data_mux_streams` | `off` / `4` / `512` | TCP 数据面多路复用（`off|auto`，需两端同时启用） |
 | `[limits]` | table? | 默认/按隧道/按客户端的每日 egress 字节配额与令牌桶速率 |
 | `[enrollment]` | table? | 客户端注册与证书轮换端点（默认关闭；详见 [使用指南](docs/usage.md)） |
-| `[auth]` / `[identity]` / `[access]` | table? | 客户端凭据注册表、证书指纹绑定、访客访问策略；`[access] trusted_proxies` 同时约束可信 `X-Forwarded-Proto`/`X-Request-Id`，`proxy_protocol=true` 启用 TCP PROXY protocol v2（仅可信代理，可按 TCP 隧道规则覆盖） |
+| `[auth]` / `[identity]` / `[access]` | table? | 客户端凭据注册表、证书指纹绑定、访客访问策略；`[access] trusted_proxies` 同时约束可信 `X-Forwarded-Proto`/`X-Request-Id`，`proxy_protocol=true` 启用 TCP PROXY protocol v1/v2（仅可信代理，可按 TCP 隧道规则覆盖） |
 | `[lb]` / `[upstream_pool]` | table? | 隧道分组负载均衡/健康探测、上游连接复用池 |
 | `[http2]` / `[http3]` | table? | HTTP/2/gRPC/WebSocket/CONNECT 与 HTTP/3 终结 |
 | `[share]` / `[oidc]` / `[inspector]` | table? | 分享链接/访客会话、访客 OIDC、请求观测 Inspector |

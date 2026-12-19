@@ -2,6 +2,15 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.16.1（2026-12-20）
+
+v0.16.0 补丁：修复 TCP PROXY protocol 与 nginx 默认发送版本不兼容（线协议仍 v1.4；默认值不变）：
+
+- **PROXY protocol v1 支持**：新增 v1 文本头解析（`PROXY TCP4|TCP6 <src> <dst> <sport> <dport>\r\n`、`PROXY UNKNOWN\r\n`，单行上限 108 字节，保留后续载荷字节）并与既有 v2 二进制头（PROXY IPv4/IPv6、LOCAL、TLV、1024 上限）统一入口 `read_proxy_header`。修复 v0.16.0 仅接受 v2、导致 nginx 开源版 `stream` 的 `proxy_protocol on`（默认发送 v1）全部被 `access.denied reason="proxy_protocol"` 拒绝的问题。
+- **校验/测试**：新增 v1 IPv4/IPv6/UNKNOWN/载荷保留/畸形行/超长/截断单测，扩展 `v016_gateway_proxy_e2e` 覆盖同一 TCP 隧道 v1+v2+per-tunnel `proxy_protocol=false` 直连；`cargo test --workspace --locked --no-fail-fast` 重跑通过。
+- **文档**：README、usage、SECURITY、protocol、packaging 示例与 nginx 说明更新为 PROXY protocol v1/v2（nginx 默认 v1）；新增 `docs/experiments/2026-12-20-v0.16.1-proxy-protocol-v1-validation.md`。
+- **未改变/未执行**：协议仍 v1.4；`[enrollment]`/`[rotation]`/`[http3]`/`data_mux`/`[linux]`/`upstream_pool` 默认值不变；M1 性能门禁/soak/默认值决策仍挂起。
+
 ## v0.16.0（2026-12-19）
 
 v0.16 反向代理/网关后端适配（线协议保持 v1.4，无新帧/TLV/能力位；新增配置项默认保持旧行为）：
