@@ -2,6 +2,18 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.15.1（2026-12-19）
+
+v0.15 收口补强：Enrollment 连接层可观测/限速、算法与安全测试、客户端轮换面板可见性与 CLI/面板细节完善（协议仍 v1.4；`[enrollment]`/`[rotation]` 默认仍关闭，其余默认值不变）：
+
+- **连接层安全与可观测**：Enrollment TLS 握手失败、ALPN 不匹配/缺失（含 rustls `NoApplicationProtocol` 归类）、损坏/超长帧、超时计入 `intrax_enroll_total{result="denied|error"}`、`client.enroll` 审计（`reason=alpn|tls_handshake|invalid_frame|timeout`）并按来源 IP 计失败限速（连接上限拒绝计入 `result="error"` 指标）；响应写出失败不重复计数；`internal` 错误对外统一返回 `internal enrollment error`（详细原因仅写日志/审计）；Prometheus 新增设计命名别名 `intrax_enroll_tokens_active`。
+- **算法覆盖**：测试验证 ECDSA P-384、Ed25519 客户端 CSR 可签发并校验配对，Ed25519 CA 可通过 CA 签名者校验；静态 RSA-2048 CSR 返回 `UnsupportedKey` 拒绝。
+- **客户端 CLI/配置校验**：`intrax-client enroll` 在联网/消费令牌前拒绝 `--enrollment-port 0`、`--control-port 0`，成功输出下一步操作提示（不打印 token/私钥）；`config validate --check-files` 的 `[rotation]` 告警显示实际剩余天数。
+- **客户端面板轮换可见性**：`ClientState` 新增 `RotationStatus`（enabled/port/server_name/renew_before_days/check_interval_secs + last_check_at/last_success_at/last_error/last_cert_not_after）；SIGHUP 热更新配置；轮换任务记录检查/成功/失败（错误脱敏本地证书/私钥/CA 路径与 token）；客户端 `/api/v1/system` 返回 `rotation`；System 页新增「客户端证书自动轮换」卡片（中英文）；修复客户端 System 页误显示服务端 Enrollment 兼容空卡片（仅 server 角色渲染）。
+- **面板与 i18n 细节**：Clients 凭据表证书到期列增加剩余天数；注册令牌表新增 `allow_tunnels`/`client_expires_at` 列与一次性令牌复制反馈（「令牌已复制」）；中英文词典同步（前端 **69 tests**）。
+- **测试与本地门禁**：新增连接失败审计/指标/限速 E2E、generic internal 错误单测、RotationStatus/脱敏单测、客户端 dashboard 轮换状态 E2E 与前端 System 测试；本地 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked --no-fail-fast` **542 passed / 0 failed / 2 ignored**（ignored 为真实外部 DNS/RFC2136 验收）、`cargo deny check`、`cargo dist plan --tag=v0.15.1`/`generate --check`、配置归档确定性（`TAR=gtar scripts/package-config-examples.sh` 两次 SHA-256 一致 `355444c05aadf6637a565537cd38d2ccb4aa381fbdaa8d1a22d4429683748c4c`，`VERSION=0.15.1`）、前端 `npm run check`/`test`（20 files/69 tests）/`build` 均通过；分支/main CI、preflight 与 Release 验收结果在发布后回填验证记录。
+- **未改变/未执行**：线协议保持 v1.4；`[enrollment]`/`[rotation]` 默认关闭，`[http3]`/`data_mux`/`[linux]`/`upstream_pool` 默认值不变；M1 完整性能门禁/30 分钟 soak/默认值决策继续挂起；不做外部 CA/HSM、管理员 OIDC/RBAC、远程配置、多边缘；真实外部 DNS/IdP/公网多机未执行；本地 Playwright 仍因浏览器缓存未跑（以 CI `web e2e` 为准）。
+
 ## v0.15.0（2026-12-19）
 
 客户端零信任接入、一次性注册与证书自动轮换（协议仍 v1.4；`[enrollment] enabled=false`、`[rotation] enabled=false`，`[http3] enabled=false`、`data_mux`/`[linux]`/`upstream_pool` 默认仍 `off`）：

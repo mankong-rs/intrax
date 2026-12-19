@@ -179,7 +179,8 @@ handshake_timeout_secs = 10       # 1..=60（TLS 握手 + 请求/响应读写总
   ```
   - `renew` 使用当前客户端证书做 mTLS + 每客户端 token（主服务端 per-server token 或顶层 `token`），服务端校验活跃/未吊销/未过期 + token 哈希 + 当前证书指纹后签发新证书并原子更新 `clients.json` 指纹与 `cert_not_after`（不返回新 client token）；旧证书随后无法新建控制连接，但**普通续期不踢活跃会话**。客户端校验新证书与新私钥配对后原子替换 `client.crt`/`client.key`，后台任务更新状态/告警并重连控制通道（`ReloadableDialer` 重新读取文件）；失败保留旧文件、记录 warning，下个周期重试。多服务端轮换仅使用主服务端；手动 `renew` 与后台任务不要并发执行。
   - `intrax-client config validate --config client.toml --check-files` 会校验 `[rotation]` 并在启用且证书临期时告警；`intrax-server config validate --check-files` 校验 `[enrollment]` 的 CA 私钥权限/配对、`token_file` 位置/可写与格式（不创建文件、不联网、不输出 secret）。
-- API/面板/指标/审计：`GET|POST /api/v1/enrollment/tokens`（列表不返回 token/hash；创建返回 `{token, record}` 仅此一次；viewer 只读，admin 写）、`POST /api/v1/enrollment/tokens/{id}/revoke`；`/api/v1/system.enrollment` 返回 `{enabled, port, active_tokens, total_tokens, clients_with_cert, clients_expiring_soon}`；面板 Clients 页「注册令牌」tab 与「客户端凭据」证书到期列、System 页 Enrollment 卡片；Prometheus `intrax_enrollment_enabled`、`intrax_enroll_total{result}`、`intrax_enrollment_tokens_active`、`intrax_enrollment_connections_active`、`intrax_client_cert_rotations_total{result}`，OTLP 同步；审计 `enrollment_token.create/revoke`、`client.enroll`、`client.cert_rotated`（不含 token/私钥/CSR 原文）。
+- API/面板/指标/审计：`GET|POST /api/v1/enrollment/tokens`（列表不返回 token/hash；创建返回 `{token, record}` 仅此一次；viewer 只读，admin 写）、`POST /api/v1/enrollment/tokens/{id}/revoke`；`/api/v1/system.enrollment` 返回 `{enabled, port, active_tokens, total_tokens, clients_with_cert, clients_expiring_soon}`；面板 Clients 页「注册令牌」tab 与「客户端凭据」证书到期列、System 页 Enrollment 卡片；Prometheus `intrax_enrollment_enabled`、`intrax_enroll_total{result}`、`intrax_enrollment_tokens_active`（并保留设计别名 `intrax_enroll_tokens_active`）、`intrax_enrollment_connections_active`、`intrax_client_cert_rotations_total{result}`，OTLP 同步；审计 `enrollment_token.create/revoke`、`client.enroll`、`client.cert_rotated`（不含 token/私钥/CSR 原文）。
+- v0.15.1 补强：TLS 握手失败、ALPN 错误/缺失、损坏帧、超时均计入 `intrax_enroll_total{result="denied|error"}`、`client.enroll` 审计（reason `alpn`/`tls_handshake`/`invalid_frame`/`timeout`）并按来源 IP 记入失败限速（连接上限拒绝计入 `result="error"` 指标；不泄露内部错误细节；`internal` 对外统一为 `internal enrollment error`）；客户端面板 System 页在 `[rotation]` 存在时显示「客户端证书自动轮换」卡片（配置字段、最近检查/续期成功/错误、证书到期；`/api/v1/system.rotation`，错误中的本地路径与 token 已脱敏），服务端 System 页仍显示 Enrollment 卡片、客户端页不再误显示该卡片；CLI `enroll` 在联网前拒绝 `--enrollment-port 0`/`--control-port 0` 并输出下一步提示；`config validate --check-files` 的轮换告警显示实际剩余天数；Clients 证书列显示剩余天数，注册令牌表展示 `allow_tunnels`/`client_expires_at` 并支持复制反馈。
 
 ### 访客访问策略（v0.7，可选）
 
@@ -824,6 +825,8 @@ tls_terminate = true
 - **报表**：Traffic 选区间（默认今日）→ 看各隧道/客户端 egress/ingress。
 
 ### 4.3 客户端面板（client）
+
+- v0.15.1：System 页展示「客户端证书自动轮换」卡片（`[rotation]` 配置与最近检查/成功/错误/到期时间，数据来自 `/api/v1/system.rotation`；错误已脱敏路径/token）。
 
 在 `client.toml` 启用：
 
