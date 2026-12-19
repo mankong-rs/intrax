@@ -1798,6 +1798,7 @@ pub fn certificate_needs_renewal(not_after: i64, now: u64, renew_before_days: u6
 }
 
 fn ensure_dir_mode(dir: &Path) -> Result<(), String> {
+  #[cfg(unix)]
   let existed = dir.exists();
   fs::create_dir_all(dir).map_err(|e| format!("create directory {}: {e}", dir.display()))?;
   #[cfg(unix)]
