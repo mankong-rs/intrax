@@ -4,7 +4,7 @@
 cargo-dist 发布固化为可重复执行的流程。版本发布前按本文逐项执行，避免把问题留到
 CI 或发布之后。
 
-相关文档：[路线图](roadmap.md) · [使用指南](usage.md) · [v0.3 Linux 优化设计](superpowers/specs/2026-12-18-v0.3-linux-optimization-design.md) · [M0 实测报告](experiments/2026-12-18-v0.3-m0-linux-ktls.md)
+相关文档：[README](../README.md) · [使用指南](usage.md) · [协议参考](protocol.md) · [路线图](roadmap.md) · [安全策略](../SECURITY.md) · [贡献指南](../CONTRIBUTING.md) · [变更日志](../CHANGELOG.md)
 
 ---
 
@@ -14,7 +14,7 @@ CI 或发布之后。
 
 - `main` 始终是可构建、可发布的稳定分支；不要在 `main` 上直接开发新版本或较大改动。
 - 新版本 / 中大型功能从最新 `main` 新建分支：`feat/vX.Y-<topic>`（如
-  `feat/v0.3-linux-optimization`）。
+  `feat/v0.15-client-enrollment`）。
 - 缺陷修复从 `main` 新建分支：`fix/<topic>`（如 `fix/ktls-rekey-probe`）。
 - 纯文档 / 构建配置改动可用 `docs/<topic>`、`build/<topic>` 分支。
 - 合并前先同步 `main`；允许时使用 fast-forward 保持线性历史。已发布 tag 不得移动或
@@ -100,7 +100,7 @@ git checkout -b feat/vX.Y-<topic>
 # Rust 格式、静态检查与测试
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --locked --no-fail-fast
 
 # 依赖与供应链（需要 cargo-deny；Linux 上可运行，其他平台可按环境执行）
 cargo deny check
@@ -148,7 +148,7 @@ cargo dist generate --check
    源码，执行：
    ```bash
    cargo clippy --workspace --all-targets --locked -- -D warnings
-   cargo test --workspace --locked
+   cargo test --workspace --locked --no-fail-fast
    ```
 2. 运行 kTLS/splice 集成测试（内核需加载 `tls` 模块：`sudo modprobe tls`）：
    ```bash
@@ -303,7 +303,7 @@ gh run view <run-id> --json status,conclusion,jobs
 
 - [ ] 功能分支已合并到 `main`，工作区干净
 - [ ] 设计/实验/限制/文档已更新
-- [ ] `cargo fmt --all --check`、`clippy -D warnings`、`cargo test --workspace --locked`
+- [ ] `cargo fmt --all --check`、`clippy -D warnings`、`cargo test --workspace --locked --no-fail-fast`
 - [ ] `cargo deny check`
 - [ ] `web`: `npm run check` / `npm run test` / `npm run build`
 - [ ] Linux x86_64/ARM64 相关测试与真实二进制冒烟（如涉及相应模块）

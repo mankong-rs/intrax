@@ -7,9 +7,9 @@ practical, the previous minor line:
 
 | Version | Supported |
 |---------|-----------|
-| 0.8.x   | Yes       |
-| 0.7.x   | Best effort |
-| < 0.7   | No        |
+| 0.15.x  | Yes       |
+| 0.14.x  | Best effort |
+| < 0.14  | No        |
 
 ## Reporting a Vulnerability
 
@@ -33,12 +33,20 @@ intrax is an mTLS-based reverse tunnel. Useful areas to review include:
   and authentication token comparisons.
 - `clients.json` registry permissions (expected `0600`), token hashing, TOFU
   binding, revocation/expiry handling, and tunnel ACL enforcement.
+- Client enrollment and certificate rotation (`v0.15`): one-time enrollment
+  tokens in `enrollment.json` (salted hash only), independent TLS 1.3 endpoint
+  with ALPN `intrax-enroll`, CA private key file/permission checks
+  (`ca_key_path`, `0600`), CSR validation and allowed key algorithms, renewal
+  fingerprint checks, old-certificate rejection, and redaction of secrets from
+  errors/audit/logs.
 - Dashboard token roles (`viewer`/`admin`), loopback binding, and audit logging.
 - ACME account/certificate storage permissions (`0600`), HTTP-01 challenge
   path handling, renewal atomicity, and HTTPS termination certificate isolation
   from the internal mTLS CA.
 - Traffic limits, quotas, tunnel admission controls, and data-plane relay
   isolation (TCP/UDP/HTTP/HTTPS and optional TCP mux).
+- HTTP/HTTPS request policy, temporary share links/sessions, visitor OIDC
+  sessions, and Inspector metadata redaction (`v0.9`–`v0.11`).
 - Release artifacts, checksums (`sha256.sum`), GPG signatures when configured,
   and GitHub artifact attestations for public releases.
 

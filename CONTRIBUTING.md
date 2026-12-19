@@ -15,14 +15,16 @@ Requirements:
 
 ```bash
 cargo build --locked -p intrax-server -p intrax-client
-cargo test --workspace --locked
+cargo test --workspace --locked --no-fail-fast
 cd web && npm ci && npm run check && npm run test && npm run build
 ```
 
 ## Branches and Commits
 
-- Start new features from the latest `main` on a topic branch, for example
-  `feat/v0.8-production-acme`; bug fixes use `fix/<topic>`.
+- Start new versions/features from the latest `main` on a topic branch such as
+  `feat/vX.Y-<topic>` (for example `feat/v0.15-client-enrollment`); bug fixes
+  use `fix/<topic>`; documentation/build-only changes may use `docs/<topic>` or
+  `build/<topic>`.
 - Keep changes focused, commit early in small steps, and push regularly.
 - Use Conventional Commits (`feat(scope): ...`, `fix(scope): ...`,
   `docs: ...`, `test(...): ...`, `build(...): ...`).
@@ -36,7 +38,7 @@ Run the locally available checks, all with `--locked` where supported:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --locked --no-fail-fast
 cargo deny check
 
 cd web
@@ -56,6 +58,10 @@ behavior) must also be compiled and tested on a real Linux environment. See
 - Update config structs/parsing, both packaging examples
   (`packaging/server.toml.example`, `packaging/client.toml.example`), and
   `README.md` / `docs/usage.md` together when fields or defaults change.
+- Keep `README.md` as the concise overview/quick start and config reference;
+  put long guides, release history and verification records in `docs/usage.md`,
+  `docs/development-workflow.md`, `docs/roadmap.md`, `CHANGELOG.md` and
+  `docs/experiments/`.
 - Do not enable experimental or unverified capabilities by default.
 - Frontend changes must use shadcn CLI official components/blocks and the
   official neutral theme; run `npm run check`, `npm run test`, and

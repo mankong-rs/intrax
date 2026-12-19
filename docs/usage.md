@@ -4,10 +4,30 @@
 [server.toml.example](../packaging/server.toml.example) 与
 [client.toml.example](../packaging/client.toml.example)。
 
+相关文档：[README](../README.md) · [协议参考](protocol.md) · [开发与发布流程](development-workflow.md) · [路线图](roadmap.md) · [安全策略](../SECURITY.md) · [贡献指南](../CONTRIBUTING.md) · [变更日志](../CHANGELOG.md) · [配置示例包](../packaging/README.md)
+
 > **构建与依赖**：从源码构建需 **Rust 1.88+** 与 C 编译器（构建 `ring`）；依赖版本统一在根目录
 > `[workspace.dependencies]` 管理，CI 与发布使用 `--locked`。完整环境要求、构建与交叉编译命令见
-> [README 第 1 节](../README.md#1-构建)。运行时无额外系统依赖；Linux 的 kTLS/splice 平台加速为可选增强且默认关闭
-> （见 [README 第 5 节](../README.md#5-linux-部署要点) 与下文「Linux 平台加速」）。
+> [README 快速开始](../README.md#4-快速开始)。运行时无额外系统依赖；Linux 的 kTLS/splice 平台加速为可选增强且默认关闭
+> （见 [README Linux 部署](../README.md#6-linux-部署) 与下文「Linux 平台加速」）。
+
+## 目录
+
+- [0. 角色与拓扑](#0-角色与拓扑)
+- [1. 准备证书与 Token](#1-准备证书与-token)
+- [2. 服务端](#2-服务端)
+  - [2.1 配置文件与可选能力](#21-配置文件与可选能力)
+  - [2.2 启动](#22-启动)
+  - [2.3 验证](#23-验证)
+  - [2.4 热加载与 Token 轮换](#24-热加载与-token-轮换)
+- [3. 客户端](#3-客户端)
+  - [3.1 配置文件](#31-配置文件)
+  - [3.2 启动](#32-启动)
+  - [3.3 隧道类型](#33-隧道类型)
+- [4. Web 面板使用](#4-web-面板使用)
+- [5. 常见任务速查](#5-常见任务速查)
+- [6. 故障排查](#6-故障排查)
+- [7. 安全建议](#7-安全建议)
 
 ## 0. 角色与拓扑
 
@@ -21,7 +41,7 @@
   `local_host:local_port` 暴露出去。
 - 控制与数据复用同一条 TLS 连接（ALPN 区分）；两端强制 mTLS。
 
-## 1. 准备：证书与 Token
+## 1. 准备证书与 Token
 
 在任意机器执行一次即可：
 
@@ -44,7 +64,7 @@ intrax-server gencert ./certs
 
 ## 2. 服务端
 
-### 2.1 配置文件
+### 2.1 配置文件与可选能力
 
 从示例开始：
 
@@ -73,7 +93,7 @@ token = "change-me"
 `[linux]`（Linux 平台加速，默认关闭，见第 5 节）。客户端可选 `local_dial_timeout_secs`（v0.12，本地目标拨号超时，
 默认 10，范围 1..=60；本地拨号失败时对 >=0.12.0 服务端直接发 `FlowClosed` 结束 pending flow，不再为失败拨号建数据连接）。完整字段见
 [server.toml.example](../packaging/server.toml.example) 或
-[README 第 3 节](../README.md#3-服务端配置servertoml)。
+[README 配置参考](../README.md#5-配置参考)。
 
 审计示例：
 
@@ -102,7 +122,7 @@ bind = "enforce"  # off | warn | enforce；warn 仅审计/指标，enforce 拒�
 fingerprint_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
-### 零信任认证注册表（v0.7，可选，默认 legacy）
+#### 零信任认证注册表（v0.7，可选，默认 legacy）
 
 ```toml
 [auth]
@@ -124,7 +144,7 @@ registry_file = "/var/lib/intrax/clients.json"
   ```
 - 面板 admin 角色 API（viewer 写操作 403）：`GET /api/v1/clients`、`POST /api/v1/clients`（一次性返回 token）、`POST /api/v1/clients/{id}/revoke|rotate-token|bind-cert`；全部写 `client.*` 审计；Clients 页面「客户端凭据」tab 提供创建/列表/吊销/轮换/绑定指纹。
 
-### 客户端零信任接入与证书自动轮换（v0.15，可选，默认关闭）
+#### 客户端零信任接入与证书自动轮换（v0.15，可选，默认关闭）
 
 用于替代“共享 `client.crt/key` 手工分发 + 人工轮换”：每客户端本地生成密钥，通过独立 TLS 1.3 注册端点用一次性令牌换取证书与独立 token，并可在临期前自动续期。需要服务端已有 `[auth] mode="registry"` + `registry_file`、顶层 `ca_cert_path` 与 CA 私钥 `ca_key_path`（`gencert` 生成的 `ca.key`，Unix 0600；不支持 RSA CA），TLS 身份复用顶层 `tls_cert_path`/`tls_key_path`。控制/数据协议仍 v1.4，现有手工流程不变。
 
@@ -183,7 +203,7 @@ handshake_timeout_secs = 10       # 1..=60（TLS 握手 + 请求/响应读写总
 - v0.15.2 补强：`[rotation]` 与 `intrax-client renew` 支持多服务端回退（按 priority 依次尝试，per-server token 优先；全部失败才报错）及失败后最多 60 秒快速重试；客户端 Prometheus/OTLP 新增 `intrax_client_cert_rotation_enabled`/`_failed`/`_last_check_timestamp_seconds`/`_last_success_timestamp_seconds`/`_cert_not_after_timestamp_seconds`（OTLP `intrax.client.cert_rotation.*`）；`/api/v1/system.enrollment` 新增 `cert_validity_days`/`token_default_ttl_secs`/`max_tokens`/`max_connections` 并在 System Enrollment 卡片显示；服务端 Prometheus 新增 `intrax_enrollment_clients_with_cert`/`intrax_enrollment_clients_expiring_soon`。
 - v0.15.1 补强：TLS 握手失败、ALPN 错误/缺失、损坏帧、超时均计入 `intrax_enroll_total{result="denied|error"}`、`client.enroll` 审计（reason `alpn`/`tls_handshake`/`invalid_frame`/`timeout`）并按来源 IP 记入失败限速（连接上限拒绝计入 `result="error"` 指标；不泄露内部错误细节；`internal` 对外统一为 `internal enrollment error`）；客户端面板 System 页在 `[rotation]` 存在时显示「客户端证书自动轮换」卡片（配置字段、最近检查/续期成功/错误、证书到期；`/api/v1/system.rotation`，错误中的本地路径与 token 已脱敏），服务端 System 页仍显示 Enrollment 卡片、客户端页不再误显示该卡片；CLI `enroll` 在联网前拒绝 `--enrollment-port 0`/`--control-port 0` 并输出下一步提示；`config validate --check-files` 的轮换告警显示实际剩余天数；Clients 证书列显示剩余天数，注册令牌表展示 `allow_tunnels`/`client_expires_at` 并支持复制反馈。
 
-### 访客访问策略（v0.7，可选）
+#### 访客访问策略（v0.7，可选）
 
 ```toml
 [access.tunnels."tcp:2222"]
@@ -197,7 +217,7 @@ basic_auth_password_hash = "$2b$12$..." # 仅支持 argon2id/bcrypt 哈希，禁
 - IP CIDR 策略在 TCP/UDP/HTTP/HTTPS 入口生效（v4/v6，deny 优先）；TCP 拒绝直接关闭，HTTP/HTTPS 终结返回 403（不泄露规则细节），审计 `access.denied`、指标 `intrax_access_denied_total{tunnel,reason="ip"}`。
 - Basic Auth 仅对 HTTP/HTTPS **终结模式**生效（透传 HTTPS 服务端无法解密 HTTP，限制同前）；缺失或错误凭据返回 401 + `WWW-Authenticate: Basic`，不记录明文密码；审计/指标 reason=basic_auth。
 
-### HTTP 访问策略 v2（v0.9，可选）
+#### HTTP 访问策略 v2（v0.9，可选）
 
 在 `[access.tunnels."http:..."/"https:..."]` 上新增字段（仅 HTTP/HTTPS **终结**生效；`https` 透传 `tls_terminate=false` 配置这些字段会在隧道注册时被拒绝，access reload 后既有透传隧道命中 HTTP-only 策略时路由 fail-closed 并告警）：
 
@@ -220,7 +240,7 @@ require_share = true                    # 需要有效分享链接会话（需�
 - 拒绝请求写 `access.denied` 审计（reason=`ip|method|rate_limit|basic_auth|share`），指标 `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`，并在 Inspector 开启时记录事件。
 - **可信代理与真实访客 IP**（`[access] trusted_proxies`，随 access 配置热更新）：仅当 TCP 对端 IP 属于 `trusted_proxies` 时，从请求 `X-Forwarded-For` 自右向左跳过可信代理取第一个非可信地址作为有效访客 IP；缺失/非法时回退对端 IP。有效访客 IP 用于 IP CIDR allow/deny、请求令牌桶、分享兑换失败限速与审计/事件、Inspector `client_ip`，并作为 `X-Forwarded-For`/`X-Real-IP` 注入上游（访客自带转发头始终剥离）。直连访客伪造的 XFF 不生效；HTTPS 透传（`tls_terminate=false`）无法读取 HTTP 头，仍按对端 IP 处理（不要在其前放置需要识别真实客户端 IP 的代理）。
 
-### 临时分享链接与访客会话（v0.9，可选，默认关闭）
+#### 临时分享链接与访客会话（v0.9，可选，默认关闭）
 
 ```toml
 [share]
@@ -249,7 +269,7 @@ public_https_port = 8443                # v0.10 可选：链接中展示的公�
 - 管理 API：`GET /api/v1/shares`（返回 `{enabled, shares}`，无 token/哈希；viewer 可读）、`POST /api/v1/shares`（admin，body `{tunnel,label?,path_prefix?,ttl_secs,max_uses?}`，返回 `{share,url}`，url 仅此一次）、`POST /api/v1/shares/{id}/revoke`（admin）；viewer 写操作 403，未启用返回 501。审计 `share.create`/`share.revoke`/`share.redeem`（不记录 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。面板 **Shares** 页支持创建/复制一次性链接/列表/撤销。
 - 会话 Cookie 校验绑定分享 id 与隧道键；撤销/过期/注册表重载移除后立即失效；会话只存内存，不写盘。
 
-### HTTP 请求观测 Inspector（v0.9，可选，默认关闭）
+#### HTTP 请求观测 Inspector（v0.9，可选，默认关闭）
 
 ```toml
 [inspector]
@@ -266,7 +286,7 @@ strip_query = true        # 默认剥离 query string，仅记录 path
 - 状态/指标：`/api/v1/system.inspector`（enabled/max_events/stored_events/evicted_total）与 System 页「请求观测 Inspector」卡片；Prometheus `intrax_http_requests_total{tunnel,status_class}`、`intrax_http_rate_limited_total{tunnel}`、`intrax_inspector_enabled`、`intrax_inspector_stored_events`、`intrax_inspector_events_evicted_total`；OTLP 同步导出 `intrax.inspector.*`/`intrax.http.*`/`intrax.share.*` 指标与 `flow.relay` `request_id` 属性。面板 **Inspector** 页支持过滤/搜索/暂停刷新/详情 Sheet（脱敏 Header、字节、耗时、request_id）与 admin 清空。
 - 安全提示：Inspector 事件可能包含 URL path 与客户端 IP；生产环境请限制面板访问并仅在需要时开启。分享 token 仅出现在兑换 URL 中，Inspector 对 `/.well-known/intrax/share/`（含 `<tunnel-prefix>` 下的相对保留路径）统一记录为 `<redacted>`，OIDC 保留路径同理，不会把 token/code/state 写入事件/日志/指标。
 
-### 完整 HTTP/1.1 终结代理、路径/通配符路由与 Header 策略（v0.10，默认生效于终结路径）
+#### 完整 HTTP/1.1 终结代理、路径/通配符路由与 Header 策略（v0.10，默认生效于终结路径）
 
 HTTP `http_port` 与 HTTPS 终结（`https_port`，需 `tls_terminate=true` 或 ACME）由统一代理处理：
 
@@ -291,7 +311,7 @@ HTTP `http_port` 与 HTTPS 终结（`https_port`，需 `tls_terminate=true` 或 
 - **限制与性能**：不支持 HTTP/2/gRPC 终结、上游连接复用或并发请求体流式与早期响应（`Expect` 除外）；请求体按顺序流式发送后读取响应。所有 HTTP/HTTPS 终结请求走用户态逐请求转发（不参与 splice 快路径），启用配额/限速对 egress 仍生效；Inspector 逐请求记录状态、字节、延迟与脱敏 Header。
 - **错误**：入站非法请求 400/417/501/505 并关闭；建流/响应头解析/写上游失败返回 502 并关闭；响应已开始后出错直接关闭连接并在 Inspector 记录 error。
 
-### 访客 OIDC/SSO 认证（v0.10，可选，默认关闭）
+#### 访客 OIDC/SSO 认证（v0.10，可选，默认关闭）
 
 ```toml
 [oidc]
@@ -324,7 +344,7 @@ require_oidc = true                           # 需 oidc.enabled=true；支持�
 - 面板/API/观测：`/api/v1/system.oidc` 返回 `{enabled,issuer_url,client_id,client_secret_configured,scopes,allowed_emails,allowed_domains,allowed_groups,groups_claim,active_sessions,max_sessions,session_ttl_secs,cookie_secure}`（不返回 secret）；System 页「访客 OIDC/SSO」卡片；Prometheus `intrax_oidc_enabled`、`intrax_oidc_sessions_active`、`intrax_oidc_logins_total{result="ok|denied|error|rate_limited"}` 并同步 OTLP `intrax.oidc.*`；审计 `oidc.login`（ok/denied，detail 含 client_ip/email/sub 或 reason，不含 token/code/secret）、`oidc.logout`、`oidc.metadata_error`（Discovery/JWKS/Token 拉取失败，同时触发告警）。会话仅存内存，重启后需重新登录；不请求 refresh token，会话有效期仅由 `session_ttl_secs` 控制（不随 ID Token exp 自动失效）；仅支持单 IdP；不实现 RP-initiated end_session 跳转。
 - 部署提示：在 IdP 为每个访问主机/路径登记回调地址 `<scheme>://<tunnel-host><tunnel-prefix>/.well-known/intrax/oidc/callback`（路径前缀隧道含前缀，如 `https://app.example.com/docs/.well-known/intrax/oidc/callback`；通配符隧道需登记通配符/对应子域回调）；`issuer_url` 使用 HTTPS（`http://` 仅允许 loopback 用于本地测试）；`client_secret_env` 仅存环境变量名，避免把密钥写入配置文件/仓库；公共 PKCE 客户端可不配 secret。
 
-### HTTP/2/gRPC 终结（v0.11）
+#### HTTP/2/gRPC 终结（v0.11）
 
 ```toml
 [http2]
@@ -373,7 +393,7 @@ drain_timeout_secs = 5       # 0..=60
 
 - 已知限制：不支持 HTTP/3；HTTP/1.1 访客普通请求访问 `upstream_http2=true` 隧道仍走 HTTP/1.1 上游（WebSocket Upgrade 例外，见下）。
 
-### HTTP/3 终结（v0.13，默认关闭）
+#### HTTP/3 终结（v0.13，默认关闭）
 
 `[http3]` 在 HTTPS 终结端口上同时提供 QUIC/UDP 的 HTTP/3（TLS 1.3 only、ALPN `h3`、无客户端证书、无 0-RTT）。默认 `enabled=false`；启用时要求已配置 `https_port` 且 `http3.port == https_port`（同一数字端口的 TCP 与 UDP）。
 
@@ -400,7 +420,7 @@ advertise_alt_svc = true       # 监听成功时对 HTTPS h1/h2 响应广告 Alt
 - 负载/基准：`intrax-bench target --proto h3 --cert server.crt --key server.key --port P --body-size N` 与 `intrax-bench load --workload h3 --host 127.0.0.1 --port P --sni localhost --ca ca.crt --streams-per-conn 8 --body-size N`；经 intrax 服务端测量可用 `python3 scripts/bench-run.py --bin-dir target/release --workload h3 --seconds 15 --warmup 5 --streams-per-conn 8 --body-size 1048576`（自动启用 `[http3]`；仅短基准参考，不恢复 v0.12 M1 长测/默认值决策）。
 - 指标：Prometheus `intrax_http3_enabled`、`intrax_http3_connections_active`、`intrax_http3_connections_total{result="accepted|closed|rejected|handshake_failed"}`、`intrax_http3_streams_active`（HTTP 请求计数继续复用 `intrax_http_requests_total`）；OTLP `intrax.http3.*`；`/api/v1/system.http3` 与 System 页「HTTP/3」卡片展示状态与计数；Inspector 记录 `protocol="h3"`。
 
-### h2 WebSocket（RFC 8441，v0.12 M4.3）
+#### h2 WebSocket（RFC 8441，v0.12 M4.3）
 
 ```toml
 [http2]
@@ -415,7 +435,7 @@ websocket_idle_timeout_secs = 3600   # 10..=86400：升级后的流空闲超时
   - 访客 HTTP/1.1 → h2 上游（`upstream_http2=true`）：把 `Upgrade: websocket` 翻译为 Extended CONNECT；成功后向访客返回 `101 Switching Protocols`，`Sec-WebSocket-Accept` 按访客 key 计算并透传上游选定子协议/扩展。
 - 升级后双向字节流（h2 DATA / 原始字节）；WebSocket 连接不进入上游连接池；空闲超时后关闭；RST_STREAM/断开时释放上游流与 flow。指标 `intrax_websocket_streams_active`、`intrax_websocket_streams_total{tunnel,visitor,h2_upstream,result}`；Inspector 记录 `method=CONNECT`（h2）、`protocol=h2|h2c`、`upgrade=websocket`。
 
-### CONNECT 隧道（固定目标，v0.12 M4.4）
+#### CONNECT 隧道（固定目标，v0.12 M4.4）
 
 ```toml
 [http2]
@@ -432,7 +452,7 @@ connect_hosts = ["ssh.example.com", "*.svc.example.com"] # 精确或 *. 通配�
 
 - v0.12 LB 观测与探测补强：`[lb] health_success_threshold`（默认 1，1..=10，连续成功达标才恢复）；`[lb.tunnels."<key>"]` 可配 `health_http_version`（`auto`/`http1`/`h2`）、`health_scheme`（`http`/`https`，复用访问规则 `upstream_ca_cert_path`/`upstream_sni`）、`health_host`、`health_method`（`GET`/`HEAD`）、`health_grpc_service`（gRPC Health/Check，需 h2，期望 `grpc-status: 0`）。OTLP 增加 `intrax.lb.*` 指标（members/members_healthy/health_checks_total/selections_total/health_transitions_total），Prometheus 增加 `intrax_lb_health_transitions_total`、`intrax_lb_probe_duration_seconds` 直方图；成员视图含 `last_probe_latency_ms`。`[alerts] lb_transitions`（默认 true）与 `lb_min_interval_secs`（默认 60）控制 `lb.member_unhealthy`/`lb.member_recovered`/`lb.no_healthy_member` 告警；`GET /api/v1/lb/events?limit=` 返回最近 200 条健康转换事件。
 
-### 隧道分组与健康检查（v0.11，协议 v1.4）
+#### 隧道分组与健康检查（v0.11，协议 v1.4）
 
 ```toml
 [lb]
@@ -454,7 +474,7 @@ health_expected_status_max = 299
 - `health_interval_secs>0` 时后台主动探测：TCP 建流探测（v0.11.3 起客户端在本地拨号成功后才打开数据流，后端拒绝连接或不可达均判失败；v0.11.2 及更早客户端先开流后拨号，探测可能把不可达后端判为健康）、HTTP/HTTPS `health_path` 探测（GET HTTP/1.1，校验状态区间，不读取正文；本地服务仅支持 h2c 时请用 TCP 建流/仅被动），探测 flow 绕过策略/配额/限速/账本/Inspector/连接指标。状态转换写审计 `lb.member_unhealthy`/`lb.member_recovered`；成员加入/离开写 `lb.member_join`/`lb.member_leave`；指标 `intrax_lb_members{key}`、`intrax_lb_members_healthy{key}`、`intrax_lb_health_checks_total{key,result}`、`intrax_lb_selections_total{key,member_result}`。
 - 面板 `/api/v1/tunnels` 返回 `group`/`member_count`/`healthy_members`/`members`（含 owner/client_id/active_flows/health）；Tunnels 页显示 group 徽标与健康摘要，点击成员摘要打开 Sheet 查看健康/最近错误/活跃流。
 
-### ACME DNS-01 与通配符证书（v0.11/v0.12）
+#### ACME DNS-01 与通配符证书（v0.11/v0.12）
 
 ```toml
 [acme]
@@ -481,7 +501,7 @@ zone = "example.com"
 - 所有 provider 在 present 成功后等待 `dns_propagation_secs` 再触发验证；hook 非零退出/超时/不可执行、内置 provider 鉴权/API 错误/超时在签发前/失败审计中明确报告，不影响现有证书；续期/热替换/账本/指标沿用 v0.8。
 - 观测：`/api/v1/system.acme` 新增 `challenge`/`dns_hook_configured`/`dns_provider`；Prometheus `intrax_acme_dns_operations_total{provider,result}`；审计 `acme.dns_present`/`acme.dns_cleanup`（记录 provider/domain/dns_name/结果，不含凭据与 TXT 值）。`--check-files` 对内置 provider 在缺少环境变量时输出警告。
 
-#### ACME DNS-01 RFC 2136 provider（v0.13）
+##### ACME DNS-01 RFC 2136 provider（v0.13）
 
 ```toml
 [acme]
@@ -508,7 +528,7 @@ ttl = 60                          # 1..=86400
 - 缺少 `tsig_secret_env` 指定环境变量时，签发前报清晰错误（仅变量名），`config validate --check-files` 输出 warning；`[acme.dns.rfc2136]` 仅在 `dns_provider="rfc2136"` 时允许。v0.13.1 起 UPDATE 记录名必须位于配置的 `[acme.dns] zone` 之下，越界记录在发网络包前明确报错；请求 ID 使用系统随机数。
 - 状态/Prometheus/审计沿用：`/api/v1/system.acme` 的 `dns_provider`、`intrax_acme_dns_operations_total{provider="rfc2136",result}`、`acme.dns_present`/`acme.dns_cleanup`。真实 BIND/Windows DNS 服务器验收本次未执行，仅通过本地 mock UDP RFC 2136/TSIG 服务器验证。
 
-### Inspector 实时流、服务端导出与 Trace Context（v0.11）
+#### Inspector 实时流、服务端导出与 Trace Context（v0.11）
 
 - `GET /api/v1/inspector/stream`：SSE 实时流（viewer 可读；未启用 501；并发上限 32 超限 503）。支持与 events 相同过滤参数、`Last-Event-ID` 头或 `last_event_id` query 断线续传；仅推送已完成事件（`id: <id>\nevent: request\ndata: <json>\n\n`），15 秒发送 `: keepalive`，慢客户端 lagged 发送 `event: resync`。前端 Inspector 页「实时流」开关使用 `fetch` + `ReadableStream`（Authorization 头）解析 SSE，`resync` 自动重新拉取列表。
 - `GET /api/v1/inspector/export?format=csv|jsonl`：导出有界缓冲中匹配的事件（过滤参数同 events；`limit` 1..=5000 默认 1000，按 id 升序；CSV 列包含 UI 导出列 + `protocol`/`trace_id`/`error`；`Content-Disposition` 附件文件名 `intrax-inspector-<ts>.<ext>`），不返回正文。
@@ -518,7 +538,7 @@ ttl = 60                          # 1..=86400
   - `generate`：有合法父上下文按 propagate 处理，否则生成新 trace-id/span-id 并设 sampled(`01`) 注入，同时剥离访客非法 trace 头。
   - HTTP/1.1 与 h2 统一生效；Inspector 事件记录 `trace_id` 并支持过滤；`flow.relay` OTel span 使用该 trace-id。
 
-### 配置校验 CLI（v0.11）
+#### 配置校验 CLI（v0.11）
 
 ```bash
 intrax-server config validate --config server.toml [--check-files]
@@ -528,7 +548,7 @@ intrax-client config validate --config client.toml [--check-files]
 - 严格解析 + `ServerConfig/ClientConfig::validate`，成功输出 `ok`，失败输出原因并以非 0 退出；不启动监听、不联网、不写配置、不输出 token/secret。
 - `--check-files` 检查证书/私钥/CA 可读与可解析、过期/临期警告、私钥权限非 0600 警告；`[acme]` 启用时检查 `storage_dir` 与（dns-01）`dns_hook` 可执行性（内置 dns_provider 检查所需环境变量是否设置）；不创建文件或目录。
 
-### 数据面多路复用（v0.7，可选，默认关闭）
+#### 数据面多路复用（v0.7，可选，默认关闭）
 
 TCP 传输下可在两端同时配置（两端均为 `auto`、协商协议 v1.3 且双方支持 `EXT_DATA_MUX` 才启用）：
 
@@ -548,7 +568,7 @@ data_mux_streams = 512      # 单连接最大流数，1..=4096（协商取双方
   `intrax_mux_streams_total`、`intrax_mux_fallbacks_total`；`/api/v1/system` 与 System 页展示 mux 配置和计数。
 - 服务端 `data_mux*` 变更需重启（reload warnings 提示）；客户端 `data_mux*` 可随 SIGHUP 热更新并在重连后生效。首版 mux 数据连接走用户态 TLS。
 
-### 主动告警（v0.6，可选，默认关闭）
+#### 主动告警（v0.6，可选，默认关闭）
 
 ```toml
 [alerts]
@@ -571,7 +591,7 @@ cert_warn_days = 30
 - Prometheus 输出 `intrax_alerts_sent_total{event,result="ok|error|skipped|dropped"}` 与 `intrax_alerts_queue_depth`。
 - 支持热更新 `[alerts]`（面板 reload/SIGHUP）；失败仅记录告警/日志。
 
-#### 告警 Webhook HMAC 签名（v0.13）
+##### 告警 Webhook HMAC 签名（v0.13）
 
 配置 `[alerts] webhook_secret_env = "INTRAX_ALERT_WEBHOOK_SECRET"`（环境变量名，非密钥本身）后，webhook 投递追加：
 
@@ -597,7 +617,7 @@ mac.Write(rawBody)
 expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 ```
 
-### ACME 自动证书（v0.8，可选，默认关闭）
+#### ACME 自动证书（v0.8，可选，默认关闭）
 
 ```toml
 [acme]
@@ -622,7 +642,7 @@ timeout_secs = 120                  # 单次 ACME 下单/挑战/签发超时（1
 - External Account Binding：ZeroSSL/Google Trust Services 等要求 EAB 的 ACME 目录可配置 `eab_kid` 与环境变量名 `eab_hmac_env`（环境变量值为 base64url 或标准 base64 编码的 HMAC 密钥，建议通过权限受限的 env 文件提供，不要把密钥写入 `server.toml`）。EAB 仅在新账号创建时发送 `externalAccountBinding`；已有 `account.json` 时按既有账号恢复，无需保留该环境变量。
 - `[acme]` 配置变更需重启；证书自动续期本身通过既有热轮换生效。
 
-### OpenTelemetry 导出（v0.8，可选，默认关闭）
+#### OpenTelemetry 导出（v0.8，可选，默认关闭）
 
 ```toml
 [telemetry]
@@ -655,7 +675,7 @@ intrax-server server.toml
 #   2026-... INFO intrax-dashboard listening on http://127.0.0.1:7500   （如启用面板）
 ```
 
-后台方式：systemd 或 pm2，见 [README 第 5 节](../README.md#5-linux-部署要点)。
+后台方式：systemd 或 pm2，见 [README Linux 部署](../README.md#6-linux-部署)。
 
 ### 2.3 验证
 
@@ -691,7 +711,7 @@ cp packaging/client.toml.example client.toml
 ```
 
 完整字段见 [client.toml.example](../packaging/client.toml.example) 或
-[README 第 4 节](../README.md#4-客户端配置与端口转发clienttoml)。
+[README 配置参考](../README.md#5-配置参考)。
 
 最小可用：
 
@@ -968,7 +988,7 @@ curl -s -H "Authorization: Bearer <token>" \
 
 | 故障现象 | 排查 |
 |----------|------|
-| 从源码构建失败 | 确认 Rust ≥ 1.88 且可用的 C 编译器（`ring`）；需要构建面板时确认 Node/npm 或 Vite+ 可用（见 README 第 1、7 节） |
+| 从源码构建失败 | 确认 Rust ≥ 1.88 且可用的 C 编译器（`ring`）；需要构建面板时确认 Node/npm 或 Vite+ 可用（见 [README 快速开始](../README.md#4-快速开始) 与 [README Web 面板](../README.md#7-web-面板)） |
 | 客户端一直重连 | 服务端 `control_port` 可达？token 一致？证书/CA 正确？ |
 | 新客户端报接管超时（code=9） | 旧会话被其他设备占用/清理慢；确认 `client_id` 唯一并稍后重试（旧会话清理通常 <5s） |
 | 客户端计量每次重连分段 | 未配置 `client_id`：在 `client.toml` 设置稳定 `client_id` 并重启客户端 |

@@ -1,10 +1,11 @@
 # intrax 线路协议参考
 
-> 注（v0.13）：当前线协议仍为 v1.4；HTTP/3 访客终结（QUIC/h3）、ACME RFC 2136 DNS-01 与告警 webhook 签名为服务端本地/HTTP 层能力，未新增帧类型、TLV 或能力位，旧客户端/服务端兼容。
+> 当前版本（v0.15.x）：控制/数据线路协议仍为 **v1.4**，未新增帧类型、TLV 或能力位。
+> - v0.15 客户端零信任接入/证书轮换使用独立 TLS 1.3 TCP 监听、ALPN `intrax-enroll` 与单请求/响应 JSON，不属于本文控制/数据面帧协议（不改变控制面协商）。
+> - HTTP/3 访客终结（QUIC/h3）、HTTP/2/h2c、上游 TLS/连接池、ACME DNS-01、OIDC、分享、Inspector、告警签名等均为服务端本地或 HTTP 层能力，线协议仍 v1.4。
+> - `FlowClosed` 复用既有消息类型（由 `HelloResponse.server_version >= 0.12.0` 门控）；旧客户端/旧服务端按 `v1.4` 协商规则保持兼容。
 
 本文件描述 intrax 控制面/数据面的线路格式。实现以 `crates/intrax-core` 为准。
-
-> **v0.12.0**：线路格式与协议版本无变更（仍为协议 v1.4，无新增 TLV/能力位）。`FlowClosed` 复用既有消息类型，仅由 `HelloResponse.server_version >= 0.12.0` 门控；上游 TLS、上游连接池、h2 WebSocket（RFC 8441）、CONNECT 隧道、ACME DNS-01 provider 与 LB 观测扩展均为服务端本地/HTTP 层能力。
 
 ## 1. 帧
 
@@ -85,6 +86,7 @@
 - 逐流数据连接：`intrax-data`
 - 访客 HTTPS 终结（v0.11）：`h2`、`http/1.1`（`[http2] enabled=false` 时仅 `http/1.1`）；HTTP 明文 h2c 使用 prior knowledge 前言（默认关闭）
 - 数据面多路复用连接（协议 v1.3）：`intrax-mux`
+- 客户端注册/续期独立监听（v0.15）：`intrax-enroll`（仅 TLS 1.3，单请求/响应 JSON，非控制/数据面连接）
 
 TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 校验客户端证书）。
 
