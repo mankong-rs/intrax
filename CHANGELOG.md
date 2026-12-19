@@ -2,6 +2,20 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.13.2（2026-12-19）
+
+v0.13.x 补丁完善（协议仍 v1.4；配置结构/默认值不变，`[http3] enabled=false`、`data_mux`/`[linux]`/`upstream_pool` 默认仍 `off`）：
+
+- **HTTP/3 优雅关闭末包交付修复**：在途请求全部完成（或收到对端关闭）后，先等待最多 500ms（`H3_CLOSE_FLUSH_GRACE`）再发送 QUIC `CONNECTION_CLOSE`；超时强制中止在途请求时仍立即关闭。修复 quinn `Connection::close` 立即关闭可能丢弃已入队但未交付客户端的末段响应（客户端偶发 `Remote(ApplicationClose(0x0))` 而收不到响应）。
+- **HTTP/3 请求头数量边界对齐**：`parse_h3_request` 允许 99 个请求头 + 综合 Host（共 100 段），第 100 个请求头返回 431，与 HTTP/2 上限一致（修正此前少 1 个头的边界偏差）。
+- **Alt-Svc 注入补齐**：HTTP/2 WebSocket（RFC 8441 Extended CONNECT）200 响应经 `h2_ws_response_headers` 同样应用 `apply_alt_svc_header`（尊重已有 `Alt-Svc`、`remove_response_headers` 与 `set_response_headers`），并新增 `alt_svc_injection_respects_existing_remove_and_policy` 单测覆盖 h2 响应头与 h1 `rewrite_response_head`。
+- **测试与验证**：
+  - 新增 `h3_graceful_shutdown_completes_inflight_request` e2e：请求已转发到慢后端（400ms）时触发 shutdown，验证在途响应 200/body 完整送达后关闭、监听停止且 `active_streams` 归零；
+  - 新增 `h3_oidc_full_login_callback_session_spoof_and_logout` e2e + `tests/support/mock_idp.rs`（EdDSA JWT/PKCE/Discovery/JWKS/Token）：h3 上完整 OIDC 重定向、登录、回调 302+Cookie、会话访问、伪造身份头剥离、state 重放 400、登出、Inspector 脱敏；
+  - 新增 `parse_h3_accepts_99_headers_and_rejects_100` 单测；
+  - **ARM64 Debian 13 实机 VM 验证**：同步源码与 `web/dist`（含 `.intrax-inputs`）后执行 fmt/clippy/workspace tests 通过（**542 passed，0 failed，2 ignored**；含 VM 内核 kTLS/io_uring 平台测试；详见 v0.13.2 验证记录）。
+- **未改变/未执行**：M1 完整性能矩阵/30 分钟 soak/默认值决策继续挂起；真实 DNS 服务商、真实 RFC2136/BIND/Windows DNS 验收未执行；本地 `curl` 无 HTTP/3 支持，`curl --http3` 不适用。
+
 ## v0.13.1（2026-12-19）
 
 v0.13.0 发布后的补丁完善（协议仍 v1.4；配置默认值不变，`[http3] enabled=false`、`data_mux`/`[linux]`/`upstream_pool` 默认仍 `off`）：

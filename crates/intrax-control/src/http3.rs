@@ -30,6 +30,9 @@ use crate::server::ServerCore;
 pub const H3_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 优雅关闭时等待在途请求的上限。
 pub const H3_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// 在途请求完成（或收到对端关闭）后、发送 CONNECTION_CLOSE 前留给末包发送/交付的窗口。
+/// quinn `Connection::close` 会立即发送 CONNECTION_CLOSE，对端可能丢弃尚未交付应用的末段响应数据。
+const H3_CLOSE_FLUSH_GRACE: Duration = Duration::from_millis(500);
 /// Alt-Svc 缓存时间（24h）。
 pub const H3_ALTSVC_MA: u64 = 86_400;
 
@@ -485,8 +488,13 @@ async fn handle_connection(
   {
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    conn.close(quinn::VarInt::from_u32(0), b"shutdown");
+  } else {
+    // 在途请求均已结束：等待对端主动关闭或短暂 flush 窗口后再发 CONNECTION_CLOSE，
+    // 避免末段响应数据与 CONNECTION_CLOSE 竞争导致客户端丢弃已入队响应。
+    let _ = tokio::time::timeout(H3_CLOSE_FLUSH_GRACE, conn.closed()).await;
+    conn.close(quinn::VarInt::from_u32(0), b"shutdown");
   }
-  conn.close(quinn::VarInt::from_u32(0), b"shutdown");
   drop(_conn_guard);
   drop(permit);
 }
@@ -540,7 +548,7 @@ pub(crate) fn parse_h3_request(
     Some((p, q)) => (p.to_string(), Some(q.to_string())),
     None => (target.clone(), None),
   };
-  if request.headers().len() + 1 >= MAX_H3_REQ_HEADERS {
+  if request.headers().len() + 1 > MAX_H3_REQ_HEADERS {
     return Err((431, "request headers too large"));
   }
   let mut headers: Vec<(String, String)> = vec![("Host".to_string(), authority.clone())];
@@ -759,6 +767,27 @@ mod tests {
     r.headers_mut()
       .insert("host", HeaderValue::from_static("other.example.com"));
     assert_eq!(parse_h3_request(r).unwrap_err().0, 400);
+  }
+
+  #[test]
+  fn parse_h3_accepts_99_headers_and_rejects_100() {
+    let mut ok = req("GET", "https://app.example.com/hello");
+    for i in 0..98 {
+      ok.headers_mut().insert(
+        format!("x-h-{i}").parse::<http::HeaderName>().unwrap(),
+        HeaderValue::from_static("v"),
+      );
+    }
+    // 1 (x-test) + 98 = 99 个请求头 + Host = 100 段，允许（与 h2 一致）。
+    assert!(parse_h3_request(ok).is_ok());
+    let mut bad = req("GET", "https://app.example.com/hello");
+    for i in 0..99 {
+      bad.headers_mut().insert(
+        format!("x-h-{i}").parse::<http::HeaderName>().unwrap(),
+        HeaderValue::from_static("v"),
+      );
+    }
+    assert_eq!(parse_h3_request(bad).unwrap_err().0, 431);
   }
 
   #[test]

@@ -26,7 +26,9 @@ use intrax_core::config::{TunnelAccessRule, UpstreamScheme};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
 use crate::http::ForwardPlan;
-use crate::http_proxy::{ParsedRequest, RequestBody, ResponseHead, transform_response_headers};
+use crate::http_proxy::{
+  ParsedRequest, RequestBody, ResponseHead, apply_alt_svc_header, transform_response_headers,
+};
 use crate::server::ServerCore;
 use crate::upstream::UpstreamIo as _;
 use crate::upstream_pool::{AcquireError, H1Lease, H2Lease};
@@ -379,7 +381,9 @@ fn h2_ws_response_headers(
     reason: String::new(),
     headers: selected,
   };
-  transform_response_headers(&head, plan.request_id.as_deref(), &plan.rule)
+  let mut out = transform_response_headers(&head, plan.request_id.as_deref(), &plan.rule);
+  apply_alt_svc_header(&mut out, &plan.rule, plan.alt_svc.as_deref());
+  out
 }
 
 /// h2 流适配为 AsyncRead/AsyncWrite（DATA 载荷双向转发；写侧遵循 h2 流控）。

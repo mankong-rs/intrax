@@ -2131,4 +2131,47 @@ mod tests {
     assert!(!out.contains("Keep-Alive"));
     assert!(!out.contains("Upgrade"));
   }
+  #[test]
+  fn alt_svc_injection_respects_existing_remove_and_policy() {
+    let val = "h3=\":8443\"; ma=86400";
+    let mut headers = Vec::new();
+    apply_alt_svc_header(&mut headers, &TunnelAccessRule::default(), Some(val));
+    assert_eq!(headers, vec![("Alt-Svc".to_string(), val.to_string())]);
+    // 已有 Alt-Svc 不覆盖
+    let mut existing = vec![("alt-svc".to_string(), "h2=\":9443\"".to_string())];
+    apply_alt_svc_header(&mut existing, &TunnelAccessRule::default(), Some(val));
+    assert_eq!(existing.len(), 1);
+    assert_eq!(existing[0].1, "h2=\":9443\"");
+    // remove_response_headers 含 alt-svc 抑制注入
+    let rule = TunnelAccessRule {
+      remove_response_headers: vec!["Alt-Svc".into()],
+      ..Default::default()
+    };
+    let mut removed = Vec::new();
+    apply_alt_svc_header(&mut removed, &rule, Some(val));
+    assert!(removed.is_empty());
+    // rewrite_response_head 同理
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let (head, _) = parse_response_head(raw, false).unwrap();
+    let out = String::from_utf8(rewrite_response_head(
+      &head,
+      None,
+      &TunnelAccessRule::default(),
+      true,
+      false,
+      Some(val),
+    ))
+    .unwrap();
+    assert!(out.contains("Alt-Svc: h3=\":8443\"; ma=86400\r\n"), "{out}");
+    let out = String::from_utf8(rewrite_response_head(
+      &head,
+      None,
+      &rule,
+      true,
+      false,
+      Some(val),
+    ))
+    .unwrap();
+    assert!(!out.to_ascii_lowercase().contains("alt-svc"), "{out}");
+  }
 }

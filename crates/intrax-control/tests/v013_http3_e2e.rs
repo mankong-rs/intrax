@@ -23,6 +23,9 @@ use intrax_io::tcp::{TcpAcceptor, TcpDialer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "support/mod.rs"]
+mod support;
+
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -173,6 +176,10 @@ async fn spawn_h1_backend() -> H1Backend {
           "/not-modified" => "HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\n\r\n".to_string(),
           "/trailers" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-backend-trailer\r\n\r\n5\r\nhello\r\n0\r\nx-backend-trailer: t1\r\n\r\n".to_string(),
           "/existing-altsvc" => "HTTP/1.1 200 OK\r\nAlt-Svc: h2=\":9443\"\r\nContent-Length: 2\r\n\r\nok".to_string(),
+          "/slow" => {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow".to_string()
+          }
           "/echo" => {
             let len = body.len();
             if method_is_head {
@@ -1891,4 +1898,355 @@ async fn h3_client_reset_cancels_inflight_request_and_connection_stays_usable() 
 
   conn.close(quinn::VarInt::from_u32(0), b"done");
   drive.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_graceful_shutdown_completes_inflight_request() {
+  let backend = spawn_h1_backend().await;
+  let certs = generate_test_certs();
+  let dir = temp_dir("h3-drain");
+  let (https_cert, https_key) = write_cert_files(&dir, &certs);
+  let port = alloc_port();
+  let server_tls = server_tls_config(&certs).unwrap();
+  let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
+    .await
+    .unwrap();
+  let cfg = ServerConfig {
+    token: "v0132".into(),
+    https_port: Some(port),
+    https_cert_path: https_cert,
+    https_key_path: https_key,
+    http3: Http3Config {
+      enabled: true,
+      port,
+      ..Default::default()
+    },
+    access: rule(TunnelAccessRule::default()),
+    ..ServerConfig::default()
+  };
+  let dialer = TcpDialer {
+    server_addr: ctrl_addr,
+    control_config: client_tls_config(&certs, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
+  };
+  let client_cfg = ClientConfig {
+    token: "v0132".into(),
+    client_cert_path: "c.pem".into(),
+    client_key_path: "k.pem".into(),
+    ca_cert_path: "ca.pem".into(),
+    transport: Transport::Tcp,
+    tunnels: vec![https_tunnel("localhost", backend.port)],
+    ..Default::default()
+  };
+  let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+  let server = Server::new(cfg);
+  let core = server.core_handle();
+  let state = core.http3_state();
+  let server_task = tokio::spawn(async move {
+    server
+      .run_with_shutdown(Box::new(c_acc), Box::new(d_acc), shutdown_rx)
+      .await
+  });
+  tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
+  for _ in 0..400 {
+    if !core.tunnels().await.is_empty() && state.is_listening() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(state.is_listening());
+  let (mut driver, mut send_request, _endpoint, _conn) = open_h3_connection(port, &certs).await;
+  let drive = tokio::spawn(async move {
+    let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+  });
+  let req = http::Request::builder()
+    .method("GET")
+    .uri("https://localhost/slow")
+    .body(())
+    .unwrap();
+  let mut stream = send_request.send_request(req).await.unwrap();
+  stream.finish().await.unwrap();
+  // 等请求真正转发到上游后端（后端已记录请求并进入 400ms 延迟），再触发优雅关闭。
+  let mut inflight = false;
+  for _ in 0..200 {
+    let forwarded = backend
+      .records
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|(head, _)| head.starts_with("GET /slow "));
+    if forwarded && state.status().active_streams >= 1 {
+      inflight = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(
+    inflight,
+    "expected in-flight h3 request forwarded to backend"
+  );
+  shutdown_tx.send(true).unwrap();
+  let resp = tokio::time::timeout(Duration::from_secs(3), stream.recv_response())
+    .await
+    .expect("graceful drain did not deliver response in time")
+    .unwrap();
+  assert_eq!(resp.status().as_u16(), 200);
+  let mut body = Vec::new();
+  while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+    let len = chunk.remaining();
+    body.extend_from_slice(&chunk.copy_to_bytes(len));
+  }
+  assert_eq!(body, b"slow");
+  let res = tokio::time::timeout(Duration::from_secs(8), server_task)
+    .await
+    .expect("server shutdown timed out")
+    .unwrap();
+  assert!(res.is_ok(), "server run error: {res:?}");
+  for _ in 0..300 {
+    if !state.is_listening() && state.status().active_streams == 0 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(!state.is_listening());
+  assert_eq!(state.status().active_streams, 0);
+  drive.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_oidc_full_login_callback_session_spoof_and_logout() {
+  let backend = spawn_h1_backend().await;
+  let idp = support::mock_idp::MockIdp::start().await;
+  let env_name = format!("INTRAX_TEST_H3_OIDC_SECRET_{}", std::process::id());
+  unsafe {
+    std::env::set_var(&env_name, "s3cret");
+  }
+  let ts = spawn_server_with(
+    vec![https_tunnel("localhost", backend.port)],
+    rule(TunnelAccessRule {
+      require_oidc: true,
+      ..Default::default()
+    }),
+    Http3Config {
+      enabled: true,
+      ..Default::default()
+    },
+    None,
+    InspectorConfig {
+      enabled: true,
+      max_events: 100,
+      capture_headers: true,
+      strip_query: true,
+    },
+    |cfg| {
+      cfg.oidc.enabled = true;
+      cfg.oidc.issuer_url = idp.issuer().to_string();
+      cfg.oidc.client_id = "client-1".into();
+      cfg.oidc.client_secret_env = Some(env_name.clone());
+      cfg.oidc.scopes = vec!["openid".into(), "email".into()];
+      cfg.oidc.allowed_domains = vec!["example.com".into()];
+      cfg.oidc.allowed_groups = vec!["devs".into()];
+      cfg.oidc.session_ttl_secs = 600;
+      cfg.oidc.max_sessions = 100;
+    },
+  )
+  .await;
+  let r = h3_exchange(ts.https_port, &ts.certs, "GET", "/hello", &[], &[], &[]).await;
+  assert_eq!(r.status, 302);
+  let login_loc = r.header("location").unwrap();
+  assert_eq!(login_loc, "/.well-known/intrax/oidc/login?next=%2Fhello");
+  assert!(
+    r.header("cache-control")
+      .is_some_and(|v| v.contains("no-store"))
+  );
+  let login = h3_exchange(ts.https_port, &ts.certs, "GET", &login_loc, &[], &[], &[]).await;
+  assert_eq!(login.status, 302, "headers={:?}", login.headers);
+  let auth_url = login.header("location").unwrap();
+  assert!(
+    auth_url.starts_with(&format!("{}/authorize?", idp.issuer())),
+    "auth_url={auth_url}"
+  );
+  let query = auth_url.split_once('?').map(|(_, q)| q).unwrap();
+  let params = intrax_control::oidc::parse_query_map(Some(query));
+  assert_eq!(
+    params.get("response_type").map(String::as_str),
+    Some("code")
+  );
+  assert_eq!(
+    params.get("client_id").map(String::as_str),
+    Some("client-1")
+  );
+  assert_eq!(
+    params.get("redirect_uri").map(String::as_str),
+    Some("https://localhost/.well-known/intrax/oidc/callback")
+  );
+  assert_eq!(
+    params.get("code_challenge_method").map(String::as_str),
+    Some("S256")
+  );
+  assert_eq!(
+    params.get("scope").map(String::as_str),
+    Some("openid email")
+  );
+  let state = params.get("state").cloned().unwrap();
+  let nonce = params.get("nonce").cloned().unwrap();
+  let challenge = params.get("code_challenge").cloned().unwrap();
+  assert_eq!(challenge.len(), 43);
+  idp.set_login(challenge, nonce, "alice@example.com", &["devs"]);
+
+  let callback_path = format!("/.well-known/intrax/oidc/callback?code=test-code&state={state}");
+  let cb = h3_exchange(
+    ts.https_port,
+    &ts.certs,
+    "GET",
+    &callback_path,
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  assert_eq!(cb.status, 302, "headers={:?}", cb.headers);
+  assert_eq!(cb.header("location").as_deref(), Some("/hello"));
+  let set_cookie = cb.header("set-cookie").unwrap();
+  assert!(set_cookie.contains("HttpOnly"));
+  assert!(set_cookie.contains("SameSite=Lax"));
+  assert!(set_cookie.contains("Path=/"));
+  assert!(set_cookie.contains("Max-Age=600"));
+  assert!(set_cookie.contains("Secure"));
+  let pair = set_cookie.split(';').next().unwrap();
+  let (cookie_name, sid) = pair.split_once('=').unwrap();
+  assert_eq!(cookie_name, "intrax_oidc");
+  assert_eq!(idp.token_requests(), 1);
+  let expected_basic = {
+    use base64::Engine as _;
+    format!(
+      "Basic {}",
+      base64::engine::general_purpose::STANDARD.encode("client-1:s3cret")
+    )
+  };
+  assert_eq!(
+    idp.last_auth_header().as_deref(),
+    Some(expected_basic.as_str())
+  );
+  assert_eq!(idp.last_verifier().map(|v| v.len()), Some(86));
+
+  // 携带会话 cookie 访问目标路径，伪造身份头应被剥离并替换为可信身份。
+  let cookie_header = format!("intrax_oidc={sid}");
+  let page = h3_exchange(
+    ts.https_port,
+    &ts.certs,
+    "GET",
+    "/hello",
+    &[
+      ("cookie", cookie_header.as_str()),
+      ("x-intrax-oidc-subject", "root"),
+      ("x-intrax-oidc-email", "attacker@evil.com"),
+      ("x-intrax-oidc-groups", "admin"),
+    ],
+    &[],
+    &[],
+  )
+  .await;
+  assert_eq!(page.status, 200, "headers={:?}", page.headers);
+  assert_eq!(page.body, b"hello");
+  let rec = backend.records.lock().unwrap().last().cloned().unwrap();
+  assert!(
+    rec.0.contains("X-Forwarded-For: 127.0.0.1\r\n"),
+    "{}",
+    rec.0
+  );
+  assert!(rec.0.contains("X-Forwarded-Proto: https\r\n"), "{}", rec.0);
+  assert!(
+    rec.0.contains("X-Intrax-Oidc-Subject: user-123\r\n"),
+    "{}",
+    rec.0
+  );
+  assert!(
+    rec.0.contains("X-Intrax-Oidc-Email: alice@example.com\r\n"),
+    "{}",
+    rec.0
+  );
+  assert!(
+    rec.0.contains("X-Intrax-Oidc-Groups: devs\r\n"),
+    "{}",
+    rec.0
+  );
+  assert!(!rec.0.contains("attacker@evil.com"));
+  assert!(!rec.0.contains("X-Intrax-Oidc-Subject: root"));
+  assert!(!rec.0.contains("X-Intrax-Oidc-Groups: admin"));
+  let oidc = ts.core.oidc_service_handle().unwrap();
+  let snap = oidc.status_snapshot();
+  assert!(snap.enabled);
+  assert_eq!(snap.active_sessions, 1);
+
+  // 重放 state 被拒绝（400）。
+  let replay = h3_exchange(
+    ts.https_port,
+    &ts.certs,
+    "GET",
+    &callback_path,
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  assert_eq!(replay.status, 400);
+
+  // 登出清理会话并清除 cookie；旧 cookie 再次访问触发重新登录。
+  let logout = h3_exchange(
+    ts.https_port,
+    &ts.certs,
+    "GET",
+    "/.well-known/intrax/oidc/logout",
+    &[("cookie", cookie_header.as_str())],
+    &[],
+    &[],
+  )
+  .await;
+  assert_eq!(logout.status, 200);
+  let clear = logout.header("set-cookie").unwrap();
+  assert!(clear.starts_with("intrax_oidc=;") && clear.contains("Max-Age=0"));
+  assert_eq!(oidc.status_snapshot().active_sessions, 0);
+  let after = h3_exchange(
+    ts.https_port,
+    &ts.certs,
+    "GET",
+    "/hello",
+    &[("cookie", cookie_header.as_str())],
+    &[],
+    &[],
+  )
+  .await;
+  assert_eq!(after.status, 302);
+  assert!(
+    after
+      .header("location")
+      .unwrap()
+      .starts_with("/.well-known/intrax/oidc/login?next=")
+  );
+
+  // Inspector 脱敏：保留路径不含 code/state，记录 oidc 保留路径为 <redacted>。
+  let events = ts
+    .core
+    .inspector_handle()
+    .query(&intrax_control::inspector::InspectorQuery::default());
+  assert!(
+    events
+      .events
+      .iter()
+      .any(|e| e.path == "/hello" && e.status == Some(200) && e.decision == "allow")
+  );
+  assert!(
+    events
+      .events
+      .iter()
+      .any(|e| e.path == "/.well-known/intrax/oidc/<redacted>")
+  );
+  for e in &events.events {
+    assert!(!e.path.contains("test-code"));
+    assert!(!e.path.contains(&state));
+  }
+  unsafe {
+    std::env::remove_var(&env_name);
+  }
 }
