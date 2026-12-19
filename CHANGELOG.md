@@ -10,6 +10,7 @@
 - **语言检测与切换**：优先读取 `localStorage["intrax_locale"]`，否则按 `navigator.languages`（`zh*` → `zh-CN`、`en*` → `en`，其余回退 `en`）；`index.html` 首屏脚本同步 `<html lang>` 避免闪烁，`initI18n()` 在启动时应用并同步语言。Header 新增语言按钮（简体中文 / English），切换即时重渲染并写入本地存储，同时更新 `document.documentElement.lang`。
 - **全量界面覆盖**：服务端面板（Overview / Tunnels / Clients / Shares / Inspector / Traffic / Limits / Audit / System / Settings）与客户端面板（Overview / Tunnels / Logs / System / Settings）的导航、标题、表单标签/占位符、表格表头、状态徽章、空态、Toast/Alert、按钮、无障碍 aria/title 与图表文案全部本地化；公共组件（站点 Header、Sidebar、ConnBar、DataTable、ErrorState/ErrorBoundary、图表、版本偏差徽章、System 卡片）同步迁移。技术标识（配置键/API 字段名、`action`/`outcome` 等枚举值、CSV 列名与导出文件名）保持机器可读不变。
 - **测试与文档**：新增 `i18n.test.tsx` 与 `locale-switcher.test.tsx`，覆盖词典键/占位符一致性、插值、浏览器/stored 检测、持久化与 `<html lang>` 同步、响应式切换及 Header 语言菜单；既有前端测试默认固定 `zh-CN` 并更新本地化断言（前端 **60 tests**）；Playwright 配置固定 `locale=zh-CN`。设计见 `docs/superpowers/specs/2026-12-19-v0.14-frontend-i18n-design.md`，验证记录见 `docs/experiments/2026-12-19-v0.14-frontend-i18n-validation.md`。
+- **验证与发布**：本地 Rust workspace **515 passed / 0 failed / 2 ignored**、fmt/clippy/deny/dist plan+generate/配置归档确定性通过；分支 CI `50465910534` 与 main CI `50466575620` 均 **11/11 全绿**（含 Windows 与 `web e2e`）；`scripts/release-preflight.sh v0.14.0` 通过；tag `v0.14.0` → `63c3f86`；Release run `50467416801` 全绿、**28 资产**，配置归档 `.sha256` 校验 OK、`VERSION=0.14.0`。本地 Playwright E2E 因本机 Chromium 缓存版本不匹配未运行（CI `web e2e` 通过）。
 - **未改变/未执行**：Rust 业务代码、线协议 v1.4 与所有配置默认值不变；M1 完整性能门禁/30 分钟 soak/双机链路与默认值决策继续挂起；真实 DNS 服务商/RFC2136/BIND/Windows DNS、真实外部 IdP 验收仍未执行。
 
 ## v0.13.2（2026-12-19）
