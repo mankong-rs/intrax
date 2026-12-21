@@ -477,7 +477,18 @@ async fn h3_exchange(
       }
       stream.send_trailers(map).await.unwrap();
     }
-    stream.finish().await.unwrap();
+    if method == "CONNECT" {
+      // 让服务端先完成拒绝并可能停止接收请求体，覆盖 Windows 上的时序竞争。
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if let Err(err) = stream.finish().await {
+      match err {
+        // 服务端提前拒绝请求时可能以 NO_ERROR 停止接收请求体；
+        // 这只关闭发送方向，响应方向仍可读取并断言状态。
+        h3::error::StreamError::RemoteTerminate { code, .. } if code.value() == 0 => {}
+        other => panic!("h3 request finish failed: {other:?}"),
+      }
+    }
     let response = stream.recv_response().await.unwrap();
     let status = response.status().as_u16();
     let headers = response
@@ -1641,7 +1652,13 @@ async fn h3_connect_and_extended_connect_rejected() {
     .unwrap();
   req.extensions_mut().insert(h3::ext::Protocol::WEBSOCKET);
   let mut stream = send_request.send_request(req).await.unwrap();
-  stream.finish().await.unwrap();
+  tokio::time::sleep(Duration::from_millis(25)).await;
+  if let Err(err) = stream.finish().await {
+    match err {
+      h3::error::StreamError::RemoteTerminate { code, .. } if code.value() == 0 => {}
+      other => panic!("extended CONNECT request finish failed: {other:?}"),
+    }
+  }
   let resp = stream.recv_response().await.unwrap();
   assert_eq!(resp.status().as_u16(), 501);
   drive.abort();
