@@ -16,13 +16,6 @@ use intrax_io::tcp::{TcpAcceptor, TcpDialer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-async fn free_port() -> u16 {
-  let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = l.local_addr().unwrap().port();
-  drop(l);
-  port
-}
-
 #[derive(Debug, Clone)]
 struct BackendRec {
   head: String,
@@ -271,10 +264,12 @@ async fn spawn_env(
   let (c_acc, d_acc, ctrl_addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
     .await
     .unwrap();
-  let http_port = free_port().await;
+  // Keep ownership of the port through startup, even when tests run in parallel.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let http_port = listener.local_addr().unwrap().port();
   let server_cfg = ServerConfig {
     token: "v010".into(),
-    http_port: Some(http_port),
+    http_port: None,
     access,
     inspector: inspector.clone(),
     ..ServerConfig::default()
@@ -284,6 +279,10 @@ async fn spawn_env(
   ));
   let core = server.core_handle();
   let inspector_handle = server.inspector_handle();
+  tokio::spawn(intrax_control::http::http_router_with_listener(
+    listener,
+    core.clone(),
+  ));
   tokio::spawn(server.run(Box::new(c_acc), Box::new(d_acc)));
   let dialer = TcpDialer {
     server_addr: ctrl_addr,
@@ -301,12 +300,13 @@ async fn spawn_env(
   };
   let expected = client_cfg.tunnels.len();
   let _client = tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
-  for _ in 0..300 {
-    if core.tunnels().await.len() >= expected {
-      break;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while core.tunnels().await.len() < expected {
+      tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(10)).await;
-  }
+  })
+  .await
+  .expect("timed out waiting for HTTP tunnel registration");
   TestEnv {
     http_port,
     core,
