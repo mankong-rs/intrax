@@ -56,5 +56,7 @@ git push origin vX.Y.Z
 
 - `bash -n scripts/release-preflight.sh`；
 - 工作流 YAML 解析通过；
-- `scripts/release-preflight.sh v0.18.0` 在最终 `main` 上实际验证精确 SHA 的 CI 成功记录；
-- 本次流程调整自身也遵循新流程，只触发一次完整 CI。
+- `scripts/release-preflight.sh v0.18.0` 在最终 `main` `6e004dc` 上通过，并确认该精确 SHA 已有
+  `workflow_dispatch` 成功记录；
+- 本次流程调整自身与 v0.18.0 发布共用同一个最终 SHA，只触发一次完整 CI（run `50909306924`，11/11 成功）；
+- v0.18.0 tag 指向该 SHA，Release run `50912165258` 全绿、28 个资产且配置归档校验通过。

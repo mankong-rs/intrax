@@ -2,7 +2,7 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
-## v0.18.0（2026-12-21，发布候选；最终发布门禁与 tag 待完成）
+## v0.18.0（2026-12-21，已发布）
 
 服务治理与自动发布版本，合并原拟 v0.18/v0.19/v0.20 范围；线协议保持 v1.4，新增能力默认关闭，既有配置行为保持兼容。
 
@@ -14,13 +14,13 @@
 - **域名切换准备与旧域名退场**：同一服务的不同主机可共存精确授权；`preprovision=true` 允许 admin 在切域前准备新 DNS，并让原生 ACME 提前覆盖新 SAN。切换后只有当前路由新域名发布 `ready`、旧域名无活动路由且替换授权有效时才可确认清理旧域名；服务离线、状态过期或目录变化会取消删除意图。
 - **原生 ACME 集成**：`certificate="acme"` 仅用于显式授权的 managed HTTPS 终结服务，共享证书动态扩展当前路由和预创建主机；校验私钥配对、有效期、DNS SAN、安装失败回滚、证书指纹及热加载重试，不为重载失败重复下单，移除域名按正常续期缩容，不自动吊销。
 - **备份恢复与维护工具**：`state-backup`/`state-restore` 保存服务目录、DNS 所有权和发布观测，不包含 token、证书、私钥、凭据或配置；恢复前验证全部结构和 SHA-256，保留所有权但把待删除意图降级为保留并要求重新确认。
-- **Windows 测试修复**：UDP e2e 改用真实 UDP socket 绑定与端口选择，避免 Windows 保留端口范围导致 TCP 端口转 UDP bind 返回 `10013`。
+- **Windows 测试修复**：UDP e2e 改用真实 UDP socket 绑定与端口选择，避免 Windows 保留端口范围导致 TCP 端口转 UDP bind 返回 `10013`；HTTP/3 CONNECT 拒绝用例兼容 Windows 下服务端先以 `NO_ERROR` 停止请求体发送方向的时序。
 - **真实 DNS 与 ACME 验收**：AliDNS、Cloudflare、DNSPod 均通过隔离区真实业务记录生命周期、ACME staging DNS-01 签发、TXT 清理、续期与 TLS 热替换。真实测试修复了 AliDNS 受限 Key 查询接口、DNSPod TC3 时间戳与重复 Host 头、以及 DNSPod 记录缺失 `Locked` 字段的兼容问题。详见[AliDNS/staging](docs/experiments/2026-12-21-v0.18-live-alidns-staging-validation.md)、[Cloudflare/staging](docs/experiments/2026-12-21-v0.18-live-cloudflare-acme-validation.md)与[DNSPod/staging](docs/experiments/2026-12-21-v0.18-live-dnspod-validation.md)。
 - **外部 OIDC 与 M4 联调**：独立 Dex v2.46.1 经公网 HTTPS 完成 Discovery、JWKS、授权码/PKCE、真实 subject 绑定、viewer/admin 角色、缺少 CSRF 拒绝、绑定变更后旧会话失效及退出；无本地 tunnels 的 Connector 完成受限 operator 创建、原生 ACME staging、托管 Cloudflare DNS、健康检查故障/恢复、token 撤销、删除与受控 DNS 清理。详见[外部 IdP](docs/experiments/2026-12-21-v0.18-live-external-idp-validation.md)与[M4 综合验收](docs/experiments/2026-12-21-v0.18-live-m4-validation.md)。
 - **长时健康检查验收**：AArch64 上 128 项快速成功分别运行两个 30 分钟周期，两次均保持 128/128 healthy，P99 为 24.412/27.749 ms，相对 36.250 ms 基线未增加；x86_64 全超时运行 30 分钟，最终 128 项完整记录 `timeout`，停止耗时 3 ms 且未强制终止。两次成功场景各有少量业务请求达到 2 秒客户端超时（3/89,259、2/88,610），作为残余尾部延迟风险记录。详见[健康检查长时验收](docs/experiments/2026-12-21-v0.18-health-soak-validation.md)。
-- **本地验证**：Rust 622 passed / 0 failed / 4 ignored（新增真实业务 DNS 生命周期测试默认 ignored），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist plan/generate、配置归档确定性（SHA-256 `fe377afe9fdd370b6067b9cba6aef24296b02cf35332d797564b6776b3e734ea`、`VERSION=0.18.0`）与 Helm lint/template 通过。
+- **本地验证**：Rust 622 passed / 0 failed / 4 ignored（新增真实业务 DNS 生命周期测试默认 ignored），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist plan/generate、配置归档确定性（本地归档 SHA-256 `fe377afe9fdd370b6067b9cba6aef24296b02cf35332d797564b6776b3e734ea`、`VERSION=0.18.0`）与 Helm lint/template 通过。
 - **发布 CI 去重**：CI 改为只在最终 commit 冻结后由 `workflow_dispatch` 或 draft PR 转为 ready for review 触发一次；fast-forward 合入 `main` 保持同一 SHA，不再因 `main` push 重跑整套 11 个作业。发布 preflight 改为校验精确 HEAD SHA 已有一条完整成功 CI。
-- **发布阻塞项**：还需为最终 SHA 触发一次完整 CI、fast-forward 合并 `main`、在 `main` 运行 `scripts/release-preflight.sh v0.18.0` 后才允许创建并推送 `v0.18.0` tag。
+- **发布结果**：最终 SHA `6e004dc23f5b678565792eb17a40504fef27fccb` 只运行一次 `CI`（run `50909306924`，11/11 成功），`scripts/release-preflight.sh v0.18.0` 通过。tag `v0.18.0` 保持指向该 SHA，Release run `50912165258` 全绿、28 个资产、非草稿/非预发布；发布资产 `intrax-config-examples.tar.gz` 校验通过（SHA-256 `5577de404fe469f94f6b037e34a745c401e7061552ad105f8e8a537af1819a3f`，`VERSION=0.18.0`）。
 
 ## v0.17.1（2026-12-20）
 

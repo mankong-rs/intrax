@@ -1198,7 +1198,7 @@ admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /a
 
 `GET /api/v1/auth/bindings` 返回 issuer、client_id 和 bindings。`PUT /api/v1/auth/bindings` 提交 expected（上次 GET 的完整对象）和 bindings（新的完整列表）。保存前验证整个配置，成功后仅热应用绑定。输入不合法返回 400。若原绑定已变、磁盘管理配置与运行态不一致或写入失败，返回 409，检查文件和权限后刷新再编辑。避免同时从外部编辑配置文件。
 
-AliDNS、Cloudflare、DNSPod 的自动 DNS 与 staging 证书链路、外部 IdP 联调、M4 综合流程和 128 服务长时验收均已有实测记录；最终跨平台发布门禁和 tag 尚未完成，因此当前不能宣称整个版本已发布。
+v0.18.0 已正式发布。AliDNS、Cloudflare、DNSPod 的自动 DNS 与 staging 证书链路、外部 IdP 联调、M4 综合流程、128 服务长时验收、唯一一次最终 SHA 跨平台 CI、发布 preflight 和 Release 28 资产校验均已完成。
 
 ### 业务 DNS 记录预览（开发中）
 

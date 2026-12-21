@@ -2,9 +2,8 @@
 
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
-- 当前发布：`v0.17.1`（变更见 [CHANGELOG.md](CHANGELOG.md)）
-- 发布候选：`v0.18.0`（真实功能验收已齐，最终发布门禁与 tag 尚未完成）
-- v0.18 发布候选已接入服务健康检查、管理面权限/SSO、角色绑定编辑、外部入口检查，以及[托管 DNS、原生 ACME 共享证书、受控清理与服务治理状态备份](docs/usage.md#托管-dns-与现有网关证书v018-实验功能)。AliDNS、Cloudflare、DNSPod 的真实业务记录、ACME staging 签发/续期/热替换，外部 Dex OIDC、无本地 tunnels 的 M4 综合流程和 128 服务长时可观测性均已实测；最终 SHA CI、合并、预检和 tag 仍待完成。见 [设计](docs/superpowers/specs/2026-12-20-v0.18-service-health-design.md)、[DNSPod/ACME](docs/experiments/2026-12-21-v0.18-live-dnspod-validation.md)、[Cloudflare/ACME](docs/experiments/2026-12-21-v0.18-live-cloudflare-acme-validation.md)、[外部 IdP](docs/experiments/2026-12-21-v0.18-live-external-idp-validation.md)、[M4](docs/experiments/2026-12-21-v0.18-live-m4-validation.md) 与[健康检查长时验收](docs/experiments/2026-12-21-v0.18-health-soak-validation.md)。
+- 当前发布：[`v0.18.0`](https://github.com/mankong-rs/intrax/releases/tag/v0.18.0)（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- v0.18.0 已接入服务健康检查、管理面权限/SSO、角色绑定编辑、外部入口检查，以及[托管 DNS、原生 ACME 共享证书、受控清理与服务治理状态备份](docs/usage.md#托管-dns-与现有网关证书v018-实验功能)。AliDNS、Cloudflare、DNSPod 的真实业务记录、ACME staging 签发/续期/热替换，外部 Dex OIDC、无本地 tunnels 的 M4 综合流程和 128 服务长时可观测性均已实测。见 [设计](docs/superpowers/specs/2026-12-20-v0.18-service-health-design.md)、[DNSPod/ACME](docs/experiments/2026-12-21-v0.18-live-dnspod-validation.md)、[Cloudflare/ACME](docs/experiments/2026-12-21-v0.18-live-cloudflare-acme-validation.md)、[外部 IdP](docs/experiments/2026-12-21-v0.18-live-external-idp-validation.md)、[M4](docs/experiments/2026-12-21-v0.18-live-m4-validation.md) 与[健康检查长时验收](docs/experiments/2026-12-21-v0.18-health-soak-validation.md)。
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
 
