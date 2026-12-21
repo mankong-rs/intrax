@@ -66,6 +66,59 @@ fn ali_row(p: &Policy) -> Value {
   json!({"RR":"web.apps","DomainName":ZONE,"RecordId":"123","Type":kind,"Value":value,"TTL":600,"Status":"ENABLE","Locked":false,"Line":"default"})
 }
 
+/// 使用隔离测试区的真实凭据执行创建、精确回读和受控删除。
+/// Cloudflare 还要求 `INTRAX_TEST_DNS_LIVE_ZONE_ID`；不设置测试环境时默认忽略。
+#[tokio::test]
+#[ignore = "requires isolated live DNS credentials and INTRAX_TEST_DNS_LIVE_{HOST,ZONE}"]
+async fn live_business_record_lifecycle() {
+  let kind = std::env::var("INTRAX_TEST_DNS_LIVE").expect("INTRAX_TEST_DNS_LIVE");
+  let provider = match kind.as_str() {
+    "alidns" => Provider::Alidns,
+    "dnspod" => Provider::Dnspod,
+    "cloudflare" => Provider::Cloudflare {
+      zone_id: std::env::var("INTRAX_TEST_DNS_LIVE_ZONE_ID").expect("INTRAX_TEST_DNS_LIVE_ZONE_ID"),
+    },
+    _ => panic!("set INTRAX_TEST_DNS_LIVE=alidns|dnspod|cloudflare"),
+  };
+  let zone = std::env::var("INTRAX_TEST_DNS_LIVE_ZONE").expect("INTRAX_TEST_DNS_LIVE_ZONE");
+  let host = std::env::var("INTRAX_TEST_DNS_LIVE_HOST").expect("INTRAX_TEST_DNS_LIVE_HOST");
+  let target = std::env::var("INTRAX_TEST_DNS_LIVE_TARGET")
+    .unwrap_or_else(|_| "192.0.2.1".into())
+    .parse::<std::net::Ipv4Addr>()
+    .expect("INTRAX_TEST_DNS_LIVE_TARGET must be an IPv4 address");
+  let policy = Policy {
+    provider,
+    zone,
+    target: Target::A(target),
+    ttl: 600,
+  };
+  policy.validate().expect("valid live policy");
+  let client = Arc::new(BusinessDns::from_env(policy).expect("provider credentials"));
+  assert_eq!(
+    client
+      .inspect(&host)
+      .await
+      .expect("initial provider lookup"),
+    Observation::Absent,
+    "test host already exists; choose a fresh INTRAX_TEST_DNS_LIVE_HOST"
+  );
+
+  let dir = Temp::new();
+  let journal = dir.journal();
+  let created = journal
+    .reconcile(client.clone(), "v018-live", 1, &host, Action::Ensure)
+    .await;
+  let observed = client.inspect(&host).await;
+  let cleaned = journal
+    .reconcile(client.clone(), "v018-live", 2, &host, Action::Cleanup)
+    .await;
+  let final_observation = client.inspect(&host).await;
+  assert_eq!(created, Ok(Outcome::Verified));
+  assert_eq!(observed, Ok(Observation::Matching));
+  assert_eq!(cleaned, Ok(Outcome::Absent));
+  assert_eq!(final_observation, Ok(Observation::Absent));
+}
+
 #[tokio::test]
 async fn lifecycle_all_providers_and_types() {
   for provider in [

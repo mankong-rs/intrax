@@ -2,7 +2,7 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
-## v0.18.0（2026-12-21，发布候选；真实外部验收与最终 tag 待完成）
+## v0.18.0（2026-12-21，发布候选；DNSPod 隔离区实测、最终发布门禁与 tag 待完成）
 
 服务治理与自动发布版本，合并原拟 v0.18/v0.19/v0.20 范围；线协议保持 v1.4，新增能力默认关闭，既有配置行为保持兼容。
 
@@ -15,9 +15,11 @@
 - **原生 ACME 集成**：`certificate="acme"` 仅用于显式授权的 managed HTTPS 终结服务，共享证书动态扩展当前路由和预创建主机；校验私钥配对、有效期、DNS SAN、安装失败回滚、证书指纹及热加载重试，不为重载失败重复下单，移除域名按正常续期缩容，不自动吊销。
 - **备份恢复与维护工具**：`state-backup`/`state-restore` 保存服务目录、DNS 所有权和发布观测，不包含 token、证书、私钥、凭据或配置；恢复前验证全部结构和 SHA-256，保留所有权但把待删除意图降级为保留并要求重新确认。
 - **Windows 测试修复**：UDP e2e 改用真实 UDP socket 绑定与端口选择，避免 Windows 保留端口范围导致 TCP 端口转 UDP bind 返回 `10013`。
-- **真实环境验收**：在 `mankong.icu` 的隔离临时环境验证 AliDNS A 记录创建、权威/递归解析、精确清理，以及 ACME staging DNS-01 首次签发、TXT 清理、强制续期和 TLS 热替换。真实测试发现受限 Key 不允许 `DescribeSubDomainRecords`，已将业务查询改为已授权的 `DescribeDomainRecords` 并保持精确过滤。详见 `docs/experiments/2026-12-21-v0.18-live-alidns-staging-validation.md`。
-- **本地验证**：Rust 622 passed / 0 failed / 3 ignored（真实外部 DNS/RFC2136/HTTPS 入口），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist 与配置归档确定性均通过。详见 `docs/experiments/2026-12-21-v0.18-acme-cleanup.md`。
-- **发布阻塞项**：AliDNS 与 staging ACME 已实测；Cloudflare/DNSPod 隔离区域、外部 IdP 联调，以及设计要求的 30 分钟负载、超时归零与跨平台发布门禁仍需完成；完成前不合并发布 `v0.18.0` tag。
+- **真实 DNS 与 ACME 验收**：AliDNS 通过隔离区 A 记录创建、权威/递归解析和精确清理；Cloudflare 通过真实业务记录生命周期、ACME staging DNS-01 首次签发、TXT 清理、强制续期与 TLS 热替换。真实 AliDNS 测试发现受限 Key 无 `DescribeSubDomainRecords` 权限，已改为使用 `DescribeDomainRecords` 精确过滤。详见[AliDNS/staging](docs/experiments/2026-12-21-v0.18-live-alidns-staging-validation.md)与[Cloudflare/staging](docs/experiments/2026-12-21-v0.18-live-cloudflare-acme-validation.md)。
+- **外部 OIDC 与 M4 联调**：独立 Dex v2.46.1 经公网 HTTPS 完成 Discovery、JWKS、授权码/PKCE、真实 subject 绑定、viewer/admin 角色、缺少 CSRF 拒绝、绑定变更后旧会话失效及退出；无本地 tunnels 的 Connector 完成受限 operator 创建、原生 ACME staging、托管 Cloudflare DNS、健康检查故障/恢复、token 撤销、删除与受控 DNS 清理。详见[外部 IdP](docs/experiments/2026-12-21-v0.18-live-external-idp-validation.md)与[M4 综合验收](docs/experiments/2026-12-21-v0.18-live-m4-validation.md)。
+- **长时健康检查验收**：AArch64 上 128 项快速成功分别运行两个 30 分钟周期，两次均保持 128/128 healthy，P99 为 24.412/27.749 ms，相对 36.250 ms 基线未增加；x86_64 全超时运行 30 分钟，最终 128 项完整记录 `timeout`，停止耗时 3 ms 且未强制终止。两次成功场景各有少量业务请求达到 2 秒客户端超时（3/89,259、2/88,610），作为残余尾部延迟风险记录。详见[健康检查长时验收](docs/experiments/2026-12-21-v0.18-health-soak-validation.md)。
+- **本地验证**：Rust 622 passed / 0 failed / 4 ignored（新增真实业务 DNS 生命周期测试默认 ignored），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist plan/generate、配置归档确定性（SHA-256 `fe377afe9fdd370b6067b9cba6aef24296b02cf35332d797564b6776b3e734ea`、`VERSION=0.18.0`）与 Helm lint/template 通过。
+- **发布阻塞项**：DNSPod 隔离区实测仍待完成；随后还需合并 `main`、等待该 commit 的全平台 CI 全绿、在 `main` 运行 `scripts/release-preflight.sh v0.18.0` 后才允许创建并推送 `v0.18.0` tag。
 
 ## v0.17.1（2026-12-20）
 

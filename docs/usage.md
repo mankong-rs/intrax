@@ -1198,7 +1198,7 @@ admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /a
 
 `GET /api/v1/auth/bindings` 返回 issuer、client_id 和 bindings。`PUT /api/v1/auth/bindings` 提交 expected（上次 GET 的完整对象）和 bindings（新的完整列表）。保存前验证整个配置，成功后仅热应用绑定。输入不合法返回 400。若原绑定已变、磁盘管理配置与运行态不一致或写入失败，返回 409，检查文件和权限后刷新再编辑。避免同时从外部编辑配置文件。
 
-完整的自动 DNS/证书发布、外部 IdP 联调、资源长测与跨平台验收仍按 v0.18 设计推进，当前不能作为本版发布完成的依据。
+AliDNS/Cloudflare 的自动 DNS 与 staging 证书链路、外部 IdP 联调、M4 综合流程和 128 服务长时验收已有实测记录；DNSPod 隔离区仍只有模拟 API 验收，最终跨平台发布门禁和 tag 尚未完成，因此当前不能宣称整个版本已发布。
 
 ### 业务 DNS 记录预览（开发中）
 
@@ -1253,7 +1253,7 @@ Services 页可选外部区域，独立显示公网入口状态、HTTP 状态和
 
 ### 托管 DNS 与现有网关证书（v0.18 实验功能）
 
-适用于需要单独创建子域名记录、网关已装载相应证书的服务。已有通配解析覆盖的服务建议继续使用 external。AliDNS 已在 `mankong.icu` 的真实隔离测试中验证 A 记录创建/精确清理和 ACME staging DNS-01 签发、续期、热替换；Cloudflare、DNSPod 仍只有模拟接口验收，真实写入待各自隔离环境。请先使用最小权限凭据和默认的预检模式。
+适用于需要单独创建子域名记录、网关已装载相应证书的服务。已有通配解析覆盖的服务建议继续使用 external。AliDNS 与 Cloudflare 已在真实隔离测试中验证业务记录创建/精确清理和 ACME staging DNS-01 签发、续期、热替换；DNSPod 仍只有模拟接口验收，真实写入待隔离环境。请先使用最小权限凭据和默认的预检模式。
 
 1. 在服务端定义公网入口和授权。以下示例中的地址是文档保留地址，需要换成实际测试入口。凭据变量与上文的 `dns-plan --check-provider` 相同。
 
