@@ -264,6 +264,14 @@ fn dashboard_router(state: AppState, auth: AuthState) -> Router {
         "/api/v1/services/{id}/publish",
         axum::routing::post(publication_retry_handler),
       )
+      .route(
+        "/api/v1/services/{id}/publish/adopt/preview",
+        axum::routing::post(dns_adoption_preview_handler),
+      )
+      .route(
+        "/api/v1/services/{id}/publish/adopt",
+        axum::routing::post(dns_adoption_confirm_handler),
+      )
       .route("/api/v1/services/export", get(services_export_handler))
       .route(
         "/api/v1/services/import",
@@ -1405,6 +1413,73 @@ async fn dns_cleanup_confirm_handler(
         reason,
       )
         .into_response()
+    }
+  }
+}
+
+fn adoption_error_status(reason: &str) -> StatusCode {
+  match reason {
+    "not_found" => StatusCode::NOT_FOUND,
+    "capacity" => StatusCode::TOO_MANY_REQUESTS,
+    "storage" | "provider_credentials" => StatusCode::SERVICE_UNAVAILABLE,
+    "disabled" => StatusCode::NOT_IMPLEMENTED,
+    _ => StatusCode::CONFLICT,
+  }
+}
+
+async fn dns_adoption_preview_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  if !can_cleanup_managed_dns(&principal) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match core.dns_adoption_preview(&id).await {
+    Ok(preview) => Json(preview).into_response(),
+    Err(reason) => (adoption_error_status(reason), reason).into_response(),
+  }
+}
+
+async fn dns_adoption_confirm_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+  Json(request): Json<intrax_control::server::DnsAdoptionRequest>,
+) -> Response {
+  if !can_cleanup_managed_dns(&principal) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match core.confirm_dns_adoption(&id, request).await {
+    Ok(result) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.publication.adopt",
+        format!("service:{id}"),
+        serde_json::json!({"record_id":result.record_id,"state":result.state}),
+      );
+      Json(result).into_response()
+    }
+    Err(reason) => {
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(
+          AuditEvent::new(
+            "service.publication.adopt",
+            &principal.name,
+            format!("service:{id}"),
+            "error",
+          )
+          .with_detail(serde_json::json!({"reason":reason})),
+        );
+      }
+      (adoption_error_status(reason), reason).into_response()
     }
   }
 }
@@ -4983,14 +5058,56 @@ daily_egress_bytes = 1
     ] {
       let list = dns_cleanup_list_handler(State(s.clone()), Extension(principal.clone())).await;
       assert_eq!(list.status(), StatusCode::NOT_FOUND);
-      let confirm =
-        dns_cleanup_confirm_handler(State(s.clone()), Extension(principal), Json(request())).await;
+      let confirm = dns_cleanup_confirm_handler(
+        State(s.clone()),
+        Extension(principal.clone()),
+        Json(request()),
+      )
+      .await;
       assert_eq!(confirm.status(), StatusCode::NOT_FOUND);
+      let preview = dns_adoption_preview_handler(
+        State(s.clone()),
+        Extension(principal.clone()),
+        AxumPath("web".into()),
+      )
+      .await;
+      assert_eq!(preview.status(), StatusCode::NOT_FOUND);
+      let adopt = dns_adoption_confirm_handler(
+        State(s.clone()),
+        Extension(principal),
+        AxumPath("web".into()),
+        Json(intrax_control::server::DnsAdoptionRequest {
+          record_id: "123".into(),
+          catalog_revision: 1,
+        }),
+      )
+      .await;
+      assert_eq!(adopt.status(), StatusCode::NOT_FOUND);
     }
     let admin = Principal::anonymous_admin();
     let list = dns_cleanup_list_handler(State(s.clone()), Extension(admin.clone())).await;
     assert_eq!(list.status(), StatusCode::NOT_IMPLEMENTED);
-    let confirm = dns_cleanup_confirm_handler(State(s), Extension(admin), Json(request())).await;
+    let confirm =
+      dns_cleanup_confirm_handler(State(s.clone()), Extension(admin.clone()), Json(request()))
+        .await;
     assert_eq!(confirm.status(), StatusCode::NOT_IMPLEMENTED);
+    let preview = dns_adoption_preview_handler(
+      State(s.clone()),
+      Extension(admin.clone()),
+      AxumPath("web".into()),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::NOT_IMPLEMENTED);
+    let adopt = dns_adoption_confirm_handler(
+      State(s),
+      Extension(admin),
+      AxumPath("web".into()),
+      Json(intrax_control::server::DnsAdoptionRequest {
+        record_id: "123".into(),
+        catalog_revision: 1,
+      }),
+    )
+    .await;
+    assert_eq!(adopt.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

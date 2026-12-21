@@ -496,4 +496,95 @@ describe("Services page", () => {
     ).toBe(false);
     unmount();
   });
+
+  it("previews and explicitly adopts an exact existing managed DNS record", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let confirmed: Record<string, unknown> | null = null;
+    let previewed = false;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/services/pve/publish/adopt/preview" && init?.method === "POST") {
+        previewed = true;
+        return jsonResponse({
+          service_id: "pve",
+          client_id: "pve-gw",
+          host: "pve.apps.example.com",
+          record_id: "123",
+          provider: "alidns",
+          target: { type: "A", value: "192.0.2.10" },
+          ttl: 600,
+          catalog_revision: 5,
+        });
+      }
+      if (url === "/api/v1/services/pve/publish/adopt" && init?.method === "POST") {
+        confirmed = JSON.parse(String(init.body));
+        return jsonResponse({ state: "adopted", record_id: "123" });
+      }
+      if (url === "/api/v1/services/publication-options") {
+        return jsonResponse({
+          enabled: true,
+          managed_records: [
+            {
+              service_id: "pve",
+              client_id: "pve-gw",
+              host: "pve.apps.example.com",
+              zone: "apps.example.com",
+              apply: true,
+              certificate: "existing",
+            },
+          ],
+          external_zones: [{ domain: "apps.example.com", include_apex: false, https_port: 443 }],
+        });
+      }
+      if (url === "/api/v1/services/dns-cleanup") {
+        return jsonResponse({
+          enabled: false,
+          revision: 5,
+          candidates: [],
+          pending: [],
+          inventory: [],
+        });
+      }
+      if (url === "/api/v1/services") {
+        return jsonResponse({
+          revision: 5,
+          services: [
+            {
+              ...HTTP_SERVICE,
+              group: null,
+              publication: { mode: "managed", zone: "apps.example.com" },
+              publication_status: {
+                state: "degraded",
+                checking: false,
+                checked_at: 1800000000,
+                reason: "provider_conflict",
+                dns_state: "unchecked",
+                tls_state: "valid",
+                observed_addresses: [],
+                connected_address: null,
+                certificate_not_after: 1900000000,
+                http_status: 200,
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse([]);
+    });
+    const { unmount } = render(<Services />);
+    fireEvent.click(await screen.findByRole("button", { name: "接管已有记录" }));
+    expect(await screen.findByText("已接管已有 DNS 记录 123。")).toBeInTheDocument();
+    expect(confirmed).toEqual({ record_id: "123", catalog_revision: 5 });
+    expect(previewed).toBe(true);
+    expect(window.confirm).toHaveBeenCalledWith(
+      "接管 pve.apps.example.com 的厂商记录 123？intrax 只登记所有权，之后仍须单独确认清理才会删除。",
+    );
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => url === "/api/v1/services/pve/publish/adopt" && init?.method === "POST",
+      ),
+    ).toBe(true);
+    unmount();
+  });
 });

@@ -157,6 +157,55 @@ impl Journal {
     }
   }
 
+  /// Read the exact matching provider record before an administrator confirms
+  /// adoption. This never creates or changes ownership state.
+  pub async fn preview_adoption(&self, client: &BusinessDns, host: &str) -> Result<String, Error> {
+    client.policy.validate().map_err(|_| Error::Invalid)?;
+    client.policy.relative(host).map_err(|_| Error::Invalid)?;
+    client.lookup(host).await?.ok_or(Error::Conflict)
+  }
+
+  /// Record explicit ownership of a pre-existing record that exactly matches
+  /// the local policy. The confirmed provider ID is part of the snapshot.
+  pub(crate) async fn adopt_guarded(
+    &self,
+    client: Arc<BusinessDns>,
+    service: &str,
+    generation: u64,
+    host: &str,
+    expected_record_id: &str,
+    still_current: impl Future<Output = bool> + Send + 'static,
+  ) -> Result<Outcome, Error> {
+    if !intrax_core::msg::valid_remote_service_id(service)
+      || generation == 0
+      || !valid_id(expected_record_id)
+    {
+      return Err(Error::Invalid);
+    }
+    client.policy.validate().map_err(|_| Error::Invalid)?;
+    client.policy.relative(host).map_err(|_| Error::Invalid)?;
+    let guard = WRITER.lock().await;
+    let path = self.path.clone();
+    let host = host.to_owned();
+    let service = service.to_owned();
+    let expected_record_id = expected_record_id.to_owned();
+    tokio::spawn(async move {
+      let _guard = guard;
+      adopt_locked(
+        client.as_ref(),
+        path,
+        &host,
+        service,
+        generation,
+        expected_record_id,
+        still_current,
+      )
+      .await
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+  }
+
   pub async fn records(&self) -> Result<Vec<StoredCleanup>, Error> {
     let guard = WRITER.lock().await;
     let path = self.path.clone();
@@ -325,6 +374,65 @@ impl Journal {
     .await
     .map_err(|_| Error::Storage)?
   }
+}
+
+async fn adopt_locked(
+  client: &BusinessDns,
+  path: PathBuf,
+  host: &str,
+  service: String,
+  generation: u64,
+  expected_record_id: String,
+  still_current: impl Future<Output = bool>,
+) -> Result<Outcome, Error> {
+  let path_for_load = path.clone();
+  let mut file = tokio::task::spawn_blocking(move || File::load(&path_for_load))
+    .await
+    .map_err(|_| Error::Storage)??;
+  if let Some(old) = file.entries.get(host) {
+    if generation < old.generation {
+      return Err(Error::Stale);
+    }
+    if old.state == State::Removed {
+      if generation == old.generation {
+        return Err(Error::Stale);
+      }
+    } else {
+      if old.policy != client.policy || old.service != service {
+        return Err(Error::Conflict);
+      }
+      match &old.state {
+        State::Owned(id) if id == &expected_record_id && old.action != Action::Cleanup => {
+          return Ok(Outcome::Verified);
+        }
+        State::Owned(_) | State::Deleting(_) | State::Creating => return Err(Error::Conflict),
+        State::Planned => {}
+        State::Removed => unreachable!(),
+      }
+    }
+  } else if file.entries.len() >= 1024 {
+    return Err(Error::Storage);
+  }
+  let Some(record_id) = client.lookup(host).await? else {
+    return Err(Error::Conflict);
+  };
+  if record_id != expected_record_id {
+    return Err(Error::Conflict);
+  }
+  if !still_current.await {
+    return Err(Error::Stale);
+  }
+  let entry = Entry {
+    service,
+    generation,
+    policy: client.policy.clone(),
+    action: Action::Retain,
+    state: State::Owned(record_id),
+    retry_at: 0,
+    failures: 0,
+  };
+  file.save(&path, host, &entry).await?;
+  Ok(Outcome::Verified)
 }
 
 async fn reconcile_locked(

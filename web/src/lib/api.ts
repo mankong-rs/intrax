@@ -606,6 +606,37 @@ export function confirmDnsCleanup(request: {
   return serviceRequest("POST", "/api/v1/services/dns-cleanup", request);
 }
 
+export interface DnsAdoptionPreview {
+  service_id: string;
+  client_id: string;
+  host: string;
+  record_id: string;
+  provider: "alidns" | "cloudflare" | "dnspod";
+  target: { type: "A" | "AAAA" | "CNAME"; value: string };
+  ttl: number;
+  catalog_revision: number;
+}
+
+export interface DnsAdoptionResult {
+  state: "adopted";
+  record_id: string;
+}
+
+export function previewDnsAdoption(id: string): Promise<DnsAdoptionPreview> {
+  return serviceRequest("POST", `/api/v1/services/${encodeURIComponent(id)}/publish/adopt/preview`);
+}
+
+export function confirmDnsAdoption(
+  id: string,
+  request: { record_id: string; catalog_revision: number },
+): Promise<DnsAdoptionResult> {
+  return serviceRequest(
+    "POST",
+    `/api/v1/services/${encodeURIComponent(id)}/publish/adopt`,
+    request,
+  );
+}
+
 export interface ManagedService {
   publication?: ServicePublication | null;
   health?: ServiceHealthConfig | null;

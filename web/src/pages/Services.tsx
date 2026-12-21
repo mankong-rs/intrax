@@ -23,6 +23,7 @@ import {
 import { useI18n } from "@/i18n";
 import {
   checkServiceHealth,
+  confirmDnsAdoption,
   confirmDnsCleanup,
   createService,
   deleteService,
@@ -37,6 +38,7 @@ import {
   type PublicationOptions,
   fetchSessions,
   importServices,
+  previewDnsAdoption,
   updateService,
   type ManagedService,
   type ServiceFile,
@@ -636,6 +638,7 @@ export function Services() {
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [dnsCleanup, setDnsCleanup] = useState<DnsCleanupList | null>(null);
   const [cleaningHost, setCleaningHost] = useState<string | null>(null);
+  const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { t } = useI18n();
@@ -823,6 +826,44 @@ export function Services() {
       fetchDnsCleanup()
         .then(setDnsCleanup)
         .catch(() => {});
+    }
+  };
+
+  const doDnsAdoption = async (svc: ServiceView) => {
+    if (adoptingId) return;
+    setError(null);
+    setNotice(null);
+    setAdoptingId(svc.id);
+    try {
+      const preview = await previewDnsAdoption(svc.id);
+      if (
+        !window.confirm(
+          t("dnsAdoption.confirm", {
+            host: preview.host,
+            record: preview.record_id,
+          }),
+        )
+      ) {
+        return;
+      }
+      const result = await confirmDnsAdoption(svc.id, {
+        record_id: preview.record_id,
+        catalog_revision: preview.catalog_revision,
+      });
+      setNotice(t("dnsAdoption.adopted", { record: result.record_id }));
+      refresh();
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : "";
+      if (raw === "adoption_unavailable") setError(t("dnsAdoption.unavailable"));
+      else if (raw === "already_owned") setError(t("dnsAdoption.alreadyOwned"));
+      else if (raw === "changed" || raw === "stale") setError(t("dnsAdoption.changed"));
+      else if (raw === "busy") setError(t("dnsAdoption.busy"));
+      else if (raw === "provider_credentials") setError(t("publication.credentials"));
+      else if (raw === "provider_limit") setError(t("publication.providerLimit"));
+      else if (raw === "storage") setError(t("publication.storageError"));
+      else setError(t("publication.providerError"));
+    } finally {
+      setAdoptingId(null);
     }
   };
 
@@ -1021,6 +1062,26 @@ export function Services() {
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1.5">
+                        {canCleanup &&
+                        svc.publication?.mode === "managed" &&
+                        svc.publication_status?.reason === "provider_conflict" &&
+                        publicationOptions.managed_records?.some(
+                          (grant) =>
+                            grant.service_id === svc.id &&
+                            grant.client_id === svc.client_id &&
+                            grant.zone === svc.publication?.zone &&
+                            grant.host === svc.domain?.split("/")[0]?.toLowerCase() &&
+                            grant.apply,
+                        ) ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={adoptingId !== null}
+                            onClick={() => void doDnsAdoption(svc)}
+                          >
+                            {t("dnsAdoption.action")}
+                          </Button>
+                        ) : null}
                         {svc.health && svc.health_status ? (
                           <Button
                             variant="outline"

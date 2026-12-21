@@ -637,6 +637,159 @@ async fn disabled_automation_lists_retained_dns_ownership_without_writes() {
 }
 
 #[tokio::test]
+async fn explicit_adoption_records_exact_provider_id_without_mutation() {
+  let row = ali_row(&ali_policy());
+  let mock = mock_http(vec![
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row])),
+  ])
+  .await;
+  let provider = client(ali_policy(), &mock.base);
+  let dir = Temp::new();
+  let journal = dir.journal();
+  assert_eq!(
+    journal.preview_adoption(&provider, HOST).await,
+    Ok("123".into())
+  );
+  assert_eq!(
+    journal
+      .adopt_guarded(provider.clone(), "web", 2, HOST, "456", async {
+        panic!("mismatched record must not be saved")
+      })
+      .await,
+    Err(Error::Conflict)
+  );
+  assert!(journal.records().await.unwrap().is_empty());
+  assert_eq!(
+    journal
+      .adopt_guarded(provider.clone(), "web", 2, HOST, "123", async { true })
+      .await,
+    Ok(Outcome::Verified)
+  );
+  let saved = journal.records().await.unwrap();
+  assert_eq!(saved.len(), 1);
+  assert_eq!(saved[0].service_id, "web");
+  assert_eq!(saved[0].record_id.as_deref(), Some("123"));
+  assert_eq!(saved[0].generation, 2);
+  assert!(!saved[0].deleting);
+  assert_eq!(
+    journal
+      .adopt_guarded(provider, "web", 3, HOST, "123", async {
+        panic!("idempotent adoption must not repeat provider lookup")
+      })
+      .await,
+    Ok(Outcome::Verified)
+  );
+  mock.task.await.unwrap();
+  let requests = mock.requests.lock().unwrap();
+  assert_eq!(requests.len(), 3);
+  assert!(
+    requests
+      .iter()
+      .all(|request| request.target.contains("Action=DescribeSubDomainRecords"))
+  );
+}
+
+#[tokio::test]
+async fn core_previews_and_confirms_existing_record_adoption() {
+  use crate::server::{DnsAdoptionRequest, Server};
+  use crate::services::ServiceCatalog;
+  use intrax_core::config::ServerConfig;
+  use intrax_core::publication::{
+    ExternalPublicationZone, ManagedRecord, ServicePublicationConfig,
+  };
+  let policy = ali_policy();
+  let publication = ServicePublicationConfig {
+    enabled: true,
+    external_zones: vec![ExternalPublicationZone {
+      domain: "apps.example.com".into(),
+      addresses: vec!["192.0.2.1".parse().unwrap()],
+      include_apex: false,
+      https_port: 443,
+      ca_cert_path: None,
+    }],
+    managed_records: vec![ManagedRecord {
+      service_id: "web".into(),
+      client_id: "connector".into(),
+      host: HOST.into(),
+      ingress_zone: "apps.example.com".into(),
+      policy: policy.clone(),
+      apply: true,
+      certificate: Default::default(),
+      allow_cleanup: true,
+    }],
+    ..Default::default()
+  };
+  publication.validate().unwrap();
+  let dir = Temp::new();
+  let catalog =
+    Arc::new(ServiceCatalog::open(dir.0.join("services.json"), dir.0.join("certs")).unwrap());
+  catalog.publication.configure(publication.clone()).unwrap();
+  let service = serde_json::from_value(json!({
+    "id": "web",
+    "client_id": "connector",
+    "tunnel_type": "http",
+    "local_host": "127.0.0.1",
+    "local_port": 8080,
+    "domain": HOST,
+    "publication": {"mode": "managed", "zone": "apps.example.com"}
+  }))
+  .unwrap();
+  let (_, revision) = catalog.create(service, &Default::default()).unwrap();
+  let row = ali_row(&policy);
+  let mock = mock_http(vec![
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row])),
+  ])
+  .await;
+  let provider = client(policy, &mock.base);
+  let core = Server::new(ServerConfig {
+    token: "test".into(),
+    service_publication: publication,
+    ..Default::default()
+  })
+  .with_services(catalog.clone())
+  .core_handle();
+  let preview = core
+    .dns_adoption_preview_for_test("web", provider.clone())
+    .await
+    .unwrap();
+  assert_eq!(preview.record_id, "123");
+  assert_eq!(preview.host, HOST);
+  assert_eq!(preview.provider, "alidns");
+  assert_eq!(preview.catalog_revision, revision);
+  let adopted = core
+    .confirm_dns_adoption_for_test(
+      "web",
+      DnsAdoptionRequest {
+        record_id: "123".into(),
+        catalog_revision: revision,
+      },
+      provider,
+    )
+    .await
+    .unwrap();
+  assert_eq!(adopted.state, "adopted");
+  assert_eq!(adopted.record_id, "123");
+  let saved = dir.journal().records().await.unwrap();
+  assert_eq!(saved.len(), 1);
+  assert_eq!(saved[0].record_id.as_deref(), Some("123"));
+  catalog.delete("web").unwrap();
+  let inventory = core.dns_cleanup_list().await.unwrap();
+  assert_eq!(inventory.candidates.len(), 1);
+  assert_eq!(inventory.candidates[0].record_id, "123");
+  mock.task.await.unwrap();
+  let requests = mock.requests.lock().unwrap();
+  assert_eq!(requests.len(), 2);
+  assert!(
+    requests
+      .iter()
+      .all(|request| request.target.contains("Action=DescribeSubDomainRecords"))
+  );
+}
+
+#[tokio::test]
 async fn rejects_invalid_policy_host_and_corrupt_storage_before_network() {
   let dir = Temp::new();
   let c = client(ali_policy(), "http://127.0.0.1:1");

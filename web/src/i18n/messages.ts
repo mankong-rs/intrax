@@ -74,6 +74,16 @@ const en = {
   "dnsCleanup.changed":
     "The service catalog changed. Review the current records and confirm again.",
   "dnsCleanup.busy": "Another cleanup for this hostname is running.",
+  "dnsAdoption.action": "Adopt existing record",
+  "dnsAdoption.confirm":
+    "Adopt provider record {record} for {host}? intrax records ownership now and requires a separate cleanup confirmation before any deletion.",
+  "dnsAdoption.adopted": "Existing DNS record {record} adopted.",
+  "dnsAdoption.unavailable":
+    "No single exact matching record is available to adopt. Check content, TTL and duplicates at the provider.",
+  "dnsAdoption.changed": "The service catalog changed. Refresh and preview the record again.",
+  "dnsAdoption.busy": "Another operation for this hostname is running.",
+  "dnsAdoption.alreadyOwned":
+    "intrax already manages this hostname. Run a publication check to refresh its status.",
 
   "bindings.title": "OIDC role bindings",
   "bindings.hint": "Match exactly one subject or group. Separate scope values with commas.",
@@ -1066,6 +1076,15 @@ const zhCN: Record<MessageKey, string> = {
   "dnsCleanup.error": "DNS 清理未完成，请核对记录后重试。",
   "dnsCleanup.changed": "服务目录已变化，请重新核对当前记录后确认。",
   "dnsCleanup.busy": "该主机名已有清理任务正在运行。",
+  "dnsAdoption.action": "接管已有记录",
+  "dnsAdoption.confirm":
+    "接管 {host} 的厂商记录 {record}？intrax 只登记所有权，之后仍须单独确认清理才会删除。",
+  "dnsAdoption.adopted": "已接管已有 DNS 记录 {record}。",
+  "dnsAdoption.unavailable":
+    "没有唯一且字段完全匹配的记录可接管，请核对厂商处的内容、TTL 和重复记录。",
+  "dnsAdoption.changed": "服务目录已变化，请刷新后重新预览记录。",
+  "dnsAdoption.busy": "该主机名已有其他操作正在运行。",
+  "dnsAdoption.alreadyOwned": "intrax 已管理该主机名，请执行一次发布检查以刷新状态。",
 
   "bindings.title": "OIDC 角色绑定",
   "bindings.hint": "每个身份必须恰好匹配一条用户或组绑定。范围内多个值用逗号分隔。",

@@ -1,7 +1,7 @@
 //! Publication checks bound to the current remote configuration/session.
 use super::*;
 use crate::dns_provider::records::{
-  Action, BusinessDns, Error as DnsError, Journal, Outcome, StoredCleanup,
+  Action, BusinessDns, Error as DnsError, Journal, Outcome, StoredCleanup, Target,
 };
 use crate::service_publication::{PublicationView, ServicePublication};
 use intrax_core::publication::{ManagedRecord, Policy};
@@ -61,6 +61,31 @@ pub struct DnsCleanupRequest {
 pub struct DnsCleanupResult {
   pub state: String,
   pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsAdoptionPreview {
+  pub service_id: String,
+  pub client_id: String,
+  pub host: String,
+  pub record_id: String,
+  pub provider: String,
+  pub target: Target,
+  pub ttl: u32,
+  pub catalog_revision: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsAdoptionRequest {
+  pub record_id: String,
+  pub catalog_revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsAdoptionResult {
+  pub state: String,
+  pub record_id: String,
 }
 
 fn managed_host(service: &crate::services::ManagedService) -> Option<String> {
@@ -165,6 +190,203 @@ impl ServerCore {
     let catalog = self.services.as_ref().ok_or("disabled")?;
     let directory = catalog.path().parent().ok_or("configuration")?;
     Ok(Journal::new(directory))
+  }
+
+  fn dns_adoption_target(
+    &self,
+    id: &str,
+  ) -> Result<
+    (
+      Arc<crate::services::ServiceCatalog>,
+      ManagedRecord,
+      String,
+      u64,
+    ),
+    &'static str,
+  > {
+    let catalog = self.services.as_ref().ok_or("disabled")?;
+    let config = catalog.publication.config();
+    if !config.enabled {
+      return Err("disabled");
+    }
+    let (revision, services) = catalog.snapshot();
+    let service = services
+      .into_iter()
+      .find(|service| service.id == id)
+      .ok_or("not_found")?;
+    let Some(ServicePublication::Managed { zone }) = &service.publication else {
+      return Err("configuration");
+    };
+    crate::service_publication::validate_policy(&config, &service).map_err(|_| "configuration")?;
+    let host = managed_host(&service).ok_or("configuration")?;
+    let grant = config
+      .record(id, &service.client_id, zone, &host)
+      .cloned()
+      .ok_or("configuration")?;
+    if !grant.apply {
+      return Err("configuration");
+    }
+    Ok((Arc::clone(catalog), grant, host, revision))
+  }
+
+  pub async fn dns_adoption_preview(&self, id: &str) -> Result<DnsAdoptionPreview, &'static str> {
+    self
+      .dns_adoption_preview_with(id, |policy| BusinessDns::from_env(policy).map(Arc::new))
+      .await
+  }
+
+  #[cfg(test)]
+  pub(crate) async fn dns_adoption_preview_for_test(
+    &self,
+    id: &str,
+    client: Arc<BusinessDns>,
+  ) -> Result<DnsAdoptionPreview, &'static str> {
+    self
+      .dns_adoption_preview_with(id, move |_| Ok(client))
+      .await
+  }
+
+  async fn dns_adoption_preview_with<F>(
+    &self,
+    id: &str,
+    make_client: F,
+  ) -> Result<DnsAdoptionPreview, &'static str>
+  where
+    F: FnOnce(Policy) -> Result<Arc<BusinessDns>, DnsError>,
+  {
+    let (_, grant, host, revision) = self.dns_adoption_target(id)?;
+    let journal = self.publication_journal()?;
+    let records = journal.records().await.map_err(|_| "storage")?;
+    if records.iter().any(|record| record.host == host) {
+      return Err("already_owned");
+    }
+    let client = make_client(grant.policy.clone()).map_err(cleanup_error_reason)?;
+    let record_id = journal
+      .preview_adoption(&client, &host)
+      .await
+      .map_err(|error| {
+        if error == DnsError::Conflict {
+          "adoption_unavailable"
+        } else {
+          cleanup_error_reason(error)
+        }
+      })?;
+    Ok(DnsAdoptionPreview {
+      service_id: id.into(),
+      client_id: grant.client_id.clone(),
+      host,
+      record_id,
+      provider: match grant.policy.provider {
+        intrax_core::publication::Provider::Alidns => "alidns",
+        intrax_core::publication::Provider::Cloudflare { .. } => "cloudflare",
+        intrax_core::publication::Provider::Dnspod => "dnspod",
+      }
+      .into(),
+      target: grant.policy.target.clone(),
+      ttl: grant.policy.ttl,
+      catalog_revision: revision,
+    })
+  }
+
+  pub async fn confirm_dns_adoption(
+    &self,
+    id: &str,
+    request: DnsAdoptionRequest,
+  ) -> Result<DnsAdoptionResult, &'static str> {
+    self
+      .confirm_dns_adoption_with(id, request, |policy| {
+        BusinessDns::from_env(policy).map(Arc::new)
+      })
+      .await
+  }
+
+  #[cfg(test)]
+  pub(crate) async fn confirm_dns_adoption_for_test(
+    &self,
+    id: &str,
+    request: DnsAdoptionRequest,
+    client: Arc<BusinessDns>,
+  ) -> Result<DnsAdoptionResult, &'static str> {
+    self
+      .confirm_dns_adoption_with(id, request, move |_| Ok(client))
+      .await
+  }
+
+  async fn confirm_dns_adoption_with<F>(
+    &self,
+    id: &str,
+    request: DnsAdoptionRequest,
+    make_client: F,
+  ) -> Result<DnsAdoptionResult, &'static str>
+  where
+    F: FnOnce(Policy) -> Result<Arc<BusinessDns>, DnsError>,
+  {
+    let (catalog, grant, host, revision) = self.dns_adoption_target(id)?;
+    if revision != request.catalog_revision {
+      return Err("changed");
+    }
+    let journal = self.publication_journal()?;
+    let _lease = catalog.publication.try_cleanup(&host).ok_or("busy")?;
+    let _permit = catalog.publication.reserve().map_err(|_| "capacity")?;
+    let client = make_client(grant.policy.clone()).map_err(cleanup_error_reason)?;
+    let check_catalog = Arc::clone(&catalog);
+    let still_current = async move { check_catalog.revision() == revision };
+    let result = journal
+      .adopt_guarded(
+        client,
+        id,
+        revision,
+        &host,
+        &request.record_id,
+        still_current,
+      )
+      .await;
+    match result {
+      Ok(Outcome::Verified) => {
+        self.audit(
+          "service.dns.adopt",
+          "system",
+          format!("service:{id}"),
+          "ok",
+          Some(serde_json::json!({
+            "host": host,
+            "record_id": request.record_id,
+            "revision": revision,
+          })),
+        );
+        Ok(DnsAdoptionResult {
+          state: "adopted".into(),
+          record_id: request.record_id,
+        })
+      }
+      Ok(_) => {
+        self.adoption_error_audit(id, &host, &request.record_id, "storage");
+        Err("storage")
+      }
+      Err(error) => {
+        let reason = match error {
+          DnsError::Conflict => "adoption_unavailable",
+          DnsError::Stale => "changed",
+          other => cleanup_error_reason(other),
+        };
+        self.adoption_error_audit(id, &host, &request.record_id, reason);
+        Err(reason)
+      }
+    }
+  }
+
+  fn adoption_error_audit(&self, id: &str, host: &str, record_id: &str, reason: &str) {
+    self.audit(
+      "service.dns.adopt",
+      "system",
+      format!("service:{id}"),
+      "error",
+      Some(serde_json::json!({
+        "host": host,
+        "record_id": record_id,
+        "reason": reason,
+      })),
+    );
   }
 
   pub async fn dns_cleanup_list(&self) -> Result<DnsCleanupList, &'static str> {
