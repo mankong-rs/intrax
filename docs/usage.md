@@ -1192,3 +1192,7 @@ GET /api/v1/auth/me 返回身份、角色、scope、expires_at 与浏览器会�
 admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /api/v1/auth/tokens/{id}/revoke 撤销。创建体包含 name、role、scope、expires_at（必填未来 Unix 秒），明文仅创建时返回，后续使用 Bearer 头。服务端在配置目录的 dashboard-tokens.json 保存加盐摘要，Unix 权限 0600，原子写入，最多保留 1024 条记录。需要单独备份该文件，禁止通过服务目录导出共享凭据。旧版静态 dashboard_tokens 的 token 格式与角色保留兼容，可选添加 scope 和 expires_at。
 
 完整的自动 DNS/证书发布、管理面角色编辑及凭据管理 UI、本地 IdP 完整联调、资源长测与跨平台验收仍按 v0.18 设计推进，当前不能作为本版发布完成的依据。
+
+### 复用外部 DNS 与证书
+
+如果已有基础域/通配解析和 nginx + acme.sh 等外部证书管理器，受覆盖的服务可继续复用该入口与证书。在设计中的 external 发布模式下，intrax 负责路由、配置状态和上游健康，外部工具继续管理 DNS 与证书续期。外部工具配置了阿里云凭据，并不意味着 intrax 进程中已经设置了 INTRAX_ALICLOUD_* 环境变量；仅在显式启用原生 AliDNS 写操作时才需要接入相应凭据引用。公开证书可用于检查 SAN 与有效期，现有凭据文件不应暴露给面板。该发布模式仍在 v0.18 开发范围内。
