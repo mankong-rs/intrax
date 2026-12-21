@@ -171,9 +171,8 @@ async fn lifecycle_all_providers_and_types() {
       match provider {
         Provider::Alidns => {
           assert!(
-            requests[0]
-              .target
-              .contains("SubDomain=web.apps.example.com")
+            requests[0].target.contains("Action=DescribeDomainRecords")
+              && requests[0].target.contains("RRKeyWord=web.apps")
           );
           for part in [
             "Action=AddDomainRecord",
@@ -689,7 +688,7 @@ async fn explicit_adoption_records_exact_provider_id_without_mutation() {
   assert!(
     requests
       .iter()
-      .all(|request| request.target.contains("Action=DescribeSubDomainRecords"))
+      .all(|request| request.target.contains("Action=DescribeDomainRecords"))
   );
 }
 
@@ -788,7 +787,7 @@ async fn core_previews_and_confirms_existing_record_adoption() {
   assert!(
     requests
       .iter()
-      .all(|request| request.target.contains("Action=DescribeSubDomainRecords"))
+      .all(|request| request.target.contains("Action=DescribeDomainRecords"))
   );
 }
 
@@ -880,7 +879,7 @@ async fn dry_run_only_queries_and_never_assumes_ownership() {
       .lock()
       .unwrap()
       .iter()
-      .all(|r| r.target.contains("Action=DescribeSubDomainRecords"))
+      .all(|r| r.target.contains("Action=DescribeDomainRecords"))
   );
 }
 

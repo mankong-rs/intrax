@@ -15,8 +15,9 @@
 - **原生 ACME 集成**：`certificate="acme"` 仅用于显式授权的 managed HTTPS 终结服务，共享证书动态扩展当前路由和预创建主机；校验私钥配对、有效期、DNS SAN、安装失败回滚、证书指纹及热加载重试，不为重载失败重复下单，移除域名按正常续期缩容，不自动吊销。
 - **备份恢复与维护工具**：`state-backup`/`state-restore` 保存服务目录、DNS 所有权和发布观测，不包含 token、证书、私钥、凭据或配置；恢复前验证全部结构和 SHA-256，保留所有权但把待删除意图降级为保留并要求重新确认。
 - **Windows 测试修复**：UDP e2e 改用真实 UDP socket 绑定与端口选择，避免 Windows 保留端口范围导致 TCP 端口转 UDP bind 返回 `10013`。
+- **真实环境验收**：在 `mankong.icu` 的隔离临时环境验证 AliDNS A 记录创建、权威/递归解析、精确清理，以及 ACME staging DNS-01 首次签发、TXT 清理、强制续期和 TLS 热替换。真实测试发现受限 Key 不允许 `DescribeSubDomainRecords`，已将业务查询改为已授权的 `DescribeDomainRecords` 并保持精确过滤。详见 `docs/experiments/2026-12-21-v0.18-live-alidns-staging-validation.md`。
 - **本地验证**：Rust 622 passed / 0 failed / 3 ignored（真实外部 DNS/RFC2136/HTTPS 入口），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist 与配置归档确定性均通过。详见 `docs/experiments/2026-12-21-v0.18-acme-cleanup.md`。
-- **发布阻塞项**：真实 ACME staging、隔离 DNS 区域写入/清理、外部 IdP 联调，以及设计要求的 30 分钟负载、超时归零与跨平台发布门禁仍需在测试环境完成；完成前不合并发布 `v0.18.0` tag。
+- **发布阻塞项**：AliDNS 与 staging ACME 已实测；Cloudflare/DNSPod 隔离区域、外部 IdP 联调，以及设计要求的 30 分钟负载、超时归零与跨平台发布门禁仍需完成；完成前不合并发布 `v0.18.0` tag。
 
 ## v0.17.1（2026-12-20）
 

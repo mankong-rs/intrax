@@ -119,16 +119,27 @@ impl BusinessDns {
         let data = ali(
           c,
           &[
-            ("Action", "DescribeSubDomainRecords".into()),
+            ("Action", "DescribeDomainRecords".into()),
             ("DomainName", p.zone.clone()),
-            ("SubDomain", host.into()),
+            ("RRKeyWord", sub.into()),
+            ("PageNumber", "1".into()),
             ("PageSize", "100".into()),
           ],
         )
         .await?;
-        let Some(r) = single(&data["DomainRecords"]["Record"], &data["TotalCount"])? else {
+        let rows = data["DomainRecords"]["Record"]
+          .as_array()
+          .ok_or(Error::Incomplete)?;
+        if data["TotalCount"].as_u64() != Some(rows.len() as u64) {
+          return Err(Error::Incomplete);
+        }
+        let mut exact = rows.iter().filter(|row| row["RR"] == sub);
+        let Some(r) = exact.next() else {
           return Ok(None);
         };
+        if exact.next().is_some() {
+          return Err(Error::Conflict);
+        }
         (
           id(&r["RecordId"])?,
           r["RR"] == sub
