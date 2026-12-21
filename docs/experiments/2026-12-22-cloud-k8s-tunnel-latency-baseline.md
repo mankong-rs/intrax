@@ -61,25 +61,58 @@ nginx、Intrax 请求流和数据流建连开销。
 K8s API 是一次 TCP 透传连接，`time_appconnect` 包含在隧道内完成 K8s TLS 握手，
 所以 TLS 中位约 `82ms`。浏览器或 kubectl 长连接复用时，不会每次支付完整 TLS 建连成本。
 
+## data_mux A/B 实测
+
+按基线建议，在生产同时启用服务端与 Connector 的：
+
+```toml
+data_mux = "auto"
+data_mux_connections = 4
+data_mux_streams = 512
+```
+
+服务端配置变更后重启 `intrax-server`，Connector 更新 Secret 后滚动重启。Connector 日志
+确认 `TCP data mux enabled`。随后在同一时间窗口临时将 Connector 切回 `data_mux="off"`
+测 30 次，再切回 `auto` 测 30 次；两轮请求均从云主机本机经相同 nginx 和隧道发起。
+
+| 云主机本机请求 | mux off TTFB 中位 / P95 | mux on TTFB 中位 / P95 | 总耗时中位 off → on |
+|---|---:|---:|---:|
+| ICU API `/health` | `53.75ms / 76.73ms` | `27.86ms / 140.09ms` | `66.35ms → 40.49ms` |
+| LiveKit `/` | `58.33ms / 79.45ms` | `28.11ms / 33.69ms` | `70.97ms → 40.77ms` |
+
+- mux 开启后，API 与 LiveKit 的 TTFB 中位数分别下降约 `48%` 与 `52%`。
+- API 的 mux-on P95 被单个长尾样本抬高；同配置另一轮干净采样的 API TTFB 为
+  `26.20ms / 29.49ms`（中位 / P95），`/health/ready` 为 `26.64ms / 29.88ms`，
+  LiveKit 为 `26.24ms / 29.61ms`。
+- mux 开启后的公网稳定采样中，ICU API 总耗时中位由 `131.6ms` 降至 `93.9ms`，
+  LiveKit 由 `125.6ms` 降至 `92.9ms`；K8s API TCP 短连接总耗时由 `135.4ms`
+  降至 `101.2ms`，隧道内 TLS 握手中位由 `82.0ms` 降至 `48.2ms`。
+- 本轮窗口内测试端公网抖动明显：心跳 RTT 在 `8-22ms` 间变化，临时 mux-off 时
+  不经隧道的静态页也出现 `2/50` 超时。不能把这些公网超时归因于 mux。mux-on
+  控制测试仍为 `30/30` 成功。
+- 最终 Connector 为 `connected`、18 条隧道、13 条托管服务、0 错误、重连 0；
+  mux 持久连接 4 条、回退 0、服务端 mux 鉴权失败 0。K8s API 经 mux 正常列出
+  9 个节点，API、Trove、Portal、LiveKit 公网请求均为 200。
+
+测试后保留 mux 开启。配置备份在云主机 `/root/intrax-backup/pre-data-mux-20261222/`
+和仓库外 `/tmp/intrax-mux-ab-20261222/`。回滚时将两端 `data_mux` 改回 `off`，
+重启服务端并重连 Connector。
+
 ## 结论
 
 - 控制通道基础 RTT 约 `12ms`，说明云主机与集群公网接入之间的基础网络质量良好。
 - K8s 内部服务网络和进 ingress-nginx 的延迟为约 `1ms`，不是当前瓶颈。
-- 云主机经隧道访问一次新 HTTP 请求的 TTFB 中位数约 `55ms`，公网端到端约 `73-75ms`。
+- mux 关闭时，云主机经隧道访问一次新 HTTP 请求的 TTFB 中位数约 `55ms`；开启后
+  同一受控测试降到约 `28ms`，收益约一半。
 - 当前公网测试端到云主机的一次 TCP 建连中位约 `21ms`。排除测试端网络后，隧道请求
-  相比内部基线多约 `54ms`，约为心跳 RTT 的 4-5 倍。
-- Connector `data_mux.enabled=false`。当前每个 HTTP 请求或 TCP 隧道连接都会为内部 flow
-  新建数据流连接，带来 OpenFlow、数据 TCP/TLS 建连和请求转发多轮往返。这是当前最明显的
-  可优化项。
-- LiveKit 信令走 HTTP 请求会承担上述约 `56ms` 的云主机侧 TTFB。RTC 媒体走持久 UDP
-  会话，不按 HTTP 请求建连，基础往返预期接近 `12ms` 心跳 RTT；真实浏览器 RTP 媒体往返
-  尚未在本次测量中验证。
+  在 mux-off 时多约 `54ms`，主要来自每个 flow 单独建立数据连接的多轮往返。开启 mux
+  复用持久 mTLS 数据连接后，这部分开销显著降低。
+- LiveKit 信令的 HTTP TTFB 同样随 mux 从约 `56ms` 降到约 `28ms`。RTC 媒体本来就使用
+  持久 UDP 会话，不按 HTTP 请求建连；真实浏览器 RTP 媒体往返尚未在本报告中验证。
 
-## 后续优化建议
+## 后续建议
 
-1. 优先评估服务端与 Connector 同时启用 `data_mux="auto"`。服务端修改需重启，客户端
-   `data_mux*` 字段可随重连生效；启用后复测同一组样本，比较 TTFB、连接数与回退计数。
-2. 保留 HTTPS keep-alive 和 HTTP/2 以减少公网 TLS 建连次数，但它不能消除 Intrax 内部
-   per-flow 建连成本。
-3. 如对数据库或 K8s API 的短连接延迟敏感，可测试 mux 前后的建连延迟差异。
+1. 保持 `data_mux="auto"`，后续观察 mux 连接数、流数、回退计数和内存变化。
+2. 保留 HTTPS keep-alive 和 HTTP/2 以减少公网 TLS 建连次数。
+3. 如对数据库或 K8s API 的短连接延迟有更高要求，再针对数据库做 mux 前后对比。
 4. 如 LiveKit 有音视频质量目标，再使用真实浏览器完成 ICE/DTLS/RTP 端到端采样。
