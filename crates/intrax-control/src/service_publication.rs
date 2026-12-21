@@ -1,4 +1,4 @@
-//! Read-only reconciliation of explicitly configured external DNS/TLS ingress.
+//! Publication checks for existing ingress and explicitly authorized DNS records.
 use intrax_core::publication::{ExternalPublicationZone, ServicePublicationConfig, valid_domain};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,11 +12,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServicePublication {
   External { zone: String },
+  Managed { zone: String },
 }
 impl ServicePublication {
   pub fn zone(&self) -> &str {
     match self {
-      Self::External { zone } => zone,
+      Self::External { zone } | Self::Managed { zone } => zone,
     }
   }
   pub fn validate(&self, service: &crate::services::ManagedService) -> Result<(), String> {
@@ -43,8 +44,7 @@ impl ServicePublication {
       || !(service.tunnel_type == "http" || service.tunnel_type == "https" && service.tls_terminate)
     {
       return Err(
-        "external publication requires a concrete HTTP route within its zone, without a group"
-          .into(),
+        "publication requires a concrete HTTP route within its zone, without a group".into(),
       );
     }
     Ok(())
@@ -65,6 +65,16 @@ pub fn validate_policy(
   if config.enabled && config.zone(publication.zone(), host).is_none() {
     return Err("external publication is outside configured zone coverage".into());
   }
+  if config.enabled
+    && matches!(publication, ServicePublication::Managed { .. })
+    && config
+      .record(&service.id, &service.client_id, publication.zone(), host)
+      .is_none()
+  {
+    return Err(
+      "managed DNS requires a matching local service, client, zone and host grant".into(),
+    );
+  }
   Ok(())
 }
 
@@ -74,6 +84,8 @@ pub struct PublicationView {
   pub state: String,
   pub checking: bool,
   pub checked_at: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub retry_at: Option<u64>,
   pub reason: Option<String>,
   pub dns_state: String,
   pub tls_state: String,
@@ -88,6 +100,7 @@ impl PublicationView {
       state: state.into(),
       checking: false,
       checked_at: None,
+      retry_at: None,
       reason: None,
       dns_state: "pending".into(),
       tls_state: "pending".into(),
@@ -96,6 +109,29 @@ impl PublicationView {
       certificate_not_after: None,
       http_status: None,
     }
+  }
+  /// Provider backoff survives restarts. Keep any longer Retry-After deadline.
+  pub(crate) fn schedule_retry(&mut self, old: &Self) {
+    if !matches!(
+      self.reason.as_deref(),
+      Some("provider_limit" | "provider_error" | "provider_pending")
+    ) {
+      return;
+    }
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut jitter = [0u8; 1];
+    let _ = SystemRandom::new().fill(&mut jitter);
+    let previous = old
+      .retry_at
+      .zip(old.checked_at)
+      .map_or(0, |(deadline, start)| deadline.saturating_sub(start));
+    let base = previous.saturating_mul(2).clamp(15, 900);
+    let delay = (base + base * u64::from(jitter[0]) / 1024).min(900);
+    let at = self
+      .checked_at
+      .unwrap_or_else(unix_time)
+      .saturating_add(delay);
+    self.retry_at = Some(at.max(self.retry_at.unwrap_or_default()));
   }
   fn fail(mut self, reason: &str) -> Self {
     self.state = "degraded".into();
@@ -242,6 +278,14 @@ impl PublicationRuntime {
       return Err("disabled");
     }
     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let retry_at = state
+      .records
+      .get(id)
+      .filter(|old| old.record.fingerprint == fingerprint)
+      .and_then(|old| old.record.view.retry_at);
+    if retry_at.is_some_and(|at| at > unix_time()) {
+      return Err("rate_limited");
+    }
     if let Some(previous) = state.attempts.get(id) {
       if previous.running {
         return Err("checking");
@@ -249,7 +293,7 @@ impl PublicationRuntime {
       if previous.fingerprint == fingerprint
         && previous.instance.ptr_eq(&Arc::downgrade(instance))
         && previous.started.elapsed()
-          < Duration::from_secs(if periodic {
+          < Duration::from_secs(if periodic && retry_at.is_none() {
             config.check_interval_secs
           } else {
             10
@@ -386,6 +430,17 @@ impl PublicationRuntime {
     state.attempts.retain(|id, _| ids.contains(id));
   }
 }
+
+fn unix_time() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_secs()
+}
+
+#[path = "managed_dns.rs"]
+mod managed_dns;
+pub(crate) use managed_dns::{ManagedCheck, resolve};
 
 fn validated_addresses(
   addresses: Vec<SocketAddr>,
@@ -802,6 +857,71 @@ mod tests {
         .finish(&changed, PublicationView::empty("ready"))
         .await,
       Err("changed")
+    );
+  }
+
+  #[tokio::test]
+  async fn managed_retry_deadlines_persist_and_do_not_follow_changed_policy() {
+    let tmp = TempDir::new();
+    let path = tmp.0.join("state.json");
+    let config = ServicePublicationConfig {
+      enabled: true,
+      external_zones: vec![zone("127.0.0.1:443".parse().unwrap(), None)],
+      ..Default::default()
+    };
+    let runtime = Arc::new(PublicationRuntime::open(path.clone()).unwrap());
+    runtime.configure(config.clone()).unwrap();
+    let instance = Arc::new(());
+    let fp = "a".repeat(64);
+    let attempt = runtime
+      .begin(
+        "web",
+        fp.clone(),
+        &instance,
+        false,
+        runtime.reserve().unwrap(),
+      )
+      .unwrap();
+    let mut view = PublicationView::empty("pending");
+    let now = unix_time();
+    view.checked_at = Some(now);
+    view.reason = Some("provider_pending".into());
+    for _ in 0..10 {
+      let old = view.clone();
+      view.retry_at = None;
+      view.schedule_retry(&old);
+    }
+    assert_eq!(view.retry_at, Some(now + 900));
+    view.reason = Some("provider_limit".into());
+    view.retry_at = Some(now + 1800);
+    view.schedule_retry(&PublicationView::empty("pending"));
+    assert_eq!(view.retry_at, Some(now + 1800));
+    runtime.finish(&attempt, view).await.unwrap();
+    drop(attempt);
+    let restored = Arc::new(PublicationRuntime::open(path).unwrap());
+    restored.configure(config).unwrap();
+    for periodic in [true, false] {
+      assert!(matches!(
+        restored.begin(
+          "web",
+          fp.clone(),
+          &instance,
+          periodic,
+          restored.reserve().unwrap()
+        ),
+        Err("rate_limited")
+      ));
+    }
+    assert!(
+      restored
+        .begin(
+          "web",
+          "b".repeat(64),
+          &instance,
+          true,
+          restored.reserve().unwrap()
+        )
+        .is_ok()
     );
   }
 

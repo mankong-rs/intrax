@@ -1,4 +1,4 @@
-//! External publication checks bound to the current remote configuration/session.
+//! Publication checks bound to the current remote configuration/session.
 use super::*;
 use crate::service_publication::{PublicationView, ServicePublication};
 
@@ -71,29 +71,78 @@ impl ServerCore {
     self
       .validate_service_publication(&service)
       .map_err(|_| "configuration")?;
-    let ServicePublication::External { zone } = service.publication.as_ref().ok_or("disabled")?;
+    let publication = service.publication.as_ref().ok_or("disabled")?;
     let route = member.spec.domain.as_deref().ok_or("configuration")?;
     let (host, path) = match route.split_once('/') {
       Some((host, path)) => (host, format!("/{path}")),
       None => (route, "/".into()),
     };
-    let zone = config.zone(zone, host).ok_or("configuration")?;
+    let zone = config
+      .zone(publication.zone(), host)
+      .ok_or("configuration")?;
     let fingerprint = catalog.publication.fingerprint(&service);
     let attempt =
       catalog
         .publication
         .begin(id, fingerprint.clone(), &member.instance, periodic, permit)?;
-    let mut view = match tokio::time::timeout(
-      Duration::from_secs(config.timeout_secs),
-      crate::service_publication::inspect_external(zone, host, &path),
-    )
-    .await
-    {
-      Ok(view) => view,
-      Err(_) => {
-        let mut view = PublicationView::empty("degraded");
-        view.reason = Some("timeout".into());
-        view
+    let timeout = Duration::from_secs(config.timeout_secs);
+    let mut view = match publication {
+      ServicePublication::External { .. } => match tokio::time::timeout(
+        timeout,
+        crate::service_publication::inspect_external(zone, host, &path),
+      )
+      .await
+      {
+        Ok(view) => view,
+        Err(_) => {
+          let mut view = PublicationView::empty("degraded");
+          view.reason = Some("timeout".into());
+          view
+        }
+      },
+      ServicePublication::Managed { .. } => {
+        use crate::dns_provider::records::{BusinessDns, Journal};
+        let grant = config
+          .record(id, &service.client_id, publication.zone(), host)
+          .ok_or("configuration")?;
+        let core = self.clone();
+        let instance = member.instance.clone();
+        let service_id = id.to_owned();
+        let check = async move {
+          core
+            .managed_service_target(&service_id)
+            .await
+            .is_ok_and(|(_, r, m)| r == revision && Arc::ptr_eq(&instance, &m.instance))
+        };
+        let journal = Journal::new(catalog.path().parent().ok_or("configuration")?);
+        let client = BusinessDns::from_env(grant.policy.clone());
+        let result = crate::service_publication::ManagedCheck {
+          grant,
+          zone,
+          path: &path,
+          timeout,
+          journal: &journal,
+          revision,
+        }
+        .run(client, check, crate::service_publication::resolve)
+        .await;
+        self.audit(
+          "service.dns.reconcile",
+          "system",
+          format!("service:{id}"),
+          if result.state == "degraded" {
+            "error"
+          } else {
+            "ok"
+          },
+          Some(serde_json::json!({
+            "revision": revision,
+            "apply": grant.apply,
+            "dns_state": result.dns_state,
+            "reason": result.reason
+          })),
+        );
+        result
       }
     };
     view.checked_at = Some(now_unix());
@@ -108,6 +157,7 @@ impl ServerCore {
       return Err("changed");
     }
     let old = catalog.publication.view(id, &fingerprint, &member.instance);
+    view.schedule_retry(&old);
     catalog.publication.finish(&attempt, view.clone()).await?;
     if periodic && old.state != view.state {
       self.audit(

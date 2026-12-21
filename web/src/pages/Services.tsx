@@ -97,6 +97,14 @@ function ServiceForm({
   const { t } = useI18n();
   const isDomain = form.tunnel_type === "http" || form.tunnel_type === "https";
   const isTcp = form.tunnel_type === "tcp";
+  const managed = form.publication?.mode === "managed";
+  const grant = publicationOptions.managed_records?.find(
+    (r) =>
+      r.service_id === form.id.trim() &&
+      r.client_id === form.client_id.trim() &&
+      r.zone === form.publication?.zone &&
+      r.host === form.domain?.trim().split("/")[0]?.toLowerCase(),
+  );
   const upstreamHttps = isDomain && form.upstream_scheme === "https";
 
   const submit = async () => {
@@ -108,6 +116,14 @@ function ServiceForm({
     if (form.local_port <= 0) return setError(t("services.localPortRequired"));
     if (isDomain && !form.domain?.trim()) return setError(t("services.domainRequired"));
     if (isTcp && !form.public_port) return setError(t("services.publicPortRequired"));
+    if (managed && !grant) return setError(t("publication.grant"));
+    if (
+      managed &&
+      grant?.apply &&
+      initial.publication?.mode !== "managed" &&
+      !window.confirm(t("publication.confirm"))
+    )
+      return;
     const payload: ManagedService = {
       ...form,
       id,
@@ -518,7 +534,36 @@ function ServiceForm({
                       ))}
                   </SelectContent>
                 </Select>
-                <p className="text-xs text-muted-foreground">{t("publication.hint")}</p>
+                {grant || managed ? (
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      id="managed-dns"
+                      checked={managed}
+                      onCheckedChange={(checked) => {
+                        if (form.publication)
+                          setForm({
+                            ...form,
+                            publication: {
+                              zone: form.publication.zone,
+                              mode: checked ? "managed" : "external",
+                            },
+                          });
+                      }}
+                    />
+                    <Label htmlFor="managed-dns">{t("publication.managed")}</Label>
+                  </div>
+                ) : null}
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    !managed
+                      ? "publication.hint"
+                      : !grant
+                        ? "publication.grant"
+                        : grant.apply
+                          ? "publication.apply"
+                          : "publication.preview",
+                  )}
+                </p>
               </>
             ) : null}
           </div>
@@ -544,6 +589,13 @@ const STATUS_WARN =
   "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300";
 
 function publicationReasonKey(reason: string) {
+  if (reason === "provider_preview") return "publication.previewReady";
+  if (reason === "provider_conflict") return "publication.conflict";
+  if (reason === "provider_credentials") return "publication.credentials";
+  if (reason === "provider_limit") return "publication.providerLimit";
+  if (reason === "provider_uncertain") return "publication.uncertain";
+  if (reason === "provider_pending") return "publication.propagating";
+  if (reason === "provider_error") return "publication.providerError";
   if (reason.startsWith("dns_")) return "publication.dnsError";
   if (reason.startsWith("http_")) return "publication.httpError";
   if (reason === "tls_config" || reason === "tls_verify") return "publication.tlsError";
@@ -842,6 +894,15 @@ export function Services() {
                                 })}
                               </span>
                             ) : null}
+                            {svc.publication_status.retry_at ? (
+                              <span className="text-xs text-muted-foreground">
+                                {t("publication.retryAt", {
+                                  date: new Date(
+                                    svc.publication_status.retry_at * 1000,
+                                  ).toLocaleString(),
+                                })}
+                              </span>
+                            ) : null}
                             {svc.publication_status.reason ? (
                               <span className="text-xs text-muted-foreground">
                                 {t(publicationReasonKey(svc.publication_status.reason))}
@@ -907,6 +968,7 @@ export function Services() {
                               !canWrite ||
                               publishingId === svc.id ||
                               svc.publication_status.checking ||
+                              (svc.publication_status.retry_at ?? 0) * 1000 > Date.now() ||
                               !publicationOptions.enabled
                             }
                             onClick={async () => {
@@ -922,7 +984,11 @@ export function Services() {
                               }
                             }}
                           >
-                            {t("publication.check")}
+                            {t(
+                              svc.publication.mode === "managed"
+                                ? "publication.reconcile"
+                                : "publication.check",
+                            )}
                           </Button>
                         ) : null}
                         <Button variant="outline" size="sm" onClick={() => void copyService(svc)}>

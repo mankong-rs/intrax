@@ -369,3 +369,20 @@ dashboard_bind = "127.0.0.1"
 # https_port = 443
 # ca_cert_path = 'certs/public-ca.crt'  # 可选；缺省使用公共根，始终校验证书链/域名
 # services.json 单条服务可添加 publication = {"mode":"external","zone":"apps.example.com"}。
+
+# v0.18 实验功能：只在隔离测试区域验证，沿用上方入口地址和现有证书。
+# 必须同时打开 service_publication.enabled 并为服务指定
+# publication = {"mode":"managed","zone":"apps.example.com"}。
+# 默认 apply=false 只读预检。apply=true 允许为精确匹配的服务自动创建缺失记录。
+# 删除服务保留解析。凭据只从服务端环境读取，不读取外部证书管理器文件。
+# [[service_publication.managed_records]]
+# service_id = "web"
+# client_id = "connector"
+# host = "web.apps.example.com"
+# ingress_zone = "apps.example.com"
+# apply = false
+# [service_publication.managed_records.policy]
+# provider = "alidns"             # 或 "dnspod"、{ cloudflare = { zone_id = "区域ID" } }
+# zone = "example.com"            # 厂商实际托管区域
+# target = { type = "A", value = "192.0.2.10" }
+# ttl = 600

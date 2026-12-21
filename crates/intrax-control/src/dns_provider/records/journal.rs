@@ -118,11 +118,27 @@ impl Journal {
     host: &str,
     action: Action,
   ) -> Result<Outcome, Error> {
+    self
+      .reconcile_guarded(client, service, generation, host, action, async { true })
+      .await
+  }
+
+  /// Revalidate the live service after queueing, provider lookup and journaling,
+  /// immediately before issuing a potentially irreversible create.
+  pub(crate) async fn reconcile_guarded(
+    &self,
+    client: Arc<BusinessDns>,
+    service: &str,
+    generation: u64,
+    host: &str,
+    action: Action,
+    still_current: impl Future<Output = bool> + Send + 'static,
+  ) -> Result<Outcome, Error> {
     if !intrax_core::msg::valid_remote_service_id(service) || generation == 0 {
       return Err(Error::Invalid);
     }
-    client.policy.validate()?;
-    client.policy.relative(host)?;
+    client.policy.validate().map_err(|_| Error::Invalid)?;
+    client.policy.relative(host).map_err(|_| Error::Invalid)?;
     let guard = WRITER.lock().await;
     let path = self.path.clone();
     let host = host.to_owned();
@@ -135,7 +151,7 @@ impl Journal {
     };
     tokio::spawn(async move {
       let _guard = guard;
-      reconcile_locked(client.as_ref(), path, &host, entry).await
+      reconcile_locked(client.as_ref(), path, &host, entry, still_current).await
     })
     .await
     .map_err(|_| Error::Storage)?
@@ -147,6 +163,7 @@ async fn reconcile_locked(
   path: PathBuf,
   host: &str,
   mut entry: Entry,
+  still_current: impl Future<Output = bool>,
 ) -> Result<Outcome, Error> {
   let src = path.clone();
   let mut file = tokio::task::spawn_blocking(move || File::load(&src))
@@ -203,6 +220,11 @@ async fn reconcile_locked(
       }
       entry.state = State::Creating;
       file.save(&path, host, &entry).await?;
+      if !still_current.await {
+        entry.state = State::Planned;
+        file.save(&path, host, &entry).await?;
+        return Err(Error::Stale);
+      }
       let id = match client.create(host).await {
         Ok(id) => id,
         Err(e @ (Error::Rejected | Error::RateLimited(_))) => {

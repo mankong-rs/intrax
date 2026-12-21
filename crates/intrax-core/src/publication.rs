@@ -2,6 +2,97 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Provider {
+  Cloudflare { zone_id: String },
+  Alidns,
+  Dnspod,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", deny_unknown_fields)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Target {
+  A(std::net::Ipv4Addr),
+  Aaaa(std::net::Ipv6Addr),
+  Cname(String),
+}
+
+impl Target {
+  pub fn parts(&self) -> (&'static str, String) {
+    match self {
+      Self::A(ip) => ("A", ip.to_string()),
+      Self::Aaaa(ip) => ("AAAA", ip.to_string()),
+      Self::Cname(name) => ("CNAME", name.clone()),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+  pub provider: Provider,
+  pub zone: String,
+  pub target: Target,
+  pub ttl: u32,
+}
+
+impl Policy {
+  pub fn validate(&self) -> Result<(), &'static str> {
+    let valid_target = match &self.target {
+      Target::A(ip) => usable((*ip).into()),
+      Target::Aaaa(ip) => usable((*ip).into()) && ip.to_ipv4_mapped().is_none(),
+      Target::Cname(name) => valid_domain(name) && name.contains('.'),
+    };
+    if !valid_target
+      || !valid_domain(&self.zone)
+      || !self.zone.contains('.')
+      || !(60..=86400).contains(&self.ttl)
+      || matches!(&self.provider, Provider::Cloudflare { zone_id } if !valid_record_id(zone_id))
+    {
+      return Err("invalid DNS policy or host");
+    }
+    Ok(())
+  }
+
+  pub fn relative<'a>(&self, host: &'a str) -> Result<&'a str, &'static str> {
+    if !valid_domain(host) || matches!(&self.target, Target::Cname(name) if host == name) {
+      return Err("invalid DNS policy or host");
+    }
+    host
+      .strip_suffix(&self.zone)
+      .and_then(|s| s.strip_suffix('.'))
+      .filter(|s| !s.is_empty())
+      .ok_or("invalid DNS policy or host")
+  }
+}
+
+pub fn valid_record_id(id: &str) -> bool {
+  !id.is_empty()
+    && id.len() <= 128
+    && id
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn usable(ip: IpAddr) -> bool {
+  !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()
+}
+
+/// An explicit authorization for one service, client and concrete DNS owner name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedRecord {
+  pub service_id: String,
+  pub client_id: String,
+  pub host: String,
+  pub ingress_zone: String,
+  pub policy: Policy,
+  #[serde(default)]
+  pub apply: bool,
+}
+
 fn default_port() -> u16 {
   443
 }
@@ -44,6 +135,7 @@ pub struct ServicePublicationConfig {
   pub check_interval_secs: u64,
   pub timeout_secs: u64,
   pub max_concurrent: usize,
+  pub managed_records: Vec<ManagedRecord>,
   pub external_zones: Vec<ExternalPublicationZone>,
 }
 impl Default for ServicePublicationConfig {
@@ -53,6 +145,7 @@ impl Default for ServicePublicationConfig {
       check_interval_secs: default_interval(),
       timeout_secs: default_timeout(),
       max_concurrent: default_concurrency(),
+      managed_records: vec![],
       external_zones: vec![],
     }
   }
@@ -88,7 +181,45 @@ impl ServicePublicationConfig {
         return Err("invalid service_publication external zone".into());
       }
     }
+    if self.managed_records.len() > 128 {
+      return Err("service_publication allows at most 128 managed records".into());
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    let mut services = std::collections::BTreeSet::new();
+    for r in &self.managed_records {
+      r.policy.validate()?;
+      r.policy.relative(&r.host)?;
+      crate::validate_client_id(&r.client_id).map_err(|e| e.to_string())?;
+      let zone = self
+        .zone(&r.ingress_zone, &r.host)
+        .ok_or("managed record outside ingress zone")?;
+      let allowed = match &r.policy.target {
+        Target::A(ip) => zone.addresses.contains(&IpAddr::V4(*ip)),
+        Target::Aaaa(ip) => zone.addresses.contains(&IpAddr::V6(*ip)),
+        Target::Cname(_) => true,
+      };
+      if !allowed
+        || !crate::msg::valid_remote_service_id(&r.service_id)
+        || !hosts.insert(&r.host)
+        || !services.insert(&r.service_id)
+      {
+        return Err(
+          "managed DNS requires unique service and host, and an allowed ingress target".into(),
+        );
+      }
+    }
     Ok(())
+  }
+  pub fn record(
+    &self,
+    service: &str,
+    client: &str,
+    zone: &str,
+    host: &str,
+  ) -> Option<&ManagedRecord> {
+    self.managed_records.iter().find(|r| {
+      r.service_id == service && r.client_id == client && r.ingress_zone == zone && r.host == host
+    })
   }
   pub fn zone(&self, domain: &str, host: &str) -> Option<&ExternalPublicationZone> {
     self

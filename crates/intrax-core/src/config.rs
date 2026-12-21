@@ -1763,6 +1763,7 @@ impl RotationConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
+  /// Public ingress checks and explicit per-service DNS grants. Disabled by default.
   pub service_publication: crate::publication::ServicePublicationConfig,
   pub dashboard: crate::governance::DashboardConfig,
   pub bind: String,

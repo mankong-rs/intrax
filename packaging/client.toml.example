@@ -112,4 +112,4 @@ public_port = 2222
 # v0.18 管理员 OIDC、operator、服务作用域 token 仅在服务端面板配置。
 # 客户端本地面板继续使用 viewer/admin，访客 OIDC 与管理员登录相互独立。
 # 托管服务健康检查由服务端运行，无需给 Connector 添加本地 tunnels。
-# v0.18 的 service_publication 策略与公网检查也由服务端运行，客户端无需相应配置。
+# v0.18 的 service_publication 策略与公网检查也由服务端运行，客户端无需相应配置。请勿在客户端配置 DNS 厂商凭据或 managed_records。

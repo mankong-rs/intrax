@@ -3006,6 +3006,46 @@ ca_cert_path = "{}"
       toml_path_value(&ca)
     );
     let (cfg, _) = parse_server_toml(&text).unwrap();
+    let managed = format!(
+      r#"{text}
+[[service_publication.managed_records]]
+service_id = "web"
+client_id = "connector"
+host = "web.apps.example.com"
+ingress_zone = "apps.example.com"
+[service_publication.managed_records.policy]
+provider = "alidns"
+zone = "example.com"
+target = {{ type = "A", value = "192.0.2.10" }}
+ttl = 600
+"#
+    );
+    let parsed = parse_server_toml(&managed).unwrap().0.service_publication;
+    let record = &parsed.managed_records[0];
+    assert!(!record.apply);
+    assert!(
+      parsed
+        .record("web", "other", "apps.example.com", &record.host)
+        .is_none()
+    );
+    assert!(
+      parsed
+        .record("web", "connector", "apps.example.com", &record.host)
+        .is_some()
+    );
+    assert!(
+      parse_server_toml(&managed.replace("value = \"192.0.2.10", "value = \"192.0.2.11")).is_err()
+    );
+    assert!(
+      parse_server_toml(&managed.replace("web.apps.example.com", "web.other.example.com")).is_err()
+    );
+    assert!(
+      parse_server_toml(&managed.replace(
+        "provider = \"alidns\"",
+        "provider = { cloudflare = { zone_id = 'zone123' } }"
+      ))
+      .is_ok()
+    );
     assert!(cfg.service_publication.enabled);
     assert_eq!(
       cfg.service_publication.external_zones[0]

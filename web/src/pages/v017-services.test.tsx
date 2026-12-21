@@ -310,37 +310,56 @@ describe("Services page", () => {
     unmount();
   });
 
-  it("includes an explicitly selected external zone when creating a service", async () => {
-    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
-    let submitted: Record<string, unknown> | null = null;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input) === "/api/v1/services/publication-options")
-        return jsonResponse({
-          enabled: true,
-          external_zones: [{ domain: "apps.example.com", include_apex: false, https_port: 443 }],
-        });
-      if (String(input) === "/api/v1/services" && init?.method === "POST") {
-        submitted = JSON.parse(String(init.body));
-        return jsonResponse({ revision: 2, service: submitted }, 201);
+  it.each(["external", "managed"] as const)(
+    "requires explicit selection of %s publication when creating a service",
+    async (mode) => {
+      useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+      let submitted: Record<string, unknown> | null = null;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input) === "/api/v1/services/publication-options")
+          return jsonResponse({
+            enabled: true,
+            managed_records: [
+              {
+                service_id: "web",
+                client_id: "connector",
+                zone: "apps.example.com",
+                host: "web.apps.example.com",
+                apply: false,
+              },
+            ],
+            external_zones: [{ domain: "apps.example.com", include_apex: false, https_port: 443 }],
+          });
+        if (String(input) === "/api/v1/services" && init?.method === "POST") {
+          submitted = JSON.parse(String(init.body));
+          return jsonResponse({ revision: 2, service: submitted }, 201);
+        }
+        if (String(input) === "/api/v1/services")
+          return jsonResponse({ revision: 1, services: [] });
+        return jsonResponse([]);
+      });
+      const { unmount } = render(<Services />);
+      fireEvent.click(await screen.findByRole("button", { name: "新增服务" }));
+      fireEvent.change(screen.getByLabelText("服务 id"), { target: { value: "web" } });
+      fireEvent.change(screen.getByLabelText("客户端 ID"), { target: { value: "connector" } });
+      fireEvent.change(screen.getByLabelText("target port"), { target: { value: "8080" } });
+      fireEvent.change(screen.getByLabelText("访问域名"), {
+        target: { value: "web.apps.example.com" },
+      });
+      fireEvent.click(await screen.findByLabelText("检查已有公网入口"));
+      const checkbox = await screen.findByLabelText("使用已授权的托管 DNS 记录");
+      expect(checkbox).not.toBeChecked();
+      if (mode === "managed") {
+        fireEvent.click(checkbox);
+        expect(await screen.findByText("仅预检网关与同名记录，不写入 DNS。")).toBeInTheDocument();
       }
-      if (String(input) === "/api/v1/services") return jsonResponse({ revision: 1, services: [] });
-      return jsonResponse([]);
-    });
-    const { unmount } = render(<Services />);
-    fireEvent.click(await screen.findByRole("button", { name: "新增服务" }));
-    fireEvent.change(screen.getByLabelText("服务 id"), { target: { value: "web" } });
-    fireEvent.change(screen.getByLabelText("客户端 ID"), { target: { value: "connector" } });
-    fireEvent.change(screen.getByLabelText("target port"), { target: { value: "8080" } });
-    fireEvent.change(screen.getByLabelText("访问域名"), {
-      target: { value: "web.apps.example.com" },
-    });
-    fireEvent.click(await screen.findByLabelText("检查已有公网入口"));
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() =>
-      expect(submitted).toMatchObject({
-        publication: { mode: "external", zone: "apps.example.com" },
-      }),
-    );
-    unmount();
-  });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() =>
+        expect(submitted).toMatchObject({
+          publication: { mode, zone: "apps.example.com" },
+        }),
+      );
+      unmount();
+    },
+  );
 });

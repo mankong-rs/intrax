@@ -112,7 +112,7 @@ impl BusinessDns {
   /// Empty, one exact match, or an error. Never treat unknown records as empty.
   pub(super) async fn lookup(&self, host: &str) -> Result<Option<String>, Error> {
     let p = &self.policy;
-    let sub = p.relative(host)?;
+    let sub = p.relative(host).map_err(|_| Error::Invalid)?;
     let (kind, value) = p.target.parts();
     let (record_id, exact) = match &self.client {
       Client::Ali(c) => {
@@ -192,7 +192,7 @@ impl BusinessDns {
 
   pub(super) async fn create(&self, host: &str) -> Result<String, Error> {
     let p = &self.policy;
-    let sub = p.relative(host)?;
+    let sub = p.relative(host).map_err(|_| Error::Invalid)?;
     let (kind, value) = p.target.parts();
     match &self.client {
       Client::Ali(c) => {

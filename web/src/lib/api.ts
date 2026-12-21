@@ -518,10 +518,11 @@ export interface ServiceHealthStatus {
 }
 
 export interface ServicePublication {
-  mode: "external";
+  mode: "external" | "managed";
   zone: string;
 }
 export interface PublicationStatus {
+  retry_at?: number | null;
   state: "disabled" | "pending" | "ready" | "degraded" | "stale";
   checking: boolean;
   checked_at: number | null;
@@ -534,6 +535,13 @@ export interface PublicationStatus {
   http_status: number | null;
 }
 export interface PublicationOptions {
+  managed_records?: {
+    service_id: string;
+    client_id: string;
+    host: string;
+    zone: string;
+    apply: boolean;
+  }[];
   enabled: boolean;
   external_zones: { domain: string; include_apex: boolean; https_port: number }[];
 }

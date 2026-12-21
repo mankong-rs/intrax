@@ -1223,8 +1223,46 @@ async fn publication_options_handler(
     .as_ref()
     .map(|core| core.publication_config())
     .unwrap_or_default();
-  let zones: Vec<_> = config.external_zones.iter().filter(|zone| principal.scope.as_ref().is_none_or(|scope| scope.domains.iter().any(|domain| zone.domain == *domain || zone.domain.ends_with(&format!(".{domain}")) || zone.covers(domain)))).map(|zone| serde_json::json!({"domain":zone.domain,"include_apex":zone.include_apex,"https_port":zone.https_port})).collect();
-  Json(serde_json::json!({"enabled":config.enabled,"external_zones":zones})).into_response()
+  let zones: Vec<_> = config
+    .external_zones
+    .iter()
+    .filter(|zone| {
+      principal.scope.as_ref().is_none_or(|scope| {
+        scope.domains.iter().any(|domain| {
+          zone.domain == *domain
+            || zone.domain.ends_with(&format!(".{domain}"))
+            || zone.covers(domain)
+        })
+      })
+    })
+    .map(|zone| {
+      serde_json::json!({
+        "domain":zone.domain,"include_apex":zone.include_apex,"https_port":zone.https_port
+      })
+    })
+    .collect();
+  let records: Vec<_> = config
+    .managed_records
+    .iter()
+    .filter(|r| {
+      config.enabled
+        && principal.can_publish_service(&r.service_id)
+        && principal
+          .scope
+          .as_ref()
+          .is_none_or(|scope| scope.permits_target(&r.client_id, Some(&r.host), None))
+    })
+    .map(|r| {
+      serde_json::json!({
+        "service_id":r.service_id, "client_id":r.client_id, "host":r.host,
+        "zone":r.ingress_zone, "apply":r.apply
+      })
+    })
+    .collect();
+  Json(
+    serde_json::json!({"enabled":config.enabled,"external_zones":zones,"managed_records":records}),
+  )
+  .into_response()
 }
 
 async fn publication_retry_handler(
@@ -4686,6 +4724,24 @@ daily_egress_bytes = 1
       Arc::new(ServiceCatalog::open(tmp.0.join("services.json"), tmp.0.join("certs")).unwrap());
     let config = ServicePublicationConfig {
       enabled: true,
+      managed_records: ["web", "hidden"]
+        .into_iter()
+        .map(|id| intrax_core::publication::ManagedRecord {
+          service_id: id.into(),
+          client_id: "connector".into(),
+          host: format!("{id}.apps.example.com"),
+          ingress_zone: "apps.example.com".into(),
+          apply: true,
+          policy: intrax_core::publication::Policy {
+            provider: intrax_core::publication::Provider::Cloudflare {
+              zone_id: "private-zone-id".into(),
+            },
+            zone: "example.com".into(),
+            target: intrax_core::publication::Target::A("192.0.2.10".parse().unwrap()),
+            ttl: 600,
+          },
+        })
+        .collect(),
       external_zones: vec![
         ExternalPublicationZone {
           domain: "apps.example.com".into(),
@@ -4733,6 +4789,17 @@ daily_egress_bytes = 1
     assert_eq!(options["external_zones"].as_array().unwrap().len(), 1);
     assert!(!options.to_string().contains("192.0.2.10"));
     assert!(!options.to_string().contains("ca_cert_path"));
+    assert_eq!(options["managed_records"].as_array().unwrap().len(), 1);
+    assert_eq!(options["managed_records"][0]["apply"], true);
+    assert!(!options.to_string().contains("private-zone-id"));
+    assert!(!options.to_string().contains("hidden"));
+    let mut candidate = dashboard_service("web", "connector");
+    candidate.publication = Some(ServicePublication::Managed {
+      zone: "apps.example.com".into(),
+    });
+    assert!(validate_publication(&s, &candidate).is_ok());
+    candidate.domain = Some("hidden.apps.example.com".into());
+    assert!(validate_publication(&s, &candidate).is_err());
     let mut service = dashboard_service("web", "connector");
     service.publication = Some(ServicePublication::External {
       zone: "apps.example.com".into(),
@@ -4769,6 +4836,10 @@ daily_egress_bytes = 1
       role: AuthRole::Viewer,
       ..principal.clone()
     };
+    let options =
+      response_json(publication_options_handler(State(s.clone()), Extension(viewer.clone())).await)
+        .await;
+    assert!(options["managed_records"].as_array().unwrap().is_empty());
     let result =
       publication_retry_handler(State(s.clone()), Extension(viewer), AxumPath("web".into())).await;
     assert_eq!(result.status(), StatusCode::NOT_FOUND);

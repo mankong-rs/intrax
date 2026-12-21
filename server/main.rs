@@ -172,6 +172,16 @@ fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<Stri
     }
   }
   if cfg.service_publication.enabled {
+    for record in &cfg.service_publication.managed_records {
+      if intrax_control::dns_provider::records::BusinessDns::from_env(record.policy.clone())
+        .is_err()
+      {
+        errors.push(format!(
+          "service_publication missing DNS credentials for {}",
+          record.service_id
+        ));
+      }
+    }
     for zone in &cfg.service_publication.external_zones {
       if let Some(path) = &zone.ca_cert_path {
         match intrax_io::cert::load_cert_chain(Path::new(path)) {
@@ -1024,7 +1034,8 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         .ok_or_else(|| format!("service {id} not found"))?;
       let policy: Policy = serde_json::from_str(&read_json(file)?)
         .map_err(|_| "invalid DNS policy JSON (provider, zone, target, ttl)")?;
-      let mut plan=policy.plan(&service).map_err(|_|"invalid DNS policy or ineligible service route (requires an unmanaged concrete HTTP or terminated HTTPS domain within the zone)")?;
+      let mut plan = intrax_control::dns_provider::records::plan(&policy, &service)
+        .map_err(|_| "invalid DNS policy or ineligible HTTP/terminated HTTPS route")?;
       if check_provider {
         let client =
           BusinessDns::from_env(policy).map_err(|e| format!("DNS provider setup failed: {e:?}"))?;

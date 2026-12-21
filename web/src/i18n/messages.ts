@@ -10,6 +10,24 @@ export const LOCALE_OPTIONS: readonly { code: Locale; nativeLabel: string }[] = 
 const en = {
   "publication.storageError": "Cannot save the publication observation",
   "publication.enable": "Check existing public ingress",
+  "publication.managed": "Use the authorized DNS record",
+  "publication.grant": "No local DNS authorization matches this service, client, zone and host.",
+  "publication.preview":
+    "Preview only. Verify the gateway and check for existing records. DNS stays unchanged.",
+  "publication.apply":
+    "After TLS and route verification, create the record if absent. Removing the service retains DNS.",
+  "publication.confirm":
+    "Enable automatic DNS creation for this service? Removing the service will retain its record.",
+  "publication.previewReady": "Preflight passed. DNS writes are disabled.",
+  "publication.conflict": "Existing or changed record. Check ownership before retrying.",
+  "publication.credentials": "Check the DNS credentials on the server.",
+  "publication.providerLimit": "The DNS provider is rate limiting requests.",
+  "publication.uncertain":
+    "Creation status unknown. Verify the record with the provider before taking action.",
+  "publication.propagating": "Waiting for DNS propagation.",
+  "publication.providerError": "The DNS provider did not return a usable response.",
+  "publication.retryAt": "Retry after {date}",
+  "publication.reconcile": "Retry managed DNS",
   "publication.zone": "Existing DNS zone",
   "publication.hint":
     "Reuse existing DNS and gateway certificates. Renewal stays with the external certificate manager. Checks use the route path and send no credentials.",
@@ -965,6 +983,20 @@ export type MessageKey = keyof typeof en;
 const zhCN: Record<MessageKey, string> = {
   "publication.storageError": "无法保存公网入口观测结果",
   "publication.enable": "检查已有公网入口",
+  "publication.managed": "使用已授权的托管 DNS 记录",
+  "publication.grant": "本地 DNS 授权与服务、客户端、区域或域名不匹配。",
+  "publication.preview": "仅预检网关与同名记录，不写入 DNS。",
+  "publication.apply": "证书和路由验证通过后，自动创建缺失的记录。删除服务会保留解析。",
+  "publication.confirm": "启用此服务的 DNS 自动创建？删除服务后仍会保留解析。",
+  "publication.previewReady": "预检通过，DNS 写入未启用。",
+  "publication.conflict": "同名记录已存在或已变更，请核对归属。",
+  "publication.credentials": "请检查服务端的 DNS 凭据。",
+  "publication.providerLimit": "DNS 厂商已限流。",
+  "publication.uncertain": "创建结果未知，请先在云厂商处核对记录。",
+  "publication.propagating": "等待 DNS 解析生效。",
+  "publication.providerError": "DNS 厂商请求失败或返回数据不完整。",
+  "publication.retryAt": "{date} 后可重试",
+  "publication.reconcile": "重试托管 DNS",
   "publication.zone": "已有 DNS 区域",
   "publication.hint":
     "复用已有解析和网关证书，续期仍由外部证书管理器负责。检查访问路由路径，不携带登录凭据。",

@@ -1228,11 +1228,11 @@ intrax-server service --config server.toml dns-plan api --file dns-policy.json
 | matching | 单条记录与目标等字段一致，归属仍需单独确认 |
 | conflict | 同名多条或内容、TTL、线路等不符合预期 |
 
-查询失败或分页数据不完整时命令返回错误。预览不会修改目录、申请记录所有权或写入 DNS。业务记录自动写入尚未接入服务发布流程，三家厂商均待隔离区域实测。
+查询失败或分页数据不完整时命令返回错误。预览不会修改目录、申请记录所有权或写入 DNS。托管模式的自动创建需另行授权，见下文。
 
 ### 复用外部 DNS 与证书
 
-如果已有基础域/通配解析和 nginx + acme.sh 等外部证书管理器，受覆盖的服务可继续复用该入口与证书。在设计中的 external 发布模式下，intrax 负责路由、配置状态和上游健康，外部工具继续管理 DNS 与证书续期。外部工具配置了阿里云凭据，并不意味着 intrax 进程中已经设置了 INTRAX_ALICLOUD_* 环境变量；仅在显式启用原生 AliDNS 写操作时才需要接入相应凭据引用。公开证书可用于检查 SAN 与有效期，现有凭据文件不应暴露给面板。该发布模式仍在 v0.18 开发范围内。
+如果已有基础域/通配解析和 nginx + acme.sh 等外部证书管理器，受覆盖的服务可继续复用该入口与证书。在 external 发布模式下，intrax 负责路由、配置状态和上游健康，外部工具继续管理 DNS 与证书续期。外部工具配置了阿里云凭据，并不意味着 intrax 进程中已经设置了 INTRAX_ALICLOUD_* 环境变量；显式调用 AliDNS 读写接口时需要单独配置凭据。公开证书可用于检查 SAN 与有效期，现有凭据文件不应暴露给面板。该发布模式仍在 v0.18 开发范围内。
 
 ### 外部公网入口发布检查（v0.18 开发中）
 
@@ -1242,8 +1242,44 @@ intrax-server service --config server.toml dns-plan api --file dns-policy.json
 
 检查先确认当前会话、配置回执和隧道注册，再解析域名。所有解析地址都必须在该区域的 addresses 内，通过后只连接这些已校验地址，防止校验后再次解析产生地址变化。选择一个可连接入口进行 TLS 验证，并向路由路径发送无凭据 HEAD 请求，不跟随重定向、保存正文或写入 DNS。2xx/3xx 及 401/403/405 表示入口可响应，404、5xx 等显示异常。公网入口状态不代表访客已获授权或上游业务健康；地址列表中的每个入口也不视作都已完成独立 TLS 验收。证书剩余不足 14 个整天时显示临期异常。
 
-Services 页可选外部区域，独立显示公网入口状态、HTTP 状态和证书到期日期。POST /api/v1/services/{id}/publish 请求一次检查，需要 admin 或有该服务范围的 operator；viewer 只读。手动限频 10 秒，同一服务最多一个任务。GET /api/v1/services/publication-options 仅返回可见区域与端口，不返回信任文件路径或允许 IP 列表。状态指标为 intrax_service_publication_services{state}。
+Services 页可选外部区域，独立显示公网入口状态、HTTP 状态和证书到期日期。POST /api/v1/services/{id}/publish 请求一次检查，需要 admin 或有该服务范围的 operator；viewer 只读。手动限频 10 秒，同一服务最多一个任务。GET /api/v1/services/publication-options 返回可见区域与端口，以及有权发布的匹配服务授权摘要，不返回信任文件路径、厂商区域 ID 或允许 IP 列表。状态指标为 intrax_service_publication_services{state}。
 
 状态包括 disabled、pending、ready、degraded、stale。超过两倍周期加超时时间、进程重启或注册实例变化后，旧结果显示 stale，并重新检查。目录变更、会话切换及删除后的迟到结果丢弃。观测保存在配置目录 service-publication.json，Unix 权限 0600，原子写入；导出服务目录不含观测。运行中的保存失败会显示 degraded/storage，成功保存后清除异常。该状态文件损坏或版本不兼容会使目录加载报错，修复时先单独备份并移开观测文件，服务配置保留，后续检查会重建。外部模式删除服务不会删除 DNS、证书或续期任务。
 
-更新服务时省略 publication 保留原策略，显式 null 清除。导入仍为完整替换。降级前停止写入并移除 publication 与新增的服务端策略字段，然后使用目标旧版验证。原生 provider 的业务记录管理、自动签发与受控资源清理仍属于后续 v0.18 实施内容，本阶段不将其标记为已交付。
+更新服务时省略 publication 保留原策略，显式 null 清除。导入仍为完整替换。降级前停止写入并移除 publication 与新增的服务端策略字段，然后使用目标旧版验证。
+
+### 托管 DNS 与现有网关证书（v0.18 实验功能）
+
+适用于需要单独创建子域名记录、网关已装载相应证书的服务。已有通配解析覆盖的服务建议继续使用 external。AliDNS、Cloudflare、DNSPod 已通过本地模拟接口验证，真实写入仍待隔离区域验收。请先使用只读凭据和默认的预检模式。
+
+1. 在服务端定义公网入口和授权。以下示例中的地址是文档保留地址，需要换成实际测试入口。凭据变量与上文的 `dns-plan --check-provider` 相同。
+
+```toml
+[service_publication]
+enabled = true
+
+[[service_publication.external_zones]]
+domain = "apps.example.com"
+addresses = ["192.0.2.10"]
+
+[[service_publication.managed_records]]
+service_id = "web"
+client_id = "connector"
+host = "web.apps.example.com"
+ingress_zone = "apps.example.com"
+apply = false
+
+[service_publication.managed_records.policy]
+provider = "alidns"
+zone = "example.com"
+target = { type = "A", value = "192.0.2.10" }
+ttl = 600
+```
+
+2. 运行 `intrax-server config validate --config server.toml --check-files`，确认 CA 和 DNS 环境变量已配置。重启服务端加载策略。服务 ID 与主机名各自唯一，最多 128 条授权。厂商托管区域 `zone` 可以是入口区域的父域。DNSPod 使用 `provider = "dnspod"`，Cloudflare 使用 `provider = { cloudflare = { zone_id = "实际区域ID" } }`。A 和 AAAA 必须在入口地址列表内。CNAME 目标使用小写完整域名，解析出的全部地址都必须通过入口允许列表检查。
+3. 在 Services 页选中公网检查及对应区域，再勾选托管 DNS。也可在服务 JSON 中设置 `"publication":{"mode":"managed","zone":"apps.example.com"}`。服务 ID、客户端 ID、主机名和入口区域必须与本地授权一致。预检模式会访问目标网关和云厂商查询接口，显示预检通过或冲突，保留现有记录。
+4. 确认是隔离测试区域并需要真实创建时，管理员才可在本地设置 `apply = true`、授予最小必要的写权限并重启。**重启后已有匹配的 managed 服务就会自动执行**。新建服务、编辑、导入、手动重试和周期检查均可触发发布。只勾选 external 不会触发写入。面板无法修改本地授权、目标或云凭据。
+
+服务端先确认 Connector 已应用当前版本并注册路由，随后直接连接配置目标，使用服务域名校验证书并向服务路径发送 HEAD。全部目标通过后才查询同名记录，创建前再次核对配置版本和注册实例。已有记录即使同值也不接管。厂商回读须与本地记录 ID 和内容一致，服务域名解析结果须落在先前验证过的目标内，最后再次验证 HTTPS 入口。预检和最终入口检查分别受 `timeout_secs` 限制，单次云 API 请求上限 10 秒。云厂商查询错误、限流及解析等待会退避重试，通常从 15 秒起，带随机抖动、上限 15 分钟，厂商要求更长等待时以其为准。重试时间随观测结果保存，手动重试也受限制。
+
+`service-dns.json` 保存创建意图、服务代次、记录 ID 与目标快照。停服备份时将其与 `services.json`、`server.toml` 一并保护，服务导出不包含该文件。只有一个进程可管理同一份状态。创建结果不确定时停止重复创建，先在厂商侧检查记录，不要删除状态文件来重试。切换到 external、清空 publication、关闭总开关或删除服务都会保留远端记录。已提交给厂商的请求无法撤回。当前不自动改写已有记录、不自动清理旧域名，也不接管证书签发或续期。

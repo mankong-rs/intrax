@@ -441,7 +441,7 @@ fn plan_is_limited_to_eligible_routes_and_hides_zone_id() {
     },
     ..ali_policy()
   };
-  let plan = p.plan(&service).unwrap();
+  let plan = super::plan(&p, &service).unwrap();
   assert_eq!(plan.host, HOST);
   assert_eq!(plan.relative_name, "web.apps");
   assert_eq!(plan.observation, Observation::Unchecked);
@@ -452,14 +452,14 @@ fn plan_is_limited_to_eligible_routes_and_hides_zone_id() {
   );
   service.publication =
     Some(crate::service_publication::ServicePublication::External { zone: ZONE.into() });
-  assert!(p.plan(&service).is_err());
+  assert!(super::plan(&p, &service).is_err());
   service.publication = None;
   service.tunnel_type = "https".into();
-  assert!(p.plan(&service).is_err());
+  assert!(super::plan(&p, &service).is_err());
   service.tls_terminate = true;
-  assert!(p.plan(&service).is_ok());
+  assert!(super::plan(&p, &service).is_ok());
   service.domain = Some("*.example.com".into());
-  assert!(p.plan(&service).is_err());
+  assert!(super::plan(&p, &service).is_err());
 }
 
 #[tokio::test]
@@ -494,4 +494,169 @@ async fn delayed_visibility_never_causes_duplicate_create() {
       .count(),
     1
   );
+}
+
+#[tokio::test]
+async fn managed_publication_orders_tls_provider_and_resolver_checks() {
+  use crate::service_publication::ManagedCheck;
+  use intrax_core::publication::{ExternalPublicationZone, ManagedRecord};
+  use std::sync::atomic::{AtomicU16, Ordering};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let dir = Temp::new();
+  let key = rcgen::KeyPair::generate().unwrap();
+  let cert = rcgen::CertificateParams::new(vec![HOST.to_owned()])
+    .unwrap()
+    .self_signed(&key)
+    .unwrap();
+  let ca = dir.0.join("ca.crt");
+  std::fs::write(&ca, cert.pem()).unwrap();
+  let tls = rustls::ServerConfig::builder_with_provider(intrax_io::cert::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+      vec![cert.der().clone()],
+      rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )
+    .unwrap();
+  let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let status = Arc::new(AtomicU16::new(503));
+  let response = status.clone();
+  let gateway = tokio::spawn(async move {
+    while let Ok((tcp, _)) = listener.accept().await {
+      let Ok(mut io) = acceptor.accept(tcp).await else {
+        continue;
+      };
+      let mut buf = [0; 512];
+      let mut n = 0;
+      while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+        let Ok(len) = io.read(&mut buf[n..]).await else {
+          break;
+        };
+        if len == 0 {
+          break;
+        }
+        n += len;
+      }
+      if n == 0 {
+        continue;
+      }
+      assert!(buf.starts_with(b"HEAD /docs HTTP/1.1\r\nHost: web.apps.example.com:"));
+      let code = response.load(Ordering::SeqCst);
+      io.write_all(
+        format!("HTTP/1.1 {code} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+          .as_bytes(),
+      )
+      .await
+      .unwrap();
+      let _ = io.shutdown().await;
+    }
+  });
+  let zone = ExternalPublicationZone {
+    domain: "apps.example.com".into(),
+    addresses: vec![addr.ip()],
+    include_apex: false,
+    https_port: addr.port(),
+    ca_cert_path: Some(ca.to_string_lossy().into_owned()),
+  };
+  let p = Policy {
+    target: Target::Cname("edge.example.net".into()),
+    ..ali_policy()
+  };
+  let grant = ManagedRecord {
+    service_id: "web".into(),
+    client_id: "connector".into(),
+    host: HOST.into(),
+    ingress_zone: zone.domain.clone(),
+    policy: p.clone(),
+    apply: true,
+  };
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])), // preview
+    ok(ali_list(vec![])), // owner changed while lookup was running
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![ali_row(&p)])),
+    ok(ali_list(vec![ali_row(&p)])),
+  ])
+  .await;
+  let make_client = || Ok(Arc::try_unwrap(client(p.clone(), &mock.base)).ok().unwrap());
+  let journal = dir.journal();
+  let check = ManagedCheck {
+    grant: &grant,
+    zone: &zone,
+    path: "/docs",
+    timeout: Duration::from_secs(5),
+    journal: &journal,
+    revision: 1,
+  };
+  let lookup = |_: String, _| async { Ok(vec![addr]) };
+  let bad = check.run(make_client(), async { true }, lookup).await;
+  assert_eq!(bad.reason.as_deref(), Some("http_status"));
+  status.store(200, Ordering::SeqCst);
+  let wrong = ManagedRecord {
+    host: "wrong.apps.example.com".into(),
+    ..grant.clone()
+  };
+  let bad = ManagedCheck {
+    grant: &wrong,
+    ..check
+  }
+  .run(make_client(), async { true }, lookup)
+  .await;
+  assert_eq!(bad.reason.as_deref(), Some("tls_verify"));
+  let mismatch = check
+    .run(make_client(), async { true }, |_, _| async {
+      Ok(vec!["192.0.2.9:443".parse().unwrap()])
+    })
+    .await;
+  assert_eq!(mismatch.reason.as_deref(), Some("dns_mismatch"));
+  assert!(mock.requests.lock().unwrap().is_empty());
+  let preview = ManagedRecord {
+    apply: false,
+    ..grant.clone()
+  };
+  let dry = ManagedCheck {
+    grant: &preview,
+    ..check
+  }
+  .run(
+    make_client(),
+    async { panic!("preview attempted to write") },
+    lookup,
+  )
+  .await;
+  assert_eq!(dry.reason.as_deref(), Some("provider_preview"));
+  assert!(!dir.0.join("service-dns.json").exists());
+  let stale = check.run(make_client(), async { false }, lookup).await;
+  assert_eq!(stale.reason.as_deref(), Some("configuration_pending"));
+  assert_eq!(mock.requests.lock().unwrap().len(), 2);
+  let pending = check
+    .run(make_client(), async { true }, |name, _| async move {
+      if name == HOST {
+        Err("dns_lookup")
+      } else {
+        Ok(vec![addr])
+      }
+    })
+    .await;
+  assert_eq!(pending.reason.as_deref(), Some("provider_pending"));
+  let ready = check.run(make_client(), async { true }, lookup).await;
+  assert_eq!(ready.state, "ready");
+  assert_eq!(ready.http_status, Some(200));
+  assert_eq!(ready.tls_state, "valid");
+  assert_eq!(
+    mock
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|r| r.target.contains("Action=AddDomainRecord"))
+      .count(),
+    1
+  );
+  gateway.abort();
+  mock.task.await.unwrap();
 }
