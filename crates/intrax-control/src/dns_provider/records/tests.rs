@@ -553,6 +553,90 @@ async fn server_confirmation_deletes_only_the_retained_owned_record() {
 }
 
 #[tokio::test]
+async fn disabled_automation_lists_retained_dns_ownership_without_writes() {
+  use crate::server::Server;
+  use crate::services::ServiceCatalog;
+  use intrax_core::config::ServerConfig;
+  use intrax_core::publication::{
+    ExternalPublicationZone, ManagedRecord, ServicePublicationConfig,
+  };
+  let policy = ali_policy();
+  let publication = ServicePublicationConfig {
+    enabled: false,
+    external_zones: vec![ExternalPublicationZone {
+      domain: "apps.example.com".into(),
+      addresses: vec!["192.0.2.1".parse().unwrap()],
+      include_apex: false,
+      https_port: 443,
+      ca_cert_path: None,
+    }],
+    managed_records: vec![ManagedRecord {
+      service_id: "web".into(),
+      client_id: "connector".into(),
+      host: HOST.into(),
+      ingress_zone: "apps.example.com".into(),
+      policy: policy.clone(),
+      apply: true,
+      certificate: Default::default(),
+      allow_cleanup: true,
+    }],
+    ..Default::default()
+  };
+  publication.validate().unwrap();
+  let dir = Temp::new();
+  let catalog =
+    Arc::new(ServiceCatalog::open(dir.0.join("services.json"), dir.0.join("certs")).unwrap());
+  catalog.publication.configure(publication.clone()).unwrap();
+  let service = serde_json::from_value(json!({
+    "id": "web",
+    "client_id": "connector",
+    "tunnel_type": "http",
+    "local_host": "127.0.0.1",
+    "local_port": 8080,
+    "domain": HOST
+  }))
+  .unwrap();
+  let (_, generation) = catalog.create(service, &Default::default()).unwrap();
+  let row = ali_row(&policy);
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![row])),
+  ])
+  .await;
+  let provider = client(policy, &mock.base);
+  let journal = dir.journal();
+  assert_eq!(
+    journal
+      .reconcile(provider, "web", generation, HOST, Action::Ensure)
+      .await,
+    Ok(Outcome::Verified)
+  );
+  let core = Server::new(ServerConfig {
+    token: "test".into(),
+    service_publication: publication,
+    ..Default::default()
+  })
+  .with_services(catalog.clone())
+  .core_handle();
+  let active = core.dns_cleanup_list().await.unwrap();
+  assert!(!active.enabled);
+  assert!(active.candidates.is_empty());
+  assert_eq!(active.inventory.len(), 1);
+  assert_eq!(active.inventory[0].state, "active");
+  assert_eq!(active.inventory[0].client_id.as_deref(), Some("connector"));
+  catalog.delete("web").unwrap();
+  let retained = core.dns_cleanup_list().await.unwrap();
+  assert_eq!(retained.inventory.len(), 1);
+  assert_eq!(retained.inventory[0].state, "detached");
+  assert!(retained.candidates.is_empty());
+  assert!(retained.pending.is_empty());
+  assert_eq!(journal.records().await.unwrap().len(), 1);
+  mock.task.await.unwrap();
+  assert_eq!(mock.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn rejects_invalid_policy_host_and_corrupt_storage_before_network() {
   let dir = Temp::new();
   let c = client(ali_policy(), "http://127.0.0.1:1");

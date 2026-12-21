@@ -442,4 +442,58 @@ describe("Services page", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it("shows a read-only DNS inventory when automatic publication is disabled", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/services/dns-cleanup") {
+        return jsonResponse({
+          enabled: false,
+          revision: 9,
+          candidates: [],
+          pending: [],
+          inventory: [
+            {
+              host: "active.apps.example.com",
+              service_id: "active",
+              client_id: "connector",
+              record_id: "101",
+              state: "active",
+              retry_at: 0,
+              failures: 0,
+            },
+            {
+              host: "old.apps.example.com",
+              service_id: "old",
+              client_id: null,
+              record_id: "102",
+              state: "deleting",
+              retry_at: 1800000100,
+              failures: 2,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/services") return jsonResponse({ revision: 9, services: [] });
+      return jsonResponse([]);
+    });
+    const { unmount } = render(<Services />);
+    expect(await screen.findByText("保留的 DNS 资源")).toBeInTheDocument();
+    expect(
+      screen.getByText("关闭自动发布时不会写入、删除记录或继续重试清理。"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("active.apps.example.com")).toBeInTheDocument();
+    expect(screen.getByText("active")).toBeInTheDocument();
+    expect(screen.getByText("使用中")).toBeInTheDocument();
+    expect(screen.getByText("old.apps.example.com")).toBeInTheDocument();
+    expect(screen.getByText("清理已暂停")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "删除记录" })).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => url === "/api/v1/services/dns-cleanup" && init?.method === "POST",
+      ),
+    ).toBe(false);
+    unmount();
+  });
 });

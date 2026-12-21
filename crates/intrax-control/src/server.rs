@@ -5,6 +5,7 @@ mod service_publication_server;
 use service_health_server::ProbePendingGuard;
 pub use service_publication_server::{
   DnsCleanupCandidate, DnsCleanupList, DnsCleanupPending, DnsCleanupRequest, DnsCleanupResult,
+  DnsRecordInventory,
 };
 
 use std::collections::HashMap;

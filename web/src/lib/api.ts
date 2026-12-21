@@ -575,6 +575,15 @@ export interface DnsCleanupList {
   revision: number;
   candidates: DnsCleanupCandidate[];
   pending: DnsCleanupPending[];
+  inventory: {
+    host: string;
+    service_id: string;
+    client_id: string | null;
+    record_id: string;
+    state: "active" | "detached" | "deleting";
+    retry_at: number;
+    failures: number;
+  }[];
 }
 
 export interface DnsCleanupResult {

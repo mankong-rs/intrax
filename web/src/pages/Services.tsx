@@ -706,6 +706,7 @@ export function Services() {
     () => [...new Set([...clients, ...services.map((s) => s.client_id)])].sort(),
     [clients, services],
   );
+  const cleanupInventory = dnsCleanup?.inventory ?? [];
 
   const statusBadge = (svc: ServiceView) => {
     const label =
@@ -1110,75 +1111,130 @@ export function Services() {
           )}
         </CardContent>
       </Card>
-      {canCleanup && dnsCleanup?.enabled ? (
+      {canCleanup && dnsCleanup && typeof dnsCleanup.revision === "number" ? (
         <Card>
           <CardHeader>
-            <CardTitle>{t("dnsCleanup.title")}</CardTitle>
-            <CardDescription>{t("dnsCleanup.desc")}</CardDescription>
+            <CardTitle>
+              {t(dnsCleanup.enabled ? "dnsCleanup.title" : "dnsCleanup.retainedTitle")}
+            </CardTitle>
+            <CardDescription>
+              {t(dnsCleanup.enabled ? "dnsCleanup.desc" : "dnsCleanup.disabledDesc")}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
-            {dnsCleanup.candidates.length === 0 && dnsCleanup.pending.length === 0 ? (
-              <span className="text-sm text-muted-foreground">{t("dnsCleanup.empty")}</span>
-            ) : null}
-            {dnsCleanup.candidates.length > 0 ? (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t("dnsCleanup.host")}</TableHead>
-                    <TableHead>{t("dnsCleanup.service")}</TableHead>
-                    <TableHead>{t("dnsCleanup.record")}</TableHead>
-                    <TableHead />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {dnsCleanup.candidates.map((candidate) => (
-                    <TableRow key={candidate.host}>
-                      <TableCell className="break-all font-mono text-xs">
-                        {candidate.host}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-col text-xs">
-                          <span>{candidate.service_id}</span>
-                          <span className="text-muted-foreground">{candidate.client_id}</span>
-                        </div>
-                      </TableCell>
-                      <TableCell className="font-mono text-xs">{candidate.record_id}</TableCell>
-                      <TableCell>
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          disabled={cleaningHost !== null}
-                          onClick={() => void doDnsCleanup(candidate)}
-                        >
-                          {t("dnsCleanup.remove")}
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            ) : null}
-            {dnsCleanup.pending.length > 0 ? (
-              <div className="flex flex-col gap-2">
-                <span className="text-sm font-medium">{t("dnsCleanup.pending")}</span>
-                {dnsCleanup.pending.map((pending) => (
-                  <div
-                    key={pending.host}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"
-                  >
-                    <span className="break-all font-mono text-foreground">{pending.host}</span>
-                    <span>{pending.service_id}</span>
-                    {pending.retry_at ? (
-                      <span>
-                        {t("dnsCleanup.retryAt", {
-                          date: new Date(pending.retry_at * 1000).toLocaleString(),
-                        })}
-                      </span>
-                    ) : null}
+            {dnsCleanup.enabled ? (
+              <>
+                {dnsCleanup.candidates.length === 0 && dnsCleanup.pending.length === 0 ? (
+                  <span className="text-sm text-muted-foreground">{t("dnsCleanup.empty")}</span>
+                ) : null}
+                {dnsCleanup.candidates.length > 0 ? (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t("dnsCleanup.host")}</TableHead>
+                        <TableHead>{t("dnsCleanup.service")}</TableHead>
+                        <TableHead>{t("dnsCleanup.record")}</TableHead>
+                        <TableHead />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {dnsCleanup.candidates.map((candidate) => (
+                        <TableRow key={candidate.host}>
+                          <TableCell className="break-all font-mono text-xs">
+                            {candidate.host}
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-col text-xs">
+                              <span>{candidate.service_id}</span>
+                              <span className="text-muted-foreground">{candidate.client_id}</span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs">{candidate.record_id}</TableCell>
+                          <TableCell>
+                            <Button
+                              variant="destructive"
+                              size="sm"
+                              disabled={cleaningHost !== null}
+                              onClick={() => void doDnsCleanup(candidate)}
+                            >
+                              {t("dnsCleanup.remove")}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                ) : null}
+                {dnsCleanup.pending.length > 0 ? (
+                  <div className="flex flex-col gap-2">
+                    <span className="text-sm font-medium">{t("dnsCleanup.pending")}</span>
+                    {dnsCleanup.pending.map((pending) => (
+                      <div
+                        key={pending.host}
+                        className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"
+                      >
+                        <span className="break-all font-mono text-foreground">{pending.host}</span>
+                        <span>{pending.service_id}</span>
+                        {pending.retry_at ? (
+                          <span>
+                            {t("dnsCleanup.retryAt", {
+                              date: new Date(pending.retry_at * 1000).toLocaleString(),
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            ) : null}
+                ) : null}
+              </>
+            ) : (
+              <>
+                <span className="text-sm text-muted-foreground">
+                  {t("dnsCleanup.disabledNotice")}
+                </span>
+                {cleanupInventory.length === 0 ? (
+                  <span className="text-sm text-muted-foreground">
+                    {t("dnsCleanup.inventoryEmpty")}
+                  </span>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t("dnsCleanup.host")}</TableHead>
+                        <TableHead>{t("dnsCleanup.service")}</TableHead>
+                        <TableHead>{t("dnsCleanup.record")}</TableHead>
+                        <TableHead>{t("services.colStatus")}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {cleanupInventory.map((item) => (
+                        <TableRow key={item.host}>
+                          <TableCell className="break-all font-mono text-xs">{item.host}</TableCell>
+                          <TableCell>
+                            <div className="flex flex-col text-xs">
+                              <span>{item.service_id}</span>
+                              {item.client_id ? (
+                                <span className="text-muted-foreground">{item.client_id}</span>
+                              ) : null}
+                            </div>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs">{item.record_id}</TableCell>
+                          <TableCell className="text-xs">
+                            {t(
+                              item.state === "active"
+                                ? "dnsCleanup.stateActive"
+                                : item.state === "deleting"
+                                  ? "dnsCleanup.stateDeleting"
+                                  : "dnsCleanup.stateDetached",
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </>
+            )}
           </CardContent>
         </Card>
       ) : null}

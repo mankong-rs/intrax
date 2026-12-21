@@ -27,11 +27,23 @@ pub struct DnsCleanupPending {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DnsRecordInventory {
+  pub host: String,
+  pub service_id: String,
+  pub client_id: Option<String>,
+  pub record_id: String,
+  pub state: String,
+  pub retry_at: u64,
+  pub failures: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DnsCleanupList {
   pub enabled: bool,
   pub revision: u64,
   pub candidates: Vec<DnsCleanupCandidate>,
   pub pending: Vec<DnsCleanupPending>,
+  pub inventory: Vec<DnsRecordInventory>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,15 +111,18 @@ fn cleanup_state_safe(
   if catalog.revision() != expected_revision || catalog.get(service_id).is_some() {
     return false;
   }
-  let reference = catalog
-    .list()
-    .iter()
-    .filter_map(managed_host)
-    .any(|route| host_covered_by(&route, host));
-  if reference {
+  if catalog_references_host(catalog, host) {
     return false;
   }
   cleanup_grant(config, service_id, host, policy).is_some_and(|grant| grant.client_id == client_id)
+}
+
+fn catalog_references_host(catalog: &crate::services::ServiceCatalog, host: &str) -> bool {
+  catalog
+    .list()
+    .iter()
+    .filter_map(managed_host)
+    .any(|route| host_covered_by(&route, host))
 }
 
 fn cleanup_error_reason(error: DnsError) -> &'static str {
@@ -161,18 +176,40 @@ impl ServerCore {
       revision,
       candidates: Vec::new(),
       pending: Vec::new(),
+      inventory: Vec::new(),
     };
-    if !config.enabled {
-      return Ok(list);
-    }
     let journal = self.publication_journal()?;
     let records = journal.records().await.map_err(|_| "storage")?;
     for record in records {
       let Some(record_id) = record.record_id.clone() else {
         continue;
       };
-      let Some(grant) = cleanup_grant(&config, &record.service_id, &record.host, &record.policy)
-      else {
+      let known_grant = config.managed_records.iter().find(|grant| {
+        grant.service_id == record.service_id
+          && grant.host == record.host
+          && grant.policy == record.policy
+      });
+      let grant = cleanup_grant(&config, &record.service_id, &record.host, &record.policy);
+      let state = if record.deleting {
+        "deleting"
+      } else if catalog_references_host(catalog, &record.host) {
+        "active"
+      } else {
+        "detached"
+      };
+      list.inventory.push(DnsRecordInventory {
+        host: record.host.clone(),
+        service_id: record.service_id.clone(),
+        client_id: known_grant.map(|value| value.client_id.clone()),
+        record_id: record_id.clone(),
+        state: state.into(),
+        retry_at: record.retry_at,
+        failures: record.failures,
+      });
+      if !config.enabled {
+        continue;
+      };
+      let Some(grant) = grant else {
         continue;
       };
       if record.deleting {
