@@ -136,7 +136,7 @@ cargo dist generate --check
 - 需要平台绝对路径的断言按平台生成（Unix `/tmp/...`，Windows `C:\...`）；Unix 文件
   权限/可执行位测试用 `#[cfg(unix)]` 标记。
 - `crates/intrax-control/tests/toml_path_guard.rs` 在 `cargo test --workspace` 中扫描仓库
-  并阻止危险插值；不得删除或放宽。新增 TOML/配置测试必须先在分支 CI（Ubuntu/macOS/
+  并阻止危险插值；不得删除或放宽。新增 TOML/配置测试必须先在最终 SHA 的 CI（Ubuntu/macOS/
   Windows）通过再合并 main，禁止只看本机测试结果。
 
 ## 4. Linux 平台与快路径专项验证
@@ -200,12 +200,13 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 
 ### 6.1 版本与文档准备
 
-1. 确认 `main` 上所有功能与门禁通过，工作区干净。
+1. 确认功能分支上所有变更与本地门禁通过，工作区干净。
 2. 修改根 `Cargo.toml` 版本号（例如 `0.3.1`），更新 `Cargo.lock`。
 3. 更新 `README.md` / `docs/usage.md` 中示例 tag、变更说明与已知限制；如为补丁版本，
    说明修复内容与兼容性影响。
-4. 执行第 3、4 节全部门禁；先在 `main` 等待 CI 三平台全绿，再运行
-   `scripts/release-preflight.sh vX.Y.Z` 确认 `cargo dist plan --tag=vX.Y.Z` 的产物列表与附件唯一。
+4. 执行第 3、4 节全部门禁；为最终分支 SHA 触发一次三平台 CI，全绿后 fast-forward
+   合入 `main`，再运行 `scripts/release-preflight.sh vX.Y.Z` 确认该 SHA 已有成功 CI，
+   且 `cargo dist plan --tag=vX.Y.Z` 的产物列表与附件唯一。
 
 ### 6.2 配置示例附件约定
 
@@ -236,23 +237,26 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 
 ### 6.4 合并、打 tag 与观察
 
-**禁止先打 tag 再等 CI。** 顺序固定：
+**每个最终 commit SHA 只跑一次完整 CI。禁止先打 tag 再等 CI，也禁止分支 push
+与 `main` push 对同一 SHA 重复运行 CI。** 顺序固定：
 
 ```bash
-# 0) 功能/fix 分支已推送且分支 CI 全绿（push feat/** 或 fix/** 会触发 CI）
-# 1) 合并并推送 main
+# 0) 在功能/fix 分支完成开发和本地全量门禁；普通 push 不触发 CI
+# 1) commit 冻结后仅为这个 SHA 触发一次完整 CI（含 Windows）
+gh workflow run ci.yml --ref <final-branch>
+gh run list --limit 5
+gh run view <run-id> --json status,conclusion,jobs
+
+#    也可使用 draft PR，并在最终 commit 上只执行一次 ready_for_review 触发
+
+# 2) CI 全绿后，用 fast-forward 保持同一 SHA 合入 main，不创建 merge commit
 git checkout main
 git pull --ff-only origin main
 git merge --ff-only feat/vX.Y-<topic>
 git push origin main
 
-# 2) 等待该 main commit 的 CI 全部作业成功（必须包含 test (windows-latest)）；
-#    不要推送 tag，直到 CI 完成且全绿
-gh run list --limit 5
-gh run view <run-id> --json status,conclusion,jobs
-
-# 3) 在干净 main 上执行发布前强制门禁（校验 tag 不存在、版本一致、CI 全绿、
-#    本地 Rust/前端/deny/dist/配置归档确定性）；失败则禁止打 tag
+# 3) 在干净 main 上执行发布前强制门禁（校验 tag 不存在、版本一致、精确 HEAD SHA
+#    已有完整成功 CI、本地 Rust/前端/deny/dist/配置归档确定性）；失败则禁止打 tag
 scripts/release-preflight.sh vX.Y.Z
 
 # 4) 才允许创建并推送版本 tag（轻量 tag，与现有历史一致）
@@ -260,14 +264,18 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-- 分支 CI 触发条件：`main`、`feat/**`、`fix/**`（`.github/workflows/ci.yml`）；其它
-  分支可先开 PR 或调整分支名以触发三平台测试。
+- CI 触发条件仅为 `workflow_dispatch` 与指向 `main` 且从 draft 转为 ready 的
+  `pull_request`（`.github/workflows/ci.yml`）；普通分支 push 与 `main` push 均不触发。
+  同一 workflow 并发组使用 `cancel-in-progress`，旧冻结尝试可自动取消。
+- 只有最终 commit SHA 改变时才重新触发一次 CI；fast-forward 合并保留 SHA，因此
+  `main` 上直接复用该成功记录。若使用 squash、rebase 或 merge commit 改变了 SHA，
+  preflight 会因找不到该 SHA 的成功 CI 而拒绝打 tag。
 - 违反此顺序导致坏 tag 时：不移动/删除已发布 tag，按 patch 前向修复，且 patch 同样
-  必须走完整分支 CI → main CI → `scripts/release-preflight.sh` 门禁；v0.11.0/v0.11.1
+  必须走最终 SHA 单次 CI → fast-forward main → `scripts/release-preflight.sh` 门禁；v0.11.0/v0.11.1
   的 Windows TOML 路径事故即为教训（详见
   `docs/experiments/2026-12-19-release-process-retrospective.md`）。
 
-推送 tag 后触发 `Release`，推送到 `main` 触发 `CI`：
+推送 tag 后触发 `Release`；达到最终 SHA 的 CI 已在前一步完成：
 
 ```bash
 gh run list --limit 5
@@ -277,15 +285,13 @@ gh run view <run-id> --json status,conclusion,jobs
 
 ### 6.5 发布后验收
 
-1. `CI` 所有作业成功（包括 `linux arm64`、`test (ubuntu/macos/windows)`、
-   `linux io-uring`、`web`、`build` 矩阵）。
-2. `Release` 所有作业成功（plan、各 target build、global artifacts、host、announce）。
-3. `gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,assets` 检查：
+1. `Release` 所有作业成功（plan、各 target build、global artifacts、host、announce）。
+2. `gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,assets` 检查：
    - Linux x86_64/ARM64、macOS x86_64/ARM64、Windows 二进制及 `.sha256` 齐全；
    - installer、`source.tar.gz`、`sha256.sum` 齐全；
    - `intrax-config-examples.tar.gz` 与 `.sha256` 各只有一份；
    - 下载归档确认 `VERSION` 与 tag 一致。
-4. 记录发布结果、已知限制与回滚方式（见 `docs/experiments/` 或发布说明）。默认关闭的
+3. 记录发布结果、已知限制与回滚方式（见 `docs/experiments/` 或发布说明）。默认关闭的
    实验能力必须在文档中明确标注。
 
 ### 6.6 发布后发现问题的处理
@@ -310,5 +316,5 @@ gh run view <run-id> --json status,conclusion,jobs
 - [ ] `cargo dist plan --tag=vX.Y.Z` 与 `cargo dist generate --check`
 - [ ] 配置示例归档确定性、`VERSION`、`.sha256`、systemd verify
 - [ ] 版本号、`Cargo.lock`、README/usage 示例 tag 一致
-- [ ] 合并 `main`、推送 tag 后 `CI` 与 `Release` 全绿
+- [ ] 最终 SHA 的完整 `CI` 全绿后 fast-forward 合并 `main`，推送 tag 后 `Release` 全绿
 - [ ] GitHub Release 资产与校验和验收通过，记录已知限制

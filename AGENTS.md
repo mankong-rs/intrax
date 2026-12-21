@@ -46,7 +46,7 @@ cd web && npm run check && npm run test && npm run build && cd ..
 cargo dist plan --tag=vX.Y.Z
 cargo dist generate --check
 
-# 发布前强制门禁（main CI 全绿后运行；见“发布顺序”）
+# 发布前强制门禁（最终 SHA 的完整 CI 成功后运行；见“发布顺序”）
 scripts/release-preflight.sh vX.Y.Z
 ```
 
@@ -80,16 +80,21 @@ scripts/release-preflight.sh vX.Y.Z
 - `crates/intrax-control/tests/toml_path_guard.rs` 会随 `cargo test --workspace` 扫描仓库并
   拦截上述危险插值，并拦截 `dns_hook` 硬编码 `"/...` 的 Unix 绝对路径字面量（它是唯一用
   `Path::is_absolute()` 校验的字段）；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
-  Ubuntu/macOS/Windows CI 全绿后才能合并。
+  最终 SHA 的 Ubuntu/macOS/Windows CI 全绿后才能合并。
 
 ### 发布顺序（强制）
 
-- 禁止推送 tag 后再等 CI。固定顺序：
-  1. 功能/fix 分支推送（触发 `feat/**`/`fix/**` 分支 CI，含 Windows `test`）；
-  2. 分支 CI 全绿后合并 `main` 并推送；
-  3. 等待该 `main` commit 的 CI 全部作业成功（含 `test (windows-latest)`）；
+- 每个最终 commit SHA 只跑一次完整 CI，禁止在分支 push 和 `main` push 各重复跑一遍。
+  固定顺序：
+  1. 在功能/fix 分支正常开发和提交；普通 push 不触发 CI，先完成本地全量门禁；
+  2. 冻结最终 SHA 后只触发一次完整跨平台 CI（含 Windows）。可执行
+     `gh workflow run ci.yml --ref <final-branch>`，或把 draft PR 转为 ready for review
+     触发 `ready_for_review`。修改代码后 final SHA 会变化，才需要为新 SHA 再跑一次；
+  3. 该 SHA 的 CI 全部作业成功后，在本地用 **fast-forward** 把同一 SHA 合入 `main` 并推送。
+     禁止 squash、rebase 或额外 merge commit，否则 SHA 会变化，CI 结果不能复用。
+     `main` push 不再触发重复 CI；
   4. 在 `main` 上运行 `scripts/release-preflight.sh vX.Y.Z`（校验 tag 不存在、版本一致、
-     CI 全绿、本地 Rust/前端/deny/dist/配置归档确定性）；
+     精确 HEAD SHA 已有一条成功 CI，以及本地 Rust/前端/deny/dist/配置归档确定性）；
   5. 才允许 `git tag vX.Y.Z && git push origin vX.Y.Z`。
 - 已发布 tag 不得移动/删除；坏 tag 只能 patch 前向修复，且每个 patch 也必须完整走上述
   门禁，禁止凭猜测连续补丁发布。
@@ -150,6 +155,7 @@ cargo test -p intrax-io --test linux_ktls_m0 --test linux_ktls_stream \
 cargo test -p intrax-control --test linux_ktls_splice_e2e --locked
 
 # 发布前观察
+gh workflow run ci.yml --ref <final-branch>
 gh run list --limit 5
 gh run watch <run-id> --exit-status
 gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,assets

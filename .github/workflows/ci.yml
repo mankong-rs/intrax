@@ -1,13 +1,16 @@
 name: CI
 
 on:
-  push:
+  pull_request:
     branches:
       - main
-      - "feat/**"
-      - "fix/**"
-  pull_request:
+    types:
+      - ready_for_review
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always

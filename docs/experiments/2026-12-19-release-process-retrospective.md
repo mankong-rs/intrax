@@ -45,3 +45,8 @@
   - 修复根因（v0.11.3：客户端先拨号成功再开数据流），并新增在旧代码上会失败的回归测试；
   - CI 的 `cargo test` 改为 `--no-fail-fast`，一次运行暴露全部失败的测试二进制；
   - 补丁也先走 `fix/**` 分支的三平台 CI，全绿后才合并 main；打 tag 前停下等确认，不再连续补发。
+
+> 2026-12-21 更新：上面的“分支 CI → main CI → preflight”是历史流程。该流程会让同一
+> commit SHA 在分支 push 和 fast-forward 后的 `main` push 各跑一次完整 CI。当前已改为
+> 最终 SHA 只触发一次完整 CI、fast-forward 保持 SHA、preflight 核验精确 SHA 的成功记录，
+> 见 [单次 CI 发布流程](2026-12-21-single-run-ci-release-process.md)。

@@ -19,7 +19,8 @@
 - **外部 OIDC 与 M4 联调**：独立 Dex v2.46.1 经公网 HTTPS 完成 Discovery、JWKS、授权码/PKCE、真实 subject 绑定、viewer/admin 角色、缺少 CSRF 拒绝、绑定变更后旧会话失效及退出；无本地 tunnels 的 Connector 完成受限 operator 创建、原生 ACME staging、托管 Cloudflare DNS、健康检查故障/恢复、token 撤销、删除与受控 DNS 清理。详见[外部 IdP](docs/experiments/2026-12-21-v0.18-live-external-idp-validation.md)与[M4 综合验收](docs/experiments/2026-12-21-v0.18-live-m4-validation.md)。
 - **长时健康检查验收**：AArch64 上 128 项快速成功分别运行两个 30 分钟周期，两次均保持 128/128 healthy，P99 为 24.412/27.749 ms，相对 36.250 ms 基线未增加；x86_64 全超时运行 30 分钟，最终 128 项完整记录 `timeout`，停止耗时 3 ms 且未强制终止。两次成功场景各有少量业务请求达到 2 秒客户端超时（3/89,259、2/88,610），作为残余尾部延迟风险记录。详见[健康检查长时验收](docs/experiments/2026-12-21-v0.18-health-soak-validation.md)。
 - **本地验证**：Rust 622 passed / 0 failed / 4 ignored（新增真实业务 DNS 生命周期测试默认 ignored），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist plan/generate、配置归档确定性（SHA-256 `fe377afe9fdd370b6067b9cba6aef24296b02cf35332d797564b6776b3e734ea`、`VERSION=0.18.0`）与 Helm lint/template 通过。
-- **发布阻塞项**：还需合并 `main`、等待该 commit 的全平台 CI 全绿、在 `main` 运行 `scripts/release-preflight.sh v0.18.0` 后才允许创建并推送 `v0.18.0` tag。
+- **发布 CI 去重**：CI 改为只在最终 commit 冻结后由 `workflow_dispatch` 或 draft PR 转为 ready for review 触发一次；fast-forward 合入 `main` 保持同一 SHA，不再因 `main` push 重跑整套 11 个作业。发布 preflight 改为校验精确 HEAD SHA 已有一条完整成功 CI。
+- **发布阻塞项**：还需为最终 SHA 触发一次完整 CI、fast-forward 合并 `main`、在 `main` 运行 `scripts/release-preflight.sh v0.18.0` 后才允许创建并推送 `v0.18.0` tag。
 
 ## v0.17.1（2026-12-20）
 

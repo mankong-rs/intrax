@@ -87,5 +87,5 @@ License (see [LICENSE](LICENSE)).
   `toml_basic_string_escape`，或 TOML 单引号字面量。Windows 反斜杠会被 TOML 当作转义。
 - 需要平台绝对路径的测试按平台构造（Unix `/tmp/...`，Windows `C:\...`）；Unix 权限/
   可执行位断言用 `#[cfg(unix)]`。
-- `crates/intrax-control/tests/toml_path_guard.rs` 会扫描仓库拦截上述问题；提交/合并前
-  需通过 Ubuntu/macOS/Windows CI，发布顺序见 `docs/development-workflow.md`。
+- `crates/intrax-control/tests/toml_path_guard.rs` 会扫描仓库拦截上述问题；最终发布
+  commit SHA 需通过一次 Ubuntu/macOS/Windows 完整 CI，发布顺序见 `docs/development-workflow.md`。
