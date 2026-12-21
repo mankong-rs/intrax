@@ -87,6 +87,10 @@ impl Principal {
     self.scope.as_ref().is_none_or(|s| s.contains(id))
   }
 
+  pub fn can_publish_service(&self, id: &str) -> bool {
+    self.can_write_service(id)
+  }
+
   pub fn can_write_service(&self, id: &str) -> bool {
     matches!(self.role, AuthRole::Admin | AuthRole::Operator) && self.can_read_service(id)
   }
@@ -106,7 +110,7 @@ impl Principal {
           let action = parts.next();
           intrax_core::msg::valid_remote_service_id(id)
             && parts.next().is_none()
-            && (action.is_none() || matches!(action, Some("check" | "retry")))
+            && (action.is_none() || matches!(action, Some("check" | "retry" | "publish")))
         });
       let identity_route = matches!(path, "/api/v1/meta" | "/api/v1/auth" | "/api/v1/auth/me");
       if !service_route && !(identity_route && read) {
@@ -638,6 +642,10 @@ mod tests {
           "/api/v1/services/import",
           axum::routing::post(|| async { "ok" }),
         )
+        .route(
+          "/api/v1/services/web/publish",
+          axum::routing::post(|| async { "ok" }),
+        )
         .route("/metrics", get(|| async { "secret" }))
         .route("/ws", get(|| async { "secret" })),
       AuthState::with_tokens(vec![
@@ -667,6 +675,8 @@ mod tests {
     for (method, path, token, expected) in [
       ("GET", "/api/v1/services", "valid", 200),
       ("POST", "/api/v1/services", "valid", 200),
+      ("POST", "/api/v1/services/web/publish", "valid", 200),
+      ("POST", "/api/v1/services/web/publish", "viewer", 403),
       ("POST", "/api/v1/services/import", "valid", 403),
       ("GET", "/metrics", "valid", 403),
       ("GET", "/ws", "valid", 403),

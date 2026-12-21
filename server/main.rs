@@ -171,6 +171,19 @@ fn check_server_config_files(cfg: &intrax_core::ServerConfig) -> Result<Vec<Stri
       warnings.push(format!("{kind} certificate {p} is world-readable"));
     }
   }
+  if cfg.service_publication.enabled {
+    for zone in &cfg.service_publication.external_zones {
+      if let Some(path) = &zone.ca_cert_path {
+        match intrax_io::cert::load_cert_chain(Path::new(path)) {
+          Ok(certs) if !certs.is_empty() => {}
+          _ => errors.push(format!(
+            "service_publication zone {} has an unreadable or empty CA certificate",
+            zone.domain
+          )),
+        }
+      }
+    }
+  }
   let mut key_paths: Vec<(&str, String)> = vec![("tls", cfg.tls_key_path.clone())];
   if !acme_managed && (cfg.https_port.is_some() || https_key != cfg.tls_key_path) {
     key_paths.push(("https", https_key));
@@ -880,6 +893,9 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
   let static_keys: std::collections::BTreeSet<String> =
     cfg.access.tunnels.keys().cloned().collect();
   let catalog = ServiceCatalog::open(services_path, cert_dir)?;
+  catalog
+    .publication
+    .configure(cfg.service_publication.clone())?;
   let read_json = |path: Option<String>| -> Result<String, Box<dyn std::error::Error>> {
     let path = path.ok_or("this command requires --file <json>")?;
     Ok(std::fs::read_to_string(path)?)
@@ -887,6 +903,7 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
   let service_from_flags =
     |base: Option<ManagedService>| -> Result<ManagedService, Box<dyn std::error::Error>> {
       let mut svc = base.unwrap_or(ManagedService {
+        publication: None,
         health: None,
         id: String::new(),
         name: String::new(),

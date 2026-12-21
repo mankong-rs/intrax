@@ -1196,3 +1196,17 @@ admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /a
 ### 复用外部 DNS 与证书
 
 如果已有基础域/通配解析和 nginx + acme.sh 等外部证书管理器，受覆盖的服务可继续复用该入口与证书。在设计中的 external 发布模式下，intrax 负责路由、配置状态和上游健康，外部工具继续管理 DNS 与证书续期。外部工具配置了阿里云凭据，并不意味着 intrax 进程中已经设置了 INTRAX_ALICLOUD_* 环境变量；仅在显式启用原生 AliDNS 写操作时才需要接入相应凭据引用。公开证书可用于检查 SAN 与有效期，现有凭据文件不应暴露给面板。该发布模式仍在 v0.18 开发范围内。
+
+### 外部公网入口发布检查（v0.18 开发中）
+
+服务端配置 `[service_publication]`，默认 enabled=false。启用后声明 external_zones，每个区域指定 domain、addresses、include_apex（默认 false）、https_port（默认 443）与可选 ca_cert_path。缺省使用公共根证书，配置自有 CA 时仍执行证书链、有效期与域名验证。check_interval_secs 默认 300（60–3600），timeout_secs 默认 10（1–10），max_concurrent 默认 2（1–2）。策略变更需要重启；`config validate --check-files` 会检查启用策略中的自有 CA 文件。
+
+在 services.json 的具体 HTTP 服务上添加 `"publication":{"mode":"external","zone":"apps.example.com"}`。区域支持一个层级的具体子域；需要基础域时显式启用 include_apex，证书也须包含基础域。分组、通配路由和 HTTPS 透传不能启用本阶段的外部检查。路由路径要求 ASCII 且不含查询/片段。服务端、CLI 与 API 复用策略校验；总开关关闭时允许保留配置，状态显示 disabled。
+
+检查先确认当前会话、配置回执和隧道注册，再解析域名。所有解析地址都必须在该区域的 addresses 内，通过后只连接这些已校验地址，防止校验后再次解析产生地址变化。选择一个可连接入口进行 TLS 验证，并向路由路径发送无凭据 HEAD 请求，不跟随重定向、保存正文或写入 DNS。2xx/3xx 及 401/403/405 表示入口可响应，404、5xx 等显示异常。公网入口状态不代表访客已获授权或上游业务健康；地址列表中的每个入口也不视作都已完成独立 TLS 验收。证书剩余不足 14 个整天时显示临期异常。
+
+Services 页可选外部区域，独立显示公网入口状态、HTTP 状态和证书到期日期。POST /api/v1/services/{id}/publish 请求一次检查，需要 admin 或有该服务范围的 operator；viewer 只读。手动限频 10 秒，同一服务最多一个任务。GET /api/v1/services/publication-options 仅返回可见区域与端口，不返回信任文件路径或允许 IP 列表。状态指标为 intrax_service_publication_services{state}。
+
+状态包括 disabled、pending、ready、degraded、stale。超过两倍周期加超时时间、进程重启或注册实例变化后，旧结果显示 stale，并重新检查。目录变更、会话切换及删除后的迟到结果丢弃。观测保存在配置目录 service-publication.json，Unix 权限 0600，原子写入；导出服务目录不含观测。运行中的保存失败会显示 degraded/storage，成功保存后清除异常。该状态文件损坏或版本不兼容会使目录加载报错，修复时先单独备份并移开观测文件，服务配置保留，后续检查会重建。外部模式删除服务不会删除 DNS、证书或续期任务。
+
+更新服务时省略 publication 保留原策略，显式 null 清除。导入仍为完整替换。降级前停止写入并移除 publication 与新增的服务端策略字段，然后使用目标旧版验证。原生 provider 的业务记录管理、自动签发与受控资源清理仍属于后续 v0.18 实施内容，本阶段不将其标记为已交付。

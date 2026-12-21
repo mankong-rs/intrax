@@ -19,7 +19,7 @@ impl Drop for ProbePendingGuard {
 }
 
 impl ServerCore {
-  async fn managed_probe_target(
+  pub(super) async fn managed_service_target(
     &self,
     id: &str,
   ) -> Result<(crate::services::ManagedService, u64, TunnelState), &'static str> {
@@ -30,7 +30,6 @@ impl ServerCore {
       .into_iter()
       .find(|s| s.id == id)
       .ok_or("not_found")?;
-    service.health.as_ref().ok_or("disabled")?;
     let owner = self
       .client_index
       .lock()
@@ -47,6 +46,31 @@ impl ServerCore {
       return Err("blocked");
     }
     let key = service.tunnel_key().map_err(|_| "blocked")?;
+    let members = self.registry.read().await.members(&key);
+    let [member] = members.as_slice() else {
+      return Err("blocked");
+    };
+    if member.owner != owner || member.spec != service.tunnel_spec().map_err(|_| "blocked")? {
+      return Err("blocked");
+    }
+    Ok((service, revision, member.clone()))
+  }
+
+  async fn managed_probe_target(
+    &self,
+    id: &str,
+  ) -> Result<(crate::services::ManagedService, u64, TunnelState), &'static str> {
+    if self
+      .services
+      .as_ref()
+      .and_then(|catalog| catalog.get(id))
+      .is_some_and(|s| s.health.is_none())
+    {
+      return Err("disabled");
+    }
+    let (service, revision, member) = self.managed_service_target(id).await?;
+    service.health.as_ref().ok_or("disabled")?;
+    let key = member.key.clone();
     if self.lb.health_interval_secs > 0
       && (service.tunnel_type == "tcp"
         || self
@@ -57,14 +81,7 @@ impl ServerCore {
     {
       return Err("lb_conflict");
     }
-    let members = self.registry.read().await.members(&key);
-    let [member] = members.as_slice() else {
-      return Err("blocked");
-    };
-    if member.owner != owner || member.spec != service.tunnel_spec().map_err(|_| "blocked")? {
-      return Err("blocked");
-    }
-    Ok((service, revision, member.clone()))
+    Ok((service, revision, member))
   }
 
   pub async fn service_health_view(&self, id: &str) -> crate::service_health::ServiceHealthView {

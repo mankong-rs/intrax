@@ -74,7 +74,16 @@ fn inspect_certificate_at(kind: &str, path: &Path, now: i64) -> CertificateInfo 
   let Some(first) = certs.first() else {
     return CertificateInfo::error(kind, "empty certificate chain".into());
   };
-  let (_, cert) = match x509_parser::parse_x509_certificate(first.as_ref()) {
+  inspect_certificate_der_at(kind, first.as_ref(), now)
+}
+
+/// Inspect a peer certificate after the caller has verified its TLS chain/name.
+pub fn inspect_certificate_der(kind: &str, der: &[u8]) -> CertificateInfo {
+  inspect_certificate_der_at(kind, der, now_unix())
+}
+
+fn inspect_certificate_der_at(kind: &str, der: &[u8], now: i64) -> CertificateInfo {
+  let (_, cert) = match x509_parser::parse_x509_certificate(der) {
     Ok(parsed) => parsed,
     Err(e) => return CertificateInfo::error(kind, format!("parse certificate: {e}")),
   };

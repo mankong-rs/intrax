@@ -9,6 +9,7 @@ pub mod frame;
 pub mod governance;
 pub mod msg;
 pub mod mux;
+pub mod publication;
 pub mod tags;
 pub mod tlv;
 pub mod tunnel;

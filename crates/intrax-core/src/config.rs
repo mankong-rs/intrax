@@ -1763,6 +1763,7 @@ impl RotationConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
+  pub service_publication: crate::publication::ServicePublicationConfig,
   pub dashboard: crate::governance::DashboardConfig,
   pub bind: String,
   /// 可选独立监听地址；缺省使用 `bind`（控制面/HTTP/HTTPS）或 `0.0.0.0`（TCP/UDP 隧道）。
@@ -1843,6 +1844,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
   fn default() -> Self {
     Self {
+      service_publication: Default::default(),
       dashboard: Default::default(),
       bind: "0.0.0.0".into(),
       control_bind: None,
@@ -2072,6 +2074,10 @@ impl ServerConfig {
       self.data_mux_connections,
       self.data_mux_streams,
     )?;
+    self
+      .service_publication
+      .validate()
+      .map_err(IntraxError::InvalidData)?;
     self
       .dashboard
       .validate()

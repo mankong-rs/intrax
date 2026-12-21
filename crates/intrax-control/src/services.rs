@@ -30,6 +30,8 @@ fn now_unix() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedService {
   #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub publication: Option<crate::service_publication::ServicePublication>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub health: Option<crate::service_health::ServiceHealthConfig>,
   pub id: String,
   #[serde(default)]
@@ -160,6 +162,9 @@ impl ManagedService {
 
   /// 完整校验（含服务 id/client_id/名称、隧道目标、访问策略、CA 文件路径限制）。
   pub fn validate(&self, cert_dir: &Path) -> Result<(), String> {
+    if let Some(publication) = &self.publication {
+      publication.validate(self)?;
+    }
     if let Some(cfg) = &self.health {
       cfg.validate(self)?;
     }
@@ -281,6 +286,7 @@ pub struct RemoteConfigResultInfo {
 
 /// 服务目录：文件持久化（0600 原子写）+ 进程内查询 + 最近远程应用结果。
 pub struct ServiceCatalog {
+  pub publication: std::sync::Arc<crate::service_publication::PublicationRuntime>,
   pub health: std::sync::Arc<crate::service_health::ServiceHealthRuntime>,
   path: PathBuf,
   cert_dir: PathBuf,
@@ -324,6 +330,9 @@ impl ServiceCatalog {
       CatalogState::default()
     };
     Ok(Self {
+      publication: std::sync::Arc::new(crate::service_publication::PublicationRuntime::open(
+        path.with_file_name("service-publication.json"),
+      )?),
       health: Default::default(),
       path,
       cert_dir,
@@ -448,6 +457,7 @@ impl ServiceCatalog {
     services: &BTreeMap<String, ManagedService>,
     cert_dir: &Path,
     static_keys: &BTreeSet<String>,
+    publication: &intrax_core::publication::ServicePublicationConfig,
   ) -> Result<BTreeSet<String>, String> {
     if services.len() > MAX_SERVICES {
       return Err(format!(
@@ -457,6 +467,7 @@ impl ServiceCatalog {
     let mut keys = BTreeSet::new();
     for svc in services.values() {
       svc.validate(cert_dir)?;
+      crate::service_publication::validate_policy(publication, svc)?;
       let key = svc.key_id()?;
       if static_keys.contains(&key) {
         return Err(format!(
@@ -536,7 +547,12 @@ impl ServiceCatalog {
     }
     let mut next = state.clone();
     next.services.insert(service.id.clone(), service.clone());
-    Self::validate_state_entries(&next.services, &self.cert_dir, static_keys)?;
+    Self::validate_state_entries(
+      &next.services,
+      &self.cert_dir,
+      static_keys,
+      &self.publication.config(),
+    )?;
     next.revision = state.revision.saturating_add(1);
     self.persist(&next)?;
     let revision = next.revision;
@@ -560,7 +576,12 @@ impl ServiceCatalog {
     service.id = id.to_string();
     let mut next = state.clone();
     next.services.insert(id.to_string(), service.clone());
-    Self::validate_state_entries(&next.services, &self.cert_dir, static_keys)?;
+    Self::validate_state_entries(
+      &next.services,
+      &self.cert_dir,
+      static_keys,
+      &self.publication.config(),
+    )?;
     next.revision = state.revision.saturating_add(1);
     self.persist(&next)?;
     let revision = next.revision;
@@ -611,7 +632,12 @@ impl ServiceCatalog {
       }
       services.insert(svc.id.clone(), svc);
     }
-    Self::validate_state_entries(&services, &self.cert_dir, static_keys)?;
+    Self::validate_state_entries(
+      &services,
+      &self.cert_dir,
+      static_keys,
+      &self.publication.config(),
+    )?;
     let mut state = self.write();
     let next = CatalogState {
       revision: state.revision.max(file.revision).saturating_add(1),
@@ -656,6 +682,7 @@ mod tests {
 
   fn http_service(id: &str, client: &str, domain: &str) -> ManagedService {
     ManagedService {
+      publication: None,
       health: None,
       id: id.into(),
       name: format!("svc {id}"),
@@ -678,6 +705,7 @@ mod tests {
 
   fn tcp_service(id: &str, client: &str, port: u16) -> ManagedService {
     ManagedService {
+      publication: None,
       health: None,
       id: id.into(),
       name: String::new(),

@@ -353,3 +353,19 @@ dashboard_bind = "127.0.0.1"
 # 现有 [[dashboard_tokens]] 也可配置 expires_at（Unix 秒）和 scope。
 # 动态 token 在面板 API /api/v1/auth/tokens 创建，明文只返回一次。
 # <config_dir>/dashboard-tokens.json 保存摘要，需单独备份，勿混入服务目录导出。
+
+# v0.18 开发中的外部公网入口检查，默认关闭。策略变更需要重启。
+# 复用已有通配 DNS 与 nginx/外部证书管理器，无需复制 DNS API 凭据。
+# 启用后仅检查显式设置 publication 的服务，域名须落在配置区域的一层覆盖范围。
+# [service_publication]
+# enabled = false
+# check_interval_secs = 300        # 60..=3600
+# timeout_secs = 10                # 1..=10，涵盖 DNS/TCP/TLS/HTTP
+# max_concurrent = 2              # 1..=2
+# [[service_publication.external_zones]]
+# domain = "apps.example.com"
+# addresses = ["192.0.2.10", "2001:db8::10"]  # 实际入口允许地址，任何额外 DNS 地址均拒绝
+# include_apex = true             # 基础域须由证书 SAN 单独覆盖
+# https_port = 443
+# ca_cert_path = 'certs/public-ca.crt'  # 可选；缺省使用公共根，始终校验证书链/域名
+# services.json 单条服务可添加 publication = {"mode":"external","zone":"apps.example.com"}。

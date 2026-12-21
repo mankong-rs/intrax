@@ -128,6 +128,7 @@ async fn spawn_backend() -> Backend {
 
 fn service(id: &str, client_id: &str, domain: &str, port: u16) -> ManagedService {
   ManagedService {
+    publication: None,
     health: Some(intrax_control::service_health::ServiceHealthConfig {
       path: Some("/health".into()),
       interval_secs: 0,
@@ -445,4 +446,170 @@ async fn client_rejects_remote_service_conflicting_with_local_tunnel() {
   let _ = client_task.await;
   server_task.abort();
   let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_publication_checks_a_real_remote_route_and_discards_deleted_state() {
+  use base64::Engine;
+  use intrax_control::service_publication::ServicePublication;
+  use intrax_core::publication::{ExternalPublicationZone, ServicePublicationConfig};
+  let tmp = TempDir::new();
+  let certs = generate_test_certs();
+  let ca = tmp.path.join("public-ca.crt");
+  std::fs::write(
+    &ca,
+    format!(
+      "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+      base64::engine::general_purpose::STANDARD.encode(certs.ca_der.as_ref())
+    ),
+  )
+  .unwrap();
+  let (c_acc, d_acc, control) = TcpAcceptor::bind(
+    "127.0.0.1:0".parse().unwrap(),
+    server_tls_config(&certs).unwrap(),
+  )
+  .await
+  .unwrap();
+  let http_port = free_port().await;
+  let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let edge_port = edge.local_addr().unwrap().port();
+  let public_tls = rustls::ServerConfig::builder_with_provider(intrax_io::cert::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+      vec![certs.server_cert.clone()],
+      certs.server_key.clone_key(),
+    )
+    .unwrap();
+  let edge_task = tokio::spawn(async move {
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(public_tls));
+    loop {
+      let Ok((stream, _)) = edge.accept().await else {
+        break;
+      };
+      let acceptor = acceptor.clone();
+      tokio::spawn(async move {
+        let Ok(mut io) = acceptor.accept(stream).await else {
+          return;
+        };
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+          let Ok(n) = io.read(&mut buf).await else {
+            return;
+          };
+          if n == 0 {
+            return;
+          }
+          head.extend_from_slice(&buf[..n]);
+        }
+        let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", http_port)).await else {
+          return;
+        };
+        if upstream.write_all(&head).await.is_err() {
+          return;
+        }
+        let mut response = Vec::new();
+        while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+          let Ok(n) = upstream.read(&mut buf).await else {
+            return;
+          };
+          if n == 0 {
+            return;
+          }
+          response.extend_from_slice(&buf[..n]);
+        }
+        let _ = io.write_all(&response).await;
+        let _ = io.shutdown().await;
+      });
+    }
+  });
+  let publication = ServicePublicationConfig {
+    enabled: true,
+    check_interval_secs: 60,
+    external_zones: vec![ExternalPublicationZone {
+      domain: "localhost".into(),
+      addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+      include_apex: true,
+      https_port: edge_port,
+      ca_cert_path: Some(ca.to_string_lossy().into_owned()),
+    }],
+    ..Default::default()
+  };
+  let catalog =
+    Arc::new(ServiceCatalog::open(tmp.path.join("services.json"), tmp.path.join("certs")).unwrap());
+  let server = Server::new(ServerConfig {
+    token: "test-token".into(),
+    http_port: Some(http_port),
+    http_bind: Some("127.0.0.1".into()),
+    service_publication: publication,
+    ..Default::default()
+  })
+  .with_services(catalog.clone());
+  let core = server.core_handle();
+  let server_task = tokio::spawn(server.run(Box::new(c_acc), Box::new(d_acc)));
+  let backend = spawn_backend().await;
+  let mut svc = service("public-web", "gw", "localhost", backend.addr.port());
+  svc.health = None;
+  svc.publication = Some(ServicePublication::External {
+    zone: "localhost".into(),
+  });
+  catalog.create(svc, &Default::default()).unwrap();
+  let dialer = TcpDialer {
+    server_addr: control,
+    control_config: client_tls_config(&certs, ALPN_CONTROL).unwrap(),
+    data_config: client_tls_config(&certs, ALPN_DATA).unwrap(),
+  };
+  let client_task = tokio::spawn(
+    Client::new(ClientConfig {
+      client_id: Some("gw".into()),
+      token: "test-token".into(),
+      client_cert_path: "c.pem".into(),
+      client_key_path: "k.pem".into(),
+      ca_cert_path: "ca.pem".into(),
+      ..Default::default()
+    })
+    .run(Box::new(dialer)),
+  );
+  wait_until("publication ready", || async {
+    core.service_publication_view("public-web").await.state == "ready"
+  })
+  .await;
+  let view = core.service_publication_view("public-web").await;
+  assert_eq!(view.http_status, Some(200));
+  assert_eq!(view.tls_state, "valid");
+  assert!(view.certificate_not_after.is_some());
+  assert!(tmp.path.join("service-publication.json").is_file());
+  backend.status.store(503, Ordering::Relaxed);
+  let mut updated = catalog.get("public-web").unwrap();
+  updated.name = "new observation generation".into();
+  catalog
+    .update("public-web", updated, &Default::default())
+    .unwrap();
+  core.push_all_service_configs().await;
+  wait_until("public HTTP failure", || async {
+    core
+      .service_publication_view("public-web")
+      .await
+      .http_status
+      == Some(503)
+  })
+  .await;
+  let view = core.service_publication_view("public-web").await;
+  assert_eq!(view.state, "degraded");
+  assert_eq!(view.reason.as_deref(), Some("http_status"));
+  assert_eq!(view.tls_state, "valid");
+  let exported = catalog.export_json().unwrap();
+  assert!(exported.contains("publication"));
+  assert!(!exported.contains("checked_at"));
+  catalog.delete("public-web").unwrap();
+  core.push_all_service_configs().await;
+  assert_eq!(
+    core.service_publication_view("public-web").await.state,
+    "disabled"
+  );
+  client_task.abort();
+  server_task.abort();
+  edge_task.abort();
 }

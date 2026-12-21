@@ -232,6 +232,14 @@ pub async fn serve(
         "/api/v1/services/{id}/check",
         axum::routing::post(service_check_handler),
       )
+      .route(
+        "/api/v1/services/publication-options",
+        get(publication_options_handler),
+      )
+      .route(
+        "/api/v1/services/{id}/publish",
+        axum::routing::post(publication_retry_handler),
+      )
       .route("/api/v1/services/export", get(services_export_handler))
       .route(
         "/api/v1/services/import",
@@ -632,6 +640,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   if let Some(core) = &state.core {
     text.push_str(&core.service_health_prometheus().await);
+    text.push_str(&core.service_publication_prometheus().await);
     text.push_str(&core.lb_prometheus());
     text.push_str(&core.http_upstream_prometheus());
   }
@@ -975,6 +984,7 @@ struct ServiceView {
   reject_reason: Option<String>,
   last_result: Option<RemoteConfigResultInfo>,
   health_status: intrax_control::service_health::ServiceHealthView,
+  publication_status: intrax_control::service_publication::PublicationView,
 }
 
 #[derive(Serialize)]
@@ -1062,6 +1072,10 @@ async fn service_views(state: &AppState) -> Option<ServicesListView> {
         })
       }
     };
+    let publication_status = match &state.core {
+      Some(core) => core.service_publication_view(&service.id).await,
+      None => intrax_control::service_publication::PublicationView::empty("disabled"),
+    };
     services.push(ServiceView {
       key: service.key_id().unwrap_or_default(),
       service,
@@ -1070,6 +1084,7 @@ async fn service_views(state: &AppState) -> Option<ServicesListView> {
       reject_reason,
       last_result,
       health_status,
+      publication_status,
     });
   }
   Some(ServicesListView { revision, services })
@@ -1096,6 +1111,84 @@ async fn services_list_handler(
       services: Vec::new(),
     })
     .into_response(),
+  }
+}
+
+fn validate_publication(state: &AppState, service: &ManagedService) -> Result<(), String> {
+  if service.publication.is_none() {
+    return Ok(());
+  }
+  state
+    .core
+    .as_ref()
+    .ok_or("publication runtime unavailable")?
+    .validate_service_publication(service)
+}
+
+async fn publication_options_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
+  let config = state
+    .core
+    .as_ref()
+    .map(|core| core.publication_config())
+    .unwrap_or_default();
+  let zones: Vec<_> = config.external_zones.iter().filter(|zone| principal.scope.as_ref().is_none_or(|scope| scope.domains.iter().any(|domain| zone.domain == *domain || zone.domain.ends_with(&format!(".{domain}")) || zone.covers(domain)))).map(|zone| serde_json::json!({"domain":zone.domain,"include_apex":zone.include_apex,"https_port":zone.https_port})).collect();
+  Json(serde_json::json!({"enabled":config.enabled,"external_zones":zones})).into_response()
+}
+
+async fn publication_retry_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  if !principal.can_publish_service(&id)
+    || state
+      .services
+      .as_ref()
+      .and_then(|catalog| catalog.get(&id))
+      .is_none()
+  {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match core.retry_service_publication(&id).await {
+    Ok(view) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.publication.check",
+        format!("service:{id}"),
+        serde_json::json!({"state":view.state,"reason":view.reason,"http_status":view.http_status}),
+      );
+      Json(view).into_response()
+    }
+    Err(reason) => {
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(
+          AuditEvent::new(
+            "service.publication.check",
+            &principal.name,
+            format!("service:{id}"),
+            "error",
+          )
+          .with_detail(serde_json::json!({"reason":reason})),
+        );
+      }
+      (
+        match reason {
+          "not_found" => StatusCode::NOT_FOUND,
+          "capacity" | "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+          "storage" => StatusCode::SERVICE_UNAVAILABLE,
+          _ => StatusCode::CONFLICT,
+        },
+        reason,
+      )
+        .into_response()
+    }
   }
 }
 
@@ -1145,6 +1238,9 @@ async fn create_service_handler(
   if !service_target_allowed(&principal, &service) {
     return StatusCode::FORBIDDEN.into_response();
   }
+  if let Err(error) = validate_publication(&state, &service) {
+    return (StatusCode::BAD_REQUEST, error).into_response();
+  }
   let keys = static_tunnel_keys(&state);
   match catalog.create(service, &keys) {
     Ok((svc, revision)) => {
@@ -1192,11 +1288,17 @@ async fn update_service_handler(
     Ok(service) => service,
     Err(_) => return (StatusCode::BAD_REQUEST, "invalid service").into_response(),
   };
+  if input.get("publication").is_none() {
+    service.publication = old.publication.clone();
+  }
   if input.get("health").is_none() {
     service.health = old.health.clone();
   }
   if !service_target_allowed(&principal, &service) {
     return StatusCode::FORBIDDEN.into_response();
+  }
+  if let Err(error) = validate_publication(&state, &service) {
+    return (StatusCode::BAD_REQUEST, error).into_response();
   }
   let keys = static_tunnel_keys(&state);
   match catalog.update(&id, service, &keys) {
@@ -1295,6 +1397,11 @@ async fn services_import_handler(
   };
   if principal.scope.is_some() || principal.role != AuthRole::Admin {
     return StatusCode::FORBIDDEN.into_response();
+  }
+  for service in &file.services {
+    if let Err(error) = validate_publication(&state, service) {
+      return (StatusCode::BAD_REQUEST, error).into_response();
+    }
   }
   let Ok(text) = serde_json::to_string(&file) else {
     return (StatusCode::BAD_REQUEST, "invalid service file").into_response();
@@ -4115,6 +4222,7 @@ mod tests {
 
   fn dashboard_service(id: &str, client_id: &str) -> ManagedService {
     ManagedService {
+      publication: None,
       health: None,
       id: id.into(),
       name: id.into(),
@@ -4367,5 +4475,104 @@ mod tests {
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(catalog.list().len(), 2);
+  }
+  #[tokio::test]
+  async fn publication_options_filter_scope_and_updates_preserve_explicit_policy() {
+    use intrax_control::service_publication::ServicePublication;
+    use intrax_core::publication::{ExternalPublicationZone, ServicePublicationConfig};
+    let tmp = TempDir::new("publication-api");
+    let catalog =
+      Arc::new(ServiceCatalog::open(tmp.0.join("services.json"), tmp.0.join("certs")).unwrap());
+    let config = ServicePublicationConfig {
+      enabled: true,
+      external_zones: vec![
+        ExternalPublicationZone {
+          domain: "apps.example.com".into(),
+          addresses: vec!["192.0.2.10".parse().unwrap()],
+          include_apex: false,
+          https_port: 443,
+          ca_cert_path: None,
+        },
+        ExternalPublicationZone {
+          domain: "private.example.net".into(),
+          addresses: vec!["198.51.100.10".parse().unwrap()],
+          include_apex: false,
+          https_port: 443,
+          ca_cert_path: None,
+        },
+      ],
+      ..Default::default()
+    };
+    let core = intrax_control::server::Server::new(ServerConfig {
+      token: "test".into(),
+      service_publication: config,
+      ..Default::default()
+    })
+    .with_services(catalog.clone())
+    .core_handle();
+    let mut s = state(None, None);
+    s.services = Some(catalog.clone());
+    s.core = Some(core);
+    let principal = Principal {
+      name: "operator".into(),
+      role: AuthRole::Operator,
+      scope: Some(intrax_core::governance::ServiceScope {
+        services: vec!["web".into()],
+        clients: vec!["connector".into()],
+        domains: vec!["apps.example.com".into()],
+        ports: vec![],
+      }),
+      expires_at: None,
+      csrf_token: None,
+    };
+    let options = response_json(
+      publication_options_handler(State(s.clone()), Extension(principal.clone())).await,
+    )
+    .await;
+    assert_eq!(options["external_zones"].as_array().unwrap().len(), 1);
+    assert!(!options.to_string().contains("192.0.2.10"));
+    assert!(!options.to_string().contains("ca_cert_path"));
+    let mut service = dashboard_service("web", "connector");
+    service.publication = Some(ServicePublication::External {
+      zone: "apps.example.com".into(),
+    });
+    let result = create_service_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      Json(service),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::CREATED);
+    let mut input = serde_json::to_value(catalog.get("web").unwrap()).unwrap();
+    input.as_object_mut().unwrap().remove("publication");
+    let result = update_service_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      AxumPath("web".into()),
+      Json(input.clone()),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    assert!(catalog.get("web").unwrap().publication.is_some());
+    input["publication"] = serde_json::Value::Null;
+    let result = update_service_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      AxumPath("web".into()),
+      Json(input),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    assert!(catalog.get("web").unwrap().publication.is_none());
+    let viewer = Principal {
+      role: AuthRole::Viewer,
+      ..principal.clone()
+    };
+    let result =
+      publication_retry_handler(State(s.clone()), Extension(viewer), AxumPath("web".into())).await;
+    assert_eq!(result.status(), StatusCode::NOT_FOUND);
+    let result =
+      publication_retry_handler(State(s), Extension(principal), AxumPath("other".into())).await;
+    assert_eq!(result.status(), StatusCode::NOT_FOUND);
   }
 }

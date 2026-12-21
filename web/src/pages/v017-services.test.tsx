@@ -260,4 +260,87 @@ describe("Services page", () => {
     ).toBe(false);
     unmount();
   });
+  it("shows external publication state and retries the public check", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/services/publication-options")
+        return jsonResponse({
+          enabled: true,
+          external_zones: [{ domain: "apps.example.com", include_apex: false, https_port: 443 }],
+        });
+      if (url === "/api/v1/services")
+        return jsonResponse({
+          revision: 6,
+          services: [
+            {
+              ...HTTP_SERVICE,
+              group: null,
+              publication: { mode: "external", zone: "apps.example.com" },
+              publication_status: {
+                state: "ready",
+                checking: false,
+                checked_at: 1800000000,
+                reason: null,
+                dns_state: "match",
+                tls_state: "valid",
+                observed_addresses: ["192.0.2.1"],
+                connected_address: "192.0.2.1",
+                certificate_not_after: 1900000000,
+                http_status: 200,
+              },
+            },
+          ],
+        });
+      if (url === "/api/v1/clients" || url === "/api/v1/sessions") return jsonResponse([]);
+      return jsonResponse({ state: "ready" });
+    });
+    const { unmount } = render(<Services />);
+    expect(await screen.findByText(/公网入口已验证/)).toBeInTheDocument();
+    const button = await screen.findByRole("button", { name: "检查公网入口" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) => url === "/api/v1/services/pve/publish" && init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    unmount();
+  });
+
+  it("includes an explicitly selected external zone when creating a service", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    let submitted: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === "/api/v1/services/publication-options")
+        return jsonResponse({
+          enabled: true,
+          external_zones: [{ domain: "apps.example.com", include_apex: false, https_port: 443 }],
+        });
+      if (String(input) === "/api/v1/services" && init?.method === "POST") {
+        submitted = JSON.parse(String(init.body));
+        return jsonResponse({ revision: 2, service: submitted }, 201);
+      }
+      if (String(input) === "/api/v1/services") return jsonResponse({ revision: 1, services: [] });
+      return jsonResponse([]);
+    });
+    const { unmount } = render(<Services />);
+    fireEvent.click(await screen.findByRole("button", { name: "新增服务" }));
+    fireEvent.change(screen.getByLabelText("服务 id"), { target: { value: "web" } });
+    fireEvent.change(screen.getByLabelText("客户端 ID"), { target: { value: "connector" } });
+    fireEvent.change(screen.getByLabelText("target port"), { target: { value: "8080" } });
+    fireEvent.change(screen.getByLabelText("访问域名"), {
+      target: { value: "web.apps.example.com" },
+    });
+    fireEvent.click(await screen.findByLabelText("检查已有公网入口"));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(submitted).toMatchObject({
+        publication: { mode: "external", zone: "apps.example.com" },
+      }),
+    );
+    unmount();
+  });
 });

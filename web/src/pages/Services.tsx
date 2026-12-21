@@ -28,6 +28,9 @@ import {
   exportServices,
   fetchRegistryClients,
   fetchServices,
+  fetchPublicationOptions,
+  retryPublication,
+  type PublicationOptions,
   fetchSessions,
   importServices,
   updateService,
@@ -75,12 +78,14 @@ function ServiceForm({
   initial,
   editingId,
   clients,
+  publicationOptions,
   onSubmit,
   onCancel,
 }: {
   initial: ManagedService;
   editingId: string | null;
   clients: string[];
+  publicationOptions: PublicationOptions;
   onSubmit: (service: ManagedService) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -189,6 +194,7 @@ function ServiceForm({
                   ...form,
                   tunnel_type: value,
                   health: null,
+                  publication: null,
                   public_port: value === "tcp" ? form.public_port : null,
                   domain: value === "tcp" ? null : (form.domain ?? ""),
                   upstream_scheme: value === "tcp" ? "http" : form.upstream_scheme,
@@ -460,6 +466,64 @@ function ServiceForm({
           ) : null}
         </div>
 
+        {(publicationOptions.enabled && publicationOptions.external_zones.length > 0) ||
+        form.publication ? (
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="service-publication"
+                disabled={isTcp}
+                checked={!!form.publication}
+                onCheckedChange={(checked) =>
+                  setForm({
+                    ...form,
+                    publication: checked
+                      ? {
+                          mode: "external",
+                          zone:
+                            publicationOptions.external_zones[0]?.domain ??
+                            form.publication?.zone ??
+                            "",
+                        }
+                      : null,
+                  })
+                }
+              />
+              <Label htmlFor="service-publication">{t("publication.enable")}</Label>
+            </div>
+            {form.publication ? (
+              <>
+                <Label htmlFor="publication-zone">{t("publication.zone")}</Label>
+                <Select
+                  value={form.publication.zone}
+                  onValueChange={(zone) =>
+                    setForm({ ...form, publication: { mode: "external", zone } })
+                  }
+                >
+                  <SelectTrigger id="publication-zone">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {[
+                      ...new Set([
+                        ...publicationOptions.external_zones.map((z) => z.domain),
+                        form.publication.zone,
+                      ]),
+                    ]
+                      .filter(Boolean)
+                      .map((zone) => (
+                        <SelectItem key={zone} value={zone}>
+                          {zone}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">{t("publication.hint")}</p>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="flex flex-wrap items-center gap-3">
           <Button onClick={submit} disabled={saving}>
             {t("common.save")}
@@ -479,17 +543,46 @@ const STATUS_OK =
 const STATUS_WARN =
   "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300";
 
+function publicationReasonKey(reason: string) {
+  if (reason.startsWith("dns_")) return "publication.dnsError";
+  if (reason.startsWith("http_")) return "publication.httpError";
+  if (reason === "tls_config" || reason === "tls_verify") return "publication.tlsError";
+  if (reason === "certificate_expiring") return "publication.expiring";
+  if (reason === "timeout") return "publication.timeout";
+  if (reason === "storage") return "publication.storageError";
+  if (reason === "configuration_pending") return "publication.waiting";
+  if (reason === "configuration") return "publication.configuration";
+  return "publication.connectError";
+}
+
 export function Services() {
   const principal = useAppStore((s) => s.principal);
   const canWrite = ["admin", "operator"].includes(principal?.role ?? "admin");
   const canImport = canWrite && !principal?.scope;
   const { data, refresh } = usePolling(fetchServices, 10000, true);
   const [editing, setEditing] = useState<{ id: string | null; form: ManagedService } | null>(null);
+  const [publicationOptions, setPublicationOptions] = useState<PublicationOptions>({
+    enabled: false,
+    external_zones: [],
+  });
+  const [publishingId, setPublishingId] = useState<string | null>(null);
   const [clients, setClients] = useState<string[]>([]);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { t } = useI18n();
+
+  useEffect(() => {
+    let alive = true;
+    fetchPublicationOptions()
+      .then((options) => {
+        if (alive && Array.isArray(options.external_zones)) setPublicationOptions(options);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [principal]);
 
   useEffect(() => {
     let alive = true;
@@ -644,6 +737,7 @@ export function Services() {
           initial={editing.form}
           editingId={editing.id}
           clients={knownClients}
+          publicationOptions={publicationOptions}
           onCancel={() => setEditing(null)}
           onSubmit={async (service) => {
             if (editing.id) await updateService(editing.id, service);
@@ -731,6 +825,30 @@ export function Services() {
                     <TableCell>
                       <div className="flex flex-col gap-1">
                         {statusBadge(svc)}
+                        {svc.publication_status && svc.publication_status.state !== "disabled" ? (
+                          <>
+                            <span className="text-xs">
+                              {t(`publication.${svc.publication_status.state}`)}
+                              {svc.publication_status.http_status
+                                ? ` · HTTP ${svc.publication_status.http_status}`
+                                : ""}
+                            </span>
+                            {svc.publication_status.certificate_not_after ? (
+                              <span className="text-xs text-muted-foreground">
+                                {t("publication.certificateExpiry", {
+                                  date: new Date(
+                                    svc.publication_status.certificate_not_after * 1000,
+                                  ).toLocaleDateString(),
+                                })}
+                              </span>
+                            ) : null}
+                            {svc.publication_status.reason ? (
+                              <span className="text-xs text-muted-foreground">
+                                {t(publicationReasonKey(svc.publication_status.reason))}
+                              </span>
+                            ) : null}
+                          </>
+                        ) : null}
                         {svc.health_status && svc.health_status.state !== "disabled" ? (
                           <>
                             <span className="text-xs">
@@ -779,6 +897,32 @@ export function Services() {
                             }}
                           >
                             {t("health.check")}
+                          </Button>
+                        ) : null}
+                        {svc.publication && svc.publication_status ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={
+                              !canWrite ||
+                              publishingId === svc.id ||
+                              svc.publication_status.checking ||
+                              !publicationOptions.enabled
+                            }
+                            onClick={async () => {
+                              setPublishingId(svc.id);
+                              setError(null);
+                              try {
+                                await retryPublication(svc.id);
+                                refresh();
+                              } catch (e) {
+                                setError(errorText(e, t("error.unauthorizedShort")));
+                              } finally {
+                                setPublishingId(null);
+                              }
+                            }}
+                          >
+                            {t("publication.check")}
                           </Button>
                         ) : null}
                         <Button variant="outline" size="sm" onClick={() => void copyService(svc)}>

@@ -1,5 +1,7 @@
 #[path = "service_health_server.rs"]
 mod service_health_server;
+#[path = "service_publication_server.rs"]
+mod service_publication_server;
 use service_health_server::ProbePendingGuard;
 
 use std::collections::HashMap;
@@ -454,6 +456,7 @@ pub struct ServerCore {
   /// v0.12：LB 健康转换告警分发器（未启用告警时 None）。
   alerts: Option<crate::alerts::AlertDispatcher>,
   /// v0.17：服务目录（None 表示未启用服务目录下发/合并）。
+  publication_config: intrax_core::publication::ServicePublicationConfig,
   services: Option<Arc<crate::services::ServiceCatalog>>,
 }
 
@@ -3515,6 +3518,7 @@ impl Server {
         websocket_metrics: Arc::new(crate::websocket::WebsocketMetrics::default()),
         alerts: None,
         trace_context: config.telemetry.trace_context,
+        publication_config: config.service_publication,
         services: None,
       },
     })
@@ -3522,6 +3526,10 @@ impl Server {
 
   /// v0.17：挂载服务目录（与面板共享同一实例）。
   pub fn with_services(mut self, services: Arc<crate::services::ServiceCatalog>) -> Self {
+    services
+      .publication
+      .configure(self.core.publication_config.clone())
+      .expect("validated publication config");
     self.core.services = Some(services);
     self
   }
@@ -3779,7 +3787,7 @@ impl Server {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
           tokio::select! {
-            _ = tick.tick() => { core.health_tick().await; core.managed_health_tick().await; },
+            _ = tick.tick() => { core.health_tick().await; core.managed_health_tick().await; core.managed_publication_tick().await; },
             changed = sr.changed() => {
               if changed.is_err() || *sr.borrow() {
                 break;
@@ -3872,6 +3880,7 @@ mod session_tests {
       websocket_metrics: Arc::new(crate::websocket::WebsocketMetrics::default()),
       alerts: None,
       trace_context: TraceContextMode::Off,
+      publication_config: Default::default(),
       services: None,
     }
   }

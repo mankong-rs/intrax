@@ -517,7 +517,35 @@ export interface ServiceHealthStatus {
   http_status: number | null;
 }
 
+export interface ServicePublication {
+  mode: "external";
+  zone: string;
+}
+export interface PublicationStatus {
+  state: "disabled" | "pending" | "ready" | "degraded" | "stale";
+  checking: boolean;
+  checked_at: number | null;
+  reason: string | null;
+  dns_state: string;
+  tls_state: string;
+  observed_addresses: string[];
+  connected_address: string | null;
+  certificate_not_after: number | null;
+  http_status: number | null;
+}
+export interface PublicationOptions {
+  enabled: boolean;
+  external_zones: { domain: string; include_apex: boolean; https_port: number }[];
+}
+export function fetchPublicationOptions(): Promise<PublicationOptions> {
+  return getJson("/api/v1/services/publication-options");
+}
+export function retryPublication(id: string): Promise<PublicationStatus> {
+  return serviceRequest("POST", `/api/v1/services/${encodeURIComponent(id)}/publish`);
+}
+
 export interface ManagedService {
+  publication?: ServicePublication | null;
   health?: ServiceHealthConfig | null;
   id: string;
   name: string;
@@ -550,6 +578,7 @@ export interface RemoteConfigResultInfo {
 }
 
 export interface ServiceView extends ManagedService {
+  publication_status?: PublicationStatus;
   health_status?: ServiceHealthStatus;
   key: string;
   client_online: boolean;

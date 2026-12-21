@@ -532,6 +532,11 @@ impl RuntimeConfig {
     );
     warn(new.http3 != stored.http3, "http3", &mut report.warnings);
     warn(
+      new.service_publication != stored.service_publication,
+      "service_publication",
+      &mut report.warnings,
+    );
+    warn(
       new.data_mux != stored.data_mux,
       "data_mux",
       &mut report.warnings,

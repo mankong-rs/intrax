@@ -820,6 +820,8 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
 #[serde(deny_unknown_fields)]
 pub struct ServerToml {
   #[serde(default)]
+  pub service_publication: intrax_core::publication::ServicePublicationConfig,
+  #[serde(default)]
   pub dashboard: DashboardToml,
   pub bind: String,
   #[serde(default)]
@@ -1229,6 +1231,7 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_bind: t.dashboard_bind,
     dashboard_token,
     dashboard_tokens,
+    service_publication: t.service_publication,
     dashboard: intrax_core::governance::DashboardConfig {
       public_url: t.dashboard.public_url,
       oidc: parse_oidc(t.dashboard.oidc)?,
@@ -2937,5 +2940,37 @@ role = "admin"
     );
     assert!(parse_server_toml(&text.replace("role = \"operator\"", "role = \"admin\"")).is_err());
     assert!(parse_client_toml(&format!("{CLIENT_TOML}\n[[dashboard_tokens]]\nname='operator'\nrole='operator'\ntoken='placeholder'\n[dashboard_tokens.scope]\nservices=['web']")).is_err());
+  }
+  #[test]
+  fn publication_policy_parses_validates_and_escapes_custom_ca_paths() {
+    let ca = std::env::temp_dir()
+      .join("intrax-publication-test")
+      .join("ca.crt");
+    let text = format!(
+      r#"{SERVER_TOML}
+[service_publication]
+enabled = true
+check_interval_secs = 300
+timeout_secs = 10
+max_concurrent = 2
+[[service_publication.external_zones]]
+domain = "apps.example.com"
+addresses = ["192.0.2.10", "2001:db8::10"]
+include_apex = true
+ca_cert_path = "{}"
+"#,
+      toml_path_value(&ca)
+    );
+    let (cfg, _) = parse_server_toml(&text).unwrap();
+    assert!(cfg.service_publication.enabled);
+    assert_eq!(
+      cfg.service_publication.external_zones[0]
+        .ca_cert_path
+        .as_deref(),
+      ca.to_str()
+    );
+    assert!(parse_server_toml(&text.replace("max_concurrent = 2", "max_concurrent = 0")).is_err());
+    assert!(parse_server_toml(&text.replace("192.0.2.10", "0.0.0.0")).is_err());
+    assert!(parse_server_toml(&text.replace("apps.example.com", "*.apps.example.com")).is_err());
   }
 }

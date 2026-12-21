@@ -8,6 +8,26 @@ export const LOCALE_OPTIONS: readonly { code: Locale; nativeLabel: string }[] = 
 ];
 
 const en = {
+  "publication.storageError": "Cannot save the publication observation",
+  "publication.enable": "Check existing public ingress",
+  "publication.zone": "Existing DNS zone",
+  "publication.hint":
+    "Reuse existing DNS and gateway certificates. Renewal stays with the external certificate manager. Checks use the route path and send no credentials.",
+  "publication.ready": "Public ingress verified",
+  "publication.pending": "Awaiting public ingress check",
+  "publication.degraded": "Public ingress needs attention",
+  "publication.stale": "Public ingress result expired",
+  "publication.check": "Check public ingress",
+  "publication.certificateExpiry": "Certificate expires {date}",
+  "publication.dnsError": "DNS does not resolve to the configured ingress",
+  "publication.httpError": "Public HTTP ingress check failed",
+  "publication.tlsError": "Gateway certificate verification or trust configuration failed",
+  "publication.expiring": "Gateway certificate expires within 14 days",
+  "publication.timeout": "Public ingress check timed out",
+  "publication.waiting": "Waiting for the current service configuration",
+  "publication.configuration": "Domain is outside the configured publication coverage",
+  "publication.connectError": "Cannot connect to the configured gateway",
+
   "tokens.title": "Management API tokens",
   "tokens.description":
     "Create expiring tokens for explicit service IDs. Separate multiple values with commas. A recovery admin token must be configured.",
@@ -932,6 +952,26 @@ const en = {
 export type MessageKey = keyof typeof en;
 
 const zhCN: Record<MessageKey, string> = {
+  "publication.storageError": "无法保存公网入口观测结果",
+  "publication.enable": "检查已有公网入口",
+  "publication.zone": "已有 DNS 区域",
+  "publication.hint":
+    "复用已有解析和网关证书，续期仍由外部证书管理器负责。检查访问路由路径，不携带登录凭据。",
+  "publication.ready": "公网入口已验证",
+  "publication.pending": "等待公网入口检查",
+  "publication.degraded": "公网入口需处理",
+  "publication.stale": "公网入口结果已过期",
+  "publication.check": "检查公网入口",
+  "publication.certificateExpiry": "证书到期 {date}",
+  "publication.dnsError": "DNS 未解析到配置的入口",
+  "publication.httpError": "公网 HTTP 入口检查失败",
+  "publication.tlsError": "网关证书校验或信任配置失败",
+  "publication.expiring": "网关证书将在 14 天内到期",
+  "publication.timeout": "公网入口检查超时",
+  "publication.waiting": "等待当前服务配置生效",
+  "publication.configuration": "域名不在配置的发布覆盖范围内",
+  "publication.connectError": "无法连接配置的网关",
+
   "tokens.title": "管理 API 凭据",
   "tokens.description": "为指定服务创建到期凭据，多个值以逗号分隔。须先配置管理员恢复凭据。",
   "tokens.name": "名称",

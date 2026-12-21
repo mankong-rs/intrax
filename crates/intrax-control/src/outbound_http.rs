@@ -265,7 +265,7 @@ impl BodyReader<'_> {
   }
 }
 
-fn parse_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), String> {
+pub(crate) fn parse_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), String> {
   let text = std::str::from_utf8(head).map_err(|_| "response head not utf8")?;
   let mut lines = text.split("\r\n");
   let status_line = lines.next().ok_or("missing status line")?;

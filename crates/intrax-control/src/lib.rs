@@ -30,6 +30,7 @@ mod rfc2136;
 pub mod router;
 pub mod server;
 pub mod service_health;
+pub mod service_publication;
 pub mod services;
 pub mod share;
 pub mod state;
