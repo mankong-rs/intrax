@@ -281,7 +281,11 @@ async fn h2c_and_grpc_health_probes_events_threshold_and_otlp_payload() {
   let mut probed = false;
   for _ in 0..100 {
     let views = fx.core.lb_health_views(&fx.key);
-    if views.iter().all(|(_, v)| v.last_probe_latency_ms.is_some()) && !views.is_empty() {
+    if views
+      .iter()
+      .all(|(_, v)| v.last_probe_latency_ms.is_some() && v.status == "healthy")
+      && !views.is_empty()
+    {
       probed = true;
       break;
     }
