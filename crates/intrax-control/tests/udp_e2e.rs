@@ -8,20 +8,12 @@ use intrax_io::cert::{
 use intrax_io::quic::{QuicAcceptor, QuicDialer};
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
 use intrax_io::transport::{ControlAcceptor, DataAcceptor, Dialer};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 
 use intrax_control::client::Client;
 use intrax_control::server::Server;
 
-async fn free_port() -> u16 {
-  let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = l.local_addr().unwrap().port();
-  drop(l);
-  port
-}
-
-async fn udp_echo_service(addr: SocketAddr) {
-  let sock = UdpSocket::bind(addr).await.unwrap();
+async fn udp_echo_service(sock: UdpSocket) {
   let mut buf = [0u8; 65507];
   loop {
     let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
@@ -35,9 +27,13 @@ async fn e2e(
   dialer: Box<dyn Dialer>,
   transport: Transport,
 ) {
-  let local_addr: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
-  tokio::spawn(udp_echo_service(local_addr));
-  let public_port = free_port().await;
+  // On Windows, a TCP-selected ephemeral port can lie in a UDP-excluded range.
+  let local_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let local_addr: SocketAddr = local_socket.local_addr().unwrap();
+  tokio::spawn(udp_echo_service(local_socket));
+  let public_reservation = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let public_port = public_reservation.local_addr().unwrap().port();
+  drop(public_reservation);
 
   let server_cfg = ServerConfig {
     token: "t".into(),
