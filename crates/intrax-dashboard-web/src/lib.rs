@@ -411,10 +411,10 @@ pub struct Assets;
 pub fn serve_asset(path: &str) -> Option<Response> {
   let file = Assets::get(path)?;
   let mime = mime_guess::from_path(path).first_or_octet_stream();
-  let cache = if path == "index.html" {
-    "no-cache"
-  } else {
+  let cache = if path.starts_with("assets/") {
     "public, max-age=31536000, immutable"
+  } else {
+    "no-cache"
   };
   Response::builder()
     .header(header::CONTENT_TYPE, mime.as_ref())
@@ -435,6 +435,13 @@ pub async fn spa_fallback(uri: Uri) -> Response {
   let p = uri.path();
   if p.starts_with("/api") || p.starts_with("/ws") || p.starts_with("/metrics") {
     return StatusCode::NOT_FOUND.into_response();
+  }
+  // 根目录静态资源（manifest.webmanifest、icons/* 等）：存在则直接返回，否则回落 SPA。
+  if let Some(path) = p.strip_prefix('/')
+    && !path.is_empty()
+    && let Some(resp) = serve_asset(path)
+  {
+    return resp;
   }
   serve_asset("index.html").unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
@@ -724,6 +731,68 @@ mod tests {
     assert!(
       Assets::get("index.html").is_some(),
       "web/dist/index.html 未嵌入"
+    );
+  }
+
+  #[tokio::test]
+  async fn manifest_and_icons_are_embedded_and_served_before_spa_fallback() {
+    use tower::ServiceExt;
+
+    assert!(
+      Assets::get("manifest.webmanifest").is_some(),
+      "web/dist/manifest.webmanifest 未嵌入"
+    );
+    let app = with_assets(Router::new());
+    let get = |uri: &str| {
+      let app = app.clone();
+      let uri = uri.to_string();
+      async move {
+        app
+          .oneshot(
+            axum::http::Request::builder()
+              .uri(uri)
+              .body(Body::empty())
+              .unwrap(),
+          )
+          .await
+          .unwrap()
+      }
+    };
+
+    let resp = get("/manifest.webmanifest").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "application/manifest+json"
+    );
+    assert_eq!(
+      resp.headers().get(header::CACHE_CONTROL).unwrap(),
+      "no-cache"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 10_000)
+      .await
+      .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("/icons/icon-192.png"), "text={text}");
+
+    let resp = get("/icons/icon-192.png").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp.headers().get(header::CONTENT_TYPE).unwrap(),
+      "image/png"
+    );
+
+    // 未知前端路由仍回落 index.html
+    let resp = get("/tunnels/overview").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+      resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/html")
     );
   }
 
