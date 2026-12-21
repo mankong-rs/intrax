@@ -212,6 +212,26 @@ pub async fn serve(
     }
   });
 
+  let app = dashboard_router(state, auth);
+
+  let addr = format!("{bind}:{port}");
+  let listener = tokio::net::TcpListener::bind(&addr).await?;
+  tracing::info!("intrax-dashboard listening on http://{addr}");
+  axum::serve(
+    listener,
+    app.into_make_service_with_connect_info::<SocketAddr>(),
+  )
+  .with_graceful_shutdown(async move {
+    let _ = shutdown_rx.changed().await;
+  })
+  .await
+}
+
+#[cfg(test)]
+#[path = "../../intrax-control/tests/support/mock_idp.rs"]
+mod mock_idp;
+
+fn dashboard_router(state: AppState, auth: AuthState) -> Router {
   let app = with_assets(
     Router::new()
       .route("/auth/oidc/info", get(management_info))
@@ -258,6 +278,10 @@ pub async fn serve(
       .route("/api/v1/meta", get(meta_handler))
       .route("/api/v1/auth", get(auth_handler))
       .route("/api/v1/auth/me", get(auth_handler))
+      .route(
+        "/api/v1/auth/bindings",
+        get(binding_list).put(binding_update),
+      )
       .route(
         "/api/v1/auth/tokens",
         get(management_tokens_list).post(management_tokens_create),
@@ -320,19 +344,84 @@ pub async fn serve(
       )
       .route("/ws", get(ws_handler)),
   );
-  let app = with_auth(app, auth).with_state(state);
+  with_auth(app, auth).with_state(state)
+}
 
-  let addr = format!("{bind}:{port}");
-  let listener = tokio::net::TcpListener::bind(&addr).await?;
-  tracing::info!("intrax-dashboard listening on http://{addr}");
-  axum::serve(
-    listener,
-    app.into_make_service_with_connect_info::<SocketAddr>(),
-  )
-  .with_graceful_shutdown(async move {
-    let _ = shutdown_rx.changed().await;
+use intrax_core::governance::{DashboardBinding, DashboardConfig};
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BindingView {
+  issuer: String,
+  client_id: String,
+  bindings: Vec<DashboardBinding>,
+}
+
+impl BindingView {
+  fn from_config(cfg: &DashboardConfig) -> Self {
+    Self {
+      issuer: cfg.oidc.issuer_url.clone(),
+      client_id: cfg.oidc.client_id.clone(),
+      bindings: cfg.bindings.clone(),
+    }
+  }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingUpdate {
+  expected: BindingView,
+  bindings: Vec<DashboardBinding>,
+}
+
+async fn binding_list(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
+  if principal.role != AuthRole::Admin || principal.scope.is_some() {
+    return StatusCode::FORBIDDEN.into_response();
+  }
+  let cfg = state.management.snapshot().0;
+  if !cfg.oidc.enabled || state.runtime.is_none() {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  }
+  Json(BindingView::from_config(&cfg)).into_response()
+}
+
+async fn binding_update(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(body): Json<BindingUpdate>,
+) -> Response {
+  if principal.role != AuthRole::Admin || principal.scope.is_some() {
+    return StatusCode::FORBIDDEN.into_response();
+  }
+  let Some(runtime) = state.runtime.clone() else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  let write = state.config_write.clone().lock_owned().await;
+  match tokio::task::spawn_blocking(move || {
+    let _write = write;
+    let count = body.bindings.len();
+    let result = runtime.replace_bindings(&state.management, &body.expected, body.bindings);
+    if let Some(audit) = &state.audit {
+      let event = AuditEvent::new(
+        "dashboard.bindings.update",
+        &principal.name,
+        "dashboard.bindings",
+        if result.is_ok() { "ok" } else { "error" },
+      )
+      .with_detail(serde_json::json!({"count":count}));
+      let _ = audit.record(event);
+    }
+    result
   })
   .await
+  {
+    Ok(Ok(view)) => Json(view).into_response(),
+    Ok(Err(status)) => status.into_response(),
+    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+  }
 }
 
 async fn management_tokens_list(
@@ -3269,6 +3358,8 @@ mod tests {
     }
   }
 
+  mod management_e2e;
+
   fn state(limiter: Option<Arc<Limiter>>, config_path: Option<std::path::PathBuf>) -> AppState {
     AppState {
       management: management_auth::ManagementAuth::new(Default::default()),
@@ -3412,6 +3503,116 @@ mod tests {
     let events = audit.query(Some("limits.update"), None, 10);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].detail.as_ref().unwrap()["clients"], 1);
+  }
+
+  #[tokio::test]
+  async fn binding_changes_are_scoped_atomic_and_invalidate_sessions() {
+    let tmp = TempDir::new("bindings");
+    let path = tmp.0.join("server.toml");
+    let text = r#"# preserve this
+bind = "0.0.0.0"
+control_port = 7000
+tls_cert_path = "c"
+tls_key_path = "k"
+ca_cert_path = "ca"
+token = "secret"
+dashboard_token = "recovery"
+[dashboard]
+public_url = "https://console.example.com"
+[dashboard.oidc]
+enabled = true
+issuer_url = "https://idp.example.com"
+client_id = "console"
+[[dashboard.bindings]]
+name = "alice"
+subject = "sub-1"
+role = "admin"
+[limits.default]
+daily_egress_bytes = 1
+"#;
+    std::fs::write(&path, text).unwrap();
+    let (initial, _) = intrax_control::config_file::parse_server_toml(text).unwrap();
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = AuthState::new(initial.dashboard_token.clone());
+    let mut s = state(Some(limiter.clone()), Some(path.clone()));
+    s.management = management_auth::ManagementAuth::new(initial.dashboard.clone());
+    let runtime = Arc::new(RuntimeConfig::new(
+      &path,
+      initial,
+      limiter,
+      auth.clone(),
+      None,
+      Arc::new(RuntimeMetrics::new()),
+    ));
+    runtime.set_management_auth(s.management.clone());
+    s.runtime = Some(runtime);
+    let admin = Principal::anonymous_admin();
+    let mut viewer = admin.clone();
+    viewer.role = AuthRole::Viewer;
+    assert_eq!(
+      binding_list(State(s.clone()), Extension(viewer.clone()))
+        .await
+        .status(),
+      StatusCode::FORBIDDEN
+    );
+    let resp = binding_list(State(s.clone()), Extension(admin.clone())).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert!(!std::str::from_utf8(&bytes).unwrap().contains("recovery"));
+    let original = || serde_json::from_slice::<BindingView>(&bytes).unwrap();
+    let mut group = original().bindings[0].clone();
+    group.role = intrax_core::config::DashboardRole::Operator;
+    group.subject = None;
+    group.group = Some("team \"A\"".into());
+    group.scope = Some(intrax_core::governance::ServiceScope {
+      services: vec!["web".into()],
+      ..Default::default()
+    });
+    let update = |p, bindings| {
+      binding_update(
+        State(s.clone()),
+        Extension(p),
+        Json(BindingUpdate {
+          expected: original(),
+          bindings,
+        }),
+      )
+    };
+    let epoch = auth.epoch();
+    assert_eq!(
+      update(viewer, vec![group.clone()]).await.status(),
+      StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+      update(admin.clone(), vec![]).await.status(),
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let edited = text.replace("recovery", "rotated");
+    std::fs::write(&path, &edited).unwrap();
+    assert_eq!(
+      update(admin.clone(), vec![group.clone()]).await.status(),
+      StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(auth.epoch(), epoch);
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(
+      update(admin.clone(), vec![group.clone()]).await.status(),
+      StatusCode::OK
+    );
+    assert_ne!(auth.epoch(), epoch);
+    assert_eq!(
+      update(admin, original().bindings).await.status(),
+      StatusCode::CONFLICT
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("# preserve this") && saved.contains("daily_egress_bytes = 1"));
+    let cfg = intrax_control::config_file::parse_server_toml(&saved)
+      .unwrap()
+      .0;
+    assert_eq!(cfg.dashboard, s.management.snapshot().0);
+    assert_eq!(cfg.dashboard.bindings, [group]);
+    assert_eq!(cfg.dashboard_token.as_deref(), Some("recovery"));
   }
 
   #[tokio::test]

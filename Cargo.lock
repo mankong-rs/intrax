@@ -1128,6 +1128,7 @@ name = "intrax-dashboard"
 version = "0.17.1"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "intrax-control",
  "intrax-core",
@@ -1141,6 +1142,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tower",
  "tracing",
 ]
 

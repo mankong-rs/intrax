@@ -1,3 +1,4 @@
+import { ManagementBindings } from "@/components/management-bindings";
 import { ManagementTokens } from "@/components/management-tokens";
 import { authHeaders } from "@/lib/api";
 import { useState } from "react";
@@ -41,6 +42,7 @@ export function Settings() {
 
   return (
     <div className="flex flex-col gap-4">
+      {role === "server" && canWrite ? <ManagementBindings session={isOidcSession} /> : null}
       {role === "server" && canWrite ? <ManagementTokens /> : null}
       {isOidcSession ? (
         <Button

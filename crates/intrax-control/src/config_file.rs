@@ -1415,6 +1415,50 @@ fn write_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
   Ok(())
 }
 
+/// Replace only the management bindings. Never apply unrelated pending file edits.
+pub fn write_dashboard_bindings(
+  path: &std::path::Path,
+  current: &ServerConfig,
+  next: &intrax_core::governance::DashboardConfig,
+) -> Result<(), String> {
+  #[derive(serde::Serialize)]
+  struct Section<'a> {
+    bindings: &'a [intrax_core::governance::DashboardBinding],
+  }
+  let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+  let (disk, _) = parse_server_toml(&text)?;
+  if disk.dashboard != current.dashboard
+    || disk.dashboard_token != current.dashboard_token
+    || disk.dashboard_tokens != current.dashboard_tokens
+  {
+    return Err("dashboard configuration changed".into());
+  }
+  let mut doc = text
+    .parse::<toml_edit::DocumentMut>()
+    .map_err(|e| e.to_string())?;
+  let mut section = toml::to_string(&Section {
+    bindings: &next.bindings,
+  })
+  .map_err(|e| e.to_string())?
+  .parse::<toml_edit::DocumentMut>()
+  .map_err(|e| e.to_string())?;
+  let table = doc
+    .get_mut("dashboard")
+    .and_then(toml_edit::Item::as_table_mut)
+    .ok_or("expected dashboard table")?;
+  table.insert(
+    "bindings",
+    section.remove("bindings").ok_or("missing bindings")?,
+  );
+  let output = doc.to_string();
+  if parse_server_toml(&output)?.0.dashboard != *next
+    || std::fs::read_to_string(path).map_err(|e| e.to_string())? != text
+  {
+    return Err("dashboard write conflict".into());
+  }
+  write_atomic(path, &output)
+}
+
 /// 仅更新 server.toml 的 `[limits]` 段，保留其它内容与注释；原子写。
 pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Result<(), String> {
   limits.validate().map_err(|e| e.to_string())?;

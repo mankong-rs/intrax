@@ -1166,3 +1166,25 @@ export function createDashboardToken(
 export function revokeDashboardToken(id: string): Promise<void> {
   return sendJson("POST", `/api/v1/auth/tokens/${encodeURIComponent(id)}/revoke`);
 }
+
+export interface DashboardBinding {
+  name: string;
+  role: AuthPrincipal["role"];
+  subject: string | null;
+  group: string | null;
+  scope: NonNullable<AuthPrincipal["scope"]> | null;
+}
+export interface BindingView {
+  issuer: string;
+  client_id: string;
+  bindings: DashboardBinding[];
+}
+export function fetchBindings(): Promise<BindingView> {
+  return getJson("/api/v1/auth/bindings");
+}
+export function updateBindings(
+  expected: BindingView,
+  bindings: DashboardBinding[],
+): Promise<BindingView> {
+  return serviceRequest("PUT", "/api/v1/auth/bindings", { expected, bindings });
+}

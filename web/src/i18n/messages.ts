@@ -28,6 +28,17 @@ const en = {
   "publication.configuration": "Domain is outside the configured publication coverage",
   "publication.connectError": "Cannot connect to the configured gateway",
 
+  "bindings.title": "OIDC role bindings",
+  "bindings.hint": "Match exactly one subject or group. Separate scope values with commas.",
+  "bindings.confirm":
+    "Save changes and end all dashboard OIDC sessions? Keep the recovery token available.",
+  "bindings.none": "No services",
+  "bindings.global": "Global",
+  "bindings.add": "Add binding",
+  "bindings.scoped": "Service scope",
+  "bindings.kind": "Match by",
+  "bindings.error":
+    "Save failed. Check the values and file permissions, then refresh to load current bindings.",
   "tokens.title": "Management API tokens",
   "tokens.description":
     "Create expiring tokens for explicit service IDs. Separate multiple values with commas. A recovery admin token must be configured.",
@@ -972,6 +983,15 @@ const zhCN: Record<MessageKey, string> = {
   "publication.configuration": "域名不在配置的发布覆盖范围内",
   "publication.connectError": "无法连接配置的网关",
 
+  "bindings.title": "OIDC 角色绑定",
+  "bindings.hint": "每个身份必须恰好匹配一条用户或组绑定。范围内多个值用逗号分隔。",
+  "bindings.confirm": "保存变更并结束所有管理面 OIDC 会话？请确保手边有管理员恢复凭据。",
+  "bindings.none": "无服务权限",
+  "bindings.global": "全局",
+  "bindings.add": "添加绑定",
+  "bindings.scoped": "限定服务",
+  "bindings.kind": "匹配字段",
+  "bindings.error": "保存失败。请检查输入和配置文件写入权限，刷新页面以获取最新绑定。",
   "tokens.title": "管理 API 凭据",
   "tokens.description": "为指定服务创建到期凭据，多个值以逗号分隔。须先配置管理员恢复凭据。",
   "tokens.name": "名称",

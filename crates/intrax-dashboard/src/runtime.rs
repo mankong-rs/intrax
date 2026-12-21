@@ -218,7 +218,33 @@ impl RuntimeConfig {
     result
   }
 
+  pub(crate) fn replace_bindings(
+    &self,
+    manager: &Arc<crate::management_auth::ManagementAuth>,
+    expected: &crate::BindingView,
+    bindings: Vec<intrax_core::governance::DashboardBinding>,
+  ) -> Result<crate::BindingView, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
+    if !stored.dashboard.oidc.enabled
+      || &crate::BindingView::from_config(&stored.dashboard) != expected
+    {
+      return Err(StatusCode::CONFLICT);
+    }
+    let mut next = stored.dashboard.clone();
+    next.bindings = bindings;
+    next.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if next != stored.dashboard {
+      intrax_control::config_file::write_dashboard_bindings(&self.path, &stored, &next)
+        .map_err(|_| StatusCode::CONFLICT)?;
+      stored.dashboard = next.clone();
+      manager.configure(next, &self.auth);
+    }
+    Ok(crate::BindingView::from_config(&stored.dashboard))
+  }
+
   fn reload_inner(&self) -> Result<ReloadReport, String> {
+    let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
     let text = std::fs::read_to_string(&self.path).map_err(|e| format!("read config: {e}"))?;
     let (new, _transport) = parse_server_toml(&text)?;
     if self
@@ -234,7 +260,6 @@ impl RuntimeConfig {
     {
       return Err("dashboard token registry requires a recovery admin token".into());
     }
-    let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
     let mut report = ReloadReport::default();
 
     // 先构造并校验新 TLS 配置；失败则在修改任何运行态之前返回。

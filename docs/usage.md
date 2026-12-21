@@ -1191,7 +1191,11 @@ GET /api/v1/auth/me 返回身份、角色、scope、expires_at 与浏览器会�
 
 admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /api/v1/auth/tokens/{id}/revoke 撤销。创建体包含 name、role、scope、expires_at（必填未来 Unix 秒），明文仅创建时返回，后续使用 Bearer 头。服务端在配置目录的 dashboard-tokens.json 保存加盐摘要，Unix 权限 0600，原子写入，最多保留 1024 条记录。需要单独备份该文件，禁止通过服务目录导出共享凭据。旧版静态 dashboard_tokens 的 token 格式与角色保留兼容，可选添加 scope 和 expires_at。
 
-完整的自动 DNS/证书发布、管理面角色编辑及凭据管理 UI、本地 IdP 完整联调、资源长测与跨平台验收仍按 v0.18 设计推进，当前不能作为本版发布完成的依据。
+启用管理面 OIDC 后，全局 admin 可在服务端 Settings 中添加、修改或删除绑定。新建 viewer 默认无服务权限，选择全局 viewer 才可读全局信息。修改生效后所有管理面 OIDC 会话需要重新登录。至少保留一条绑定，并确认本地恢复 token 可用。绑定写入原配置文件，需有目录写入权限，建议先备份。绑定段内的注释会被重写。
+
+`GET /api/v1/auth/bindings` 返回 issuer、client_id 和 bindings。`PUT /api/v1/auth/bindings` 提交 expected（上次 GET 的完整对象）和 bindings（新的完整列表）。保存前验证整个配置，成功后仅热应用绑定。输入不合法返回 400。若原绑定已变、磁盘管理配置与运行态不一致或写入失败，返回 409，检查文件和权限后刷新再编辑。避免同时从外部编辑配置文件。
+
+完整的自动 DNS/证书发布、外部 IdP 联调、资源长测与跨平台验收仍按 v0.18 设计推进，当前不能作为本版发布完成的依据。
 
 ### 复用外部 DNS 与证书
 
