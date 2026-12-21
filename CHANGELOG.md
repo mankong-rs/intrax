@@ -2,6 +2,22 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.18.0（2026-12-21，发布候选；真实外部验收与最终 tag 待完成）
+
+服务治理与自动发布版本，合并原拟 v0.18/v0.19/v0.20 范围；线协议保持 v1.4，新增能力默认关闭，既有配置行为保持兼容。
+
+- **服务健康检查**：`services.json` 可选 HTTP/TCP 上游健康配置、手动检查与有界周期探测，结果绑定 service revision、Connector owner 与注册实例；Services 页和 Prometheus 分别展示配置回执、上游健康、HTTP 状态与耗时。
+- **管理面身份与权限**：viewer/operator/admin、显式服务/客户端/域名/端口 scope、可撤销/到期的 API token、独立管理面 OIDC 与本地 IdP 登录、角色绑定编辑、CSRF/会话撤销及恢复凭据；范围身份只能访问自身可见服务与身份信息。
+- **外部发布检查**：默认关闭的 `[service_publication]`、显式入口区域/地址/CA 和 service `publication.mode="external"`，校验配置回执、DNS 地址、TLS 链/域名与 HTTP 路由；支持既有通配解析、nginx 和外部证书管理器的只读复用。
+- **托管业务 DNS**：A/AAAA/CNAME 的 Cloudflare、AliDNS、DNSPod 适配层；管理端本地授权固定 service/client/host/zone/target/TTL，默认只读预览，显式 `apply` 才创建。持久化所有权日志保存记录 ID、策略、代次与退避；写入前后复核服务版本、入口 TLS/HTTP、厂商精确回读和公网解析。支持对唯一且字段完全一致的既有记录进行全局 admin 预览/确认接管，不自动改写不一致记录。
+- **受控清理与保留清单**：删除服务默认保留 DNS。显式 `allow_cleanup` 后，全局 admin 可确认删除仍与所有权快照一致的单条记录；目录变化、服务重建、手工修改或厂商替换 ID 会拒绝/撤销任务。支持重启恢复、随机抖动退避与厂商限流提示。关闭自动化时仍提供只读所有权清单。
+- **域名切换准备与旧域名退场**：同一服务的不同主机可共存精确授权；`preprovision=true` 允许 admin 在切域前准备新 DNS，并让原生 ACME 提前覆盖新 SAN。切换后只有当前路由新域名发布 `ready`、旧域名无活动路由且替换授权有效时才可确认清理旧域名；服务离线、状态过期或目录变化会取消删除意图。
+- **原生 ACME 集成**：`certificate="acme"` 仅用于显式授权的 managed HTTPS 终结服务，共享证书动态扩展当前路由和预创建主机；校验私钥配对、有效期、DNS SAN、安装失败回滚、证书指纹及热加载重试，不为重载失败重复下单，移除域名按正常续期缩容，不自动吊销。
+- **备份恢复与维护工具**：`state-backup`/`state-restore` 保存服务目录、DNS 所有权和发布观测，不包含 token、证书、私钥、凭据或配置；恢复前验证全部结构和 SHA-256，保留所有权但把待删除意图降级为保留并要求重新确认。
+- **Windows 测试修复**：UDP e2e 改用真实 UDP socket 绑定与端口选择，避免 Windows 保留端口范围导致 TCP 端口转 UDP bind 返回 `10013`。
+- **本地验证**：Rust 622 passed / 0 failed / 3 ignored（真实外部 DNS/RFC2136/HTTPS 入口），前端 88 tests；格式、Clippy、依赖审计、前端构建、dist 与配置归档确定性均通过。详见 `docs/experiments/2026-12-21-v0.18-acme-cleanup.md`。
+- **发布阻塞项**：真实 ACME staging、隔离 DNS 区域写入/清理、外部 IdP 联调，以及设计要求的 30 分钟负载、超时归零与跨平台发布门禁仍需在测试环境完成；完成前不合并发布 `v0.18.0` tag。
+
 ## v0.17.1（2026-12-20）
 
 v0.17.0 补丁：修复纯远程托管客户端（无本地静态 `[[tunnels]]`）配置解析失败，导致 Kubernetes Connector Pod CrashLoop 的问题（线协议仍 v1.4；默认值不变）：

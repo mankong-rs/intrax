@@ -1,5 +1,5 @@
 # intrax client connector image for Kubernetes / container deployments.
-# Build: docker build -f packaging/docker/Dockerfile.client -t intrax-client:0.17.1 .
+# Build: docker build -f packaging/docker/Dockerfile.client -t intrax-client:0.18.0 .
 # Runtime: mount /etc/intrax/client.toml and /etc/intrax/certs/{ca.crt,client.crt,client.key}.
 FROM rust:1-slim-bookworm AS build
 RUN apt-get update \

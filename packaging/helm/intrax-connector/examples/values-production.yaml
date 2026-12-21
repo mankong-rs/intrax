@@ -1,4 +1,4 @@
-# Example production values for intrax-connector (v0.17.1).
+# Example production values for intrax-connector (v0.18.0).
 # Create the certificate Secret first:
 #   kubectl -n intrax create secret generic intrax-client-certs \
 #     --from-file=ca.crt=/etc/intrax/certs/ca.pem \
@@ -13,7 +13,7 @@
 
 image:
   repository: registry.example.com/platform/intrax-client
-  tag: "0.17.1"
+  tag: "0.18.0"
   pullPolicy: IfNotPresent
 
 server:
