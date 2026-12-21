@@ -2079,6 +2079,22 @@ impl ServerConfig {
       .service_publication
       .validate()
       .map_err(IntraxError::InvalidData)?;
+    let publication = &self.service_publication;
+    let acme_records = publication
+      .managed_records
+      .iter()
+      .filter(|r| r.certificate == crate::publication::CertificateMode::Acme && r.apply)
+      .count();
+    if publication.enabled
+      && acme_records > 0
+      && (!self.acme.enabled
+        || self.acme.challenge != AcmeChallengeType::Dns01
+        || self.acme.domains.len() + acme_records > 100)
+    {
+      return Err(IntraxError::InvalidData(
+        "managed ACME requires DNS-01 and at most 100 base names plus grants".into(),
+      ));
+    }
     self
       .dashboard
       .validate()

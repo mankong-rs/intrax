@@ -42,6 +42,7 @@ pub(crate) async fn resolve(name: String, port: u16) -> Result<Vec<SocketAddr>, 
 }
 
 pub(crate) struct ManagedCheck<'a> {
+  pub certificate_path: &'a str,
   pub grant: &'a ManagedRecord,
   pub zone: &'a ExternalPublicationZone,
   pub path: &'a str,
@@ -51,6 +52,21 @@ pub(crate) struct ManagedCheck<'a> {
 }
 
 impl ManagedCheck<'_> {
+  fn verify_leaf(&self, mut view: PublicationView) -> PublicationView {
+    if view.state == "ready"
+      && self.grant.certificate == intrax_core::publication::CertificateMode::Acme
+    {
+      let expected = intrax_io::cert::load_cert_chain(std::path::Path::new(self.certificate_path))
+        .ok()
+        .and_then(|chain| intrax_io::cert::fingerprint_sha256_certs(Some(&chain)));
+      if expected.is_none() || expected != view.leaf_hash {
+        view.tls_state = "pending".into();
+        return pending(view, "acme_loading");
+      }
+    }
+    view
+  }
+
   async fn target_addresses<F>(
     &self,
     lookup: &impl Fn(String, u16) -> F,
@@ -87,7 +103,7 @@ impl ManagedCheck<'_> {
       Err(e) => return Err(Box::new(view.fail(e))),
     };
     for address in &addresses {
-      view = inspect_addresses(zone, &grant.host, path, vec![*address]).await;
+      view = self.verify_leaf(inspect_addresses(zone, &grant.host, path, vec![*address]).await);
       view.observed_addresses.clear();
       view.dns_state = "unchecked".into();
       if view.state != "ready" {
@@ -160,7 +176,7 @@ impl ManagedCheck<'_> {
     })
     .await;
     match public {
-      Ok(Some(result)) => result,
+      Ok(Some(result)) => self.verify_leaf(result),
       Ok(None) => {
         view.dns_state = "propagating".into();
         pending(view, "provider_pending")

@@ -39,6 +39,10 @@ struct Entry {
   policy: Policy,
   action: Action,
   state: State,
+  #[serde(default)]
+  retry_at: u64,
+  #[serde(default)]
+  failures: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +71,7 @@ impl File {
     for (host, e) in &file.entries {
       if !intrax_core::msg::valid_remote_service_id(&e.service)
         || e.generation == 0
+        || e.failures > 32
         || e.policy.validate().is_err()
         || e.policy.relative(host).is_err()
         || matches!(&e.state, State::Owned(id) | State::Deleting(id) if !valid_id(id))
@@ -101,11 +106,142 @@ pub struct Journal {
   path: PathBuf,
 }
 
+/// A persisted ownership record. Provider credentials are never stored here.
+#[derive(Clone)]
+pub struct StoredCleanup {
+  pub host: String,
+  pub service_id: String,
+  pub generation: u64,
+  pub policy: Policy,
+  pub record_id: Option<String>,
+  pub deleting: bool,
+  pub retry_at: u64,
+  pub failures: u32,
+}
+
 impl Journal {
   pub fn new(directory: &Path) -> Self {
     Self {
       path: directory.join("service-dns.json"),
     }
+  }
+
+  pub async fn records(&self) -> Result<Vec<StoredCleanup>, Error> {
+    let guard = WRITER.lock().await;
+    let path = self.path.clone();
+    tokio::task::spawn_blocking(move || {
+      let _guard = guard;
+      let file = File::load(&path)?;
+      Ok(
+        file
+          .entries
+          .into_iter()
+          .filter_map(|(host, entry)| {
+            let (record_id, deleting) = match entry.state {
+              State::Owned(id) => (Some(id), false),
+              State::Deleting(id) => (Some(id), true),
+              _ => (None, false),
+            };
+            record_id.map(|record_id| StoredCleanup {
+              host,
+              service_id: entry.service,
+              generation: entry.generation,
+              policy: entry.policy,
+              record_id: Some(record_id),
+              deleting,
+              retry_at: entry.retry_at,
+              failures: entry.failures,
+            })
+          })
+          .collect(),
+      )
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+  }
+
+  /// Persist provider backoff for one confirmed cleanup without changing ownership.
+  pub async fn defer_cleanup(
+    &self,
+    host: &str,
+    generation: u64,
+    record_id: &str,
+    delay_secs: u64,
+  ) -> Result<(), Error> {
+    let guard = WRITER.lock().await;
+    let path = self.path.clone();
+    let host = host.to_owned();
+    let record_id = record_id.to_owned();
+    let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_secs())
+      .unwrap_or(0);
+    tokio::spawn(async move {
+      let _guard = guard;
+      let load_path = path.clone();
+      let mut file = tokio::task::spawn_blocking(move || File::load(&load_path))
+        .await
+        .map_err(|_| Error::Storage)??;
+      let entry = file.entries.get_mut(&host).ok_or(Error::Stale)?;
+      if entry.generation != generation
+        || entry.action != Action::Cleanup
+        || entry.state != State::Deleting(record_id)
+      {
+        return Err(Error::Stale);
+      }
+      entry.failures = entry.failures.saturating_add(1).min(32);
+      entry.retry_at = now.saturating_add(delay_secs.clamp(1, 86_400));
+      let saved = Entry {
+        service: entry.service.clone(),
+        generation: entry.generation,
+        policy: entry.policy.clone(),
+        action: entry.action,
+        state: entry.state.clone(),
+        retry_at: entry.retry_at,
+        failures: entry.failures,
+      };
+      file.save(&path, &host, &saved).await
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+  }
+
+  /// Withdraw an automatic cleanup when its service or catalog revision changed.
+  pub async fn cancel_cleanup(
+    &self,
+    host: &str,
+    generation: u64,
+    record_id: &str,
+  ) -> Result<(), Error> {
+    let guard = WRITER.lock().await;
+    let path = self.path.clone();
+    let host = host.to_owned();
+    let record_id = record_id.to_owned();
+    tokio::spawn(async move {
+      let _guard = guard;
+      let load_path = path.clone();
+      let mut file = tokio::task::spawn_blocking(move || File::load(&load_path))
+        .await
+        .map_err(|_| Error::Storage)??;
+      let Some(entry) = file.entries.get_mut(&host) else {
+        return Ok(());
+      };
+      if entry.generation != generation
+        || entry.action != Action::Cleanup
+        || entry.state != State::Deleting(record_id.clone())
+      {
+        return Ok(());
+      }
+      entry.generation = generation;
+      entry.action = Action::Retain;
+      entry.state = State::Owned(record_id);
+      entry.retry_at = 0;
+      entry.failures = 0;
+      let saved = entry.clone();
+      file.save(&path, &host, &saved).await
+    })
+    .await
+    .map_err(|_| Error::Storage)?
   }
 
   /// Persist intent before a remote mutation. Once begun the transaction keeps the
@@ -124,7 +260,7 @@ impl Journal {
   }
 
   /// Revalidate the live service after queueing, provider lookup and journaling,
-  /// immediately before issuing a potentially irreversible create.
+  /// immediately before issuing a potentially irreversible create or delete.
   pub(crate) async fn reconcile_guarded(
     &self,
     client: Arc<BusinessDns>,
@@ -148,6 +284,8 @@ impl Journal {
       policy: client.policy.clone(),
       action,
       state: State::Planned,
+      retry_at: 0,
+      failures: 0,
     };
     tokio::spawn(async move {
       let _guard = guard;
@@ -170,8 +308,14 @@ async fn reconcile_locked(
     .await
     .map_err(|_| Error::Storage)??;
   if let Some(old) = file.entries.get(host) {
+    let same_generation_confirm = entry.generation == old.generation
+      && entry.action == Action::Cleanup
+      && old.action == Action::Retain
+      && matches!(old.state, State::Owned(_));
     if entry.generation < old.generation
-      || (entry.generation == old.generation && entry.action != old.action)
+      || (entry.generation == old.generation
+        && entry.action != old.action
+        && !same_generation_confirm)
     {
       return Err(Error::Stale);
     }
@@ -187,33 +331,32 @@ async fn reconcile_locked(
         return Err(Error::Conflict);
       }
       entry.state = old.state.clone();
+      entry.retry_at = old.retry_at;
+      entry.failures = old.failures;
     }
   } else if file.entries.len() >= 1024 {
     return Err(Error::Storage);
   }
-  if entry.action == Action::Cleanup
-    && let State::Owned(id) = &entry.state
-  {
-    entry.state = State::Deleting(id.clone());
-  }
-  if !file.entries.get(host).is_some_and(|old| {
-    old.generation == entry.generation && old.action == entry.action && old.state == entry.state
-  }) {
-    file.save(&path, host, &entry).await?;
+  if entry.action == Action::Cleanup && matches!(entry.state, State::Planned | State::Creating) {
+    return Err(if entry.state == State::Creating {
+      Error::Uncertain
+    } else {
+      Error::Conflict
+    });
   }
   if entry.action == Action::Retain {
+    if !file.entries.get(host).is_some_and(|old| {
+      old.generation == entry.generation && old.action == entry.action && old.state == entry.state
+    }) {
+      file.save(&path, host, &entry).await?;
+    }
     return Ok(Outcome::Retained);
   }
-  match &entry.state {
+  match entry.state.clone() {
     State::Removed => return Ok(Outcome::Absent),
     // The write may have reached the provider. Even identical content cannot
     // establish ownership after a lost acknowledgement.
     State::Creating => return Err(Error::Uncertain),
-    State::Planned if entry.action == Action::Cleanup => {
-      entry.state = State::Removed;
-      file.save(&path, host, &entry).await?;
-      return Ok(Outcome::Absent);
-    }
     State::Planned => {
       if client.lookup(host).await?.is_some() {
         return Err(Error::Conflict);
@@ -237,17 +380,59 @@ async fn reconcile_locked(
       entry.state = State::Owned(id);
       file.save(&path, host, &entry).await?;
     }
-    State::Deleting(id) => {
-      if let Some(current) = client.lookup(host).await? {
-        if &current != id {
-          return Err(Error::Conflict);
-        }
-        client.delete(id).await?;
-        if client.lookup(host).await?.is_some() {
-          return Ok(Outcome::Pending);
-        }
+    State::Owned(id) if entry.action == Action::Cleanup => {
+      let current = client.lookup(host).await?;
+      if current.as_deref().is_some_and(|current| current != id) {
+        return Err(Error::Conflict);
+      }
+      if !still_current.await {
+        return Err(Error::Stale);
+      }
+      if current.is_none() {
+        entry.state = State::Removed;
+        file.save(&path, host, &entry).await?;
+        return Ok(Outcome::Absent);
+      }
+      entry.state = State::Deleting(id.clone());
+      entry.retry_at = 0;
+      entry.failures = 0;
+      file.save(&path, host, &entry).await?;
+      client.delete(&id).await?;
+      if client.lookup(host).await?.is_some() {
+        return Ok(Outcome::Pending);
       }
       entry.state = State::Removed;
+      file.save(&path, host, &entry).await?;
+      return Ok(Outcome::Absent);
+    }
+    State::Deleting(id) => {
+      let Some(current) = client.lookup(host).await? else {
+        entry.state = State::Removed;
+        entry.retry_at = 0;
+        entry.failures = 0;
+        file.save(&path, host, &entry).await?;
+        return Ok(Outcome::Absent);
+      };
+      if current != id {
+        return Err(Error::Conflict);
+      }
+      if !still_current.await {
+        // A newer service or directory revision invalidates this confirmation.
+        entry.state = State::Owned(id);
+        entry.action = Action::Retain;
+        entry.retry_at = 0;
+        entry.failures = 0;
+        file.save(&path, host, &entry).await?;
+        return Err(Error::Stale);
+      }
+      file.save(&path, host, &entry).await?;
+      client.delete(&id).await?;
+      if client.lookup(host).await?.is_some() {
+        return Ok(Outcome::Pending);
+      }
+      entry.state = State::Removed;
+      entry.retry_at = 0;
+      entry.failures = 0;
       file.save(&path, host, &entry).await?;
       return Ok(Outcome::Absent);
     }

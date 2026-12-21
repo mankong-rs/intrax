@@ -3056,5 +3056,32 @@ ttl = 600
     assert!(parse_server_toml(&text.replace("max_concurrent = 2", "max_concurrent = 0")).is_err());
     assert!(parse_server_toml(&text.replace("192.0.2.10", "0.0.0.0")).is_err());
     assert!(parse_server_toml(&text.replace("apps.example.com", "*.apps.example.com")).is_err());
+    let policy_header = "[service_publication.managed_records.policy]";
+    assert!(
+      parse_server_toml(&managed.replace(
+        policy_header,
+        &format!("allow_cleanup = true\n{policy_header}")
+      ))
+      .is_err()
+    );
+    assert!(
+      parse_server_toml(&managed.replace(
+        policy_header,
+        &format!("apply = true\ncertificate = \"acme\"\n{policy_header}")
+      ))
+      .is_err()
+    );
+    let cleanup = parse_server_toml(&managed.replace(
+      policy_header,
+      &format!("apply = true\nallow_cleanup = true\n{policy_header}"),
+    ))
+    .unwrap()
+    .0
+    .service_publication;
+    assert!(cleanup.managed_records[0].allow_cleanup);
+    assert_eq!(
+      cleanup.managed_records[0].certificate,
+      intrax_core::publication::CertificateMode::Existing
+    );
   }
 }

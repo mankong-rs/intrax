@@ -262,6 +262,10 @@ pub struct AcmeStatusSnapshot {
 /// ACME 运行态状态与 Prometheus 指标（线程安全、可被面板与后台任务共享）。
 pub struct AcmeStatus {
   cfg: AcmeConfig,
+  managed: Option<(
+    Arc<crate::services::ServiceCatalog>,
+    intrax_core::publication::ServicePublicationConfig,
+  )>,
   last_attempt_at: AtomicU64,
   last_success_at: AtomicU64,
   last_error_at: AtomicU64,
@@ -279,6 +283,7 @@ impl AcmeStatus {
   pub fn new(cfg: &AcmeConfig) -> Self {
     Self {
       cfg: cfg.clone(),
+      managed: None,
       last_attempt_at: AtomicU64::new(0),
       last_success_at: AtomicU64::new(0),
       last_error_at: AtomicU64::new(0),
@@ -290,6 +295,55 @@ impl AcmeStatus {
       last_error: Mutex::new(None),
       dns_ops: Mutex::new(std::collections::BTreeMap::new()),
     }
+  }
+
+  pub fn with_services(
+    mut self,
+    catalog: Arc<crate::services::ServiceCatalog>,
+    policy: &intrax_core::publication::ServicePublicationConfig,
+  ) -> Self {
+    if self.cfg.challenge == AcmeChallengeType::Dns01
+      && policy.enabled
+      && policy
+        .managed_records
+        .iter()
+        .any(|g| g.apply && g.certificate == intrax_core::publication::CertificateMode::Acme)
+    {
+      self.managed = Some((catalog, policy.clone()));
+    }
+    self
+  }
+
+  fn desired(&self, base: &AcmeConfig) -> AcmeConfig {
+    use crate::service_publication::{ServicePublication, validate_policy};
+    let mut cfg = base.clone();
+    if let Some((catalog, policy)) = &self.managed {
+      for grant in &policy.managed_records {
+        if !grant.apply || grant.certificate != intrax_core::publication::CertificateMode::Acme {
+          continue;
+        }
+        let Some(service) = catalog.get(&grant.service_id) else {
+          continue;
+        };
+        if !matches!(&service.publication, Some(ServicePublication::Managed { zone }) if zone == &grant.ingress_zone)
+          || validate_policy(policy, &service).is_err()
+        {
+          continue;
+        }
+        if !cfg.domains.iter().any(|name| {
+          name.eq_ignore_ascii_case(&grant.host)
+            || name.strip_prefix("*.").is_some_and(|suffix| {
+              grant
+                .host
+                .split_once('.')
+                .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(suffix))
+            })
+        }) {
+          cfg.domains.push(grant.host.clone());
+        }
+      }
+    }
+    cfg
   }
 
   /// v0.12：记录一次 DNS provider 操作结果（`intrax_acme_dns_operations_total`）。
@@ -342,7 +396,7 @@ impl AcmeStatus {
   pub fn snapshot(&self) -> AcmeStatusSnapshot {
     AcmeStatusSnapshot {
       enabled: self.cfg.enabled,
-      domains: self.cfg.domains.clone(),
+      domains: self.desired(&self.cfg).domains,
       directory_url: self.cfg.directory_url.clone(),
       renew_before_days: self.cfg.renew_before_days,
       check_interval_secs: self.cfg.check_interval_secs,
@@ -590,8 +644,16 @@ fn install_certificate(
   certificate_chain_pem: &str,
   private_key_pem: &str,
 ) -> Result<AcmeIssueResult, String> {
+  if cfg.challenge == AcmeChallengeType::Dns01 {
+    intrax_io::cert::validate_cert_key_pair(certificate_chain_pem, private_key_pem)?;
+  }
   let cert_path = cfg.certificate_path();
   let key_path = cfg.key_path();
+  let previous = match std::fs::read(&key_path) {
+    Ok(key) => Some(key),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    Err(e) => return Err(format!("read prior ACME key: {e}")),
+  };
   let dir = cert_path
     .parent()
     .filter(|p| !p.as_os_str().is_empty())
@@ -622,12 +684,24 @@ fn install_certificate(
         .unwrap_or_else(|| "expired or missing notAfter".into())
     ));
   }
+  if cfg.challenge == AcmeChallengeType::Dns01
+    && (info.not_before.is_none_or(|ts| ts > now_unix() as i64)
+      || !intrax_io::cert::certificate_has_dns_names(&tmp_cert, &cfg.domains))
+  {
+    cleanup(&tmp_key, &tmp_cert);
+    return Err("ACME certificate not yet valid or missing requested DNS names".into());
+  }
   if let Err(e) = std::fs::rename(&tmp_key, &key_path) {
     cleanup(&tmp_key, &tmp_cert);
     return Err(format!("install ACME key: {e}"));
   }
   if let Err(e) = std::fs::rename(&tmp_cert, &cert_path) {
     let _ = std::fs::remove_file(&tmp_cert);
+    if let Some(key) = previous {
+      write_private_atomic(&key_path, &key)?;
+    } else {
+      std::fs::remove_file(&key_path).map_err(|err| format!("rollback ACME key: {err}"))?;
+    }
     return Err(format!("install ACME certificate: {e}"));
   }
   set_private_file_mode(&key_path);
@@ -788,6 +862,10 @@ where
       .poll_certificate(&RetryPolicy::default())
       .await
       .map_err(|e| format!("ACME certificate download: {e}"))?;
+    if acme_status.is_some_and(|s| s.managed.is_some() && s.desired(&s.cfg).domains != cfg.domains)
+    {
+      return Err("managed ACME names changed during issuance".into());
+    }
     install_certificate(cfg, &certificate_chain_pem, &private_key_pem)
   };
   let result = match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
@@ -1061,9 +1139,23 @@ where
 {
   let cert = inspect_certificate("acme", &cfg.certificate_path());
   let has_valid_cert = cert.error.is_none() && !cert.expired && cert.not_after.is_some();
-  if has_valid_cert {
+  let usable_pair = || {
+    let Ok(cert) = std::fs::read_to_string(cfg.certificate_path()) else {
+      return false;
+    };
+    let Ok(key) = std::fs::read_to_string(cfg.key_path()) else {
+      return false;
+    };
+    intrax_io::cert::validate_cert_key_pair(&cert, &key).is_ok()
+  };
+  // Keep serving a working base pair while the renewal worker expands its SANs.
+  if has_valid_cert
+    && (cfg.challenge != AcmeChallengeType::Dns01
+      || (cert.not_before.is_some_and(|t| t <= now_unix() as i64) && usable_pair()))
+  {
     return Ok(());
   }
+  let cfg = &status.desired(cfg);
   let (stop_tx, server_task) = if cfg.challenge == AcmeChallengeType::Http01 {
     let listener = TcpListener::bind((bind, http_port)).await.map_err(|e| {
       format!("ACME initial issuance requires http_port {http_port} but bind failed: {e}")
@@ -1152,12 +1244,23 @@ where
   F: FnMut() -> Result<AccountBuilder, String> + Send + 'static,
 {
   tokio::spawn(async move {
-    let base_interval = cfg.check_interval_secs.max(1);
+    let base = cfg;
+    let base_interval = if status.managed.is_some() {
+      base.check_interval_secs.clamp(1, 60)
+    } else {
+      base.check_interval_secs.max(1)
+    };
+    let mut reload_pending = false;
     let mut retry_delay = base_interval;
     loop {
+      let cfg = status.desired(&base);
       let forced = status.take_forced_renewal();
       let cert = inspect_certificate("acme", &cfg.certificate_path());
-      let due = forced || cert_needs_renewal(&cert, now_unix() as i64, cfg.renew_before_days);
+      let due = !reload_pending
+        && (forced
+          || (cfg.challenge == AcmeChallengeType::Dns01
+            && !intrax_io::cert::certificate_has_dns_names(&cfg.certificate_path(), &cfg.domains))
+          || cert_needs_renewal(&cert, now_unix() as i64, cfg.renew_before_days));
       let mut sleep_secs = base_interval;
       if due {
         status.record_attempt();
@@ -1187,23 +1290,7 @@ where
               &info,
               "acme.renewed",
             );
-            if let Err(e) = on_renewed() {
-              tracing::error!("ACME certificate hot reload failed: {e}");
-              let detail = serde_json::json!({"domains": cfg.domains, "error": e});
-              record_audit(
-                obs.audit.as_ref(),
-                "acme.reload_failed",
-                "error",
-                detail.clone(),
-              );
-              dispatch_alert(
-                obs.alerts.as_ref(),
-                "acme.reload_failed",
-                "error",
-                format!("ACME certificate hot reload failed: {e}"),
-                detail,
-              );
-            }
+            reload_pending = true;
             retry_delay = base_interval;
           }
           Err(e) => {
@@ -1212,12 +1299,38 @@ where
             }
             tracing::warn!("ACME certificate renewal failed: {e}");
             record_issue_failure(&status, &e, obs.audit.as_ref(), obs.alerts.as_ref(), &cfg);
-            retry_delay = retry_delay.saturating_mul(2).clamp(base_interval, 3600);
+            retry_delay = retry_delay
+              .saturating_mul(2)
+              .clamp(base_interval, 3600.max(base_interval));
             sleep_secs = retry_delay;
           }
         }
       } else {
         retry_delay = base_interval;
+      }
+      if reload_pending {
+        if let Err(e) = on_renewed() {
+          tracing::error!("ACME certificate hot reload failed: {e}");
+          let detail = serde_json::json!({"domains": cfg.domains, "error": e});
+          record_audit(
+            obs.audit.as_ref(),
+            "acme.reload_failed",
+            "error",
+            detail.clone(),
+          );
+          dispatch_alert(
+            obs.alerts.as_ref(),
+            "acme.reload_failed",
+            "error",
+            format!("ACME certificate hot reload failed: {e}"),
+            detail,
+          );
+        } else {
+          reload_pending = false;
+        }
+        if reload_pending {
+          sleep_secs = base_interval.min(30);
+        }
       }
       status.set_next_check(now_unix().saturating_add(sleep_secs));
       tokio::select! {
@@ -1227,7 +1340,12 @@ where
             break;
           }
         }
-        _ = status.wake.notified() => {}
+        _ = async {
+          loop {
+            status.wake.notified().await;
+            if status.force_renew.load(Ordering::Acquire) { break; }
+          }
+        } => {}
       }
     }
   })

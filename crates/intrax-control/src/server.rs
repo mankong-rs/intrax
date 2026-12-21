@@ -3,6 +3,9 @@ mod service_health_server;
 #[path = "service_publication_server.rs"]
 mod service_publication_server;
 use service_health_server::ProbePendingGuard;
+pub use service_publication_server::{
+  DnsCleanupCandidate, DnsCleanupList, DnsCleanupPending, DnsCleanupRequest, DnsCleanupResult,
+};
 
 use std::collections::HashMap;
 use std::net::IpAddr;

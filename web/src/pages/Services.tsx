@@ -23,13 +23,17 @@ import {
 import { useI18n } from "@/i18n";
 import {
   checkServiceHealth,
+  confirmDnsCleanup,
   createService,
   deleteService,
   exportServices,
+  fetchDnsCleanup,
   fetchRegistryClients,
   fetchServices,
   fetchPublicationOptions,
   retryPublication,
+  type DnsCleanupCandidate,
+  type DnsCleanupList,
   type PublicationOptions,
   fetchSessions,
   importServices,
@@ -116,6 +120,12 @@ function ServiceForm({
     if (form.local_port <= 0) return setError(t("services.localPortRequired"));
     if (isDomain && !form.domain?.trim()) return setError(t("services.domainRequired"));
     if (isTcp && !form.public_port) return setError(t("services.publicPortRequired"));
+    if (
+      managed &&
+      grant?.certificate === "acme" &&
+      !(form.tunnel_type === "https" && form.tls_terminate)
+    )
+      return setError(t("publication.acme"));
     if (managed && !grant) return setError(t("publication.grant"));
     if (
       managed &&
@@ -560,7 +570,9 @@ function ServiceForm({
                       : !grant
                         ? "publication.grant"
                         : grant.apply
-                          ? "publication.apply"
+                          ? grant.certificate === "acme"
+                            ? "publication.acme"
+                            : "publication.apply"
                           : "publication.preview",
                   )}
                 </p>
@@ -589,6 +601,7 @@ const STATUS_WARN =
   "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300";
 
 function publicationReasonKey(reason: string) {
+  if (reason === "acme_loading") return "publication.acmeLoading";
   if (reason === "provider_preview") return "publication.previewReady";
   if (reason === "provider_conflict") return "publication.conflict";
   if (reason === "provider_credentials") return "publication.credentials";
@@ -611,6 +624,7 @@ export function Services() {
   const principal = useAppStore((s) => s.principal);
   const canWrite = ["admin", "operator"].includes(principal?.role ?? "admin");
   const canImport = canWrite && !principal?.scope;
+  const canCleanup = principal?.role === "admin" && !principal?.scope;
   const { data, refresh } = usePolling(fetchServices, 10000, true);
   const [editing, setEditing] = useState<{ id: string | null; form: ManagedService } | null>(null);
   const [publicationOptions, setPublicationOptions] = useState<PublicationOptions>({
@@ -620,6 +634,8 @@ export function Services() {
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [clients, setClients] = useState<string[]>([]);
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [dnsCleanup, setDnsCleanup] = useState<DnsCleanupList | null>(null);
+  const [cleaningHost, setCleaningHost] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { t } = useI18n();
@@ -664,6 +680,28 @@ export function Services() {
 
   const services = data?.services ?? [];
   const revision = data?.revision ?? 0;
+
+  useEffect(() => {
+    if (!canCleanup) {
+      setDnsCleanup(null);
+      return;
+    }
+    let alive = true;
+    const load = () => {
+      fetchDnsCleanup()
+        .then((list) => {
+          if (alive) setDnsCleanup(list);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = window.setInterval(load, 10000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [canCleanup, revision]);
+
   const knownClients = useMemo(
     () => [...new Set([...clients, ...services.map((s) => s.client_id)])].sort(),
     [clients, services],
@@ -739,6 +777,51 @@ export function Services() {
       setNotice(t("services.imported"));
     } catch (e) {
       setError(errorText(e, t("error.unauthorizedShort")));
+    }
+  };
+
+  const cleanupReasonText = (reason: string | null) => {
+    if (reason === "provider_credentials") return t("publication.credentials");
+    if (reason === "provider_limit") return t("publication.providerLimit");
+    if (reason === "remote_conflict") return t("publication.conflict");
+    if (reason === "provider_pending") return t("dnsCleanup.pending");
+    if (reason === "changed") return t("dnsCleanup.changed");
+    return t("dnsCleanup.error");
+  };
+
+  const doDnsCleanup = async (candidate: DnsCleanupCandidate) => {
+    if (!dnsCleanup || cleaningHost) return;
+    if (!window.confirm(t("dnsCleanup.confirm", { host: candidate.host }))) return;
+    setError(null);
+    setNotice(null);
+    setCleaningHost(candidate.host);
+    try {
+      const result = await confirmDnsCleanup({
+        host: candidate.host,
+        service_id: candidate.service_id,
+        client_id: candidate.client_id,
+        record_id: candidate.record_id,
+        entry_generation: candidate.entry_generation,
+        catalog_revision: dnsCleanup.revision,
+      });
+      if (result.state === "removed") {
+        setNotice(t("dnsCleanup.removed", { host: candidate.host }));
+      } else if (result.state === "pending") {
+        setNotice(t("dnsCleanup.pending"));
+      } else {
+        setError(cleanupReasonText(result.reason));
+      }
+      refresh();
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : "";
+      if (raw === "changed" || raw === "stale") setError(t("dnsCleanup.changed"));
+      else if (raw === "busy") setError(t("dnsCleanup.busy"));
+      else setError(t("dnsCleanup.error"));
+    } finally {
+      setCleaningHost(null);
+      fetchDnsCleanup()
+        .then(setDnsCleanup)
+        .catch(() => {});
     }
   };
 
@@ -1027,6 +1110,78 @@ export function Services() {
           )}
         </CardContent>
       </Card>
+      {canCleanup && dnsCleanup?.enabled ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>{t("dnsCleanup.title")}</CardTitle>
+            <CardDescription>{t("dnsCleanup.desc")}</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            {dnsCleanup.candidates.length === 0 && dnsCleanup.pending.length === 0 ? (
+              <span className="text-sm text-muted-foreground">{t("dnsCleanup.empty")}</span>
+            ) : null}
+            {dnsCleanup.candidates.length > 0 ? (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("dnsCleanup.host")}</TableHead>
+                    <TableHead>{t("dnsCleanup.service")}</TableHead>
+                    <TableHead>{t("dnsCleanup.record")}</TableHead>
+                    <TableHead />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {dnsCleanup.candidates.map((candidate) => (
+                    <TableRow key={candidate.host}>
+                      <TableCell className="break-all font-mono text-xs">
+                        {candidate.host}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col text-xs">
+                          <span>{candidate.service_id}</span>
+                          <span className="text-muted-foreground">{candidate.client_id}</span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{candidate.record_id}</TableCell>
+                      <TableCell>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={cleaningHost !== null}
+                          onClick={() => void doDnsCleanup(candidate)}
+                        >
+                          {t("dnsCleanup.remove")}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            ) : null}
+            {dnsCleanup.pending.length > 0 ? (
+              <div className="flex flex-col gap-2">
+                <span className="text-sm font-medium">{t("dnsCleanup.pending")}</span>
+                {dnsCleanup.pending.map((pending) => (
+                  <div
+                    key={pending.host}
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"
+                  >
+                    <span className="break-all font-mono text-foreground">{pending.host}</span>
+                    <span>{pending.service_id}</span>
+                    {pending.retry_at ? (
+                      <span>
+                        {t("dnsCleanup.retryAt", {
+                          date: new Date(pending.retry_at * 1000).toLocaleString(),
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </CardContent>
+        </Card>
+      ) : null}
     </div>
   );
 }

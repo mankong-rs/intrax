@@ -295,6 +295,7 @@ async fn cleanup_refuses_manual_changes_and_resumes_after_failure() {
     ok(ali_list(vec![])),
     ok(json!({"RecordId":"123"})),
     ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row.clone()])),
     ok(ali_list(vec![changed])),
     ok(ali_list(vec![replaced])),
     ok(ali_list(vec![row])),
@@ -310,6 +311,13 @@ async fn cleanup_refuses_manual_changes_and_resumes_after_failure() {
       .reconcile(c.clone(), "web", 1, HOST, Action::Ensure)
       .await,
     Ok(Outcome::Verified)
+  );
+  assert_eq!(
+    dir
+      .journal()
+      .reconcile_guarded(c.clone(), "web", 2, HOST, Action::Cleanup, async { false })
+      .await,
+    Err(Error::Stale)
   );
   for result in [
     Err(Error::Conflict),
@@ -336,6 +344,212 @@ async fn cleanup_refuses_manual_changes_and_resumes_after_failure() {
       .count(),
     1
   );
+}
+
+#[tokio::test]
+async fn cleanup_cancels_on_recreated_service_and_needs_new_confirmation() {
+  let row = ali_row(&ali_policy());
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row.clone()])),
+    (503, vec![], SECRET.into()),
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row.clone()])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![])),
+  ])
+  .await;
+  let client = client(ali_policy(), &mock.base);
+  let dir = Temp::new();
+  let journal = dir.journal();
+  assert_eq!(
+    journal
+      .reconcile(client.clone(), "web", 1, HOST, Action::Ensure)
+      .await,
+    Ok(Outcome::Verified)
+  );
+  assert_eq!(
+    journal
+      .reconcile_guarded(client.clone(), "web", 2, HOST, Action::Cleanup, async {
+        true
+      })
+      .await,
+    Err(Error::Transport)
+  );
+  let saved = journal.records().await.unwrap();
+  assert_eq!(saved.len(), 1);
+  assert!(saved[0].deleting);
+  assert_eq!(saved[0].generation, 2);
+  journal.defer_cleanup(HOST, 2, "123", 15).await.unwrap();
+  let saved = journal.records().await.unwrap();
+  assert_eq!(saved[0].failures, 1);
+  assert!(saved[0].retry_at > 0);
+
+  // A recreated service invalidates the durable intent and returns ownership
+  // to a retained state. No delete request is sent for this attempt.
+  assert_eq!(
+    journal
+      .reconcile_guarded(client.clone(), "web", 2, HOST, Action::Cleanup, async {
+        false
+      })
+      .await,
+    Err(Error::Stale)
+  );
+  let saved = journal.records().await.unwrap();
+  assert!(!saved[0].deleting);
+  assert_eq!(saved[0].failures, 0);
+  assert_eq!(saved[0].retry_at, 0);
+
+  // A fresh administrator confirmation at the same catalog revision can
+  // explicitly resume cleanup of the retained record.
+  assert_eq!(
+    journal
+      .reconcile_guarded(client, "web", 2, HOST, Action::Cleanup, async { true })
+      .await,
+    Ok(Outcome::Absent)
+  );
+  assert!(journal.records().await.unwrap().is_empty());
+  mock.task.await.unwrap();
+  assert_eq!(mock.requests.lock().unwrap().len(), 9);
+}
+
+#[tokio::test]
+async fn cleanup_releases_ownership_when_the_record_is_already_absent() {
+  let row = ali_row(&ali_policy());
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![row])),
+    ok(ali_list(vec![])),
+  ])
+  .await;
+  let client = client(ali_policy(), &mock.base);
+  let dir = Temp::new();
+  let journal = dir.journal();
+  assert_eq!(
+    journal
+      .reconcile(client.clone(), "web", 1, HOST, Action::Ensure)
+      .await,
+    Ok(Outcome::Verified)
+  );
+  assert_eq!(
+    journal
+      .reconcile(client, "web", 2, HOST, Action::Cleanup)
+      .await,
+    Ok(Outcome::Absent)
+  );
+  assert!(journal.records().await.unwrap().is_empty());
+  mock.task.await.unwrap();
+  assert!(
+    !mock
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|r| r.target.contains("Action=DeleteDomainRecord"))
+  );
+}
+
+#[tokio::test]
+async fn server_confirmation_deletes_only_the_retained_owned_record() {
+  use crate::server::{DnsCleanupRequest, Server};
+  use crate::services::ServiceCatalog;
+  use intrax_core::config::ServerConfig;
+  use intrax_core::publication::{
+    ExternalPublicationZone, ManagedRecord, ServicePublicationConfig,
+  };
+  let policy = ali_policy();
+  let publication = ServicePublicationConfig {
+    enabled: true,
+    external_zones: vec![ExternalPublicationZone {
+      domain: "apps.example.com".into(),
+      addresses: vec!["192.0.2.1".parse().unwrap()],
+      include_apex: false,
+      https_port: 443,
+      ca_cert_path: None,
+    }],
+    managed_records: vec![ManagedRecord {
+      service_id: "web".into(),
+      client_id: "connector".into(),
+      host: HOST.into(),
+      ingress_zone: "apps.example.com".into(),
+      policy: policy.clone(),
+      apply: true,
+      certificate: Default::default(),
+      allow_cleanup: true,
+    }],
+    ..Default::default()
+  };
+  publication.validate().unwrap();
+  let dir = Temp::new();
+  let catalog =
+    Arc::new(ServiceCatalog::open(dir.0.join("services.json"), dir.0.join("certs")).unwrap());
+  catalog.publication.configure(publication.clone()).unwrap();
+  let service = serde_json::from_value(json!({
+    "id": "web",
+    "name": "web",
+    "client_id": "connector",
+    "tunnel_type": "http",
+    "local_host": "127.0.0.1",
+    "local_port": 8080,
+    "domain": HOST,
+    "publication": {"mode": "managed", "zone": "apps.example.com"}
+  }))
+  .unwrap();
+  let (_, entry_generation) = catalog.create(service, &Default::default()).unwrap();
+  let row = ali_row(&policy);
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![row])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![])),
+  ])
+  .await;
+  let provider = client(policy, &mock.base);
+  let journal = dir.journal();
+  assert_eq!(
+    journal
+      .reconcile(
+        provider.clone(),
+        "web",
+        entry_generation,
+        HOST,
+        Action::Ensure
+      )
+      .await,
+    Ok(Outcome::Verified)
+  );
+  let (_, catalog_revision) = catalog.delete("web").unwrap();
+  let core = Server::new(ServerConfig {
+    token: "test".into(),
+    service_publication: publication,
+    ..Default::default()
+  })
+  .with_services(catalog)
+  .core_handle();
+  let result = core
+    .confirm_dns_cleanup_for_test(
+      DnsCleanupRequest {
+        host: HOST.into(),
+        service_id: "web".into(),
+        client_id: "connector".into(),
+        record_id: "123".into(),
+        entry_generation,
+        catalog_revision,
+      },
+      provider,
+    )
+    .await
+    .unwrap();
+  assert_eq!(result.state, "removed");
+  assert_eq!(result.reason, None);
+  assert!(journal.records().await.unwrap().is_empty());
+  mock.task.await.unwrap();
+  assert_eq!(mock.requests.lock().unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -572,6 +786,8 @@ async fn managed_publication_orders_tls_provider_and_resolver_checks() {
     ingress_zone: zone.domain.clone(),
     policy: p.clone(),
     apply: true,
+    certificate: Default::default(),
+    allow_cleanup: false,
   };
   let mock = mock_http(vec![
     ok(ali_list(vec![])), // preview
@@ -585,6 +801,7 @@ async fn managed_publication_orders_tls_provider_and_resolver_checks() {
   let make_client = || Ok(Arc::try_unwrap(client(p.clone(), &mock.base)).ok().unwrap());
   let journal = dir.journal();
   let check = ManagedCheck {
+    certificate_path: ca.to_str().unwrap(),
     grant: &grant,
     zone: &zone,
     path: "/docs",
@@ -613,6 +830,19 @@ async fn managed_publication_orders_tls_provider_and_resolver_checks() {
     })
     .await;
   assert_eq!(mismatch.reason.as_deref(), Some("dns_mismatch"));
+  assert!(mock.requests.lock().unwrap().is_empty());
+  let native = ManagedRecord {
+    certificate: intrax_core::publication::CertificateMode::Acme,
+    ..grant.clone()
+  };
+  let waiting = ManagedCheck {
+    grant: &native,
+    certificate_path: "",
+    ..check
+  }
+  .run(make_client(), async { panic!("unexpected write") }, lookup)
+  .await;
+  assert_eq!(waiting.reason.as_deref(), Some("acme_loading"));
   assert!(mock.requests.lock().unwrap().is_empty());
   let preview = ManagedRecord {
     apply: false,

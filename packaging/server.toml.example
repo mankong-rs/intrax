@@ -374,13 +374,18 @@ dashboard_bind = "127.0.0.1"
 # 必须同时打开 service_publication.enabled 并为服务指定
 # publication = {"mode":"managed","zone":"apps.example.com"}。
 # 默认 apply=false 只读预检。apply=true 允许为精确匹配的服务自动创建缺失记录。
-# 删除服务保留解析。凭据只从服务端环境读取，不读取外部证书管理器文件。
+# certificate 默认 existing；仅在已启用原生 ACME DNS-01 时可设为 acme，
+# 为对应 HTTPS 终结服务签发并加载共享证书。allow_cleanup 默认 false，
+# 仅表示服务删除并复核后允许管理员在面板确认清理所属记录，不会自动删除。
+# 删除服务默认保留解析。凭据只从服务端环境读取，不读取外部证书管理器文件。
 # [[service_publication.managed_records]]
 # service_id = "web"
 # client_id = "connector"
 # host = "web.apps.example.com"
 # ingress_zone = "apps.example.com"
 # apply = false
+# certificate = "existing"       # 或 "acme"（需 [acme] enabled=true、challenge="dns-01"）
+# allow_cleanup = false          # 需 apply=true；仍需全局 admin 再次确认
 # [service_publication.managed_records.policy]
 # provider = "alidns"             # 或 "dnspod"、{ cloudflare = { zone_id = "区域ID" } }
 # zone = "example.com"            # 厂商实际托管区域

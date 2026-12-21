@@ -1,6 +1,548 @@
 //! Publication checks bound to the current remote configuration/session.
 use super::*;
+use crate::dns_provider::records::{
+  Action, BusinessDns, Error as DnsError, Journal, Outcome, StoredCleanup,
+};
 use crate::service_publication::{PublicationView, ServicePublication};
+use intrax_core::publication::{ManagedRecord, Policy};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsCleanupCandidate {
+  pub host: String,
+  pub service_id: String,
+  pub client_id: String,
+  pub record_id: String,
+  pub entry_generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsCleanupPending {
+  pub host: String,
+  pub service_id: String,
+  pub client_id: String,
+  pub record_id: String,
+  pub retry_at: u64,
+  pub failures: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsCleanupList {
+  pub enabled: bool,
+  pub revision: u64,
+  pub candidates: Vec<DnsCleanupCandidate>,
+  pub pending: Vec<DnsCleanupPending>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsCleanupRequest {
+  pub host: String,
+  pub service_id: String,
+  pub client_id: String,
+  pub record_id: String,
+  pub entry_generation: u64,
+  pub catalog_revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsCleanupResult {
+  pub state: String,
+  pub reason: Option<String>,
+}
+
+fn managed_host(service: &crate::services::ManagedService) -> Option<String> {
+  let domain = service.domain.as_deref()?;
+  intrax_core::tunnel::parse_domain_route(domain)
+    .ok()
+    .map(|route| route.host)
+}
+
+fn host_covered_by(route: &str, host: &str) -> bool {
+  route.eq_ignore_ascii_case(host)
+    || route.strip_prefix("*.").is_some_and(|suffix| {
+      host
+        .split_once('.')
+        .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(suffix))
+    })
+}
+
+fn cleanup_grant<'a>(
+  config: &'a intrax_core::publication::ServicePublicationConfig,
+  service_id: &str,
+  host: &str,
+  policy: &Policy,
+) -> Option<&'a ManagedRecord> {
+  config.enabled.then_some(()).and_then(|()| {
+    config.managed_records.iter().find(|grant| {
+      grant.service_id == service_id
+        && grant.host == host
+        && grant.apply
+        && grant.allow_cleanup
+        && grant.policy == *policy
+    })
+  })
+}
+
+/// This snapshot check protects both the confirmation and restart recovery.
+/// A catalog revision change invalidates the confirmation, including recreation
+/// and deletion of the same service ID while the process was offline.
+fn cleanup_state_safe(
+  catalog: &crate::services::ServiceCatalog,
+  config: &intrax_core::publication::ServicePublicationConfig,
+  service_id: &str,
+  client_id: &str,
+  host: &str,
+  policy: &Policy,
+  expected_revision: u64,
+) -> bool {
+  if catalog.revision() != expected_revision || catalog.get(service_id).is_some() {
+    return false;
+  }
+  let reference = catalog
+    .list()
+    .iter()
+    .filter_map(managed_host)
+    .any(|route| host_covered_by(&route, host));
+  if reference {
+    return false;
+  }
+  cleanup_grant(config, service_id, host, policy).is_some_and(|grant| grant.client_id == client_id)
+}
+
+fn cleanup_error_reason(error: DnsError) -> &'static str {
+  match error {
+    DnsError::Invalid => "configuration",
+    DnsError::Credentials => "provider_credentials",
+    DnsError::Conflict => "remote_conflict",
+    DnsError::Stale => "changed",
+    DnsError::Storage => "storage",
+    DnsError::Transport => "provider_transport",
+    DnsError::Rejected => "provider_rejected",
+    DnsError::Incomplete => "provider_incomplete",
+    DnsError::RateLimited(_) => "provider_limit",
+    DnsError::Uncertain => "provider_uncertain",
+  }
+}
+
+fn cleanup_retry_delay(failures: u32, error: Option<DnsError>) -> u64 {
+  let exponent = failures.min(6);
+  let base = 15u64.saturating_mul(1u64 << exponent).min(900);
+  let mut random = [0u8; 1];
+  let jitter = <ring::rand::SystemRandom as ring::rand::SecureRandom>::fill(
+    &ring::rand::SystemRandom::new(),
+    &mut random,
+  )
+  .map(|()| base * u64::from(random[0]) / 1024)
+  .unwrap_or(0);
+  let provider_delay = match error {
+    Some(DnsError::RateLimited(Some(delay))) => delay.as_secs(),
+    _ => 0,
+  };
+  (base + jitter)
+    .min(900)
+    .max(provider_delay)
+    .clamp(1, 86_400)
+}
+
+impl ServerCore {
+  fn publication_journal(&self) -> Result<Journal, &'static str> {
+    let catalog = self.services.as_ref().ok_or("disabled")?;
+    let directory = catalog.path().parent().ok_or("configuration")?;
+    Ok(Journal::new(directory))
+  }
+
+  pub async fn dns_cleanup_list(&self) -> Result<DnsCleanupList, &'static str> {
+    let catalog = self.services.as_ref().ok_or("disabled")?;
+    let config = catalog.publication.config();
+    let revision = catalog.revision();
+    let mut list = DnsCleanupList {
+      enabled: config.enabled,
+      revision,
+      candidates: Vec::new(),
+      pending: Vec::new(),
+    };
+    if !config.enabled {
+      return Ok(list);
+    }
+    let journal = self.publication_journal()?;
+    let records = journal.records().await.map_err(|_| "storage")?;
+    for record in records {
+      let Some(record_id) = record.record_id.clone() else {
+        continue;
+      };
+      let Some(grant) = cleanup_grant(&config, &record.service_id, &record.host, &record.policy)
+      else {
+        continue;
+      };
+      if record.deleting {
+        if cleanup_state_safe(
+          catalog,
+          &config,
+          &record.service_id,
+          &grant.client_id,
+          &record.host,
+          &record.policy,
+          record.generation,
+        ) {
+          list.pending.push(DnsCleanupPending {
+            host: record.host,
+            service_id: record.service_id,
+            client_id: grant.client_id.clone(),
+            record_id,
+            retry_at: record.retry_at,
+            failures: record.failures,
+          });
+        }
+      } else if cleanup_state_safe(
+        catalog,
+        &config,
+        &record.service_id,
+        &grant.client_id,
+        &record.host,
+        &record.policy,
+        revision,
+      ) {
+        list.candidates.push(DnsCleanupCandidate {
+          host: record.host,
+          service_id: record.service_id,
+          client_id: grant.client_id.clone(),
+          record_id,
+          entry_generation: record.generation,
+        });
+      }
+    }
+    Ok(list)
+  }
+
+  pub async fn confirm_dns_cleanup(
+    &self,
+    request: DnsCleanupRequest,
+  ) -> Result<DnsCleanupResult, &'static str> {
+    self
+      .confirm_dns_cleanup_with(request, |policy| {
+        BusinessDns::from_env(policy).map(Arc::new)
+      })
+      .await
+  }
+
+  #[cfg(test)]
+  pub(crate) async fn confirm_dns_cleanup_for_test(
+    &self,
+    request: DnsCleanupRequest,
+    client: Arc<BusinessDns>,
+  ) -> Result<DnsCleanupResult, &'static str> {
+    self
+      .confirm_dns_cleanup_with(request, move |_| Ok(client))
+      .await
+  }
+
+  async fn confirm_dns_cleanup_with<F>(
+    &self,
+    request: DnsCleanupRequest,
+    make_client: F,
+  ) -> Result<DnsCleanupResult, &'static str>
+  where
+    F: FnOnce(Policy) -> Result<Arc<BusinessDns>, DnsError>,
+  {
+    let catalog = self.services.as_ref().ok_or("disabled")?;
+    let config = catalog.publication.config();
+    if !config.enabled {
+      return Err("disabled");
+    }
+    let revision = catalog.revision();
+    if revision != request.catalog_revision {
+      return Err("changed");
+    }
+    let journal = self.publication_journal()?;
+    let records = journal.records().await.map_err(|_| "storage")?;
+    let record = records
+      .into_iter()
+      .find(|record| record.host == request.host)
+      .ok_or("stale")?;
+    if record.deleting
+      || record.service_id != request.service_id
+      || record.record_id.as_deref() != Some(request.record_id.as_str())
+      || record.generation != request.entry_generation
+      || !cleanup_state_safe(
+        catalog,
+        &config,
+        &request.service_id,
+        &request.client_id,
+        &request.host,
+        &record.policy,
+        revision,
+      )
+    {
+      return Err("stale");
+    }
+    let _lease = catalog
+      .publication
+      .try_cleanup(&record.host)
+      .ok_or("busy")?;
+    let _permit = catalog.publication.reserve().map_err(|_| "capacity")?;
+    let client = make_client(record.policy.clone()).map_err(cleanup_error_reason)?;
+    let check_catalog = Arc::clone(catalog);
+    let check_config = config.clone();
+    let check_service = record.service_id.clone();
+    let check_client = request.client_id.clone();
+    let check_host = record.host.clone();
+    let check_policy = record.policy.clone();
+    let still_current = async move {
+      cleanup_state_safe(
+        &check_catalog,
+        &check_config,
+        &check_service,
+        &check_client,
+        &check_host,
+        &check_policy,
+        revision,
+      )
+    };
+    let result = journal
+      .reconcile_guarded(
+        client,
+        &record.service_id,
+        revision,
+        &record.host,
+        Action::Cleanup,
+        still_current,
+      )
+      .await;
+    Ok(
+      self
+        .finish_dns_cleanup(&journal, &record, revision, result)
+        .await,
+    )
+  }
+
+  async fn finish_dns_cleanup(
+    &self,
+    journal: &Journal,
+    record: &StoredCleanup,
+    generation: u64,
+    result: Result<Outcome, DnsError>,
+  ) -> DnsCleanupResult {
+    let record_id = record.record_id.as_deref().unwrap_or_default();
+    match result {
+      Ok(Outcome::Absent) => {
+        self.cleanup_audit(record, "removed", None);
+        DnsCleanupResult {
+          state: "removed".into(),
+          reason: None,
+        }
+      }
+      Ok(Outcome::Pending) => {
+        let delay = cleanup_retry_delay(record.failures, None);
+        let _ = journal
+          .defer_cleanup(&record.host, generation, record_id, delay)
+          .await;
+        self.cleanup_audit(record, "pending", Some("provider_pending"));
+        DnsCleanupResult {
+          state: "pending".into(),
+          reason: Some("provider_pending".into()),
+        }
+      }
+      Ok(Outcome::Verified | Outcome::Retained) => DnsCleanupResult {
+        state: "error".into(),
+        reason: Some("storage".into()),
+      },
+      Err(error) => {
+        let reason = cleanup_error_reason(error);
+        let persisted = journal.records().await.ok().is_some_and(|records| {
+          records.iter().any(|saved| {
+            saved.deleting
+              && saved.host == record.host
+              && saved.generation == generation
+              && saved.record_id.as_deref() == Some(record_id)
+          })
+        });
+        if persisted && !matches!(error, DnsError::Stale | DnsError::Storage) {
+          let delay = cleanup_retry_delay(record.failures, Some(error));
+          let _ = journal
+            .defer_cleanup(&record.host, generation, record_id, delay)
+            .await;
+          self.cleanup_audit(record, "pending", Some(reason));
+          DnsCleanupResult {
+            state: "pending".into(),
+            reason: Some(reason.into()),
+          }
+        } else {
+          let state = if error == DnsError::Stale {
+            "stale"
+          } else {
+            "error"
+          };
+          self.cleanup_audit(record, state, Some(reason));
+          DnsCleanupResult {
+            state: state.into(),
+            reason: Some(reason.into()),
+          }
+        }
+      }
+    }
+  }
+
+  fn cleanup_audit(&self, record: &StoredCleanup, state: &str, reason: Option<&str>) {
+    self.audit(
+      "service.dns.cleanup",
+      "system",
+      format!("service:{}", record.service_id),
+      if matches!(state, "removed" | "pending") {
+        "ok"
+      } else {
+        "error"
+      },
+      Some(serde_json::json!({
+        "host": record.host,
+        "record_id": record.record_id,
+        "state": state,
+        "reason": reason,
+      })),
+    );
+  }
+
+  async fn retry_pending_dns_cleanup(&self) {
+    let Some(catalog) = &self.services else {
+      return;
+    };
+    let config = catalog.publication.config();
+    if !config.enabled {
+      return;
+    }
+    let Ok(journal) = self.publication_journal() else {
+      return;
+    };
+    let Ok(records) = journal.records().await else {
+      return;
+    };
+    let now = now_unix();
+    for record in records {
+      if !record.deleting || record.retry_at > now {
+        continue;
+      }
+      let Some(record_id) = record.record_id.as_deref() else {
+        continue;
+      };
+      let Some(grant) = cleanup_grant(&config, &record.service_id, &record.host, &record.policy)
+      else {
+        let _ = journal
+          .cancel_cleanup(&record.host, record.generation, record_id)
+          .await;
+        continue;
+      };
+      if !cleanup_state_safe(
+        catalog,
+        &config,
+        &record.service_id,
+        &grant.client_id,
+        &record.host,
+        &record.policy,
+        record.generation,
+      ) {
+        if journal
+          .cancel_cleanup(&record.host, record.generation, record_id)
+          .await
+          .is_ok()
+        {
+          self.cleanup_audit(&record, "cancelled", Some("changed"));
+        }
+        continue;
+      }
+      let Some(lease) = catalog.publication.try_cleanup(&record.host) else {
+        continue;
+      };
+      let Ok(permit) = catalog.publication.reserve() else {
+        drop(lease);
+        continue;
+      };
+      let client_id = grant.client_id.clone();
+      let core = self.clone();
+      tokio::spawn(async move {
+        core
+          .run_pending_dns_cleanup(record, client_id, lease, permit)
+          .await;
+      });
+    }
+  }
+
+  async fn run_pending_dns_cleanup(
+    &self,
+    record: StoredCleanup,
+    client_id: String,
+    _lease: crate::service_publication::CleanupLease,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+  ) {
+    let Some(catalog) = &self.services else {
+      return;
+    };
+    let config = catalog.publication.config();
+    let Ok(journal) = self.publication_journal() else {
+      return;
+    };
+    let Some(record_id) = record.record_id.as_deref() else {
+      return;
+    };
+    if !cleanup_state_safe(
+      catalog,
+      &config,
+      &record.service_id,
+      &client_id,
+      &record.host,
+      &record.policy,
+      record.generation,
+    ) {
+      if journal
+        .cancel_cleanup(&record.host, record.generation, record_id)
+        .await
+        .is_ok()
+      {
+        self.cleanup_audit(&record, "cancelled", Some("changed"));
+      }
+      return;
+    }
+    let client = match BusinessDns::from_env(record.policy.clone()) {
+      Ok(client) => Arc::new(client),
+      Err(error) => {
+        let _ = self
+          .finish_dns_cleanup(&journal, &record, record.generation, Err(error))
+          .await;
+        return;
+      }
+    };
+    let check_catalog = Arc::clone(catalog);
+    let check_config = config.clone();
+    let check_service = record.service_id.clone();
+    let check_client = client_id;
+    let check_host = record.host.clone();
+    let check_policy = record.policy.clone();
+    let generation = record.generation;
+    let still_current = async move {
+      cleanup_state_safe(
+        &check_catalog,
+        &check_config,
+        &check_service,
+        &check_client,
+        &check_host,
+        &check_policy,
+        generation,
+      )
+    };
+    let result = journal
+      .reconcile_guarded(
+        client,
+        &record.service_id,
+        generation,
+        &record.host,
+        Action::Cleanup,
+        still_current,
+      )
+      .await;
+    let _ = self
+      .finish_dns_cleanup(&journal, &record, generation, result)
+      .await;
+  }
+}
 
 impl ServerCore {
   pub fn publication_config(&self) -> intrax_core::publication::ServicePublicationConfig {
@@ -117,6 +659,7 @@ impl ServerCore {
         let journal = Journal::new(catalog.path().parent().ok_or("configuration")?);
         let client = BusinessDns::from_env(grant.policy.clone());
         let result = crate::service_publication::ManagedCheck {
+          certificate_path: &self.https_cert_path,
           grant,
           zone,
           path: &path,
@@ -196,6 +739,7 @@ impl ServerCore {
     if !self.publication_config.enabled {
       return;
     }
+    self.retry_pending_dns_cleanup().await;
     let Some(catalog) = &self.services else {
       return;
     };
@@ -217,5 +761,140 @@ impl ServerCore {
         let _ = core.check_publication(&service.id, true).await;
       });
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use intrax_core::publication::ServicePublicationConfig;
+  use serde_json::json;
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static NEXT: AtomicU64 = AtomicU64::new(0);
+
+  fn cleanup_config(allow_cleanup: bool) -> ServicePublicationConfig {
+    let config: ServicePublicationConfig = serde_json::from_value(json!({
+      "enabled": true,
+      "external_zones": [{
+        "domain": "apps.example.com",
+        "addresses": ["192.0.2.1"]
+      }],
+      "managed_records": [{
+        "service_id": "web",
+        "client_id": "connector",
+        "host": "web.apps.example.com",
+        "ingress_zone": "apps.example.com",
+        "apply": true,
+        "allow_cleanup": allow_cleanup,
+        "policy": {
+          "provider": "alidns",
+          "zone": "example.com",
+          "target": {"type": "A", "value": "192.0.2.1"},
+          "ttl": 600
+        }
+      }]
+    }))
+    .unwrap();
+    config.validate().unwrap();
+    config
+  }
+
+  fn catalog(tag: &str) -> (std::path::PathBuf, crate::services::ServiceCatalog) {
+    let path = std::env::temp_dir().join(format!(
+      "intrax-cleanup-{tag}-{}-{}",
+      std::process::id(),
+      NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let catalog =
+      crate::services::ServiceCatalog::open(path.join("services.json"), path.join("certs"))
+        .unwrap();
+    (path, catalog)
+  }
+
+  #[test]
+  fn cleanup_guard_requires_exact_grant_detached_service_and_catalog_revision() {
+    use crate::services::ManagedService;
+    let (path, catalog) = catalog("guard");
+    let config = cleanup_config(true);
+    let record = &config.managed_records[0];
+    let safe = |revision| {
+      cleanup_state_safe(
+        &catalog,
+        &config,
+        "web",
+        "connector",
+        &record.host,
+        &record.policy,
+        revision,
+      )
+    };
+    assert!(safe(0));
+    assert!(!cleanup_state_safe(
+      &catalog,
+      &cleanup_config(false),
+      "web",
+      "connector",
+      &record.host,
+      &record.policy,
+      0,
+    ));
+    assert!(!cleanup_state_safe(
+      &catalog,
+      &config,
+      "web",
+      "other-client",
+      &record.host,
+      &record.policy,
+      0,
+    ));
+    assert!(!safe(1));
+
+    let wildcard: ManagedService = serde_json::from_value(json!({
+      "id": "other",
+      "name": "other",
+      "client_id": "connector",
+      "tunnel_type": "http",
+      "local_host": "127.0.0.1",
+      "local_port": 8080,
+      "domain": "*.apps.example.com"
+    }))
+    .unwrap();
+    let (_, revision) = catalog.create(wildcard, &Default::default()).unwrap();
+    assert!(!safe(revision));
+    let (_, revision) = catalog.delete("other").unwrap();
+    assert!(safe(revision));
+
+    let recreated: ManagedService = serde_json::from_value(json!({
+      "id": "web",
+      "name": "web",
+      "client_id": "connector",
+      "tunnel_type": "http",
+      "local_host": "127.0.0.1",
+      "local_port": 8080,
+      "domain": "other.apps.example.com"
+    }))
+    .unwrap();
+    let (_, revision) = catalog.create(recreated, &Default::default()).unwrap();
+    assert!(!safe(revision));
+    let (_, revision) = catalog.delete("web").unwrap();
+    assert!(safe(revision));
+    let _ = std::fs::remove_dir_all(path);
+  }
+
+  #[test]
+  fn cleanup_backoff_is_bounded_and_honors_provider_hint() {
+    for failures in [0, 1, 4, 32] {
+      let delay = cleanup_retry_delay(failures, None);
+      assert!((15..=900).contains(&delay), "{delay}");
+    }
+    assert!(
+      cleanup_retry_delay(
+        2,
+        Some(DnsError::RateLimited(Some(Duration::from_secs(1200))))
+      ) >= 1200
+    );
+    assert!(cleanup_retry_delay(32, Some(DnsError::Transport)) <= 900);
   }
 }

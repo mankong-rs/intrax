@@ -80,6 +80,14 @@ fn usable(ip: IpAddr) -> bool {
   !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateMode {
+  #[default]
+  Existing,
+  Acme,
+}
+
 /// An explicit authorization for one service, client and concrete DNS owner name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +99,10 @@ pub struct ManagedRecord {
   pub policy: Policy,
   #[serde(default)]
   pub apply: bool,
+  #[serde(default)]
+  pub certificate: CertificateMode,
+  #[serde(default)]
+  pub allow_cleanup: bool,
 }
 
 fn default_port() -> u16 {
@@ -198,6 +210,9 @@ impl ServicePublicationConfig {
         Target::Aaaa(ip) => zone.addresses.contains(&IpAddr::V6(*ip)),
         Target::Cname(_) => true,
       };
+      if r.allow_cleanup && !r.apply {
+        return Err("allow_cleanup requires apply=true".into());
+      }
       if !allowed
         || !crate::msg::valid_remote_service_id(&r.service_id)
         || !hosts.insert(&r.host)
@@ -278,12 +293,53 @@ mod tests {
     zone.addresses = vec!["0.0.0.0".parse().unwrap()];
     assert!(
       ServicePublicationConfig {
-        external_zones: vec![zone],
+        external_zones: vec![zone.clone()],
         ..Default::default()
       }
       .validate()
       .is_err()
     );
     assert!(!ServicePublicationConfig::default().enabled);
+    let mut grant = ManagedRecord {
+      service_id: "web".into(),
+      client_id: "connector".into(),
+      host: "web.apps.example.com".into(),
+      ingress_zone: "apps.example.com".into(),
+      policy: Policy {
+        provider: Provider::Alidns,
+        zone: "example.com".into(),
+        target: Target::A("192.0.2.10".parse().unwrap()),
+        ttl: 600,
+      },
+      apply: false,
+      certificate: CertificateMode::default(),
+      allow_cleanup: true,
+    };
+    assert_eq!(grant.certificate, CertificateMode::Existing);
+    assert!(
+      ServicePublicationConfig {
+        enabled: true,
+        external_zones: vec![zone.clone()],
+        managed_records: vec![grant.clone()],
+        ..Default::default()
+      }
+      .validate()
+      .is_err()
+    );
+    grant.apply = true;
+    ServicePublicationConfig {
+      enabled: true,
+      external_zones: vec![ExternalPublicationZone {
+        domain: "apps.example.com".into(),
+        addresses: vec!["192.0.2.10".parse().unwrap()],
+        include_apex: false,
+        https_port: 443,
+        ca_cert_path: None,
+      }],
+      managed_records: vec![grant],
+      ..Default::default()
+    }
+    .validate()
+    .unwrap();
   }
 }

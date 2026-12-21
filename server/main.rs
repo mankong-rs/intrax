@@ -1179,9 +1179,10 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
   let probe_report = ();
   let linux_probe = build_linux_probe_detail(probe_report, transport, config.linux);
   let acme_status = if config.acme.enabled {
-    Some(Arc::new(intrax_control::acme::AcmeStatus::new(
-      &config.acme,
-    )))
+    Some(Arc::new(
+      intrax_control::acme::AcmeStatus::new(&config.acme)
+        .with_services(service_catalog.clone(), &config.service_publication),
+    ))
   } else {
     None
   };

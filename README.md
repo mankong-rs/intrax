@@ -3,7 +3,7 @@
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
 - 当前发布：`v0.17.1`（变更见 [CHANGELOG.md](CHANGELOG.md)）
-- v0.18 开发中，已接入服务健康检查、管理面权限/SSO、角色绑定编辑、外部入口检查和[托管 DNS 预检与创建](docs/usage.md#托管-dns-与现有网关证书v018-实验功能)。托管 DNS 默认关闭，仍待隔离区域实测、原生 ACME 集成及完整验收，见 [设计](docs/superpowers/specs/2026-12-20-v0.18-service-health-design.md)与[开发功能说明](docs/usage.md#v018-开发中功能)。
+- v0.18 开发中，已接入服务健康检查、管理面权限/SSO、角色绑定编辑、外部入口检查，以及[托管 DNS、原生 ACME 共享证书和受控清理](docs/usage.md#托管-dns-与现有网关证书v018-实验功能)。这些自动化默认关闭，已通过本地模拟验证，仍待隔离区域及完整发布验收，见 [设计](docs/superpowers/specs/2026-12-20-v0.18-service-health-design.md)与[开发功能说明](docs/usage.md#v018-开发中功能)。
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
 

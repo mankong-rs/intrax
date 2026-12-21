@@ -541,6 +541,7 @@ export interface PublicationOptions {
     host: string;
     zone: string;
     apply: boolean;
+    certificate?: "existing" | "acme";
   }[];
   enabled: boolean;
   external_zones: { domain: string; include_apex: boolean; https_port: number }[];
@@ -550,6 +551,50 @@ export function fetchPublicationOptions(): Promise<PublicationOptions> {
 }
 export function retryPublication(id: string): Promise<PublicationStatus> {
   return serviceRequest("POST", `/api/v1/services/${encodeURIComponent(id)}/publish`);
+}
+
+export interface DnsCleanupCandidate {
+  host: string;
+  service_id: string;
+  client_id: string;
+  record_id: string;
+  entry_generation: number;
+}
+
+export interface DnsCleanupPending {
+  host: string;
+  service_id: string;
+  client_id: string;
+  record_id: string;
+  retry_at: number;
+  failures: number;
+}
+
+export interface DnsCleanupList {
+  enabled: boolean;
+  revision: number;
+  candidates: DnsCleanupCandidate[];
+  pending: DnsCleanupPending[];
+}
+
+export interface DnsCleanupResult {
+  state: "removed" | "pending" | "stale" | "error";
+  reason: string | null;
+}
+
+export function fetchDnsCleanup(): Promise<DnsCleanupList> {
+  return getJson("/api/v1/services/dns-cleanup");
+}
+
+export function confirmDnsCleanup(request: {
+  host: string;
+  service_id: string;
+  client_id: string;
+  record_id: string;
+  entry_generation: number;
+  catalog_revision: number;
+}): Promise<DnsCleanupResult> {
+  return serviceRequest("POST", "/api/v1/services/dns-cleanup", request);
 }
 
 export interface ManagedService {

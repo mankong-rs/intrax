@@ -362,4 +362,84 @@ describe("Services page", () => {
       unmount();
     },
   );
+  it("confirms owned DNS cleanup with the reviewed catalog snapshot", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let submitted: Record<string, unknown> | null = null;
+    let removed = false;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/services/dns-cleanup" && init?.method === "POST") {
+        submitted = JSON.parse(String(init.body));
+        removed = true;
+        return jsonResponse({ state: "removed", reason: null });
+      }
+      if (url === "/api/v1/services/dns-cleanup") {
+        return jsonResponse({
+          enabled: true,
+          revision: 9,
+          candidates: removed
+            ? []
+            : [
+                {
+                  host: "old.apps.example.com",
+                  service_id: "old",
+                  client_id: "connector",
+                  record_id: "123",
+                  entry_generation: 3,
+                },
+              ],
+          pending: [],
+        });
+      }
+      if (url === "/api/v1/services") return jsonResponse({ revision: 9, services: [] });
+      return jsonResponse([]);
+    });
+    const { unmount } = render(<Services />);
+    expect(await screen.findByText("已停用服务的 DNS 记录")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "删除记录" }));
+    expect(await screen.findByText("已删除 DNS 记录 old.apps.example.com。")).toBeInTheDocument();
+    expect(submitted).toMatchObject({
+      host: "old.apps.example.com",
+      service_id: "old",
+      client_id: "connector",
+      record_id: "123",
+      entry_generation: 3,
+      catalog_revision: 9,
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => url === "/api/v1/services/dns-cleanup" && init?.method === "POST",
+      ),
+    ).toBe(true);
+    unmount();
+  });
+
+  it("hides DNS cleanup from scoped administrators and operators", async () => {
+    for (const principal of [
+      {
+        name: "scoped-admin",
+        role: "admin" as const,
+        scope: {
+          services: ["web"],
+          clients: ["connector"],
+          domains: ["apps.example.com"],
+          ports: [],
+        },
+      },
+      { name: "operator", role: "operator" as const },
+    ]) {
+      useAppStore.setState({ role: "server", principal });
+      const fetchMock = vi.spyOn(globalThis, "fetch");
+      mockCommon(fetchMock);
+      const result = render(<Services />);
+      expect(await screen.findByText("服务目录 revision 5")).toBeInTheDocument();
+      expect(screen.queryByText("已停用服务的 DNS 记录")).not.toBeInTheDocument();
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url) === "/api/v1/services/dns-cleanup"),
+      ).toBe(false);
+      result.unmount();
+      vi.restoreAllMocks();
+    }
+  });
 });

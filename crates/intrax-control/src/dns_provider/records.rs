@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 mod api;
 mod journal;
-pub use journal::{Action, Journal, Outcome};
+pub use journal::{Action, Journal, Outcome, StoredCleanup};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

@@ -257,6 +257,10 @@ fn dashboard_router(state: AppState, auth: AuthState) -> Router {
         get(publication_options_handler),
       )
       .route(
+        "/api/v1/services/dns-cleanup",
+        get(dns_cleanup_list_handler).post(dns_cleanup_confirm_handler),
+      )
+      .route(
         "/api/v1/services/{id}/publish",
         axum::routing::post(publication_retry_handler),
       )
@@ -1255,7 +1259,7 @@ async fn publication_options_handler(
     .map(|r| {
       serde_json::json!({
         "service_id":r.service_id, "client_id":r.client_id, "host":r.host,
-        "zone":r.ingress_zone, "apply":r.apply
+        "zone":r.ingress_zone, "apply":r.apply, "certificate":r.certificate
       })
     })
     .collect();
@@ -1310,6 +1314,92 @@ async fn publication_retry_handler(
           "not_found" => StatusCode::NOT_FOUND,
           "capacity" | "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
           "storage" => StatusCode::SERVICE_UNAVAILABLE,
+          _ => StatusCode::CONFLICT,
+        },
+        reason,
+      )
+        .into_response()
+    }
+  }
+}
+
+fn can_cleanup_managed_dns(principal: &Principal) -> bool {
+  principal.role == AuthRole::Admin && principal.scope.is_none()
+}
+
+async fn dns_cleanup_list_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
+  if !can_cleanup_managed_dns(&principal) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match core.dns_cleanup_list().await {
+    Ok(list) => Json(list).into_response(),
+    Err("disabled") => StatusCode::NOT_IMPLEMENTED.into_response(),
+    Err("storage") => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+  }
+}
+
+async fn dns_cleanup_confirm_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(request): Json<intrax_control::server::DnsCleanupRequest>,
+) -> Response {
+  if !can_cleanup_managed_dns(&principal) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  let target = format!("service:{}", request.service_id);
+  let detail = serde_json::json!({
+    "host": request.host,
+    "record_id": request.record_id,
+    "catalog_revision": request.catalog_revision,
+  });
+  match core.confirm_dns_cleanup(request).await {
+    Ok(result) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.publication.cleanup",
+        target,
+        serde_json::json!({
+          "host": detail["host"],
+          "record_id": detail["record_id"],
+          "catalog_revision": detail["catalog_revision"],
+          "state": result.state,
+          "reason": result.reason,
+        }),
+      );
+      Json(result).into_response()
+    }
+    Err(reason) => {
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(
+          AuditEvent::new(
+            "service.publication.cleanup",
+            &principal.name,
+            target,
+            "error",
+          )
+          .with_detail(serde_json::json!({
+            "host": detail["host"],
+            "record_id": detail["record_id"],
+            "reason": reason,
+          })),
+        );
+      }
+      (
+        match reason {
+          "capacity" => StatusCode::TOO_MANY_REQUESTS,
+          "storage" | "provider_credentials" => StatusCode::SERVICE_UNAVAILABLE,
+          "disabled" => StatusCode::NOT_IMPLEMENTED,
           _ => StatusCode::CONFLICT,
         },
         reason,
@@ -4732,6 +4822,8 @@ daily_egress_bytes = 1
           host: format!("{id}.apps.example.com"),
           ingress_zone: "apps.example.com".into(),
           apply: true,
+          certificate: Default::default(),
+          allow_cleanup: false,
           policy: intrax_core::publication::Policy {
             provider: intrax_core::publication::Provider::Cloudflare {
               zone_id: "private-zone-id".into(),
@@ -4791,6 +4883,7 @@ daily_egress_bytes = 1
     assert!(!options.to_string().contains("ca_cert_path"));
     assert_eq!(options["managed_records"].as_array().unwrap().len(), 1);
     assert_eq!(options["managed_records"][0]["apply"], true);
+    assert_eq!(options["managed_records"][0]["certificate"], "existing");
     assert!(!options.to_string().contains("private-zone-id"));
     assert!(!options.to_string().contains("hidden"));
     let mut candidate = dashboard_service("web", "connector");
@@ -4846,5 +4939,58 @@ daily_egress_bytes = 1
     let result =
       publication_retry_handler(State(s), Extension(principal), AxumPath("other".into())).await;
     assert_eq!(result.status(), StatusCode::NOT_FOUND);
+  }
+
+  #[tokio::test]
+  async fn dns_cleanup_api_requires_global_admin() {
+    let s = state(None, None);
+    let request = || intrax_control::server::DnsCleanupRequest {
+      host: "web.apps.example.com".into(),
+      service_id: "web".into(),
+      client_id: "connector".into(),
+      record_id: "123".into(),
+      entry_generation: 1,
+      catalog_revision: 2,
+    };
+    let scope = intrax_core::governance::ServiceScope {
+      services: vec!["web".into()],
+      clients: vec!["connector".into()],
+      domains: vec!["apps.example.com".into()],
+      ports: vec![],
+    };
+    for principal in [
+      Principal {
+        name: "viewer".into(),
+        role: AuthRole::Viewer,
+        scope: None,
+        expires_at: None,
+        csrf_token: None,
+      },
+      Principal {
+        name: "operator".into(),
+        role: AuthRole::Operator,
+        scope: None,
+        expires_at: None,
+        csrf_token: None,
+      },
+      Principal {
+        name: "scoped-admin".into(),
+        role: AuthRole::Admin,
+        scope: Some(scope),
+        expires_at: None,
+        csrf_token: None,
+      },
+    ] {
+      let list = dns_cleanup_list_handler(State(s.clone()), Extension(principal.clone())).await;
+      assert_eq!(list.status(), StatusCode::NOT_FOUND);
+      let confirm =
+        dns_cleanup_confirm_handler(State(s.clone()), Extension(principal), Json(request())).await;
+      assert_eq!(confirm.status(), StatusCode::NOT_FOUND);
+    }
+    let admin = Principal::anonymous_admin();
+    let list = dns_cleanup_list_handler(State(s.clone()), Extension(admin.clone())).await;
+    assert_eq!(list.status(), StatusCode::NOT_IMPLEMENTED);
+    let confirm = dns_cleanup_confirm_handler(State(s), Extension(admin), Json(request())).await;
+    assert_eq!(confirm.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

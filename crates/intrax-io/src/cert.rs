@@ -106,6 +106,25 @@ fn inspect_certificate_der_at(kind: &str, der: &[u8], now: i64) -> CertificateIn
   }
 }
 
+/// DNS-01 orders require every requested identifier in the leaf SAN extension.
+pub fn certificate_has_dns_names(path: &Path, names: &[String]) -> bool {
+  let Ok(chain) = load_cert_chain(path) else {
+    return false;
+  };
+  let Some(leaf) = chain.first() else {
+    return false;
+  };
+  let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
+    return false;
+  };
+  let Ok(Some(san)) = cert.subject_alternative_name() else {
+    return false;
+  };
+  names.iter().all(|name| san.value.general_names.iter().any(|item| {
+    matches!(item, x509_parser::extensions::GeneralName::DNSName(value) if value.eq_ignore_ascii_case(name))
+  }))
+}
+
 /// 计算任意字节的 SHA-256（64 位小写 hex）。
 pub fn sha256_hex(data: &[u8]) -> String {
   let digest = ring::digest::digest(&ring::digest::SHA256, data);

@@ -69,7 +69,10 @@ pub fn validate_policy(
     && matches!(publication, ServicePublication::Managed { .. })
     && config
       .record(&service.id, &service.client_id, publication.zone(), host)
-      .is_none()
+      .is_none_or(|grant| {
+        grant.certificate == intrax_core::publication::CertificateMode::Acme
+          && !(service.tunnel_type == "https" && service.tls_terminate)
+      })
   {
     return Err(
       "managed DNS requires a matching local service, client, zone and host grant".into(),
@@ -91,6 +94,8 @@ pub struct PublicationView {
   pub tls_state: String,
   pub observed_addresses: Vec<IpAddr>,
   pub connected_address: Option<IpAddr>,
+  #[serde(skip)]
+  pub(crate) leaf_hash: Option<String>,
   pub certificate_not_after: Option<i64>,
   pub http_status: Option<u16>,
 }
@@ -106,6 +111,7 @@ impl PublicationView {
       tls_state: "pending".into(),
       observed_addresses: vec![],
       connected_address: None,
+      leaf_hash: None,
       certificate_not_after: None,
       http_status: None,
     }
@@ -177,7 +183,22 @@ pub struct PublicationRuntime {
   state: Mutex<State>,
   commit: Mutex<()>,
   permits: RwLock<Arc<tokio::sync::Semaphore>>,
+  cleanup_inflight: Mutex<BTreeSet<String>>,
   path: PathBuf,
+}
+pub(crate) struct CleanupLease {
+  runtime: Arc<PublicationRuntime>,
+  host: String,
+}
+impl Drop for CleanupLease {
+  fn drop(&mut self) {
+    self
+      .runtime
+      .cleanup_inflight
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&self.host);
+  }
 }
 pub(crate) struct PublicationAttempt {
   runtime: Arc<PublicationRuntime>,
@@ -234,6 +255,7 @@ impl PublicationRuntime {
       state: Mutex::new(state),
       commit: Mutex::new(()),
       permits: RwLock::new(Arc::new(tokio::sync::Semaphore::new(2))),
+      cleanup_inflight: Mutex::new(BTreeSet::new()),
       path,
     })
   }
@@ -264,6 +286,19 @@ impl PublicationRuntime {
       .clone()
       .try_acquire_owned()
       .map_err(|_| "capacity")
+  }
+  pub(crate) fn try_cleanup(self: &Arc<Self>, host: &str) -> Option<CleanupLease> {
+    let mut inflight = self
+      .cleanup_inflight
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if !inflight.insert(host.to_owned()) {
+      return None;
+    }
+    Some(CleanupLease {
+      runtime: self.clone(),
+      host: host.to_owned(),
+    })
   }
   pub(crate) fn begin(
     self: &Arc<Self>,
@@ -578,6 +613,7 @@ async fn inspect_addresses(
     return view.fail("tls_verify");
   };
   let info = intrax_io::cert::inspect_certificate_der("external", cert.as_ref());
+  view.leaf_hash = Some(intrax_io::cert::fingerprint_sha256_der(cert.as_ref()));
   view.certificate_not_after = info.not_after;
   view.tls_state = "valid".into();
   let authority = if zone.https_port == 443 {

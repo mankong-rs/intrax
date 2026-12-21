@@ -697,3 +697,86 @@ async fn dns01_bad_jws_signature_rejected_with_readable_client_error() {
   assert_eq!(mock.issued_count(), 0);
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn managed_san_expands_once_and_retries_only_reload() {
+  use intrax_control::services::ServiceCatalog;
+  use intrax_core::publication::ServicePublicationConfig;
+  use serde_json::json;
+  let dir = temp_dir("managed");
+  let (hook, _, zone) = write_hook(&dir, HookBehavior::Normal);
+  let mock = MockAcme::start(zone).await;
+  let mut cfg = acme_cfg(&dir, &mock.directory_url(), &hook);
+  cfg.check_interval_secs = 1;
+  let catalog = Arc::new(ServiceCatalog::open(dir.join("services.json"), dir.clone()).unwrap());
+  let policy: ServicePublicationConfig = serde_json::from_value(json!({
+    "enabled":true, "external_zones":[{"domain":"example.com","addresses":["192.0.2.1"]}],
+    "managed_records":[{"service_id":"web","client_id":"connector","host":"web.example.com",
+      "ingress_zone":"example.com","apply":true,"certificate":"acme",
+      "policy":{"provider":"alidns","zone":"example.com","ttl":600,"target":{"type":"A","value":"192.0.2.1"}}}]
+  })).unwrap();
+  catalog.publication.configure(policy.clone()).unwrap();
+  let status = Arc::new(AcmeStatus::new(&cfg).with_services(catalog.clone(), &policy));
+  let store = AcmeChallengeStore::new();
+  let obs = AcmeObservability {
+    audit: None,
+    alerts: None,
+    telemetry: None,
+  };
+  ensure_startup_certificate_with_factory(
+    &cfg,
+    "127.0.0.1",
+    0,
+    &store,
+    &status,
+    &obs,
+    factory_for(mock_client()),
+  )
+  .await
+  .unwrap();
+  assert_eq!(status.snapshot().domains, cfg.domains);
+  let service = serde_json::from_value(json!({"id":"web","name":"web","client_id":"connector","tunnel_type":"https","tls_terminate":true,
+    "domain":"web.example.com","local_host":"127.0.0.1","local_port":8080,"publication":{"mode":"managed","zone":"example.com"}})).unwrap();
+  catalog.create(service, &Default::default()).unwrap();
+  assert_eq!(
+    status.snapshot().domains,
+    ["example.com", "web.example.com"]
+  );
+  let mut wildcard = cfg.clone();
+  wildcard.domains.push("*.example.com".into());
+  assert_eq!(
+    AcmeStatus::new(&wildcard)
+      .with_services(catalog.clone(), &policy)
+      .snapshot()
+      .domains,
+    wildcard.domains
+  );
+  let reloads = Arc::new(AtomicUsize::new(0));
+  let attempts = reloads.clone();
+  let (tx, rx) = watch::channel(false);
+  let task = spawn_renewal_task_with_factory(
+    cfg.clone(),
+    store,
+    status.clone(),
+    obs,
+    Arc::new(move || {
+      if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+        return Err("transient reload failure".into());
+      }
+      Ok(())
+    }),
+    rx,
+    factory_for(mock_client()),
+  );
+  assert!(wait_until(|| reloads.load(Ordering::SeqCst) == 2, 10000).await);
+  assert!(intrax_io::cert::certificate_has_dns_names(
+    &cfg.certificate_path(),
+    &status.snapshot().domains
+  ));
+  catalog.delete("web").unwrap();
+  assert_eq!(status.snapshot().domains, cfg.domains);
+  tokio::time::sleep(Duration::from_millis(1200)).await;
+  assert_eq!(mock.issued_count(), 2);
+  tx.send(true).unwrap();
+  task.await.unwrap();
+}
