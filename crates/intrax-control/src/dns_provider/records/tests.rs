@@ -479,6 +479,7 @@ async fn server_confirmation_deletes_only_the_retained_owned_record() {
       apply: true,
       certificate: Default::default(),
       allow_cleanup: true,
+      preprovision: false,
     }],
     ..Default::default()
   };
@@ -579,6 +580,7 @@ async fn disabled_automation_lists_retained_dns_ownership_without_writes() {
       apply: true,
       certificate: Default::default(),
       allow_cleanup: true,
+      preprovision: false,
     }],
     ..Default::default()
   };
@@ -718,6 +720,7 @@ async fn core_previews_and_confirms_existing_record_adoption() {
       apply: true,
       certificate: Default::default(),
       allow_cleanup: true,
+      preprovision: false,
     }],
     ..Default::default()
   };
@@ -1025,6 +1028,7 @@ async fn managed_publication_orders_tls_provider_and_resolver_checks() {
     apply: true,
     certificate: Default::default(),
     allow_cleanup: false,
+    preprovision: false,
   };
   let mock = mock_http(vec![
     ok(ali_list(vec![])), // preview

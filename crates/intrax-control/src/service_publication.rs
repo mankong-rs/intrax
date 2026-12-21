@@ -206,6 +206,7 @@ pub struct PublicationRuntime {
   commit: Mutex<()>,
   permits: RwLock<Arc<tokio::sync::Semaphore>>,
   cleanup_inflight: Mutex<BTreeSet<String>>,
+  host_attempts: Mutex<BTreeMap<String, Instant>>,
   path: PathBuf,
 }
 pub(crate) struct CleanupLease {
@@ -278,6 +279,7 @@ impl PublicationRuntime {
       commit: Mutex::new(()),
       permits: RwLock::new(Arc::new(tokio::sync::Semaphore::new(2))),
       cleanup_inflight: Mutex::new(BTreeSet::new()),
+      host_attempts: Mutex::new(BTreeMap::new()),
       path,
     })
   }
@@ -321,6 +323,21 @@ impl PublicationRuntime {
       runtime: self.clone(),
       host: host.to_owned(),
     })
+  }
+  pub(crate) fn throttle_host_attempt(&self, host: &str) -> Result<(), &'static str> {
+    let mut attempts = self.host_attempts.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if attempts
+      .get(host)
+      .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(10))
+    {
+      return Err("rate_limited");
+    }
+    if attempts.len() >= 1024 {
+      attempts.retain(|_, last| now.duration_since(*last) < Duration::from_secs(60));
+    }
+    attempts.insert(host.to_owned(), now);
+    Ok(())
   }
   pub(crate) fn begin(
     self: &Arc<Self>,
@@ -1052,6 +1069,24 @@ mod tests {
       let _ = writer.write_all(&data).await;
     });
     assert_eq!(read_status(&mut reader).await, Err("http_head_limit"));
+  }
+
+  #[tokio::test]
+  async fn preprovision_attempts_are_throttled_per_hostname() {
+    let tmp = TempDir::new();
+    let runtime = PublicationRuntime::open(tmp.0.join("publication.json")).unwrap();
+    assert_eq!(
+      runtime.throttle_host_attempt("new.apps.example.com"),
+      Ok(())
+    );
+    assert_eq!(
+      runtime.throttle_host_attempt("new.apps.example.com"),
+      Err("rate_limited")
+    );
+    assert_eq!(
+      runtime.throttle_host_attempt("other.apps.example.com"),
+      Ok(())
+    );
   }
 }
 

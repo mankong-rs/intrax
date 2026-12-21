@@ -38,6 +38,7 @@ import {
   type PublicationOptions,
   fetchSessions,
   importServices,
+  preprovisionDns,
   previewDnsAdoption,
   updateService,
   type ManagedService,
@@ -639,6 +640,7 @@ export function Services() {
   const [dnsCleanup, setDnsCleanup] = useState<DnsCleanupList | null>(null);
   const [cleaningHost, setCleaningHost] = useState<string | null>(null);
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  const [preprovisioningHost, setPreprovisioningHost] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { t } = useI18n();
@@ -710,6 +712,16 @@ export function Services() {
     [clients, services],
   );
   const cleanupInventory = dnsCleanup?.inventory ?? [];
+  const preprovisionGrantsFor = (svc: ServiceView) =>
+    (publicationOptions.managed_records ?? []).filter(
+      (grant) =>
+        grant.preprovision &&
+        grant.apply &&
+        grant.service_id === svc.id &&
+        grant.client_id === svc.client_id &&
+        grant.zone === svc.publication?.zone &&
+        grant.host !== svc.domain?.split("/")[0]?.toLowerCase(),
+    );
 
   const statusBadge = (svc: ServiceView) => {
     const label =
@@ -871,6 +883,36 @@ export function Services() {
       else setError(t("publication.providerError"));
     } finally {
       setAdoptingId(null);
+    }
+  };
+
+  const doPreprovision = async (svc: ServiceView, host: string) => {
+    if (preprovisioningHost) return;
+    if (!window.confirm(t("dnsPreprovision.confirm", { host }))) return;
+    setError(null);
+    setNotice(null);
+    setPreprovisioningHost(host);
+    try {
+      const view = await preprovisionDns(svc.id, {
+        host,
+        catalog_revision: revision,
+      });
+      if (view.state === "ready") {
+        setNotice(t("dnsPreprovision.ready", { host }));
+      } else {
+        setError(t(publicationReasonKey(view.reason ?? "")));
+      }
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : "";
+      if (raw === "rate_limited" || raw === "capacity") setError(t("dnsPreprovision.limited"));
+      else if (raw === "blocked") setError(t("dnsPreprovision.blocked"));
+      else if (raw === "configuration") setError(t("dnsPreprovision.configuration"));
+      else if (raw === "changed" || raw === "stale") setError(t("dnsAdoption.changed"));
+      else if (raw === "provider_credentials") setError(t("publication.credentials"));
+      else if (raw === "provider_limit") setError(t("publication.providerLimit"));
+      else setError(t("publication.providerError"));
+    } finally {
+      setPreprovisioningHost(null);
     }
   };
 
@@ -1069,6 +1111,23 @@ export function Services() {
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1.5">
+                        {canCleanup && svc.publication?.mode === "managed"
+                          ? preprovisionGrantsFor(svc).map((grant) => (
+                              <Button
+                                key={grant.host}
+                                variant="outline"
+                                size="sm"
+                                disabled={
+                                  preprovisioningHost !== null ||
+                                  !svc.client_online ||
+                                  svc.status !== "applied"
+                                }
+                                onClick={() => void doPreprovision(svc, grant.host)}
+                              >
+                                {t("dnsPreprovision.action", { host: grant.host })}
+                              </Button>
+                            ))
+                          : null}
                         {canCleanup &&
                         svc.publication?.mode === "managed" &&
                         svc.publication_status?.reason === "provider_conflict" &&

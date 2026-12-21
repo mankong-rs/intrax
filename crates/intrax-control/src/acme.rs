@@ -325,13 +325,17 @@ impl AcmeStatus {
         let Some(service) = catalog.get(&grant.service_id) else {
           continue;
         };
+        let current_host = service
+          .domain
+          .as_deref()
+          .and_then(|domain| intrax_core::tunnel::parse_domain_route(domain).ok())
+          .map(|route| route.host);
         if !matches!(&service.publication, Some(ServicePublication::Managed { zone }) if zone == &grant.ingress_zone)
+          || (!grant.preprovision
+            && current_host
+              .as_deref()
+              .is_none_or(|host| !host.eq_ignore_ascii_case(&grant.host)))
           || validate_policy(policy, &service).is_err()
-          || service
-            .domain
-            .as_deref()
-            .and_then(|domain| intrax_core::tunnel::parse_domain_route(domain).ok())
-            .is_none_or(|route| !route.host.eq_ignore_ascii_case(&grant.host))
         {
           continue;
         }

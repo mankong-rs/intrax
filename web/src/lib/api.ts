@@ -542,6 +542,7 @@ export interface PublicationOptions {
     zone: string;
     apply: boolean;
     certificate?: "existing" | "acme";
+    preprovision?: boolean;
   }[];
   enabled: boolean;
   external_zones: { domain: string; include_apex: boolean; https_port: number }[];
@@ -635,6 +636,17 @@ export function confirmDnsAdoption(
   return serviceRequest(
     "POST",
     `/api/v1/services/${encodeURIComponent(id)}/publish/adopt`,
+    request,
+  );
+}
+
+export function preprovisionDns(
+  id: string,
+  request: { host: string; catalog_revision: number },
+): Promise<PublicationStatus> {
+  return serviceRequest(
+    "POST",
+    `/api/v1/services/${encodeURIComponent(id)}/publish/preprovision`,
     request,
   );
 }

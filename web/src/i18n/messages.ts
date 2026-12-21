@@ -88,6 +88,16 @@ const en = {
   "dnsAdoption.busy": "Another operation for this hostname is running.",
   "dnsAdoption.alreadyOwned":
     "intrax already manages this hostname. Run a publication check to refresh its status.",
+  "dnsPreprovision.action": "Pre-provision {host}",
+  "dnsPreprovision.confirm":
+    "Prepare and verify DNS for {host} before changing the service route? Existing traffic keeps using the current domain.",
+  "dnsPreprovision.ready":
+    "New domain {host} is verified and ready. Update the service route when appropriate.",
+  "dnsPreprovision.limited": "Wait before retrying pre-provisioning for this hostname.",
+  "dnsPreprovision.blocked":
+    "The service must have an online Connector with the current configuration applied.",
+  "dnsPreprovision.configuration":
+    "This hostname is not explicitly enabled for pre-provisioning in the local authorization.",
 
   "bindings.title": "OIDC role bindings",
   "bindings.hint": "Match exactly one subject or group. Separate scope values with commas.",
@@ -1093,6 +1103,12 @@ const zhCN: Record<MessageKey, string> = {
   "dnsAdoption.changed": "服务目录已变化，请刷新后重新预览记录。",
   "dnsAdoption.busy": "该主机名已有其他操作正在运行。",
   "dnsAdoption.alreadyOwned": "intrax 已管理该主机名，请执行一次发布检查以刷新状态。",
+  "dnsPreprovision.action": "预创建 {host}",
+  "dnsPreprovision.confirm": "在修改服务路由前准备并验证 {host} 的 DNS？现有流量仍使用当前域名。",
+  "dnsPreprovision.ready": "新域名 {host} 已验证就绪，请在合适时更新服务路由。",
+  "dnsPreprovision.limited": "请稍后再重试该主机名的预创建。",
+  "dnsPreprovision.blocked": "服务必须已有在线 Connector，且当前配置已成功应用。",
+  "dnsPreprovision.configuration": "本地授权未显式允许预创建该主机名。",
 
   "bindings.title": "OIDC 角色绑定",
   "bindings.hint": "每个身份必须恰好匹配一条用户或组绑定。范围内多个值用逗号分隔。",

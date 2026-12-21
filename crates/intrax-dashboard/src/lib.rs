@@ -272,6 +272,10 @@ fn dashboard_router(state: AppState, auth: AuthState) -> Router {
         "/api/v1/services/{id}/publish/adopt",
         axum::routing::post(dns_adoption_confirm_handler),
       )
+      .route(
+        "/api/v1/services/{id}/publish/preprovision",
+        axum::routing::post(dns_preprovision_handler),
+      )
       .route("/api/v1/services/export", get(services_export_handler))
       .route(
         "/api/v1/services/import",
@@ -1267,7 +1271,8 @@ async fn publication_options_handler(
     .map(|r| {
       serde_json::json!({
         "service_id":r.service_id, "client_id":r.client_id, "host":r.host,
-        "zone":r.ingress_zone, "apply":r.apply, "certificate":r.certificate
+        "zone":r.ingress_zone, "apply":r.apply, "certificate":r.certificate,
+        "preprovision":r.preprovision
       })
     })
     .collect();
@@ -1420,10 +1425,57 @@ async fn dns_cleanup_confirm_handler(
 fn adoption_error_status(reason: &str) -> StatusCode {
   match reason {
     "not_found" => StatusCode::NOT_FOUND,
-    "capacity" => StatusCode::TOO_MANY_REQUESTS,
+    "capacity" | "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
     "storage" | "provider_credentials" => StatusCode::SERVICE_UNAVAILABLE,
     "disabled" => StatusCode::NOT_IMPLEMENTED,
     _ => StatusCode::CONFLICT,
+  }
+}
+
+async fn dns_preprovision_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+  Json(request): Json<intrax_control::server::DnsPreprovisionRequest>,
+) -> Response {
+  if !can_cleanup_managed_dns(&principal) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  let host = request.host.clone();
+  let revision = request.catalog_revision;
+  match core.preprovision_dns(&id, request).await {
+    Ok(view) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.publication.preprovision",
+        format!("service:{id}"),
+        serde_json::json!({
+          "host": host,
+          "catalog_revision": revision,
+          "state": view.state,
+          "reason": view.reason,
+        }),
+      );
+      Json(view).into_response()
+    }
+    Err(reason) => {
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(
+          AuditEvent::new(
+            "service.publication.preprovision",
+            &principal.name,
+            format!("service:{id}"),
+            "error",
+          )
+          .with_detail(serde_json::json!({"host":host,"reason":reason})),
+        );
+      }
+      (adoption_error_status(reason), reason).into_response()
+    }
   }
 }
 
@@ -4899,6 +4951,7 @@ daily_egress_bytes = 1
           apply: true,
           certificate: Default::default(),
           allow_cleanup: false,
+          preprovision: false,
           policy: intrax_core::publication::Policy {
             provider: intrax_core::publication::Provider::Cloudflare {
               zone_id: "private-zone-id".into(),
@@ -4959,6 +5012,7 @@ daily_egress_bytes = 1
     assert_eq!(options["managed_records"].as_array().unwrap().len(), 1);
     assert_eq!(options["managed_records"][0]["apply"], true);
     assert_eq!(options["managed_records"][0]["certificate"], "existing");
+    assert_eq!(options["managed_records"][0]["preprovision"], false);
     assert!(!options.to_string().contains("private-zone-id"));
     assert!(!options.to_string().contains("hidden"));
     let mut candidate = dashboard_service("web", "connector");
@@ -5074,7 +5128,7 @@ daily_egress_bytes = 1
       assert_eq!(preview.status(), StatusCode::NOT_FOUND);
       let adopt = dns_adoption_confirm_handler(
         State(s.clone()),
-        Extension(principal),
+        Extension(principal.clone()),
         AxumPath("web".into()),
         Json(intrax_control::server::DnsAdoptionRequest {
           record_id: "123".into(),
@@ -5083,6 +5137,17 @@ daily_egress_bytes = 1
       )
       .await;
       assert_eq!(adopt.status(), StatusCode::NOT_FOUND);
+      let preseed = dns_preprovision_handler(
+        State(s.clone()),
+        Extension(principal),
+        AxumPath("web".into()),
+        Json(intrax_control::server::DnsPreprovisionRequest {
+          host: "new.apps.example.com".into(),
+          catalog_revision: 1,
+        }),
+      )
+      .await;
+      assert_eq!(preseed.status(), StatusCode::NOT_FOUND);
     }
     let admin = Principal::anonymous_admin();
     let list = dns_cleanup_list_handler(State(s.clone()), Extension(admin.clone())).await;
@@ -5099,8 +5164,8 @@ daily_egress_bytes = 1
     .await;
     assert_eq!(preview.status(), StatusCode::NOT_IMPLEMENTED);
     let adopt = dns_adoption_confirm_handler(
-      State(s),
-      Extension(admin),
+      State(s.clone()),
+      Extension(admin.clone()),
       AxumPath("web".into()),
       Json(intrax_control::server::DnsAdoptionRequest {
         record_id: "123".into(),
@@ -5109,5 +5174,16 @@ daily_egress_bytes = 1
     )
     .await;
     assert_eq!(adopt.status(), StatusCode::NOT_IMPLEMENTED);
+    let preseed = dns_preprovision_handler(
+      State(s),
+      Extension(admin),
+      AxumPath("web".into()),
+      Json(intrax_control::server::DnsPreprovisionRequest {
+        host: "new.apps.example.com".into(),
+        catalog_revision: 1,
+      }),
+    )
+    .await;
+    assert_eq!(preseed.status(), StatusCode::NOT_IMPLEMENTED);
   }
 }

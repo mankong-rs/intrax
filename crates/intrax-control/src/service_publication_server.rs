@@ -90,6 +90,13 @@ pub struct DnsAdoptionResult {
   pub record_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsPreprovisionRequest {
+  pub host: String,
+  pub catalog_revision: u64,
+}
+
 fn managed_host(service: &crate::services::ManagedService) -> Option<String> {
   let domain = service.domain.as_deref()?;
   intrax_core::tunnel::parse_domain_route(domain)
@@ -192,6 +199,90 @@ impl ServerCore {
     let catalog = self.services.as_ref().ok_or("disabled")?;
     let directory = catalog.path().parent().ok_or("configuration")?;
     Ok(Journal::new(directory))
+  }
+
+  /// Prepare DNS for a configured future hostname without switching the
+  /// service route. The Connector must still be serving the current route so
+  /// the new public hostname can be probed through the same local target.
+  pub async fn preprovision_dns(
+    &self,
+    id: &str,
+    request: DnsPreprovisionRequest,
+  ) -> Result<PublicationView, &'static str> {
+    let catalog = self.services.as_ref().ok_or("disabled")?;
+    let config = catalog.publication.config();
+    if !config.enabled {
+      return Err("disabled");
+    }
+    let (service, revision, member) = self.managed_service_target(id).await?;
+    if revision != request.catalog_revision || catalog.revision() != revision {
+      return Err("changed");
+    }
+    let Some(ServicePublication::Managed { zone }) = &service.publication else {
+      return Err("configuration");
+    };
+    let current_host = managed_host(&service).ok_or("configuration")?;
+    if current_host.eq_ignore_ascii_case(&request.host) {
+      return Err("configuration");
+    }
+    let grant = config
+      .record(id, &service.client_id, zone, &request.host)
+      .cloned()
+      .filter(|grant| grant.apply && grant.preprovision)
+      .ok_or("configuration")?;
+    crate::service_publication::validate_policy(&config, &service).map_err(|_| "configuration")?;
+    let public_zone = config.zone(zone, &request.host).ok_or("configuration")?;
+    catalog.publication.throttle_host_attempt(&request.host)?;
+    let _permit = catalog.publication.reserve().map_err(|_| "capacity")?;
+    let journal = Journal::new(catalog.path().parent().ok_or("configuration")?);
+    let route = member.spec.domain.as_deref().ok_or("configuration")?;
+    let path = route
+      .split_once('/')
+      .map(|(_, path)| format!("/{path}"))
+      .unwrap_or_else(|| "/".into());
+    let timeout = Duration::from_secs(config.timeout_secs);
+    let client = BusinessDns::from_env(grant.policy.clone());
+    let core = self.clone();
+    let service_id = id.to_owned();
+    let instance = Arc::clone(&member.instance);
+    let expected_host = request.host.clone();
+    let check_catalog = Arc::clone(catalog);
+    let still_current = async move {
+      check_catalog.revision() == revision
+        && core
+          .managed_service_target(&service_id)
+          .await
+          .is_ok_and(|(current, rev, member)| {
+            rev == revision
+              && Arc::ptr_eq(&instance, &member.instance)
+              && managed_host(&current)
+                .is_some_and(|host| !host.eq_ignore_ascii_case(&expected_host))
+          })
+    };
+    let view = crate::service_publication::ManagedCheck {
+      certificate_path: &self.https_cert_path,
+      grant: &grant,
+      zone: public_zone,
+      path: &path,
+      timeout,
+      journal: &journal,
+      revision,
+    }
+    .run(client, still_current, crate::service_publication::resolve)
+    .await;
+    self.audit(
+      "service.dns.preprovision",
+      "system",
+      format!("service:{id}"),
+      if view.state == "ready" { "ok" } else { "error" },
+      Some(serde_json::json!({
+        "host": request.host,
+        "revision": revision,
+        "state": view.state,
+        "reason": view.reason,
+      })),
+    );
+    Ok(view)
   }
 
   /// Cleanup is allowed for an owned record whose service was deleted, or for

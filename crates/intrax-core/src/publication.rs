@@ -103,6 +103,8 @@ pub struct ManagedRecord {
   pub certificate: CertificateMode,
   #[serde(default)]
   pub allow_cleanup: bool,
+  #[serde(default)]
+  pub preprovision: bool,
 }
 
 fn default_port() -> u16 {
@@ -212,6 +214,9 @@ impl ServicePublicationConfig {
       if r.allow_cleanup && !r.apply {
         return Err("allow_cleanup requires apply=true".into());
       }
+      if r.preprovision && !r.apply {
+        return Err("preprovision requires apply=true".into());
+      }
       if !allowed || !crate::msg::valid_remote_service_id(&r.service_id) || !hosts.insert(&r.host) {
         return Err("managed DNS requires unique hosts and an allowed ingress target".into());
       }
@@ -307,8 +312,22 @@ mod tests {
       apply: false,
       certificate: CertificateMode::default(),
       allow_cleanup: true,
+      preprovision: false,
     };
     assert_eq!(grant.certificate, CertificateMode::Existing);
+    let mut preprovision = grant.clone();
+    preprovision.allow_cleanup = false;
+    preprovision.preprovision = true;
+    assert!(
+      ServicePublicationConfig {
+        enabled: true,
+        external_zones: vec![zone.clone()],
+        managed_records: vec![preprovision],
+        ..Default::default()
+      }
+      .validate()
+      .is_err()
+    );
     assert!(
       ServicePublicationConfig {
         enabled: true,

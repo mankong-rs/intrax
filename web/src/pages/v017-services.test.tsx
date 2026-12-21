@@ -630,4 +630,85 @@ describe("Services page", () => {
     ).toBe(true);
     unmount();
   });
+
+  it("pre-provisions an explicitly allowed future domain without changing the active route", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let request: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/services/pve/publish/preprovision" && init?.method === "POST") {
+        request = JSON.parse(String(init.body));
+        return jsonResponse({
+          state: "ready",
+          checking: false,
+          checked_at: 1800000000,
+          reason: null,
+          dns_state: "match",
+          tls_state: "valid",
+          observed_addresses: ["192.0.2.10"],
+          connected_address: "192.0.2.10",
+          certificate_not_after: 1900000000,
+          http_status: 200,
+        });
+      }
+      if (url === "/api/v1/services/publication-options") {
+        return jsonResponse({
+          enabled: true,
+          managed_records: [
+            {
+              service_id: "pve",
+              client_id: "pve-gw",
+              host: "pve.apps.example.com",
+              zone: "apps.example.com",
+              apply: true,
+              certificate: "existing",
+            },
+            {
+              service_id: "pve",
+              client_id: "pve-gw",
+              host: "new.apps.example.com",
+              zone: "apps.example.com",
+              apply: true,
+              certificate: "existing",
+              preprovision: true,
+            },
+          ],
+          external_zones: [{ domain: "apps.example.com", include_apex: false, https_port: 443 }],
+        });
+      }
+      if (url === "/api/v1/services/dns-cleanup") {
+        return jsonResponse({
+          enabled: false,
+          revision: 5,
+          candidates: [],
+          pending: [],
+          inventory: [],
+        });
+      }
+      if (url === "/api/v1/services") {
+        return jsonResponse({
+          revision: 5,
+          services: [
+            {
+              ...HTTP_SERVICE,
+              group: null,
+              publication: { mode: "managed", zone: "apps.example.com" },
+            },
+          ],
+        });
+      }
+      return jsonResponse([]);
+    });
+    const { unmount } = render(<Services />);
+    fireEvent.click(await screen.findByRole("button", { name: "预创建 new.apps.example.com" }));
+    expect(
+      await screen.findByText("新域名 new.apps.example.com 已验证就绪，请在合适时更新服务路由。"),
+    ).toBeInTheDocument();
+    expect(request).toEqual({ host: "new.apps.example.com", catalog_revision: 5 });
+    expect(window.confirm).toHaveBeenCalledWith(
+      "在修改服务路由前准备并验证 new.apps.example.com 的 DNS？现有流量仍使用当前域名。",
+    );
+    unmount();
+  });
 });

@@ -715,6 +715,9 @@ async fn managed_san_expands_once_and_retries_only_reload() {
       "ingress_zone":"example.com","apply":true,"certificate":"acme",
       "policy":{"provider":"alidns","zone":"example.com","ttl":600,"target":{"type":"A","value":"192.0.2.1"}}},
       {"service_id":"web","client_id":"connector","host":"new.example.com",
+      "ingress_zone":"example.com","apply":true,"certificate":"acme","preprovision":true,
+      "policy":{"provider":"alidns","zone":"example.com","ttl":600,"target":{"type":"A","value":"192.0.2.1"}}},
+      {"service_id":"web","client_id":"connector","host":"unused.example.com",
       "ingress_zone":"example.com","apply":true,"certificate":"acme",
       "policy":{"provider":"alidns","zone":"example.com","ttl":600,"target":{"type":"A","value":"192.0.2.1"}}}]
   })).unwrap();
@@ -743,7 +746,7 @@ async fn managed_san_expands_once_and_retries_only_reload() {
   catalog.create(service, &Default::default()).unwrap();
   assert_eq!(
     status.snapshot().domains,
-    ["example.com", "web.example.com"]
+    ["example.com", "web.example.com", "new.example.com"]
   );
   let mut moved = catalog.get("web").unwrap();
   moved.domain = Some("new.example.com".into());
