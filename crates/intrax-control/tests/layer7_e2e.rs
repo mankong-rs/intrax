@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use intrax_control::client::Client;
-use intrax_control::server::Server;
+use intrax_control::server::{Server, ServerCore};
 
 async fn free_port() -> u16 {
   let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -56,7 +56,7 @@ fn http_service(addr: SocketAddr) -> Arc<Mutex<Vec<String>>> {
   requests
 }
 
-async fn spawn_tunnel(server_cfg: ServerConfig, client_cfg: ClientConfig) {
+async fn spawn_tunnel(server_cfg: ServerConfig, client_cfg: ClientConfig) -> ServerCore {
   let certs = generate_test_certs();
   let server_tls = server_tls_config(&certs).unwrap();
   let (c, d, _addr) = TcpAcceptor::bind("127.0.0.1:0".parse().unwrap(), server_tls)
@@ -69,8 +69,11 @@ async fn spawn_tunnel(server_cfg: ServerConfig, client_cfg: ClientConfig) {
     control_config: control_cfg,
     data_config: data_cfg,
   };
-  tokio::spawn(Server::new(server_cfg).run(Box::new(c), Box::new(d)));
+  let server = Server::new(server_cfg);
+  let core = server.core_handle();
+  tokio::spawn(server.run(Box::new(c), Box::new(d)));
   tokio::spawn(Client::new(client_cfg).run(Box::new(dialer)));
+  core
 }
 
 #[tokio::test]
@@ -132,10 +135,12 @@ async fn http_tunnel_routes_by_host() {
 
 #[tokio::test]
 async fn http_unknown_host_returns_404() {
-  let http_port = free_port().await;
+  // Keep the port reserved while the other layer-7 tests start their own listeners.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
   let server_cfg = ServerConfig {
     token: "t".into(),
-    http_port: Some(http_port),
+    http_port: None,
     ..ServerConfig::default()
   };
   let client_cfg = ClientConfig {
@@ -149,23 +154,28 @@ async fn http_unknown_host_returns_404() {
     tunnels: vec![],
     ..Default::default()
   };
-  spawn_tunnel(server_cfg, client_cfg).await;
+  let core = spawn_tunnel(server_cfg, client_cfg).await;
+  tokio::spawn(intrax_control::http::http_router_with_listener(
+    listener, core,
+  ));
 
-  let mut ok = false;
-  for _ in 0..200 {
-    if let Ok(mut s) = TcpStream::connect(("127.0.0.1", http_port)).await {
-      s.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.com\r\n\r\n")
-        .await
-        .unwrap();
-      let mut buf = [0u8; 64];
-      let _ = s.read(&mut buf).await.unwrap();
-      assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 404"));
-      ok = true;
-      break;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-  }
-  assert!(ok, "HTTP 404 not returned");
+  let mut response = Vec::new();
+  tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.com\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    // TCP can split the status line across reads. Bound both response size and wait time.
+    s.take(4096).read_to_end(&mut response).await.unwrap();
+  })
+  .await
+  .expect("timed out waiting for the unknown-host response");
+  let text = String::from_utf8_lossy(&response);
+  assert_eq!(
+    text.lines().next(),
+    Some("HTTP/1.1 404 Not Found"),
+    "response: {text:?}"
+  );
 }
 
 #[tokio::test]
