@@ -155,7 +155,7 @@ async fn lifecycle_all_providers_and_types() {
         Provider::Dnspod => (
           json!({"Response":{"Error":{"Code":"ResourceNotFound.NoDataOfRecord"}}}),
           json!({"Response":{"RecordId":123}}),
-          json!({"Response":{"RecordCountInfo":{"TotalCount":1},"RecordList":[{"RecordId":123,"Name":"web.apps","Type":kind,"Value":value,"TTL":600,"LineId":"0","Status":"ENABLE","Locked":0}]}}),
+          json!({"Response":{"RecordCountInfo":{"TotalCount":1},"RecordList":[{"RecordId":123,"Name":"web.apps","Type":kind,"Value":value,"TTL":600,"LineId":"0","Status":"ENABLE"}]}}),
           json!({"Response":{"RequestId":"confirmation"}}),
         ),
       };

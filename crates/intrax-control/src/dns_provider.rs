@@ -630,7 +630,8 @@ impl DnspodProvider {
       .split('/')
       .next()
       .unwrap_or("dnspod.tencentcloudapi.com");
-    let (timestamp_str, date) = utc_stamp(timestamp);
+    let (_, date) = utc_stamp(timestamp);
+    let timestamp_str = timestamp.to_string();
     let content_type = "application/json; charset=utf-8";
     let canonical_headers = format!("content-type:{content_type}\nhost:{host}\n");
     let signed_headers = "content-type;host";
@@ -658,7 +659,6 @@ impl DnspodProvider {
     vec![
       ("Authorization".into(), authorization),
       ("Content-Type".into(), content_type.into()),
-      ("Host".into(), host.to_string()),
       ("X-TC-Action".into(), action.into()),
       ("X-TC-Timestamp".into(), timestamp.to_string()),
       ("X-TC-Version".into(), "2021-03-23".into()),
@@ -1207,7 +1207,8 @@ mod tests {
     timestamp: u64,
     payload: &str,
   ) -> String {
-    let (ts_str, date) = utc_stamp(timestamp);
+    let (_, date) = utc_stamp(timestamp);
+    let ts_str = timestamp.to_string();
     let content_type = "application/json; charset=utf-8";
     let canonical_headers = format!("content-type:{content_type}\nhost:{host}\n");
     let hashed_payload =
@@ -1267,6 +1268,15 @@ mod tests {
     for req in &reqs {
       let host_hdr = req.header("host").unwrap_or("").to_string();
       assert_eq!(host_hdr, host);
+      assert_eq!(
+        req
+          .headers
+          .iter()
+          .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+          .count(),
+        1,
+        "outbound request must contain exactly one Host header"
+      );
       let ts: u64 = req.header("x-tc-timestamp").unwrap().parse().unwrap();
       let expect = tc3_sign("skey", "sid", &host, ts, &req.body);
       assert_eq!(

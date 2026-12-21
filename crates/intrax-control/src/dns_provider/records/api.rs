@@ -191,7 +191,9 @@ impl BusinessDns {
             && r["TTL"] == p.ttl
             && r["LineId"] == "0"
             && r["Status"] == "ENABLE"
-            && r["Locked"] == 0,
+            && r
+              .get("Locked")
+              .is_none_or(|locked| locked.is_null() || *locked == 0 || *locked == false),
         )
       }
     };
