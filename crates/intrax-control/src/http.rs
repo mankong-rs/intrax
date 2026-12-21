@@ -52,6 +52,11 @@ pub async fn http_router(port: u16, bind: String, core: ServerCore) {
       return;
     }
   };
+  http_router_with_listener(listener, core).await;
+}
+
+/// Serve HTTP on an already bound socket, including OS-assigned ephemeral ports.
+pub async fn http_router_with_listener(listener: TcpListener, core: ServerCore) {
   loop {
     let (socket, peer) = match listener.accept().await {
       Ok(v) => {
