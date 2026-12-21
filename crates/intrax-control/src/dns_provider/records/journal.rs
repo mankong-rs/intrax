@@ -53,18 +53,8 @@ struct File {
 }
 
 impl File {
-  fn load(path: &Path) -> Result<Self, Error> {
-    let bytes = match std::fs::read(path) {
-      Ok(data) => data,
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        return Ok(Self {
-          version: 1,
-          entries: BTreeMap::new(),
-        });
-      }
-      Err(_) => return Err(Error::Storage),
-    };
-    let file: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+  fn parse(bytes: &[u8]) -> Result<Self, Error> {
+    let file: Self = serde_json::from_slice(bytes).map_err(|_| Error::Storage)?;
     if file.version != 1 || file.entries.len() > 1024 {
       return Err(Error::Storage);
     }
@@ -84,6 +74,20 @@ impl File {
     Ok(file)
   }
 
+  fn load(path: &Path) -> Result<Self, Error> {
+    let bytes = match std::fs::read(path) {
+      Ok(data) => data,
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(Self {
+          version: 1,
+          entries: BTreeMap::new(),
+        });
+      }
+      Err(_) => return Err(Error::Storage),
+    };
+    Self::parse(&bytes)
+  }
+
   async fn save(&mut self, path: &Path, host: &str, entry: &Entry) -> Result<(), Error> {
     self.entries.insert(host.to_owned(), entry.clone());
     let text = serde_json::to_string(self).map_err(|_| Error::Storage)?;
@@ -93,6 +97,33 @@ impl File {
       .map_err(|_| Error::Storage)?
       .map_err(|_| Error::Storage)
   }
+}
+
+/// Validate an ownership snapshot before backup. No credentials are part of the file.
+pub fn validate_restore_journal(bytes: &[u8]) -> Result<(), String> {
+  File::parse(bytes)
+    .map(|_| ())
+    .map_err(|_| "invalid service DNS ownership journal".into())
+}
+
+/// Restore ownership facts without reactivating a previously confirmed deletion.
+/// A restored service or record must receive a fresh administrator confirmation.
+pub fn prepare_restore_journal(bytes: &[u8]) -> Result<Vec<u8>, String> {
+  let mut file =
+    File::parse(bytes).map_err(|_| "invalid service DNS ownership journal".to_string())?;
+  for entry in file.entries.values_mut() {
+    if let State::Deleting(record_id) = entry.state.clone() {
+      entry.state = State::Owned(record_id);
+      entry.action = Action::Retain;
+      entry.retry_at = 0;
+      entry.failures = 0;
+    } else if matches!(entry.state, State::Owned(_)) && entry.action == Action::Cleanup {
+      entry.action = Action::Retain;
+      entry.retry_at = 0;
+      entry.failures = 0;
+    }
+  }
+  serde_json::to_vec(&file).map_err(|_| "serialize service DNS ownership journal".into())
 }
 
 // Multiple handles in the same process must not race the read-modify-write sequence.

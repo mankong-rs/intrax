@@ -158,6 +158,28 @@ struct ObservationFile {
   version: u32,
   records: BTreeMap<String, SavedRecord>,
 }
+
+/// Validate a publication observation snapshot without reading any credential.
+pub fn validate_publication_state(bytes: &[u8]) -> Result<(), String> {
+  if bytes.len() > 1024 * 1024 {
+    return Err("publication state too large".into());
+  }
+  let saved: ObservationFile =
+    serde_json::from_slice(bytes).map_err(|_| "invalid publication state".to_string())?;
+  if saved.version != 1 || saved.records.len() > crate::services::MAX_SERVICES {
+    return Err("unsupported publication state".into());
+  }
+  for (id, record) in saved.records {
+    if !intrax_core::msg::valid_remote_service_id(&id)
+      || record.fingerprint.len() != 64
+      || record.view.observed_addresses.len() > 64
+    {
+      return Err("invalid publication record".into());
+    }
+  }
+  Ok(())
+}
+
 struct Observation {
   record: SavedRecord,
   observed: Option<Instant>,

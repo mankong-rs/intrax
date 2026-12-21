@@ -1086,6 +1086,9 @@ intrax-server restore /var/backups/intrax-2026-12-18 /var/lib/intrax/server.toml
 `/readyz`、`/api/v1/audit` 与账本报表。**降配额语义**：新预留严格不超过新 remaining；
 已发出的在途 chunk（≤ 当前读取块，约 64 KiB）允许完成，下一块立即拒绝。
 
+上述 `backup`/`restore` 只处理账本和审计。v0.18 的服务目录、DNS 所有权和发布观测使用独立的
+`state-backup`/`state-restore`，见下文。
+
 **导出审计（API）**
 
 ```bash
@@ -1303,3 +1306,18 @@ ttl = 600
 确认后先持久化删除意图，再查询厂商。厂商必须返回唯一的同名、同记录 ID、内容、TTL、线路和启用状态均相符的记录，才发送删除。手工改过内容、TTL、线路或替换记录 ID 会显示冲突并保留记录。目录版本变化、同一 ID 被重建或出现覆盖该主机名的新路由时，后台会撤销尚未完成的意图并回到保留状态，需要管理员重新核对确认。
 
 失败重试从 15 秒起按随机抖动指数退避至 15 分钟，厂商明确要求更长等待时遵守其提示，持久上限为一天。重启后只恢复仍满足目录版本与安全条件的删除意图。关闭 `service_publication.enabled` 会暂停所有写入，包括已确认的清理；Services 页和 `GET /api/v1/services/dns-cleanup` 仍以只读清单列出 intrax 保存所有权的记录及其使用中、已保留或清理暂停状态，不提供删除按钮。重新启用时仍按同一快照复核。清理只删除明确属于 intrax 的单条记录，不接管、改写或批量扫描外部记录，也不会删除共享证书或调用吊销接口。当前清理入口只处理已从目录移除的服务；修改一个仍在运行的服务域名不会自动迁移或删除它的旧域名。
+
+### 服务治理状态备份与恢复（v0.18 开发中）
+
+`state-backup` 和 `state-restore` 管理 `services.json`、`service-dns.json` 与 `service-publication.json` 的一致快照。先正常停止服务端，再执行备份或恢复；运行中虽然会进行两次读取比对并在变化时拒绝，但独立原子文件的两次比对不能代替停服，不能保证比对窗口之后没有新写入。
+
+```bash
+intrax-server state-backup server.toml /var/backups/intrax-state
+intrax-server state-restore /var/backups/intrax-state server.toml --force
+```
+
+备份目录保存 `manifest.json` 及 `control/` 下的服务目录、DNS 所有权日志和发布观测。仅接受普通文件且每文件不超过 8 MiB；输出目录非空时默认拒绝，`--force` 才重建，输出目录包含配置目录时拒绝。快照不包含 `server.toml`、dashboard/OIDC token、客户端注册文件、DNS/ACME 云凭据、证书或私钥。ACME 证书和账户仍须单独保护；恢复环境缺少证书时按本地证书配置和原生 ACME 流程处理，不能把状态快照当作证书备份。
+
+恢复前先校验全部文件的固定路径、大小、SHA-256，服务目录按目标配置的区域、静态隧道和文件路径重新验证，DNS 日志与发布观测按各自 schema 验证；任一失败不写入目标。当前目标文件存在时默认拒绝；`--force` 才替换快照包含的文件，并把快照未包含但目标已有的 `service-dns.json` 或 `service-publication.json` 归档为同目录的 `*.pre-restore-*`，避免旧所有权或旧观测静默残留。Unix 权限设为 0600。
+
+恢复会保留 DNS 记录所有权与厂商记录 ID，但将所有 `Deleting`/待清理动作转为 `Owned` + `Retain`，清零退避时间和失败计数。**旧备份中的删除确认不会在恢复后自动执行**，即使总开关仍开启；管理员必须基于恢复后的版本重新确认。`Creating` 等结果不确定状态保持原样，仍禁止自动重放。恢复后启动服务，检查服务目录、只读 DNS 资源清单、发布状态、审计和健康结果，再决定是否重新发布或清理。

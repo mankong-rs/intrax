@@ -547,7 +547,7 @@ impl ServiceCatalog {
     }
     let mut next = state.clone();
     next.services.insert(service.id.clone(), service.clone());
-    Self::validate_state_entries(
+    ServiceCatalog::validate_state_entries(
       &next.services,
       &self.cert_dir,
       static_keys,
@@ -614,30 +614,16 @@ impl ServiceCatalog {
   }
 
   pub fn import_json(&self, json: &str, static_keys: &BTreeSet<String>) -> Result<u64, String> {
-    let file: ServiceFile =
-      serde_json::from_str(json).map_err(|e| format!("parse services JSON: {e}"))?;
-    if file.version != SERVICES_FILE_VERSION {
-      return Err(format!(
-        "unsupported services file version {} (expected {SERVICES_FILE_VERSION})",
-        file.version
-      ));
-    }
-    let mut services = BTreeMap::new();
-    for svc in file.services {
-      if !valid_remote_service_id(&svc.id) {
-        return Err(format!("invalid service id {:?}", svc.id));
-      }
-      if services.contains_key(&svc.id) {
-        return Err(format!("duplicate service id {:?}", svc.id));
-      }
-      services.insert(svc.id.clone(), svc);
-    }
-    Self::validate_state_entries(
-      &services,
+    let file = validate_service_json(
+      json,
       &self.cert_dir,
       static_keys,
       &self.publication.config(),
     )?;
+    let mut services = BTreeMap::new();
+    for svc in file.services {
+      services.insert(svc.id.clone(), svc);
+    }
     let mut state = self.write();
     let next = CatalogState {
       revision: state.revision.max(file.revision).saturating_add(1),
@@ -653,6 +639,35 @@ impl ServiceCatalog {
   pub fn has_key(&self, key_id: &str) -> bool {
     self.access_rule_for_key(key_id).is_some()
   }
+}
+
+/// 解析并校验服务目录 JSON，不修改任何持久状态。
+pub fn validate_service_json(
+  json: &str,
+  cert_dir: &Path,
+  static_keys: &BTreeSet<String>,
+  publication: &intrax_core::publication::ServicePublicationConfig,
+) -> Result<ServiceFile, String> {
+  let file: ServiceFile =
+    serde_json::from_str(json).map_err(|e| format!("parse services JSON: {e}"))?;
+  if file.version != SERVICES_FILE_VERSION {
+    return Err(format!(
+      "unsupported services file version {} (expected {SERVICES_FILE_VERSION})",
+      file.version
+    ));
+  }
+  let mut services = BTreeMap::new();
+  for svc in &file.services {
+    if !valid_remote_service_id(&svc.id) {
+      return Err(format!("invalid service id {:?}", svc.id));
+    }
+    if services.contains_key(&svc.id) {
+      return Err(format!("duplicate service id {:?}", svc.id));
+    }
+    services.insert(svc.id.clone(), svc.clone());
+  }
+  ServiceCatalog::validate_state_entries(&services, cert_dir, static_keys, publication)?;
+  Ok(file)
 }
 
 #[cfg(test)]

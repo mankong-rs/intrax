@@ -6,6 +6,7 @@ use intrax_core::Transport;
 use intrax_io::transport::{ControlAcceptor, DataAcceptor};
 
 mod backup;
+mod service_state_backup;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   tracing_subscriber::fmt()
@@ -91,6 +92,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       intrax_control::config_file::parse_server_toml(&std::fs::read_to_string(cfg_path)?)?;
     backup::restore(Path::new(bdir), &cfg, force)?;
     println!("restore completed from {bdir}");
+    return Ok(());
+  }
+  if args.len() >= 2 && args[1] == "state-backup" {
+    let cfg_path = args
+      .get(2)
+      .ok_or("usage: intrax-server state-backup <server.toml> <out-dir> [--force]")?;
+    let out = args
+      .get(3)
+      .ok_or("usage: intrax-server state-backup <server.toml> <out-dir> [--force]")?;
+    let force = args.iter().any(|a| a == "--force");
+    let (cfg, _) =
+      intrax_control::config_file::parse_server_toml(&std::fs::read_to_string(cfg_path)?)?;
+    let (services_path, cert_dir) = service_cli_paths(cfg_path, &cfg);
+    let config_dir = services_path
+      .parent()
+      .ok_or("server.toml has no configuration directory")?;
+    service_state_backup::backup(&cfg, config_dir, &cert_dir, Path::new(out), force)?;
+    println!("service state backup written to {out}");
+    return Ok(());
+  }
+  if args.len() >= 2 && args[1] == "state-restore" {
+    let bdir = args
+      .get(2)
+      .ok_or("usage: intrax-server state-restore <backup-dir> <server.toml> [--force]")?;
+    let cfg_path = args
+      .get(3)
+      .ok_or("usage: intrax-server state-restore <backup-dir> <server.toml> [--force]")?;
+    let force = args.iter().any(|a| a == "--force");
+    let (cfg, _) =
+      intrax_control::config_file::parse_server_toml(&std::fs::read_to_string(cfg_path)?)?;
+    let (services_path, cert_dir) = service_cli_paths(cfg_path, &cfg);
+    let config_dir = services_path
+      .parent()
+      .ok_or("server.toml has no configuration directory")?;
+    service_state_backup::restore(Path::new(bdir), &cfg, config_dir, &cert_dir, force)?;
+    println!("service state restore completed from {bdir}");
     return Ok(());
   }
   let config_path = args.get(1).cloned().unwrap_or_else(|| "server.toml".into());
