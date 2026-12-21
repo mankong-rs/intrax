@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/table";
 import { useI18n } from "@/i18n";
 import {
+  checkServiceHealth,
   createService,
   deleteService,
   exportServices,
@@ -187,6 +188,7 @@ function ServiceForm({
                 setForm({
                   ...form,
                   tunnel_type: value,
+                  health: null,
                   public_port: value === "tcp" ? form.public_port : null,
                   domain: value === "tcp" ? null : (form.domain ?? ""),
                   upstream_scheme: value === "tcp" ? "http" : form.upstream_scheme,
@@ -389,6 +391,75 @@ function ServiceForm({
           </div>
         </div>
 
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="service-health"
+              checked={!!form.health}
+              onCheckedChange={(checked) =>
+                setForm({
+                  ...form,
+                  health: checked
+                    ? { path: isTcp ? null : "/health", interval_secs: 0, timeout_secs: 3 }
+                    : null,
+                })
+              }
+            />
+            <Label htmlFor="service-health">{t("health.enable")}</Label>
+          </div>
+          {form.health ? (
+            <div className="grid gap-3 sm:grid-cols-3">
+              {!isTcp ? (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="health-path">{t("health.path")}</Label>
+                  <Input
+                    id="health-path"
+                    value={form.health.path ?? ""}
+                    onChange={(e) =>
+                      setForm({ ...form, health: { ...form.health!, path: e.target.value } })
+                    }
+                  />
+                </div>
+              ) : null}
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="health-interval">{t("health.interval")}</Label>
+                <Input
+                  id="health-interval"
+                  type="number"
+                  min={0}
+                  max={3600}
+                  value={form.health.interval_secs}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      health: { ...form.health!, interval_secs: Number(e.target.value) },
+                    })
+                  }
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="health-timeout">{t("health.timeout")}</Label>
+                <Input
+                  id="health-timeout"
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={form.health.timeout_secs}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      health: { ...form.health!, timeout_secs: Number(e.target.value) },
+                    })
+                  }
+                />
+              </div>
+              <span className="text-xs text-muted-foreground sm:col-span-3">
+                {t("health.hint")}
+              </span>
+            </div>
+          ) : null}
+        </div>
+
         <div className="flex flex-wrap items-center gap-3">
           <Button onClick={submit} disabled={saving}>
             {t("common.save")}
@@ -409,16 +480,23 @@ const STATUS_WARN =
   "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300";
 
 export function Services() {
-  const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
-  const { data, refresh } = usePolling(fetchServices, 3000, true);
+  const principal = useAppStore((s) => s.principal);
+  const canWrite = ["admin", "operator"].includes(principal?.role ?? "admin");
+  const canImport = canWrite && !principal?.scope;
+  const { data, refresh } = usePolling(fetchServices, 10000, true);
   const [editing, setEditing] = useState<{ id: string | null; form: ManagedService } | null>(null);
   const [clients, setClients] = useState<string[]>([]);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { t } = useI18n();
 
   useEffect(() => {
     let alive = true;
+    if (principal?.scope) {
+      setClients(principal.scope.clients);
+      return;
+    }
     Promise.allSettled([fetchSessions(), fetchRegistryClients()]).then((results) => {
       if (!alive) return;
       const ids = new Set<string>();
@@ -437,7 +515,7 @@ export function Services() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [principal]);
 
   const services = data?.services ?? [];
   const revision = data?.revision ?? 0;
@@ -532,7 +610,7 @@ export function Services() {
         >
           {t("services.add")}
         </Button>
-        <Button variant="outline" disabled={!canWrite} onClick={() => void doExport()}>
+        <Button variant="outline" onClick={() => void doExport()}>
           {t("services.export")}
         </Button>
         <Label
@@ -545,7 +623,7 @@ export function Services() {
             type="file"
             accept="application/json,.json"
             className="hidden"
-            disabled={!canWrite}
+            disabled={!canImport}
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) void doImport(file);
@@ -650,9 +728,59 @@ export function Services() {
                         ) : null}
                       </div>
                     </TableCell>
-                    <TableCell>{statusBadge(svc)}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-1">
+                        {statusBadge(svc)}
+                        {svc.health_status && svc.health_status.state !== "disabled" ? (
+                          <>
+                            <span className="text-xs">
+                              {t(`health.${svc.health_status.state}`)}
+                              {svc.health_status.http_status
+                                ? ` · HTTP ${svc.health_status.http_status}`
+                                : ""}
+                              {svc.health_status.latency_ms != null
+                                ? ` · ${svc.health_status.latency_ms} ms`
+                                : ""}
+                            </span>
+                            {svc.health_status.checked_at ? (
+                              <time
+                                className="text-xs text-muted-foreground"
+                                dateTime={new Date(
+                                  svc.health_status.checked_at * 1000,
+                                ).toISOString()}
+                              >
+                                {new Date(svc.health_status.checked_at * 1000).toLocaleString()}
+                              </time>
+                            ) : null}
+                          </>
+                        ) : null}
+                      </div>
+                    </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1.5">
+                        {svc.health && svc.health_status ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={
+                              !canWrite || checkingId === svc.id || svc.health_status.checking
+                            }
+                            onClick={async () => {
+                              setCheckingId(svc.id);
+                              setError(null);
+                              try {
+                                await checkServiceHealth(svc.id);
+                                refresh();
+                              } catch (e) {
+                                setError(errorText(e, t("error.unauthorizedShort")));
+                              } finally {
+                                setCheckingId(null);
+                              }
+                            }}
+                          >
+                            {t("health.check")}
+                          </Button>
+                        ) : null}
                         <Button variant="outline" size="sm" onClick={() => void copyService(svc)}>
                           {t("services.copy")}
                         </Button>

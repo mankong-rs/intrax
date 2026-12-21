@@ -59,7 +59,7 @@ pub fn generate_client_token() -> Result<String, String> {
   Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn hash_token(salt: &[u8], token: &str) -> String {
+pub(crate) fn hash_token(salt: &[u8], token: &str) -> String {
   let mut ctx = digest::Context::new(&digest::SHA256);
   ctx.update(salt);
   ctx.update(token.as_bytes());
@@ -312,7 +312,7 @@ fn read_clients_file(path: &Path) -> Result<ClientsFile, String> {
   }
 }
 
-fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
   use std::io::Write;
   let dir = path.parent().unwrap_or_else(|| Path::new("."));
   if !dir.as_os_str().is_empty() {

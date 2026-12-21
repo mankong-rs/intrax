@@ -164,8 +164,10 @@ describe("Audit page", () => {
 describe("Settings page", () => {
   it("reloads config and shows report", async () => {
     useAppStore.setState({ role: "server" });
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      jsonResponse({ changed: ["limits"], warnings: ["bind"] }),
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input) === "/api/v1/auth/tokens"
+        ? jsonResponse([])
+        : jsonResponse({ changed: ["limits"], warnings: ["bind"] }),
     );
     const { unmount } = render(<Settings />);
     fireEvent.click(screen.getByRole("button", { name: "重载配置" }));

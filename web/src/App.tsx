@@ -1,6 +1,6 @@
-import { Suspense, lazy, useState, type FormEvent } from "react";
+import { Suspense, lazy, useEffect, useState, type FormEvent } from "react";
 import { CircleAlert } from "lucide-react";
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Layout } from "@/app/Layout";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -34,6 +34,20 @@ const Tunnels = lazy(() => import("@/pages/Tunnels").then((m) => ({ default: m.T
 
 export function App() {
   const role = useAppStore((s) => s.role);
+  const scoped = useAppStore((s) => !!s.principal?.scope);
+  const [oidcEnabled, setOidcEnabled] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    fetch("/auth/oidc/info")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((v) => {
+        if (alive) setOidcEnabled(v?.enabled === true);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
   const { t } = useI18n();
   const [token, setToken] = useState(() => localStorage.getItem("intrax_token") ?? "");
   const [retrying, setRetrying] = useState(false);
@@ -68,6 +82,13 @@ export function App() {
             <CardDescription>{t("app.tokenDesc")}</CardDescription>
           </CardHeader>
           <CardContent>
+            {oidcEnabled ? (
+              <Button asChild className="mb-4">
+                <a href="/auth/oidc/login" onClick={() => localStorage.removeItem("intrax_token")}>
+                  {t("auth.oidcLogin")}
+                </a>
+              </Button>
+            ) : null}
             <form className="flex flex-col gap-3" onSubmit={saveTokenAndRetry}>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="bootstrap-token">{t("settings.tokenLabel")}</Label>
@@ -98,7 +119,10 @@ export function App() {
           <Route element={<Layout />}>
             {role === "server" ? (
               <>
-                <Route index element={<Overview />} />
+                <Route
+                  index
+                  element={scoped ? <Navigate to="/services" replace /> : <Overview />}
+                />
                 <Route path="tunnels" element={<Tunnels />} />
                 <Route path="services" element={<Services />} />
                 <Route path="clients" element={<Clients />} />

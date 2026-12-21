@@ -108,3 +108,7 @@ public_port = 2222
 # check_interval_secs = 3600       # 60..=86400
 # 手动续期：intrax-client renew --config client.toml [--port 7443]
 # 注意：手动 renew 与 daemon 自动任务不要并发执行（文件写入未做跨进程锁）；建议仅由 daemon 自动轮换。
+
+# v0.18 管理员 OIDC、operator、服务作用域 token 仅在服务端面板配置。
+# 客户端本地面板继续使用 viewer/admin，访客 OIDC 与管理员登录相互独立。
+# 托管服务健康检查由服务端运行，无需给 Connector 添加本地 tunnels。

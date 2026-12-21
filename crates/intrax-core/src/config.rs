@@ -139,10 +139,12 @@ pub fn validate_fingerprint_sha256(fp: &str) -> Result<(), IntraxError> {
   Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DashboardRole {
   #[default]
   Viewer,
+  Operator,
   Admin,
 }
 
@@ -150,6 +152,7 @@ impl DashboardRole {
   pub fn parse(s: &str) -> Option<Self> {
     match s {
       "viewer" => Some(Self::Viewer),
+      "operator" => Some(Self::Operator),
       "admin" => Some(Self::Admin),
       _ => None,
     }
@@ -158,6 +161,7 @@ impl DashboardRole {
   pub fn as_str(self) -> &'static str {
     match self {
       Self::Viewer => "viewer",
+      Self::Operator => "operator",
       Self::Admin => "admin",
     }
   }
@@ -165,6 +169,8 @@ impl DashboardRole {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardTokenConfig {
+  pub scope: Option<crate::governance::ServiceScope>,
+  pub expires_at: Option<u64>,
   pub name: String,
   pub role: DashboardRole,
   pub token: String,
@@ -174,6 +180,19 @@ fn validate_dashboard_tokens(tokens: &[DashboardTokenConfig]) -> Result<(), Intr
   let mut names = std::collections::BTreeSet::new();
   let mut values = std::collections::BTreeSet::new();
   for t in tokens {
+    if let Some(scope) = &t.scope {
+      scope.validate().map_err(IntraxError::InvalidData)?;
+    }
+    if t.role == DashboardRole::Operator && t.scope.is_none() {
+      return Err(IntraxError::InvalidData(
+        "operator requires a service scope".into(),
+      ));
+    }
+    if t.role == DashboardRole::Admin && t.scope.is_some() {
+      return Err(IntraxError::InvalidData(
+        "admin cannot have a service scope".into(),
+      ));
+    }
     if t.name.is_empty()
       || t.name.len() > 64
       || !t
@@ -207,7 +226,9 @@ fn validate_dashboard_tokens(tokens: &[DashboardTokenConfig]) -> Result<(), Intr
 
 fn has_admin_token(legacy_token: Option<&str>, tokens: &[DashboardTokenConfig]) -> bool {
   legacy_token.is_some_and(|t| !t.is_empty())
-    || tokens.iter().any(|t| t.role == DashboardRole::Admin)
+    || tokens
+      .iter()
+      .any(|t| t.role == DashboardRole::Admin && t.expires_at.is_none())
 }
 
 /// 稳定客户端身份格式：1..=64 字节，仅 `[A-Za-z0-9._-]`，首字符为字母或数字。
@@ -1742,6 +1763,7 @@ impl RotationConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
+  pub dashboard: crate::governance::DashboardConfig,
   pub bind: String,
   /// 可选独立监听地址；缺省使用 `bind`（控制面/HTTP/HTTPS）或 `0.0.0.0`（TCP/UDP 隧道）。
   pub control_bind: Option<String>,
@@ -1821,6 +1843,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
   fn default() -> Self {
     Self {
+      dashboard: Default::default(),
       bind: "0.0.0.0".into(),
       control_bind: None,
       http_bind: None,
@@ -2049,7 +2072,18 @@ impl ServerConfig {
       self.data_mux_connections,
       self.data_mux_streams,
     )?;
+    self
+      .dashboard
+      .validate()
+      .map_err(IntraxError::InvalidData)?;
     validate_dashboard_tokens(&self.dashboard_tokens)?;
+    if self.dashboard.oidc.enabled
+      && !has_admin_token(self.dashboard_token.as_deref(), &self.dashboard_tokens)
+    {
+      return Err(IntraxError::InvalidData(
+        "dashboard OIDC requires a recovery admin token".into(),
+      ));
+    }
     if self.audit_max_files == 0 || self.audit_max_files > 100 {
       return Err(IntraxError::InvalidData(
         "server: audit_max_files must be 1..=100".into(),
@@ -3029,6 +3063,15 @@ impl ClientConfig {
 
   pub fn validate(&self) -> Result<(), IntraxError> {
     validate_dashboard_tokens(&self.dashboard_tokens)?;
+    if self
+      .dashboard_tokens
+      .iter()
+      .any(|t| t.role == DashboardRole::Operator || t.scope.is_some() || t.expires_at.is_some())
+    {
+      return Err(IntraxError::InvalidData(
+        "service-scoped dashboard tokens are server-only".into(),
+      ));
+    }
     self.alerts.validate()?;
     self.telemetry.validate()?;
     validate_data_mux(

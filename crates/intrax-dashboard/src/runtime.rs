@@ -25,6 +25,8 @@ pub fn auth_token_specs(cfg: &ServerConfig) -> Vec<TokenSpec> {
   let mut out = Vec::new();
   if let Some(t) = cfg.dashboard_token.as_deref().filter(|t| !t.is_empty()) {
     out.push(TokenSpec {
+      scope: None,
+      expires_at: None,
       name: "admin".into(),
       role: AuthRole::Admin,
       token: t.to_string(),
@@ -32,9 +34,12 @@ pub fn auth_token_specs(cfg: &ServerConfig) -> Vec<TokenSpec> {
   }
   for t in &cfg.dashboard_tokens {
     out.push(TokenSpec {
+      scope: t.scope.clone(),
+      expires_at: t.expires_at,
       name: t.name.clone(),
       role: match t.role {
         DashboardRole::Viewer => AuthRole::Viewer,
+        DashboardRole::Operator => AuthRole::Operator,
         DashboardRole::Admin => AuthRole::Admin,
       },
       token: t.token.clone(),
@@ -67,6 +72,7 @@ pub struct TlsReload {
 }
 
 pub struct RuntimeConfig {
+  management: Mutex<Option<Arc<crate::management_auth::ManagementAuth>>>,
   path: PathBuf,
   config: Arc<Mutex<ServerConfig>>,
   limiter: Arc<Limiter>,
@@ -92,6 +98,7 @@ impl RuntimeConfig {
     metrics: Arc<RuntimeMetrics>,
   ) -> Self {
     Self {
+      management: Mutex::new(None),
       path: path.into(),
       config: Arc::new(Mutex::new(initial)),
       limiter,
@@ -106,6 +113,10 @@ impl RuntimeConfig {
       ledger_flush: Arc::new(RwLock::new(None)),
       tokio_handle: tokio::runtime::Handle::try_current().ok(),
     }
+  }
+
+  pub(crate) fn set_management_auth(&self, auth: Arc<crate::management_auth::ManagementAuth>) {
+    *self.management.lock().unwrap_or_else(|e| e.into_inner()) = Some(auth);
   }
 
   pub fn set_server_core(&self, core: ServerCore) {
@@ -210,6 +221,19 @@ impl RuntimeConfig {
   fn reload_inner(&self) -> Result<ReloadReport, String> {
     let text = std::fs::read_to_string(&self.path).map_err(|e| format!("read config: {e}"))?;
     let (new, _transport) = parse_server_toml(&text)?;
+    if self
+      .management
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .as_ref()
+      .and_then(|manager| manager.tokens())
+      .is_some_and(|tokens| !tokens.list().is_empty())
+      && !auth_token_specs(&new)
+        .iter()
+        .any(|t| t.role == AuthRole::Admin && t.scope.is_none() && t.expires_at.is_none())
+    {
+      return Err("dashboard token registry requires a recovery admin token".into());
+    }
     let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
     let mut report = ReloadReport::default();
 
@@ -320,6 +344,18 @@ impl RuntimeConfig {
       self.limiter.apply_limits(new.limits.clone());
       stored.limits = new.limits.clone();
       report.changed.push("limits".into());
+    }
+    if new.dashboard != stored.dashboard {
+      if let Some(manager) = self
+        .management
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+      {
+        manager.configure(new.dashboard.clone(), &self.auth);
+      }
+      stored.dashboard = new.dashboard.clone();
+      report.changed.push("dashboard".into());
     }
     if new.dashboard_token != stored.dashboard_token
       || new.dashboard_tokens != stored.dashboard_tokens
@@ -759,6 +795,8 @@ mod tests {
     assert_eq!(certs_handle.read().unwrap().len(), 2);
     let _ = DashboardRole::Admin;
     let _ = DashboardTokenConfig {
+      scope: None,
+      expires_at: None,
       name: "x".into(),
       role: DashboardRole::Admin,
       token: "t".into(),

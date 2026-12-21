@@ -154,7 +154,7 @@ describe("Services page", () => {
     const first = render(<Services />);
     expect(await screen.findByText("PVE 面板")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "新增服务" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "导出 JSON" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "导出 JSON" })).toBeEnabled();
     for (const button of screen.getAllByRole("button", { name: "删除" })) {
       expect(button).toBeDisabled();
     }
@@ -211,6 +211,53 @@ describe("Services page", () => {
     expect(await screen.findByText("服务目录已导出")).toBeInTheDocument();
     expect(clickSpy).toHaveBeenCalled();
     expect(createUrl).toHaveBeenCalled();
+    unmount();
+  });
+  it("lets a scoped operator recheck health without reading global clients", async () => {
+    useAppStore.setState({
+      role: "server",
+      principal: {
+        name: "operator",
+        role: "operator",
+        scope: { services: ["pve"], clients: ["pve-gw"], domains: ["apps.example.com"], ports: [] },
+      },
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === "/api/v1/services")
+        return jsonResponse({
+          revision: 5,
+          services: [
+            {
+              ...HTTP_SERVICE,
+              group: null,
+              health: { path: "/health", interval_secs: 30, timeout_secs: 3 },
+              health_status: {
+                state: "unhealthy",
+                checking: false,
+                checked_at: 1800000000,
+                latency_ms: 3,
+                http_status: 503,
+                reason: "http_status",
+              },
+            },
+          ],
+        });
+      return jsonResponse({ state: "healthy" });
+    });
+    const { unmount } = render(<Services />);
+    expect(await screen.findByText(/上游异常/)).toBeInTheDocument();
+    expect(screen.getByLabelText("导入 JSON")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "立即检查" }));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) => url === "/api/v1/services/pve/check" && init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    expect(
+      fetchMock.mock.calls.some(([url]) => url === "/api/v1/clients" || url === "/api/v1/sessions"),
+    ).toBe(false);
     unmount();
   });
 });

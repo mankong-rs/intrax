@@ -74,6 +74,7 @@ async fn http_exchange(port: u16, host: &str) -> String {
 struct Backend {
   addr: SocketAddr,
   requests: Arc<AtomicU64>,
+  status: Arc<AtomicU64>,
 }
 
 async fn spawn_backend() -> Backend {
@@ -81,12 +82,15 @@ async fn spawn_backend() -> Backend {
   let addr = listener.local_addr().unwrap();
   let requests = Arc::new(AtomicU64::new(0));
   let counter = requests.clone();
+  let status = Arc::new(AtomicU64::new(200));
+  let response_status = status.clone();
   tokio::spawn(async move {
     loop {
       let Ok((mut s, _)) = listener.accept().await else {
         break;
       };
       let counter = counter.clone();
+      let response_status = response_status.clone();
       tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let mut head = Vec::new();
@@ -104,16 +108,31 @@ async fn spawn_backend() -> Backend {
         }
         counter.fetch_add(1, Ordering::Relaxed);
         let _ = s
-          .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+          .write_all(
+            format!(
+              "HTTP/1.1 {} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+              response_status.load(Ordering::Relaxed)
+            )
+            .as_bytes(),
+          )
           .await;
       });
     }
   });
-  Backend { addr, requests }
+  Backend {
+    addr,
+    requests,
+    status,
+  }
 }
 
 fn service(id: &str, client_id: &str, domain: &str, port: u16) -> ManagedService {
   ManagedService {
+    health: Some(intrax_control::service_health::ServiceHealthConfig {
+      path: Some("/health".into()),
+      interval_secs: 0,
+      timeout_secs: 3,
+    }),
     id: id.into(),
     name: id.into(),
     client_id: client_id.into(),
@@ -226,6 +245,17 @@ async fn managed_http_service_lifecycle_push_acl_delete_and_reconnect() {
     "service access rule should be merged into server core"
   );
 
+  backend1.status.store(503, Ordering::Relaxed);
+  let health = core.check_service_health("web").await.unwrap();
+  assert_eq!(health.state, "unhealthy");
+  assert_eq!(health.http_status, Some(503));
+  assert_eq!(health.reason, Some("http_status"));
+  assert_eq!(
+    core.check_service_health("web").await.unwrap_err(),
+    "rate_limited"
+  );
+  backend1.status.store(200, Ordering::Relaxed);
+
   // Update: switch backend and restrict source; pushed remote config should recreate/update the tunnel.
   let mut updated = catalog.get("web").unwrap();
   updated.local_port = backend2.addr.port();
@@ -244,6 +274,14 @@ async fn managed_http_service_lifecycle_push_acl_delete_and_reconnect() {
   }
   assert!(denied, "ACL from managed service was not enforced");
   assert_eq!(backend2.requests.load(Ordering::Relaxed), 0);
+
+  wait_until("updated health result", || async {
+    catalog.last_result("gw").is_some_and(|r| r.revision == 2)
+  })
+  .await;
+  let health = core.check_service_health("web").await.unwrap();
+  assert_eq!(health.state, "healthy");
+  assert_eq!(health.http_status, Some(200));
 
   let mut updated = catalog.get("web").unwrap();
   updated.allow_cidrs = vec!["127.0.0.1/32".into()];

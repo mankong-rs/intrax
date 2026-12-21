@@ -730,6 +730,27 @@ impl OidcService {
     next: Option<&str>,
     now: u64,
   ) -> Result<String, OidcError> {
+    self
+      .begin_login_with_callback(tunnel, (scheme, host_header, OIDC_CALLBACK_PATH), next, now)
+      .await
+  }
+
+  pub async fn begin_login_with_callback(
+    &self,
+    tunnel: &str,
+    redirect: (&str, &str, &str),
+    next: Option<&str>,
+    now: u64,
+  ) -> Result<String, OidcError> {
+    let (scheme, host_header, callback_path) = redirect;
+    if !callback_path.starts_with('/')
+      || callback_path.starts_with("//")
+      || callback_path.bytes().any(|b| {
+        b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'?' | b'#' | b'\\')
+      })
+    {
+      return Err(OidcError::BadRequest("invalid_callback"));
+    }
     if !self.enabled() {
       return Err(OidcError::Disabled);
     }
@@ -763,7 +784,7 @@ impl OidcService {
     let verifier = random_token(64).map_err(|_| OidcError::Capacity)?;
     let challenge = sha256_b64(verifier.as_bytes());
     let redirect_uri = format!(
-      "{scheme}://{redirect_host}{}{OIDC_CALLBACK_PATH}",
+      "{scheme}://{redirect_host}{}{callback_path}",
       tunnel_prefix.as_deref().unwrap_or("")
     );
     self.insert_pending(
@@ -1047,6 +1068,16 @@ impl OidcService {
       st.sessions.remove(session_id);
     }
     valid
+  }
+
+  pub fn session_expires_at(&self, session_id: &str) -> Option<u64> {
+    self
+      .state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .sessions
+      .get(session_id)
+      .map(|s| s.expires_at)
   }
 
   pub fn validate_session(&self, session_id: &str, now: u64) -> bool {

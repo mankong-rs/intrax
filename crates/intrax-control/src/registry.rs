@@ -9,6 +9,7 @@ pub const DEFAULT_REGISTRY_MAX_MEMBERS: u32 = 64;
 
 #[derive(Debug, Clone)]
 pub struct TunnelState {
+  pub instance: std::sync::Arc<()>,
   pub key: TunnelKey,
   pub spec: TunnelSpec,
   pub owner: String,
@@ -142,6 +143,7 @@ impl TunnelRegistry {
         }
         self.ports.insert((tt, port));
         let state = TunnelState {
+          instance: std::sync::Arc::new(()),
           key: key.clone(),
           spec: spec.clone(),
           owner: owner.into(),
@@ -182,6 +184,7 @@ impl TunnelRegistry {
           );
         }
         let state = TunnelState {
+          instance: std::sync::Arc::new(()),
           key: key.clone(),
           spec: spec.clone(),
           owner: owner.into(),
@@ -291,6 +294,7 @@ impl TunnelRegistry {
       )));
     }
     let state = TunnelState {
+      instance: std::sync::Arc::new(()),
       key: existing.key.clone(),
       spec: spec.clone(),
       owner: owner.into(),

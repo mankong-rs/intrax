@@ -6,6 +6,7 @@ pub mod codec;
 pub mod config;
 pub mod error;
 pub mod frame;
+pub mod governance;
 pub mod msg;
 pub mod mux;
 pub mod tags;

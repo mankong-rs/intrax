@@ -887,6 +887,7 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
   let service_from_flags =
     |base: Option<ManagedService>| -> Result<ManagedService, Box<dyn std::error::Error>> {
       let mut svc = base.unwrap_or(ManagedService {
+        health: None,
         id: String::new(),
         name: String::new(),
         client_id: String::new(),

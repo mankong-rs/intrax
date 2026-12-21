@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request};
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::Embed;
 
 /// 鉴权失败回调（用于审计/指标埋点，收到请求 path）。
+pub type ExternalAuthHook = Arc<dyn Fn(&HeaderMap, &Method) -> Option<Principal> + Send + Sync>;
+
 pub type AuthFailureHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 面板鉴权失败限速：窗口内连续失败达到阈值后临时封禁来源 IP。
@@ -33,6 +35,7 @@ struct FailureState {
 #[serde(rename_all = "lowercase")]
 pub enum AuthRole {
   Viewer,
+  Operator,
   Admin,
 }
 
@@ -40,6 +43,7 @@ impl AuthRole {
   pub fn parse(s: &str) -> Option<Self> {
     match s {
       "viewer" => Some(Self::Viewer),
+      "operator" => Some(Self::Operator),
       "admin" => Some(Self::Admin),
       _ => None,
     }
@@ -48,6 +52,7 @@ impl AuthRole {
   pub fn as_str(self) -> &'static str {
     match self {
       Self::Viewer => "viewer",
+      Self::Operator => "operator",
       Self::Admin => "admin",
     }
   }
@@ -59,13 +64,70 @@ impl AuthRole {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Principal {
+  pub scope: Option<intrax_core::governance::ServiceScope>,
+  pub expires_at: Option<u64>,
+  pub csrf_token: Option<String>,
   pub name: String,
   pub role: AuthRole,
 }
 
+fn unix_time() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_secs()
+}
+
 impl Principal {
+  pub fn expired(&self) -> bool {
+    self.expires_at.is_some_and(|at| at <= unix_time())
+  }
+
+  pub fn can_read_service(&self, id: &str) -> bool {
+    self.scope.as_ref().is_none_or(|s| s.contains(id))
+  }
+
+  pub fn can_write_service(&self, id: &str) -> bool {
+    matches!(self.role, AuthRole::Admin | AuthRole::Operator) && self.can_read_service(id)
+  }
+
+  /// Scoped identities have no access to global or streaming resources.
+  pub fn permits_request(&self, method: &Method, path: &str) -> bool {
+    if self.role == AuthRole::Operator && self.scope.is_none() {
+      return false;
+    }
+    let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if self.scope.is_some() {
+      let service_route = path == "/api/v1/services"
+        || path == "/api/v1/services/export"
+        || path.strip_prefix("/api/v1/services/").is_some_and(|tail| {
+          let mut parts = tail.split('/');
+          let id = parts.next().unwrap_or("");
+          let action = parts.next();
+          intrax_core::msg::valid_remote_service_id(id)
+            && parts.next().is_none()
+            && (action.is_none() || matches!(action, Some("check" | "retry")))
+        });
+      let identity_route = matches!(path, "/api/v1/meta" | "/api/v1/auth" | "/api/v1/auth/me");
+      if !service_route && !(identity_route && read) {
+        return false;
+      }
+      // Full replacement could delete out-of-scope objects. Use individual CRUD.
+      if path == "/api/v1/services/import" {
+        return false;
+      }
+    }
+    read
+      || self.role.can_write()
+      || (self.role == AuthRole::Operator
+        && (path == "/api/v1/services" || path.starts_with("/api/v1/services/")))
+  }
+
   pub fn anonymous_admin() -> Self {
     Self {
+      scope: None,
+      expires_at: None,
+      csrf_token: None,
       name: "anonymous".into(),
       role: AuthRole::Admin,
     }
@@ -74,6 +136,8 @@ impl Principal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenSpec {
+  pub scope: Option<intrax_core::governance::ServiceScope>,
+  pub expires_at: Option<u64>,
   pub name: String,
   pub role: AuthRole,
   pub token: String,
@@ -83,6 +147,7 @@ pub struct TokenSpec {
 #[derive(Clone)]
 pub struct AuthState {
   tokens: Arc<RwLock<Vec<TokenSpec>>>,
+  external: Arc<RwLock<Option<ExternalAuthHook>>>,
   epoch: Arc<tokio::sync::watch::Sender<u64>>,
   on_failure: Option<AuthFailureHook>,
   throttle: Arc<Mutex<HashMap<IpAddr, FailureState>>>,
@@ -95,6 +160,8 @@ impl AuthState {
       .filter(|t| !t.is_empty())
       .map(|t| {
         vec![TokenSpec {
+          scope: None,
+          expires_at: None,
           name: "admin".into(),
           role: AuthRole::Admin,
           token: t,
@@ -103,6 +170,7 @@ impl AuthState {
       .unwrap_or_default();
     Self {
       tokens: Arc::new(RwLock::new(tokens)),
+      external: Arc::new(RwLock::new(None)),
       epoch: Arc::new(epoch),
       on_failure: None,
       throttle: Arc::new(Mutex::new(HashMap::new())),
@@ -113,6 +181,7 @@ impl AuthState {
     let (epoch, _) = tokio::sync::watch::channel(0u64);
     Self {
       tokens: Arc::new(RwLock::new(tokens)),
+      external: Arc::new(RwLock::new(None)),
       epoch: Arc::new(epoch),
       on_failure: None,
       throttle: Arc::new(Mutex::new(HashMap::new())),
@@ -133,12 +202,38 @@ impl AuthState {
       .map(|t| t.token.clone())
   }
 
-  pub fn is_required(&self) -> bool {
-    !self
-      .tokens
+  pub fn has_external(&self) -> bool {
+    self
+      .external
       .read()
       .unwrap_or_else(|e| e.into_inner())
-      .is_empty()
+      .is_some()
+  }
+
+  pub fn is_required(&self) -> bool {
+    self
+      .external
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .is_some()
+      || !self
+        .tokens
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+  }
+
+  pub fn invalidate_connections(&self) {
+    self
+      .epoch
+      .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+  }
+
+  pub fn set_external(&self, hook: Option<ExternalAuthHook>) {
+    *self.external.write().unwrap_or_else(|e| e.into_inner()) = hook;
+    self
+      .epoch
+      .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
   }
 
   pub fn set_tokens(&self, tokens: Vec<TokenSpec>) {
@@ -148,8 +243,9 @@ impl AuthState {
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .clear();
-    let next = *self.epoch.borrow() + 1;
-    self.epoch.send_replace(next);
+    self
+      .epoch
+      .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
   }
 
   pub fn set_token(&self, token: Option<String>) {
@@ -157,6 +253,8 @@ impl AuthState {
       .filter(|t| !t.is_empty())
       .map(|t| {
         vec![TokenSpec {
+          scope: None,
+          expires_at: None,
           name: "admin".into(),
           role: AuthRole::Admin,
           token: t,
@@ -170,10 +268,16 @@ impl AuthState {
     let tokens = self.tokens.read().unwrap_or_else(|e| e.into_inner());
     let mut found = None;
     for t in tokens.iter() {
+      if t.expires_at.is_some_and(|at| at <= unix_time()) {
+        continue;
+      }
       if token_ok(header, query, &t.token) && found.is_none() {
         found = Some(Principal {
           name: t.name.clone(),
           role: t.role,
+          csrf_token: None,
+          scope: t.scope.clone(),
+          expires_at: t.expires_at,
         });
       }
     }
@@ -199,6 +303,9 @@ impl AuthState {
       .map(|t| Principal {
         name: t.name.clone(),
         role: t.role,
+        csrf_token: None,
+        scope: t.scope.clone(),
+        expires_at: t.expires_at,
       })
       .collect()
   }
@@ -413,18 +520,54 @@ where
         let query = Query::<AuthQuery>::try_from_uri(req.uri())
           .ok()
           .and_then(|q| q.0.token);
-        if let Some(principal) = auth.authenticate(header, query.as_deref()) {
+        let principal = auth.authenticate(header, query.as_deref()).or_else(|| {
+          let mut headers = req.headers().clone();
+          if header.is_none()
+            && let Some(token) = &query
+          {
+            let value = format!("Bearer {token}").parse().ok()?;
+            headers.insert(header::AUTHORIZATION, value);
+          }
+          auth
+            .external
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|hook| hook(&headers, req.method()))
+        });
+        if let Some(principal) = principal {
           auth.record_success(ip);
           req.extensions_mut().insert(principal.clone());
-          let read_only = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-          if !read_only && !principal.role.can_write() {
-            return (
-              StatusCode::FORBIDDEN,
-              "forbidden: admin role required for write operations",
-            )
-              .into_response();
+          if !principal.permits_request(req.method(), &path) {
+            return (StatusCode::FORBIDDEN, "forbidden: insufficient permissions").into_response();
           }
-          next.run(req).await
+          let expected_epoch = auth.epoch();
+          let mut response = next.run(req).await;
+          response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+          if path == "/api/v1/inspector/stream" {
+            use futures_util::StreamExt;
+            let mut epoch = auth.subscribe_epoch();
+            let expires_at = principal.expires_at;
+            let stop = async move {
+              if *epoch.borrow() != expected_epoch {
+                return;
+              }
+              let delay = expires_at.map(|at| Duration::from_secs(at.saturating_sub(unix_time())));
+              if let Some(delay) = delay {
+                tokio::select! { _ = epoch.changed() => {}, _ = tokio::time::sleep(delay) => {} }
+              } else {
+                let _ = epoch.changed().await;
+              }
+            };
+            let (parts, body) = response.into_parts();
+            response = Response::from_parts(
+              parts,
+              Body::from_stream(body.into_data_stream().take_until(stop)),
+            );
+          }
+          response
         } else {
           auth.record_failure(ip);
           auth.report_failure(&path);
@@ -469,6 +612,111 @@ mod tests {
         expected
       );
     }
+  }
+
+  #[tokio::test]
+  async fn scoped_operator_and_expiration_guard_every_route() {
+    use tower::ServiceExt;
+    let scope = intrax_core::governance::ServiceScope {
+      services: vec!["web".into()],
+      ..Default::default()
+    };
+    let app = with_auth(
+      Router::new()
+        .route(
+          "/api/v1/services",
+          get(|| async { "ok" }).post(|| async { "ok" }),
+        )
+        .route(
+          "/api/v1/services/import",
+          axum::routing::post(|| async { "ok" }),
+        )
+        .route("/metrics", get(|| async { "secret" }))
+        .route("/ws", get(|| async { "secret" })),
+      AuthState::with_tokens(vec![
+        TokenSpec {
+          name: "operator".into(),
+          role: AuthRole::Operator,
+          token: "valid".into(),
+          scope: Some(scope.clone()),
+          expires_at: None,
+        },
+        TokenSpec {
+          name: "expired".into(),
+          role: AuthRole::Admin,
+          token: "expired".into(),
+          scope: None,
+          expires_at: Some(1),
+        },
+        TokenSpec {
+          name: "viewer".into(),
+          role: AuthRole::Viewer,
+          token: "viewer".into(),
+          scope: Some(scope),
+          expires_at: None,
+        },
+      ]),
+    );
+    for (method, path, token, expected) in [
+      ("GET", "/api/v1/services", "valid", 200),
+      ("POST", "/api/v1/services", "valid", 200),
+      ("POST", "/api/v1/services/import", "valid", 403),
+      ("GET", "/metrics", "valid", 403),
+      ("GET", "/ws", "valid", 403),
+      ("GET", "/api/v1/services", "expired", 401),
+      ("POST", "/api/v1/services", "viewer", 403),
+    ] {
+      let response = app
+        .clone()
+        .oneshot(
+          axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      assert_eq!(response.status().as_u16(), expected, "{method} {path}");
+    }
+  }
+
+  #[tokio::test]
+  async fn credential_rotation_closes_an_existing_inspector_stream() {
+    use tower::ServiceExt;
+    let auth = AuthState::new(Some("old".into()));
+    let app = with_auth(
+      Router::new().route(
+        "/api/v1/inspector/stream",
+        get(|| async {
+          Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+          >())
+        }),
+      ),
+      auth.clone(),
+    );
+    let response = app
+      .oneshot(
+        axum::http::Request::builder()
+          .uri("/api/v1/inspector/stream")
+          .header(header::AUTHORIZATION, "Bearer old")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    auth.set_token(Some("new".into()));
+    let body = tokio::time::timeout(
+      Duration::from_secs(1),
+      axum::body::to_bytes(response.into_body(), 1024),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(body.is_empty());
   }
 
   #[test]
@@ -678,11 +926,15 @@ mod tests {
 
     let auth = AuthState::with_tokens(vec![
       TokenSpec {
+        scope: None,
+        expires_at: None,
         name: "viewer1".into(),
         role: AuthRole::Viewer,
         token: "v".into(),
       },
       TokenSpec {
+        scope: None,
+        expires_at: None,
         name: "admin1".into(),
         role: AuthRole::Admin,
         token: "a".into(),

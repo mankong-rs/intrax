@@ -1,3 +1,5 @@
+import { ManagementTokens } from "@/components/management-tokens";
+import { authHeaders } from "@/lib/api";
 import { useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +14,7 @@ import { useAppStore } from "@/store/app";
 export function Settings() {
   const role = useAppStore((s) => s.role);
   const meta = useAppStore((s) => s.meta);
+  const isOidcSession = useAppStore((s) => !!s.principal?.csrf_token);
   const canWrite = useAppStore((s) => (s.principal?.role ?? "admin") === "admin");
   const [token, setToken] = useState(localStorage.getItem("intrax_token") ?? "");
   const [saved, setSaved] = useState(false);
@@ -38,6 +41,24 @@ export function Settings() {
 
   return (
     <div className="flex flex-col gap-4">
+      {role === "server" && canWrite ? <ManagementTokens /> : null}
+      {isOidcSession ? (
+        <Button
+          variant="outline"
+          onClick={async () => {
+            const response = await fetch("/auth/oidc/logout", {
+              method: "POST",
+              headers: authHeaders(),
+            });
+            if (response.ok) {
+              localStorage.removeItem("intrax_token");
+              window.location.assign("/");
+            }
+          }}
+        >
+          {t("auth.logout")}
+        </Button>
+      ) : null}
       <Card>
         <CardHeader>
           <CardTitle>{t("settings.versionTitle")}</CardTitle>

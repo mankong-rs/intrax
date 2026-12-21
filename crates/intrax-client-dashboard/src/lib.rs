@@ -233,6 +233,8 @@ pub fn auth_tokens_from_config(cfg: &intrax_core::ClientConfig) -> Vec<TokenSpec
   let mut out = Vec::new();
   if let Some(t) = cfg.dashboard_token.as_deref().filter(|t| !t.is_empty()) {
     out.push(TokenSpec {
+      scope: None,
+      expires_at: None,
       name: "admin".into(),
       role: AuthRole::Admin,
       token: t.to_string(),
@@ -240,9 +242,12 @@ pub fn auth_tokens_from_config(cfg: &intrax_core::ClientConfig) -> Vec<TokenSpec
   }
   for t in &cfg.dashboard_tokens {
     out.push(TokenSpec {
+      scope: t.scope.clone(),
+      expires_at: t.expires_at,
       name: t.name.clone(),
       role: match t.role {
         DashboardRole::Viewer => AuthRole::Viewer,
+        DashboardRole::Operator => AuthRole::Operator,
         DashboardRole::Admin => AuthRole::Admin,
       },
       token: t.token.clone(),

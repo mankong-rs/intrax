@@ -1120,6 +1120,7 @@ version = "0.17.1"
 dependencies = [
  "criterion",
  "proptest",
+ "serde",
 ]
 
 [[package]]
@@ -1134,6 +1135,7 @@ dependencies = [
  "intrax-io",
  "intrax-metrics",
  "quinn",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -1147,7 +1149,9 @@ name = "intrax-dashboard-web"
 version = "0.17.1"
 dependencies = [
  "axum",
+ "futures-util",
  "http-body-util",
+ "intrax-core",
  "mime_guess",
  "rust-embed",
  "serde",

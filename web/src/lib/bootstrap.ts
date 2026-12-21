@@ -7,11 +7,10 @@ export async function bootstrapApp(): Promise<boolean> {
   try {
     const meta = await fetchMeta();
     useAppStore.getState().setMeta(meta);
-    fetchAuth()
-      .then((principal) => useAppStore.getState().setPrincipal(principal))
-      .catch(() => useAppStore.getState().setPrincipal(null));
+    const principal = await fetchAuth();
+    useAppStore.getState().setPrincipal(principal);
     // 实时 WS 只服务服务端角色；客户端页面走 REST 轮询。
-    if (meta.role === "server") connectLive();
+    if (meta.role === "server" && !principal.scope) connectLive();
     return true;
   } catch {
     // 无法确定角色：明确提示，不误判为 server。

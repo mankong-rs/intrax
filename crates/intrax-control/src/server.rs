@@ -1,3 +1,7 @@
+#[path = "service_health_server.rs"]
+mod service_health_server;
+use service_health_server::ProbePendingGuard;
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -881,6 +885,11 @@ impl ServerCore {
         tx,
       },
     );
+    let _cleanup = ProbePendingGuard {
+      pending: self.pending.clone(),
+      stream_id: sid,
+      outbound: outbound.clone(),
+    };
     let _ = outbound.send(Message::OpenFlow(OpenFlow {
       stream_id: sid,
       tunnel_key: key.clone(),
@@ -3110,7 +3119,12 @@ impl ServerCore {
                   && let Some(services) = self.services.as_ref()
                 {
                   let rejected_count = result.rejected.len();
-                  services.record_result(cid, &result);
+                  {
+                    let index = self.client_index.lock().await;
+                    if index.get(cid).is_some_and(|current| current == &owner) {
+                      services.record_session_result(cid, Some(&owner), &result);
+                    }
+                  }
                   self.audit(
                     "service.config.result",
                     actor.clone(),
@@ -3757,7 +3771,7 @@ impl Server {
         crate::https::https_router(port, bind, core).await;
       });
     }
-    if self.core.lb.health_interval_secs > 0 {
+    if self.core.lb.health_interval_secs > 0 || self.core.services.is_some() {
       let core = self.core.clone();
       let mut sr = shutdown_rx.clone();
       tokio::spawn(async move {
@@ -3765,7 +3779,7 @@ impl Server {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
           tokio::select! {
-            _ = tick.tick() => core.health_tick().await,
+            _ = tick.tick() => { core.health_tick().await; core.managed_health_tick().await; },
             changed = sr.changed() => {
               if changed.is_err() || *sr.borrow() {
                 break;

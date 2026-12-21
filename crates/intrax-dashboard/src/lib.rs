@@ -1,5 +1,6 @@
 //! intrax-dashboard：axum 服务——/metrics、/api/v1/*、/ws 实时推送、内嵌 SPA。
 
+mod management_auth;
 pub mod runtime;
 
 use std::collections::VecDeque;
@@ -61,6 +62,7 @@ const WS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct AppState {
+  management: Arc<management_auth::ManagementAuth>,
   registry: Arc<MetricsRegistry>,
   history: Arc<Mutex<VecDeque<HistoryPoint>>>,
   ledger: Option<Arc<Ledger>>,
@@ -130,7 +132,30 @@ pub async fn serve(
   let sampler: SystemSampler = tokio::task::spawn_blocking(SystemSampler::new)
     .await
     .unwrap_or_default();
+  let management = management_auth::ManagementAuth::new(ctx.config.dashboard.clone());
+  if let Some(path) = &ctx.config_path {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tokens =
+      intrax_control::dashboard_tokens::DashboardTokens::open(parent.join("dashboard-tokens.json"))
+        .map_err(std::io::Error::other)?;
+    if !tokens.list().is_empty()
+      && !auth
+        .principal_list()
+        .iter()
+        .any(|p| p.role == AuthRole::Admin && p.scope.is_none() && p.expires_at.is_none())
+    {
+      return Err(std::io::Error::other(
+        "dashboard token registry requires a recovery admin token",
+      ));
+    }
+    management.set_tokens(Arc::new(tokens));
+  }
+  management.install(&auth);
+  if let Some(runtime) = &ctx.runtime {
+    runtime.set_management_auth(management.clone());
+  }
   let state = AppState {
+    management,
     registry: ctx.registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
     ledger: ctx.ledger,
@@ -189,6 +214,10 @@ pub async fn serve(
 
   let app = with_assets(
     Router::new()
+      .route("/auth/oidc/info", get(management_info))
+      .route("/auth/oidc/login", get(management_login))
+      .route("/auth/oidc/callback", get(management_callback))
+      .route("/auth/oidc/logout", axum::routing::post(management_logout))
       .route("/metrics", get(metrics_handler))
       .route("/api/v1/snapshot", get(snapshot_handler))
       .route("/api/v1/system", get(system_handler))
@@ -198,6 +227,10 @@ pub async fn serve(
       .route(
         "/api/v1/services",
         get(services_list_handler).post(create_service_handler),
+      )
+      .route(
+        "/api/v1/services/{id}/check",
+        axum::routing::post(service_check_handler),
       )
       .route("/api/v1/services/export", get(services_export_handler))
       .route(
@@ -216,6 +249,15 @@ pub async fn serve(
       )
       .route("/api/v1/meta", get(meta_handler))
       .route("/api/v1/auth", get(auth_handler))
+      .route("/api/v1/auth/me", get(auth_handler))
+      .route(
+        "/api/v1/auth/tokens",
+        get(management_tokens_list).post(management_tokens_create),
+      )
+      .route(
+        "/api/v1/auth/tokens/{id}/revoke",
+        axum::routing::post(management_tokens_revoke),
+      )
       .route("/healthz", get(|| async { StatusCode::OK }))
       .route("/readyz", get(readyz_handler))
       .route("/api/v1/audit", get(audit_handler))
@@ -285,6 +327,267 @@ pub async fn serve(
   .await
 }
 
+async fn management_tokens_list(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
+  if principal.role != AuthRole::Admin || principal.scope.is_some() {
+    return StatusCode::FORBIDDEN.into_response();
+  }
+  match state.management.tokens() {
+    Some(tokens) => Json(tokens.list()).into_response(),
+    None => StatusCode::NOT_IMPLEMENTED.into_response(),
+  }
+}
+
+async fn management_tokens_create(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Extension(auth): Extension<AuthState>,
+  Json(input): Json<intrax_control::dashboard_tokens::NewDashboardToken>,
+) -> Response {
+  if principal.role != AuthRole::Admin || principal.scope.is_some() {
+    return StatusCode::FORBIDDEN.into_response();
+  }
+  if !auth
+    .principal_list()
+    .iter()
+    .any(|p| p.role == AuthRole::Admin && p.scope.is_none() && p.expires_at.is_none())
+  {
+    return (
+      StatusCode::CONFLICT,
+      "configure a recovery admin token first",
+    )
+      .into_response();
+  }
+  let Some(tokens) = state.management.tokens() else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match tokens.create(input, now_ts()) {
+    Ok((view, token)) => {
+      if !auth.has_external() {
+        state.management.install(&auth);
+      }
+      service_audit(
+        &state,
+        &principal,
+        "dashboard.token.create",
+        format!("dashboard-token:{}", view.id),
+        serde_json::json!({"role": view.role, "expires_at": view.expires_at}),
+      );
+      (
+        StatusCode::CREATED,
+        Json(serde_json::json!({"record": view, "token": token})),
+      )
+        .into_response()
+    }
+    Err(_) => (
+      StatusCode::BAD_REQUEST,
+      "token creation failed; check name, role, scope, expiry and storage",
+    )
+      .into_response(),
+  }
+}
+
+async fn management_tokens_revoke(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Extension(auth): Extension<AuthState>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  if principal.role != AuthRole::Admin || principal.scope.is_some() {
+    return StatusCode::FORBIDDEN.into_response();
+  }
+  let Some(tokens) = state.management.tokens() else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match tokens.revoke(&id) {
+    Ok(()) => {
+      auth.invalidate_connections();
+      service_audit(
+        &state,
+        &principal,
+        "dashboard.token.revoke",
+        format!("dashboard-token:{id}"),
+        serde_json::json!({}),
+      );
+      StatusCode::NO_CONTENT.into_response()
+    }
+    Err(_) => StatusCode::BAD_REQUEST.into_response(),
+  }
+}
+
+async fn management_info(State(state): State<AppState>) -> Response {
+  Json(serde_json::json!({"enabled": state.management.snapshot().0.oidc.enabled})).into_response()
+}
+
+async fn management_login(State(state): State<AppState>) -> Response {
+  let (cfg, oidc) = state.management.snapshot();
+  if !cfg.oidc.enabled {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let (scheme, host) = cfg.public_url.split_once("://").unwrap_or(("", ""));
+  match oidc
+    .begin_login_with_callback(
+      "management",
+      (scheme, host, management_auth::CALLBACK),
+      Some("/"),
+      now_ts(),
+    )
+    .await
+  {
+    Ok(url) => {
+      let query = url.split_once('?').map(|(_, q)| q);
+      let values = intrax_control::oidc::parse_query_map(query);
+      let Some(state_token) = values.get("state") else {
+        return StatusCode::BAD_GATEWAY.into_response();
+      };
+      (
+        StatusCode::SEE_OTHER,
+        [
+          (header::LOCATION, url.clone()),
+          (
+            header::SET_COOKIE,
+            state
+              .management
+              .cookie_header(management_auth::STATE_COOKIE, state_token, 300),
+          ),
+          (header::CACHE_CONTROL, "no-store".into()),
+        ],
+      )
+        .into_response()
+    }
+    Err(e) => (
+      StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::BAD_GATEWAY),
+      e.reason_label(),
+    )
+      .into_response(),
+  }
+}
+
+async fn management_callback(
+  State(state): State<AppState>,
+  Extension(auth): Extension<AuthState>,
+  axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+  headers: HeaderMap,
+  peer: Option<Extension<axum::extract::ConnectInfo<SocketAddr>>>,
+) -> Response {
+  let values = intrax_control::oidc::parse_query_map(uri.query());
+  let valid = management_auth::cookie(&headers, management_auth::STATE_COOKIE)
+    .zip(values.get("state"))
+    .is_some_and(|(cookie, state)| {
+      intrax_core::constant_time_eq(cookie.as_bytes(), state.as_bytes())
+    });
+  if !valid {
+    return StatusCode::BAD_REQUEST.into_response();
+  }
+  let (_, oidc) = state.management.snapshot();
+  let expected_epoch = auth.epoch();
+  let ip = peer
+    .map(|p| p.0.0.ip())
+    .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+  let result = oidc
+    .complete_callback("management", uri.query(), ip, now_ts())
+    .await;
+  let mut response = match result {
+    Ok(outcome) => {
+      let authorized = oidc
+        .session_identity(&outcome.session_id, now_ts())
+        .and_then(|id| {
+          management_auth::ManagementAuth::principal(&state.management.snapshot().0, &id)
+        })
+        .is_some();
+      if expected_epoch != auth.epoch()
+        || !authorized
+        || state
+          .management
+          .create_session(&outcome.session_id, now_ts(), auth.epoch())
+          .is_err()
+      {
+        if let Some(audit) = &state.audit {
+          let _ = audit.record(AuditEvent::new(
+            "dashboard.oidc.login",
+            "anonymous",
+            "dashboard",
+            "denied",
+          ));
+        }
+        state.management.logout(&outcome.session_id);
+        StatusCode::FORBIDDEN.into_response()
+      } else {
+        if let Some(audit) = &state.audit {
+          let _ = audit.record(AuditEvent::new(
+            "dashboard.oidc.login",
+            &outcome.subject,
+            "dashboard",
+            "ok",
+          ));
+        }
+        (
+          StatusCode::SEE_OTHER,
+          [
+            (header::LOCATION, "/".to_owned()),
+            (
+              header::SET_COOKIE,
+              state.management.cookie_header(
+                management_auth::SESSION_COOKIE,
+                &outcome.session_id,
+                outcome.max_age_secs,
+              ),
+            ),
+          ],
+        )
+          .into_response()
+      }
+    }
+    Err(e) => (
+      StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::BAD_GATEWAY),
+      e.reason_label(),
+    )
+      .into_response(),
+  };
+  response.headers_mut().append(
+    header::SET_COOKIE,
+    state
+      .management
+      .cookie_header(management_auth::STATE_COOKIE, "", 0)
+      .parse()
+      .unwrap(),
+  );
+  response
+    .headers_mut()
+    .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+  response
+}
+
+async fn management_logout(
+  State(state): State<AppState>,
+  Extension(auth): Extension<AuthState>,
+  headers: HeaderMap,
+) -> Response {
+  if state
+    .management
+    .authenticate(&headers, &axum::http::Method::POST, auth.epoch())
+    .is_none()
+  {
+    return StatusCode::FORBIDDEN.into_response();
+  }
+  if let Some(id) = management_auth::cookie(&headers, management_auth::SESSION_COOKIE) {
+    state.management.logout(&id);
+  }
+  auth.invalidate_connections();
+  (
+    StatusCode::NO_CONTENT,
+    [(
+      header::SET_COOKIE,
+      state
+        .management
+        .cookie_header(management_auth::SESSION_COOKIE, "", 0),
+    )],
+  )
+    .into_response()
+}
+
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   let mut text = intrax_metrics::prometheus::render(&state.registry);
   if let Some(l) = &state.limiter {
@@ -292,12 +595,13 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
   }
   text.push_str(&state.runtime_metrics.render_prometheus());
   text.push_str(&intrax_metrics::prometheus::render_build_info());
-  let certs = state.certificates.read().unwrap_or_else(|e| e.into_inner());
-  text.push_str(&intrax_metrics::prometheus::render_certificate_metrics(
-    &certs,
-    now_ts() as i64,
-  ));
-  drop(certs);
+  {
+    let certs = state.certificates.read().unwrap_or_else(|e| e.into_inner());
+    text.push_str(&intrax_metrics::prometheus::render_certificate_metrics(
+      &certs,
+      now_ts() as i64,
+    ));
+  }
   let storage = storage_snapshot(
     state.config.ledger_dir.as_deref(),
     state.config.audit_log.as_deref(),
@@ -327,6 +631,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     text.push_str(&enrollment.render_prometheus(now_ts()));
   }
   if let Some(core) = &state.core {
+    text.push_str(&core.service_health_prometheus().await);
     text.push_str(&core.lb_prometheus());
     text.push_str(&core.http_upstream_prometheus());
   }
@@ -599,6 +904,7 @@ fn live_view(
 async fn ws_handler(
   ws: WebSocketUpgrade,
   Extension(auth): Extension<AuthState>,
+  Extension(principal): Extension<Principal>,
   State(state): State<AppState>,
 ) -> Response {
   ws.on_upgrade(move |mut socket| async move {
@@ -608,6 +914,7 @@ async fn ws_handler(
     loop {
       tokio::select! {
         _ = tokio::time::sleep(WS_PUSH_INTERVAL) => {
+          if principal.expires_at.is_some_and(|at| at <= now_ts()) { let _ = socket.send(Message::Close(None)).await; break; }
           let cur = state.registry.snapshot();
           let now = std::time::Instant::now();
           let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
@@ -667,6 +974,7 @@ struct ServiceView {
   status: String,
   reject_reason: Option<String>,
   last_result: Option<RemoteConfigResultInfo>,
+  health_status: intrax_control::service_health::ServiceHealthView,
 }
 
 #[derive(Serialize)]
@@ -681,6 +989,17 @@ fn static_tunnel_keys(state: &AppState) -> std::collections::BTreeSet<String> {
     .as_ref()
     .map(|c| c.access_config().tunnels.keys().cloned().collect())
     .unwrap_or_default()
+}
+
+fn service_target_allowed(principal: &Principal, service: &ManagedService) -> bool {
+  principal.can_write_service(&service.id)
+    && principal.scope.as_ref().is_none_or(|scope| {
+      scope.permits_target(
+        &service.client_id,
+        service.domain.as_deref().filter(|s| !s.is_empty()),
+        service.public_port,
+      )
+    })
 }
 
 fn service_audit(
@@ -698,65 +1017,120 @@ fn service_audit(
 
 async fn service_views(state: &AppState) -> Option<ServicesListView> {
   let catalog = state.services.as_ref()?;
-  let revision = catalog.revision();
-  let online: std::collections::BTreeSet<String> = match &state.core {
+  let (revision, entries) = catalog.snapshot();
+  let online: std::collections::BTreeMap<String, String> = match &state.core {
     Some(core) => core
       .sessions()
       .await
       .into_iter()
-      .filter_map(|s| s.client_id)
+      .filter_map(|s| s.client_id.map(|id| (id, s.owner)))
       .collect(),
-    None => std::collections::BTreeSet::new(),
+    None => Default::default(),
   };
-  let services = catalog
-    .list()
-    .into_iter()
-    .map(|service| {
-      let client_online = online.contains(&service.client_id);
-      let last_result = catalog.last_result(&service.client_id);
-      let reject_reason = last_result
-        .as_ref()
-        .filter(|r| r.revision == revision)
-        .and_then(|r| {
-          r.rejected
-            .iter()
-            .find(|x| x.service_id == service.id)
-            .map(|x| x.reason.clone())
-        });
-      let status = if !client_online {
-        "offline"
-      } else if reject_reason.is_some() {
-        "rejected"
-      } else if last_result
-        .as_ref()
-        .is_some_and(|r| r.revision == revision && r.applied.iter().any(|id| id == &service.id))
-      {
-        "applied"
-      } else {
-        "pending"
-      };
-      let key = service.key_id().unwrap_or_default();
-      ServiceView {
-        service,
-        key,
-        client_online,
-        status: status.into(),
-        reject_reason,
-        last_result,
+  let mut services = Vec::new();
+  for service in entries {
+    let owner = online.get(&service.client_id);
+    let client_online = owner.is_some();
+    let last_result = catalog
+      .last_result(&service.client_id)
+      .filter(|r| r.revision == revision && r.owner.as_ref() == owner && owner.is_some());
+    let reject_reason = last_result.as_ref().and_then(|r| {
+      r.rejected
+        .iter()
+        .find(|x| x.service_id == service.id)
+        .map(|x| x.reason.clone())
+    });
+    let status = if !client_online {
+      "offline"
+    } else if reject_reason.is_some() {
+      "rejected"
+    } else if last_result
+      .as_ref()
+      .is_some_and(|r| r.applied.contains(&service.id))
+    {
+      "applied"
+    } else {
+      "pending"
+    };
+    let health_status = match &state.core {
+      Some(core) => core.service_health_view(&service.id).await,
+      None => {
+        intrax_control::service_health::ServiceHealthView::empty(if service.health.is_some() {
+          "blocked"
+        } else {
+          "disabled"
+        })
       }
-    })
-    .collect();
+    };
+    services.push(ServiceView {
+      key: service.key_id().unwrap_or_default(),
+      service,
+      client_online,
+      status: status.into(),
+      reject_reason,
+      last_result,
+      health_status,
+    });
+  }
   Some(ServicesListView { revision, services })
 }
 
-async fn services_list_handler(State(state): State<AppState>) -> Response {
+async fn services_list_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
   match service_views(&state).await {
-    Some(view) => Json(view).into_response(),
+    Some(mut view) => {
+      view
+        .services
+        .retain(|s| principal.can_read_service(&s.service.id));
+      if principal.scope.is_some() {
+        for s in &mut view.services {
+          s.last_result = None;
+        }
+      }
+      Json(view).into_response()
+    }
     None => Json(ServicesListView {
       revision: 0,
       services: Vec::new(),
     })
     .into_response(),
+  }
+}
+
+async fn service_check_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  if !principal.can_write_service(&id) || state.services.as_ref().and_then(|s| s.get(&id)).is_none()
+  {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+  let Some(core) = &state.core else {
+    return StatusCode::NOT_IMPLEMENTED.into_response();
+  };
+  match core.check_service_health(&id).await {
+    Ok(view) => {
+      service_audit(
+        &state,
+        &principal,
+        "service.check",
+        format!("service:{id}"),
+        serde_json::json!({"state": view.state, "reason": view.reason, "latency_ms": view.latency_ms}),
+      );
+      Json(view).into_response()
+    }
+    Err(reason) => (
+      match reason {
+        "not_found" => StatusCode::NOT_FOUND,
+        "capacity" | "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::CONFLICT,
+      },
+      reason,
+    )
+      .into_response(),
   }
 }
 
@@ -768,6 +1142,9 @@ async fn create_service_handler(
   let Some(catalog) = &state.services else {
     return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
   };
+  if !service_target_allowed(&principal, &service) {
+    return StatusCode::FORBIDDEN.into_response();
+  }
   let keys = static_tunnel_keys(&state);
   match catalog.create(service, &keys) {
     Ok((svc, revision)) => {
@@ -784,7 +1161,7 @@ async fn create_service_handler(
         }),
       );
       if let Some(core) = &state.core {
-        core.push_service_config(&svc.client_id).await;
+        core.push_all_service_configs().await;
       }
       (
         StatusCode::CREATED,
@@ -800,14 +1177,27 @@ async fn update_service_handler(
   State(state): State<AppState>,
   Extension(principal): Extension<Principal>,
   AxumPath(id): AxumPath<String>,
-  Json(service): Json<ManagedService>,
+  Json(input): Json<serde_json::Value>,
 ) -> Response {
   let Some(catalog) = &state.services else {
     return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
   };
+  if !principal.can_write_service(&id) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
   let Some(old) = catalog.get(&id) else {
     return (StatusCode::NOT_FOUND, format!("service {id} not found")).into_response();
   };
+  let mut service: ManagedService = match serde_json::from_value(input.clone()) {
+    Ok(service) => service,
+    Err(_) => return (StatusCode::BAD_REQUEST, "invalid service").into_response(),
+  };
+  if input.get("health").is_none() {
+    service.health = old.health.clone();
+  }
+  if !service_target_allowed(&principal, &service) {
+    return StatusCode::FORBIDDEN.into_response();
+  }
   let keys = static_tunnel_keys(&state);
   match catalog.update(&id, service, &keys) {
     Ok((svc, revision)) => {
@@ -824,10 +1214,7 @@ async fn update_service_handler(
         }),
       );
       if let Some(core) = &state.core {
-        if old.client_id != svc.client_id {
-          core.push_service_config(&old.client_id).await;
-        }
-        core.push_service_config(&svc.client_id).await;
+        core.push_all_service_configs().await;
       }
       Json(serde_json::json!({"revision": revision, "service": svc})).into_response()
     }
@@ -843,6 +1230,9 @@ async fn delete_service_handler(
   let Some(catalog) = &state.services else {
     return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
   };
+  if !principal.can_write_service(&id) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
   match catalog.delete(&id) {
     Ok((old, revision)) => {
       service_audit(
@@ -857,7 +1247,7 @@ async fn delete_service_handler(
         }),
       );
       if let Some(core) = &state.core {
-        core.push_service_config(&old.client_id).await;
+        core.push_all_service_configs().await;
       }
       Json(serde_json::json!({"revision": revision, "deleted": id})).into_response()
     }
@@ -866,11 +1256,22 @@ async fn delete_service_handler(
   }
 }
 
-async fn services_export_handler(State(state): State<AppState>) -> Response {
+async fn services_export_handler(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+) -> Response {
   let Some(catalog) = &state.services else {
     return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
   };
-  match catalog.export_json() {
+  let exported = catalog.export_json().and_then(|text| {
+    if principal.scope.is_none() {
+      return Ok(text);
+    }
+    let mut file: ServiceFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    file.services.retain(|s| principal.can_read_service(&s.id));
+    serde_json::to_string_pretty(&file).map_err(|e| e.to_string())
+  });
+  match exported {
     Ok(json) => Response::builder()
       .status(StatusCode::OK)
       .header(header::CONTENT_TYPE, "application/json")
@@ -892,6 +1293,9 @@ async fn services_import_handler(
   let Some(catalog) = &state.services else {
     return (StatusCode::NOT_IMPLEMENTED, "service catalog not enabled").into_response();
   };
+  if principal.scope.is_some() || principal.role != AuthRole::Admin {
+    return StatusCode::FORBIDDEN.into_response();
+  }
   let Ok(text) = serde_json::to_string(&file) else {
     return (StatusCode::BAD_REQUEST, "invalid service file").into_response();
   };
@@ -2695,6 +3099,7 @@ mod tests {
   async fn oversized_limits_return_bad_request_without_changing_runtime() {
     let limiter = Arc::new(Limiter::new(Default::default(), Default::default()));
     let state = AppState {
+      management: management_auth::ManagementAuth::new(Default::default()),
       registry: Arc::new(MetricsRegistry::new()),
       history: Arc::new(Mutex::new(VecDeque::new())),
       ledger: None,
@@ -2759,6 +3164,7 @@ mod tests {
 
   fn state(limiter: Option<Arc<Limiter>>, config_path: Option<std::path::PathBuf>) -> AppState {
     AppState {
+      management: management_auth::ManagementAuth::new(Default::default()),
       registry: Arc::new(MetricsRegistry::new()),
       history: Arc::new(Mutex::new(VecDeque::new())),
       ledger: None,
@@ -3709,6 +4115,7 @@ mod tests {
 
   fn dashboard_service(id: &str, client_id: &str) -> ManagedService {
     ManagedService {
+      health: None,
       id: id.into(),
       name: id.into(),
       client_id: client_id.into(),
@@ -3772,7 +4179,8 @@ mod tests {
     .await;
     assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
 
-    let list = services_list_handler(State(s.clone())).await;
+    let list =
+      services_list_handler(State(s.clone()), Extension(Principal::anonymous_admin())).await;
     assert_eq!(list.status(), StatusCode::OK);
     let v = response_json(list).await;
     assert_eq!(v["revision"], 1);
@@ -3788,7 +4196,7 @@ mod tests {
       State(s.clone()),
       Extension(Principal::anonymous_admin()),
       AxumPath("pve".into()),
-      Json(updated.clone()),
+      Json(serde_json::to_value(updated.clone()).unwrap()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -3799,12 +4207,13 @@ mod tests {
       State(s.clone()),
       Extension(Principal::anonymous_admin()),
       AxumPath("missing".into()),
-      Json(updated),
+      Json(serde_json::to_value(updated).unwrap()),
     )
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-    let exported = services_export_handler(State(s.clone())).await;
+    let exported =
+      services_export_handler(State(s.clone()), Extension(Principal::anonymous_admin())).await;
     assert_eq!(exported.status(), StatusCode::OK);
     assert!(
       exported
@@ -3858,7 +4267,9 @@ mod tests {
     assert!(audit.contains("service.import"));
     assert!(audit.contains("service.delete"));
 
-    let v = response_json(services_list_handler(State(s)).await).await;
+    let v =
+      response_json(services_list_handler(State(s), Extension(Principal::anonymous_admin())).await)
+        .await;
     assert_eq!(v["revision"], 11);
     assert_eq!(v["services"].as_array().unwrap().len(), 0);
   }
@@ -3866,7 +4277,8 @@ mod tests {
   #[tokio::test]
   async fn services_api_disabled_returns_501() {
     let s = state(None, None);
-    let resp = services_list_handler(State(s.clone())).await;
+    let resp =
+      services_list_handler(State(s.clone()), Extension(Principal::anonymous_admin())).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(response_json(resp).await["revision"], 0);
     let resp = create_service_handler(
@@ -3876,7 +4288,8 @@ mod tests {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
-    let resp = services_export_handler(State(s.clone())).await;
+    let resp =
+      services_export_handler(State(s.clone()), Extension(Principal::anonymous_admin())).await;
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
     let resp = delete_service_handler(
       State(s),
@@ -3885,5 +4298,74 @@ mod tests {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+  #[tokio::test]
+  async fn scoped_services_filter_exports_and_reject_target_escalation() {
+    use intrax_core::governance::ServiceScope;
+    let tmp = TempDir::new("scoped-services");
+    let mut s = state(None, None);
+    let catalog =
+      Arc::new(ServiceCatalog::open(tmp.0.join("services.json"), tmp.0.join("certs")).unwrap());
+    for id in ["web", "private"] {
+      catalog
+        .create(dashboard_service(id, "connector"), &Default::default())
+        .unwrap();
+    }
+    s.services = Some(catalog.clone());
+    let principal = Principal {
+      name: "operator".into(),
+      role: AuthRole::Operator,
+      scope: Some(ServiceScope {
+        services: vec!["web".into()],
+        clients: vec!["connector".into()],
+        domains: vec!["apps.example.com".into()],
+        ports: vec![],
+      }),
+      expires_at: None,
+      csrf_token: None,
+    };
+    let list =
+      response_json(services_list_handler(State(s.clone()), Extension(principal.clone())).await)
+        .await;
+    assert_eq!(list["services"].as_array().unwrap().len(), 1);
+    assert_eq!(list["services"][0]["id"], "web");
+    let exported =
+      response_json(services_export_handler(State(s.clone()), Extension(principal.clone())).await)
+        .await;
+    assert_eq!(exported["services"].as_array().unwrap().len(), 1);
+    let mut changed = dashboard_service("web", "other-client");
+    let response = update_service_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      AxumPath("web".into()),
+      Json(serde_json::to_value(&changed).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    changed.client_id = "connector".into();
+    changed.domain = Some("evil.example.net".into());
+    let response = update_service_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      AxumPath("web".into()),
+      Json(serde_json::to_value(&changed).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = delete_service_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      AxumPath("private".into()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = services_import_handler(
+      State(s.clone()),
+      Extension(principal.clone()),
+      Json(ServiceFile::default()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(catalog.list().len(), 2);
   }
 }

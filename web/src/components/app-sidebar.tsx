@@ -56,12 +56,19 @@ const navSecondary = [{ titleKey: "nav.metrics", url: "/metrics", icon: IconRepo
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const role = useAppStore((s) => s.role);
+  const scoped = useAppStore((s) => !!s.principal?.scope);
   const { t } = useI18n();
-  const items = (role === "client" ? clientNav : serverNav).map(({ titleKey, ...item }) => ({
+  const items = (
+    role === "client"
+      ? clientNav
+      : scoped
+        ? serverNav.filter((item) => item.url === "/services" || item.url === "/settings")
+        : serverNav
+  ).map(({ titleKey, ...item }) => ({
     ...item,
     title: t(titleKey),
   }));
-  const secondaryItems = navSecondary.map(({ titleKey, ...item }) => ({
+  const secondaryItems = (scoped ? [] : navSecondary).map(({ titleKey, ...item }) => ({
     ...item,
     title: t(titleKey),
   }));

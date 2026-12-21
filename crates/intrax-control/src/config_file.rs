@@ -135,9 +135,24 @@ fn parse_identity(t: IdentityToml) -> Result<IdentityConfig, String> {
   Ok(config)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardToml {
+  #[serde(default)]
+  pub public_url: String,
+  #[serde(default)]
+  pub oidc: OidcToml,
+  #[serde(default)]
+  pub bindings: Vec<intrax_core::governance::DashboardBinding>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DashboardTokenToml {
+  #[serde(default)]
+  pub scope: Option<intrax_core::governance::ServiceScope>,
+  #[serde(default)]
+  pub expires_at: Option<u64>,
   pub name: String,
   pub role: String,
   pub token: String,
@@ -150,12 +165,14 @@ fn parse_dashboard_tokens(
   for t in tokens {
     let role = DashboardRole::parse(&t.role).ok_or_else(|| {
       format!(
-        "unknown dashboard_tokens role {} (expected viewer|admin)",
+        "unknown dashboard_tokens role {} (expected viewer|operator|admin)",
         t.role
       )
     })?;
     out.push(DashboardTokenConfig {
       name: t.name,
+      scope: t.scope,
+      expires_at: t.expires_at,
       role,
       token: t.token,
     });
@@ -802,6 +819,8 @@ fn parse_access(t: AccessToml) -> Result<AccessConfig, String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerToml {
+  #[serde(default)]
+  pub dashboard: DashboardToml,
   pub bind: String,
   #[serde(default)]
   pub control_bind: Option<String>,
@@ -1210,6 +1229,11 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     dashboard_bind: t.dashboard_bind,
     dashboard_token,
     dashboard_tokens,
+    dashboard: intrax_core::governance::DashboardConfig {
+      public_url: t.dashboard.public_url,
+      oidc: parse_oidc(t.dashboard.oidc)?,
+      bindings: t.dashboard.bindings,
+    },
     identity,
     alerts: parse_alerts(t.alerts),
     auth: parse_auth(t.auth)?,
@@ -2872,5 +2896,46 @@ public_port = 2222
 
   fn dns_abs_hook() -> std::path::PathBuf {
     std::env::temp_dir().join("intrax-acme-hook")
+  }
+  #[test]
+  fn management_oidc_and_scoped_tokens_validate_at_startup() {
+    let text = format!(
+      r#"{SERVER_TOML}
+dashboard_token = "recovery-placeholder"
+[[dashboard_tokens]]
+name = "office"
+role = "operator"
+token = "placeholder"
+expires_at = 100
+[dashboard_tokens.scope]
+services = ["web"]
+clients = ["connector"]
+domains = ["apps.example.com"]
+[dashboard]
+public_url = "https://console.example.com"
+[dashboard.oidc]
+enabled = true
+issuer_url = "https://idp.example.com"
+client_id = "intrax-console"
+[[dashboard.bindings]]
+name = "alice"
+subject = "subject-1"
+role = "admin"
+"#
+    );
+    let (cfg, _) = parse_server_toml(&text).unwrap();
+    assert!(cfg.dashboard.oidc.enabled);
+    assert!(!cfg.oidc.enabled);
+    assert_eq!(
+      cfg.dashboard_tokens[0].scope.as_ref().unwrap().services,
+      ["web"]
+    );
+    assert!(parse_server_toml(&text.replace("recovery-placeholder", "")).is_err());
+    assert!(
+      parse_server_toml(&text.replace("https://console.example.com", "http://console.example.com"))
+        .is_err()
+    );
+    assert!(parse_server_toml(&text.replace("role = \"operator\"", "role = \"admin\"")).is_err());
+    assert!(parse_client_toml(&format!("{CLIENT_TOML}\n[[dashboard_tokens]]\nname='operator'\nrole='operator'\ntoken='placeholder'\n[dashboard_tokens.scope]\nservices=['web']")).is_err());
   }
 }

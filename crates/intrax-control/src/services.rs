@@ -29,6 +29,8 @@ fn now_unix() -> u64 {
 /// 服务端托管服务定义。字段与面板/CLI/JSON 文件共用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedService {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub health: Option<crate::service_health::ServiceHealthConfig>,
   pub id: String,
   #[serde(default)]
   pub name: String,
@@ -158,6 +160,9 @@ impl ManagedService {
 
   /// 完整校验（含服务 id/client_id/名称、隧道目标、访问策略、CA 文件路径限制）。
   pub fn validate(&self, cert_dir: &Path) -> Result<(), String> {
+    if let Some(cfg) = &self.health {
+      cfg.validate(self)?;
+    }
     if !valid_remote_service_id(&self.id) {
       return Err(format!(
         "service id {:?} invalid (1..=64 ASCII [A-Za-z0-9._-])",
@@ -266,6 +271,8 @@ pub struct RemoteRejectionInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteConfigResultInfo {
+  #[serde(skip)]
+  pub owner: Option<String>,
   pub revision: u64,
   pub applied: Vec<String>,
   pub rejected: Vec<RemoteRejectionInfo>,
@@ -274,6 +281,7 @@ pub struct RemoteConfigResultInfo {
 
 /// 服务目录：文件持久化（0600 原子写）+ 进程内查询 + 最近远程应用结果。
 pub struct ServiceCatalog {
+  pub health: std::sync::Arc<crate::service_health::ServiceHealthRuntime>,
   path: PathBuf,
   cert_dir: PathBuf,
   state: RwLock<CatalogState>,
@@ -316,6 +324,7 @@ impl ServiceCatalog {
       CatalogState::default()
     };
     Ok(Self {
+      health: Default::default(),
       path,
       cert_dir,
       state: RwLock::new(state),
@@ -333,6 +342,11 @@ impl ServiceCatalog {
 
   fn write(&self) -> RwLockWriteGuard<'_, CatalogState> {
     self.state.write().unwrap_or_else(|e| e.into_inner())
+  }
+
+  pub fn snapshot(&self) -> (u64, Vec<ManagedService>) {
+    let state = self.read();
+    (state.revision, state.services.values().cloned().collect())
   }
 
   pub fn revision(&self) -> u64 {
@@ -375,7 +389,24 @@ impl ServiceCatalog {
   }
 
   pub fn record_result(&self, client_id: &str, result: &RemoteConfigResult) {
+    self.record_session_result(client_id, None, result);
+  }
+
+  pub fn record_session_result(
+    &self,
+    client_id: &str,
+    owner: Option<&str>,
+    result: &RemoteConfigResult,
+  ) {
+    if owner.is_some() && result.revision != self.revision() {
+      return;
+    }
     let mut results = self.results.write().unwrap_or_else(|e| e.into_inner());
+    if results.get(client_id).is_some_and(|previous| {
+      previous.owner.as_deref() == owner && previous.revision > result.revision
+    }) {
+      return;
+    }
     if results.len() > 1024 && !results.contains_key(client_id) {
       let oldest = results
         .iter()
@@ -388,6 +419,7 @@ impl ServiceCatalog {
     results.insert(
       client_id.to_string(),
       RemoteConfigResultInfo {
+        owner: owner.map(str::to_owned),
         revision: result.revision,
         applied: result.applied.clone(),
         rejected: result
@@ -624,6 +656,7 @@ mod tests {
 
   fn http_service(id: &str, client: &str, domain: &str) -> ManagedService {
     ManagedService {
+      health: None,
       id: id.into(),
       name: format!("svc {id}"),
       client_id: client.into(),
@@ -645,6 +678,7 @@ mod tests {
 
   fn tcp_service(id: &str, client: &str, port: u16) -> ManagedService {
     ManagedService {
+      health: None,
       id: id.into(),
       name: String::new(),
       client_id: client.into(),

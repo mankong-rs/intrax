@@ -77,9 +77,11 @@ export interface Report {
   clients: Record<string, Acc>;
 }
 
+let csrfToken: string | null = null;
+
 export function authHeaders(): Record<string, string> {
   const t = localStorage.getItem("intrax_token");
-  return t ? { Authorization: `Bearer ${t}` } : {};
+  return t ? { Authorization: `Bearer ${t}` } : csrfToken ? { "X-CSRF-Token": csrfToken } : {};
 }
 
 async function getJson<T>(path: string): Promise<T> {
@@ -116,11 +118,16 @@ export interface BuildInfo {
 
 export interface AuthPrincipal {
   name: string;
-  role: "viewer" | "admin";
+  role: "viewer" | "operator" | "admin";
+  scope?: { services: string[]; clients: string[]; domains: string[]; ports: number[] } | null;
+  expires_at?: number | null;
+  csrf_token?: string | null;
 }
 
-export function fetchAuth(): Promise<AuthPrincipal> {
-  return getJson("/api/v1/auth");
+export async function fetchAuth(): Promise<AuthPrincipal> {
+  const principal = await getJson<AuthPrincipal>("/api/v1/auth");
+  csrfToken = principal.csrf_token ?? null;
+  return principal;
 }
 
 export interface Meta {
@@ -495,7 +502,23 @@ export function fetchServerTunnels(): Promise<ServerTunnelInfo[]> {
   return getJson("/api/v1/tunnels");
 }
 
+export interface ServiceHealthConfig {
+  path?: string | null;
+  interval_secs: number;
+  timeout_secs: number;
+}
+
+export interface ServiceHealthStatus {
+  state: "disabled" | "blocked" | "unknown" | "stale" | "healthy" | "unhealthy";
+  checking: boolean;
+  checked_at: number | null;
+  latency_ms: number | null;
+  reason: string | null;
+  http_status: number | null;
+}
+
 export interface ManagedService {
+  health?: ServiceHealthConfig | null;
   id: string;
   name: string;
   client_id: string;
@@ -527,11 +550,16 @@ export interface RemoteConfigResultInfo {
 }
 
 export interface ServiceView extends ManagedService {
+  health_status?: ServiceHealthStatus;
   key: string;
   client_online: boolean;
   status: string;
   reject_reason?: string | null;
   last_result?: RemoteConfigResultInfo | null;
+}
+
+export function checkServiceHealth(id: string): Promise<ServiceHealthStatus> {
+  return serviceRequest("POST", `/api/v1/services/${encodeURIComponent(id)}/check`);
 }
 
 export interface ServicesList {
@@ -1085,4 +1113,27 @@ export async function clearInspectorEvents(): Promise<{ cleared: number }> {
   if (res.status === 501) throw new Error("inspector not enabled");
   if (!res.ok) throw new Error(`DELETE /api/v1/inspector/events -> ${res.status}`);
   return (await res.json()) as { cleared: number };
+}
+
+export interface DashboardTokenRecord {
+  id: string;
+  name: string;
+  role: AuthPrincipal["role"];
+  scope: AuthPrincipal["scope"];
+  expires_at: number;
+  revoked: boolean;
+}
+
+export function fetchDashboardTokens(): Promise<DashboardTokenRecord[]> {
+  return getJson("/api/v1/auth/tokens");
+}
+
+export function createDashboardToken(
+  input: Omit<DashboardTokenRecord, "id" | "revoked">,
+): Promise<{ record: DashboardTokenRecord; token: string }> {
+  return serviceRequest("POST", "/api/v1/auth/tokens", input);
+}
+
+export function revokeDashboardToken(id: string): Promise<void> {
+  return sendJson("POST", `/api/v1/auth/tokens/${encodeURIComponent(id)}/revoke`);
 }

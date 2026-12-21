@@ -1164,3 +1164,31 @@ curl -s -H "Authorization: Bearer <token>" \
 - 关注 `/metrics` 的证书有效期指标与 `/readyz` 的 `checks.certificates`，在过期前完成轮换；证书内容替换后 SIGHUP/reload 即可热更新（TCP/HTTPS/QUIC 均支持，旧连接保持），证书路径变更需重启。
 - 用 `[limits]` 限制单隧道带宽与每日流量，防止被滥用。
 - 启用 `[enrollment]` 时保护好 `ca_key_path`（Unix 0600、不随配置分发、不放客户端/面板；`gencert` 生成的 `ca.key` 仅作服务端/离线备份），注册令牌明文仅创建时显示一次并尽快交付（推荐 `--token-file` 或 `INTRAX_ENROLL_TOKEN`，避免命令历史泄露）；按需缩短 TTL/`max_uses`、用 `--allow` 限制隧道并在泄露后撤销令牌或吊销客户端；客户端 `client.key`/`client.token` 与生成的 `client.toml` 为 0600。
+
+## v0.18 开发中功能
+
+以下能力位于 v0.18 功能分支，尚未发布。旧配置保持默认行为。
+
+### 服务健康检查
+
+在 services.json 的服务条目增加可选 health，例如 `"health":{"path":"/health/ready","interval_secs":30,"timeout_secs":3}`。省略字段关闭检查，interval_secs 为 0 时仅手动检查，周期允许 15–3600 秒，timeout_secs 允许 1–5 秒。TCP 不设置 path。HTTP 路径要求无副作用，不允许查询、片段、通配域名、分组或 HTTPS 透传。
+
+检查绑定当前客户端会话、配置 revision 与注册实例，通过现有隧道访问上游。Services 页分别显示配置回执与上游状态，提供手动复查和最近检查时间。POST /api/v1/services/{id}/check 需要 admin 或该服务范围内的 operator，返回本次检查结果。手动每项限频 10 秒，全局最多 16 个检查，其中周期最多 14 个。超载可能导致结果过期，面板会显示 stale。已有同键 LB 主动探测时返回冲突，避免重复探测。
+
+探测绕过访客 ACL、限额和 Inspector，仅观测上游，不影响 LB 调度。HTTP 只接受 2xx，不跟随重定向，不保存正文。外层 DNS、网关证书与公网访问策略需要单独验收。指标包括 intrax_service_checks_total{kind,result} 与 intrax_service_health_services{state}。
+
+API 更新服务时，省略 health 保留原策略，显式 null 关闭。全量导入仍按替换处理。CLI 可通过 JSON 文件配置该字段。动态结果不持久化。升级前导出目录，降级前停止写入并移除 health，再用目标旧版验证。
+
+### 管理面权限与 SSO
+
+服务端支持 viewer、operator、admin。operator 必须显式配置 scope，admin 使用全局权限。scope.services 是允许访问的精确服务 id 列表，空列表无权限。创建和修改目标还要求 scope.clients 包含目标客户端，HTTP 域名位于 scope.domains 的允许区域内，TCP 端口位于 scope.ports。受限身份只能访问服务目录与自身身份，列表与导出过滤服务，禁止全量导入、全局日志、Inspector、指标和实时流。客户端本地面板不支持 operator 或服务作用域。
+
+[dashboard.oidc] 复用访客 OIDC 的配置字段，但使用独立实例，配合 [dashboard].public_url 与 [[dashboard.bindings]] 使用。public_url 是明确的面板公开源，HTTPS 反向代理应使用该公开地址；HTTP 仅用于回环开发。回调路径为 /auth/oidc/callback。示例见 packaging/server.toml.example。
+
+每条绑定通过 subject 或 group 匹配已验证的身份，绑定 issuer 来自该管理面 OIDC 配置。无匹配或同时命中多条绑定会拒绝登录。管理面会话使用独立 HttpOnly Cookie，写请求要求 X-CSRF-Token 与同源 Origin，前端自动处理。重启后重新登录，配置热加载更改绑定或 token、撤销 token、退出登录会断开旧管理连接并使现有浏览器会话失效。保留一个不设过期的本地 admin token 作为恢复方式。
+
+GET /api/v1/auth/me 返回身份、角色、scope、expires_at 与浏览器会话的 csrf_token，响应禁止缓存。现有 /api/v1/auth 保持兼容。
+
+admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /api/v1/auth/tokens/{id}/revoke 撤销。创建体包含 name、role、scope、expires_at（必填未来 Unix 秒），明文仅创建时返回，后续使用 Bearer 头。服务端在配置目录的 dashboard-tokens.json 保存加盐摘要，Unix 权限 0600，原子写入，最多保留 1024 条记录。需要单独备份该文件，禁止通过服务目录导出共享凭据。旧版静态 dashboard_tokens 的 token 格式与角色保留兼容，可选添加 scope 和 expires_at。
+
+完整的自动 DNS/证书发布、管理面角色编辑及凭据管理 UI、本地 IdP 完整联调、资源长测与跨平台验收仍按 v0.18 设计推进，当前不能作为本版发布完成的依据。

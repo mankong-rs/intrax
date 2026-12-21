@@ -8,6 +8,38 @@ export const LOCALE_OPTIONS: readonly { code: Locale; nativeLabel: string }[] = 
 ];
 
 const en = {
+  "tokens.title": "Management API tokens",
+  "tokens.description":
+    "Create expiring tokens for explicit service IDs. Separate multiple values with commas. A recovery admin token must be configured.",
+  "tokens.name": "Name",
+  "tokens.role": "Role",
+  "tokens.services": "Allowed service IDs (empty grants none)",
+  "tokens.hours": "Valid for hours",
+  "tokens.clients": "Allowed client IDs",
+  "tokens.domains": "Allowed DNS zones",
+  "tokens.ports": "Allowed TCP ports",
+  "tokens.create": "Create token",
+  "tokens.once": "Copy this token now. It will be hidden after leaving this page.",
+  "tokens.copyFailed": "Copy failed. Select the token and copy it manually.",
+  "tokens.dismiss": "Hide token",
+  "tokens.revoked": "Revoked",
+  "tokens.revoke": "Revoke",
+
+  "health.enable": "Enable health checks",
+  "health.path": "Health path",
+  "health.interval": "Interval in seconds (0 = manual)",
+  "health.timeout": "Timeout in seconds",
+  "health.hint":
+    "GET must have no side effects. Checks observe the upstream through the tunnel. Public DNS, gateway and visitor policies require separate checks.",
+  "health.check": "Check now",
+  "health.blocked": "Waiting for applied configuration",
+  "health.unknown": "Awaiting first check",
+  "health.stale": "Result expired",
+  "health.healthy": "Upstream healthy",
+  "health.unhealthy": "Upstream unhealthy",
+
+  "auth.oidcLogin": "Sign in with SSO",
+  "auth.logout": "Sign out",
   // App / shared
   "app.loading": "Loading…",
   "app.apiUnavailableTitle": "Cannot reach dashboard API",
@@ -900,6 +932,37 @@ const en = {
 export type MessageKey = keyof typeof en;
 
 const zhCN: Record<MessageKey, string> = {
+  "tokens.title": "管理 API 凭据",
+  "tokens.description": "为指定服务创建到期凭据，多个值以逗号分隔。须先配置管理员恢复凭据。",
+  "tokens.name": "名称",
+  "tokens.role": "角色",
+  "tokens.services": "允许的服务 ID（空表示无权限）",
+  "tokens.hours": "有效小时数",
+  "tokens.clients": "允许的客户端 ID",
+  "tokens.domains": "允许的域名区域",
+  "tokens.ports": "允许的 TCP 端口",
+  "tokens.create": "创建凭据",
+  "tokens.once": "请立即复制，离开此页后将隐藏明文。",
+  "tokens.copyFailed": "复制失败，请选择凭据并手动复制。",
+  "tokens.dismiss": "隐藏明文",
+  "tokens.revoked": "已撤销",
+  "tokens.revoke": "撤销",
+
+  "health.enable": "启用健康检查",
+  "health.path": "健康检查路径",
+  "health.interval": "检查间隔秒数（0 为手动）",
+  "health.timeout": "超时秒数",
+  "health.hint":
+    "请选择无副作用的 GET 路径。检查通过隧道访问上游，公网 DNS、网关和访客策略需单独验收。",
+  "health.check": "立即检查",
+  "health.blocked": "等待配置生效",
+  "health.unknown": "等待首次检查",
+  "health.stale": "结果已过期",
+  "health.healthy": "上游正常",
+  "health.unhealthy": "上游异常",
+
+  "auth.oidcLogin": "使用 SSO 登录",
+  "auth.logout": "退出登录",
   "app.loading": "加载中…",
   "app.apiUnavailableTitle": "无法连接面板 API",
   "app.apiUnavailableDesc":

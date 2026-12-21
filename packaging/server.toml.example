@@ -329,3 +329,27 @@ dashboard_bind = "127.0.0.1"
 # 面板 API：GET/POST /api/v1/enrollment/tokens、POST /api/v1/enrollment/tokens/{id}/revoke；
 # Clients 页「注册令牌」tab 与 System 页 Enrollment 卡片；指标 intrax_enrollment_* / intrax_enroll_* /
 # intrax_client_cert_rotations_total；审计 enrollment_token.create/revoke、client.enroll、client.cert_rotated。
+
+# v0.18 开发中的服务端管理面 SSO（独立于访客 [oidc]）。默认关闭。
+# 启用前保留一个不设到期时间的 dashboard_token / admin dashboard_tokens 恢复凭据。
+# [dashboard]
+# public_url = "https://console.example.com"
+# [dashboard.oidc]
+# enabled = true
+# issuer_url = "https://idp.example.com"
+# client_id = "intrax-dashboard"
+# client_secret_env = "INTRAX_DASHBOARD_OIDC_SECRET"
+# [[dashboard.bindings]]
+# name = "operator"
+# subject = "idp-stable-subject"
+# role = "operator"
+# [dashboard.bindings.scope]
+# services = ["web"]
+# clients = ["connector"]
+# domains = ["apps.example.com"]
+# ports = []
+# OIDC 回调必须注册为 https://console.example.com/auth/oidc/callback。
+# 不要把上面的 [[dashboard_tokens]] 等根表字段写进 [dashboard] 子表。
+# 现有 [[dashboard_tokens]] 也可配置 expires_at（Unix 秒）和 scope。
+# 动态 token 在面板 API /api/v1/auth/tokens 创建，明文只返回一次。
+# <config_dir>/dashboard-tokens.json 保存摘要，需单独备份，勿混入服务目录导出。
