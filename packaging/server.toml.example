@@ -386,6 +386,8 @@ dashboard_bind = "127.0.0.1"
 # apply = false
 # certificate = "existing"       # 或 "acme"（需 [acme] enabled=true、challenge="dns-01"）
 # allow_cleanup = false          # 需 apply=true；仍需全局 admin 再次确认
+# 同一 service_id 可同时为新旧不同 host 各保留一条授权；旧域名仅在
+# 新 managed 域名发布 ready 后由全局 admin 单独确认清理。
 # [service_publication.managed_records.policy]
 # provider = "alidns"             # 或 "dnspod"、{ cloudflare = { zone_id = "区域ID" } }
 # zone = "example.com"            # 厂商实际托管区域

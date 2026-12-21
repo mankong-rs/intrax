@@ -14,6 +14,7 @@ pub struct DnsCleanupCandidate {
   pub client_id: String,
   pub record_id: String,
   pub entry_generation: u64,
+  pub superseded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +25,7 @@ pub struct DnsCleanupPending {
   pub record_id: String,
   pub retry_at: u64,
   pub failures: u32,
+  pub superseded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,6 +194,85 @@ impl ServerCore {
     Ok(Journal::new(directory))
   }
 
+  /// Cleanup is allowed for an owned record whose service was deleted, or for
+  /// the old hostname of a live service only after its replacement route is
+  /// verified ready and no live route still references the old hostname.
+  async fn cleanup_target_safe(
+    &self,
+    service_id: &str,
+    client_id: &str,
+    host: &str,
+    policy: &Policy,
+    expected_revision: u64,
+  ) -> bool {
+    let Some(catalog) = &self.services else {
+      return false;
+    };
+    let config = catalog.publication.config();
+    if catalog.get(service_id).is_none() {
+      return cleanup_state_safe(
+        catalog,
+        &config,
+        service_id,
+        client_id,
+        host,
+        policy,
+        expected_revision,
+      );
+    }
+    superseded_target_safe(
+      catalog,
+      &config,
+      service_id,
+      client_id,
+      host,
+      policy,
+      expected_revision,
+    ) && self.service_publication_view(service_id).await.state == "ready"
+  }
+}
+
+fn superseded_target_safe(
+  catalog: &crate::services::ServiceCatalog,
+  config: &intrax_core::publication::ServicePublicationConfig,
+  service_id: &str,
+  client_id: &str,
+  host: &str,
+  policy: &Policy,
+  expected_revision: u64,
+) -> bool {
+  if catalog.revision() != expected_revision || catalog_references_host(catalog, host) {
+    return false;
+  }
+  let Some(grant) = cleanup_grant(config, service_id, host, policy) else {
+    return false;
+  };
+  if grant.client_id != client_id {
+    return false;
+  }
+  let Some(service) = catalog.get(service_id) else {
+    return false;
+  };
+  if service.client_id != client_id {
+    return false;
+  }
+  let Some(current_host) = managed_host(&service) else {
+    return false;
+  };
+  if current_host.eq_ignore_ascii_case(host) {
+    return false;
+  }
+  let Some(ServicePublication::Managed { zone }) = &service.publication else {
+    return false;
+  };
+  zone == &grant.ingress_zone
+    && config
+      .record(service_id, &service.client_id, zone, &current_host)
+      .is_some_and(|replacement| replacement.apply)
+    && crate::service_publication::validate_policy(config, &service).is_ok()
+}
+
+impl ServerCore {
   fn dns_adoption_target(
     &self,
     id: &str,
@@ -412,6 +493,7 @@ impl ServerCore {
           && grant.policy == record.policy
       });
       let grant = cleanup_grant(&config, &record.service_id, &record.host, &record.policy);
+      let superseded = catalog.get(&record.service_id).is_some();
       let state = if record.deleting {
         "deleting"
       } else if catalog_references_host(catalog, &record.host) {
@@ -434,16 +516,21 @@ impl ServerCore {
       let Some(grant) = grant else {
         continue;
       };
-      if record.deleting {
-        if cleanup_state_safe(
-          catalog,
-          &config,
+      let safe = self
+        .cleanup_target_safe(
           &record.service_id,
           &grant.client_id,
           &record.host,
           &record.policy,
-          record.generation,
-        ) {
+          if record.deleting {
+            record.generation
+          } else {
+            revision
+          },
+        )
+        .await;
+      if record.deleting {
+        if safe {
           list.pending.push(DnsCleanupPending {
             host: record.host,
             service_id: record.service_id,
@@ -451,23 +538,17 @@ impl ServerCore {
             record_id,
             retry_at: record.retry_at,
             failures: record.failures,
+            superseded,
           });
         }
-      } else if cleanup_state_safe(
-        catalog,
-        &config,
-        &record.service_id,
-        &grant.client_id,
-        &record.host,
-        &record.policy,
-        revision,
-      ) {
+      } else if safe {
         list.candidates.push(DnsCleanupCandidate {
           host: record.host,
           service_id: record.service_id,
           client_id: grant.client_id.clone(),
           record_id,
           entry_generation: record.generation,
+          superseded,
         });
       }
     }
@@ -523,15 +604,18 @@ impl ServerCore {
       || record.service_id != request.service_id
       || record.record_id.as_deref() != Some(request.record_id.as_str())
       || record.generation != request.entry_generation
-      || !cleanup_state_safe(
-        catalog,
-        &config,
+    {
+      return Err("stale");
+    }
+    if !self
+      .cleanup_target_safe(
         &request.service_id,
         &request.client_id,
         &request.host,
         &record.policy,
         revision,
       )
+      .await
     {
       return Err("stale");
     }
@@ -541,22 +625,21 @@ impl ServerCore {
       .ok_or("busy")?;
     let _permit = catalog.publication.reserve().map_err(|_| "capacity")?;
     let client = make_client(record.policy.clone()).map_err(cleanup_error_reason)?;
-    let check_catalog = Arc::clone(catalog);
-    let check_config = config.clone();
+    let core = self.clone();
     let check_service = record.service_id.clone();
     let check_client = request.client_id.clone();
     let check_host = record.host.clone();
     let check_policy = record.policy.clone();
     let still_current = async move {
-      cleanup_state_safe(
-        &check_catalog,
-        &check_config,
-        &check_service,
-        &check_client,
-        &check_host,
-        &check_policy,
-        revision,
-      )
+      core
+        .cleanup_target_safe(
+          &check_service,
+          &check_client,
+          &check_host,
+          &check_policy,
+          revision,
+        )
+        .await
     };
     let result = journal
       .reconcile_guarded(
@@ -690,15 +773,16 @@ impl ServerCore {
           .await;
         continue;
       };
-      if !cleanup_state_safe(
-        catalog,
-        &config,
-        &record.service_id,
-        &grant.client_id,
-        &record.host,
-        &record.policy,
-        record.generation,
-      ) {
+      if !self
+        .cleanup_target_safe(
+          &record.service_id,
+          &grant.client_id,
+          &record.host,
+          &record.policy,
+          record.generation,
+        )
+        .await
+      {
         if journal
           .cancel_cleanup(&record.host, record.generation, record_id)
           .await
@@ -732,25 +816,22 @@ impl ServerCore {
     _lease: crate::service_publication::CleanupLease,
     _permit: tokio::sync::OwnedSemaphorePermit,
   ) {
-    let Some(catalog) = &self.services else {
-      return;
-    };
-    let config = catalog.publication.config();
     let Ok(journal) = self.publication_journal() else {
       return;
     };
     let Some(record_id) = record.record_id.as_deref() else {
       return;
     };
-    if !cleanup_state_safe(
-      catalog,
-      &config,
-      &record.service_id,
-      &client_id,
-      &record.host,
-      &record.policy,
-      record.generation,
-    ) {
+    if !self
+      .cleanup_target_safe(
+        &record.service_id,
+        &client_id,
+        &record.host,
+        &record.policy,
+        record.generation,
+      )
+      .await
+    {
       if journal
         .cancel_cleanup(&record.host, record.generation, record_id)
         .await
@@ -769,23 +850,22 @@ impl ServerCore {
         return;
       }
     };
-    let check_catalog = Arc::clone(catalog);
-    let check_config = config.clone();
+    let core = self.clone();
     let check_service = record.service_id.clone();
     let check_client = client_id;
     let check_host = record.host.clone();
     let check_policy = record.policy.clone();
     let generation = record.generation;
     let still_current = async move {
-      cleanup_state_safe(
-        &check_catalog,
-        &check_config,
-        &check_service,
-        &check_client,
-        &check_host,
-        &check_policy,
-        generation,
-      )
+      core
+        .cleanup_target_safe(
+          &check_service,
+          &check_client,
+          &check_host,
+          &check_policy,
+          generation,
+        )
+        .await
     };
     let result = journal
       .reconcile_guarded(
@@ -1139,6 +1219,68 @@ mod tests {
     assert!(!safe(revision));
     let (_, revision) = catalog.delete("web").unwrap();
     assert!(safe(revision));
+    let _ = std::fs::remove_dir_all(path);
+  }
+
+  #[test]
+  fn superseded_cleanup_requires_replacement_route_and_grant() {
+    use crate::services::ManagedService;
+    let (path, catalog) = catalog("superseded");
+    let mut config = cleanup_config(true);
+    let old = config.managed_records[0].clone();
+    let mut replacement = old.clone();
+    replacement.host = "new.apps.example.com".into();
+    config.managed_records.push(replacement);
+    config.validate().unwrap();
+    catalog.publication.configure(config.clone()).unwrap();
+    let service: ManagedService = serde_json::from_value(json!({
+      "id": "web",
+      "client_id": "connector",
+      "tunnel_type": "http",
+      "local_host": "127.0.0.1",
+      "local_port": 8080,
+      "domain": "new.apps.example.com",
+      "publication": {"mode": "managed", "zone": "apps.example.com"}
+    }))
+    .unwrap();
+    let (_, revision) = catalog.create(service, &Default::default()).unwrap();
+    assert!(superseded_target_safe(
+      &catalog,
+      &config,
+      "web",
+      "connector",
+      &old.host,
+      &old.policy,
+      revision,
+    ));
+    assert!(!superseded_target_safe(
+      &catalog,
+      &config,
+      "web",
+      "other-client",
+      &old.host,
+      &old.policy,
+      revision,
+    ));
+    assert!(!superseded_target_safe(
+      &catalog,
+      &config,
+      "web",
+      "connector",
+      &old.host,
+      &old.policy,
+      revision - 1,
+    ));
+    config.managed_records[1].apply = false;
+    assert!(!superseded_target_safe(
+      &catalog,
+      &config,
+      "web",
+      "connector",
+      &old.host,
+      &old.policy,
+      revision,
+    ));
     let _ = std::fs::remove_dir_all(path);
   }
 

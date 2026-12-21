@@ -197,7 +197,6 @@ impl ServicePublicationConfig {
       return Err("service_publication allows at most 128 managed records".into());
     }
     let mut hosts = std::collections::BTreeSet::new();
-    let mut services = std::collections::BTreeSet::new();
     for r in &self.managed_records {
       r.policy.validate()?;
       r.policy.relative(&r.host)?;
@@ -213,14 +212,8 @@ impl ServicePublicationConfig {
       if r.allow_cleanup && !r.apply {
         return Err("allow_cleanup requires apply=true".into());
       }
-      if !allowed
-        || !crate::msg::valid_remote_service_id(&r.service_id)
-        || !hosts.insert(&r.host)
-        || !services.insert(&r.service_id)
-      {
-        return Err(
-          "managed DNS requires unique service and host, and an allowed ingress target".into(),
-        );
+      if !allowed || !crate::msg::valid_remote_service_id(&r.service_id) || !hosts.insert(&r.host) {
+        return Err("managed DNS requires unique hosts and an allowed ingress target".into());
       }
     }
     Ok(())
@@ -327,6 +320,8 @@ mod tests {
       .is_err()
     );
     grant.apply = true;
+    let mut replacement = grant.clone();
+    replacement.host = "new.apps.example.com".into();
     ServicePublicationConfig {
       enabled: true,
       external_zones: vec![ExternalPublicationZone {
@@ -336,10 +331,28 @@ mod tests {
         https_port: 443,
         ca_cert_path: None,
       }],
-      managed_records: vec![grant],
+      managed_records: vec![grant.clone(), replacement],
       ..Default::default()
     }
     .validate()
     .unwrap();
+    let mut duplicate = grant.clone();
+    duplicate.client_id = "other".into();
+    assert!(
+      ServicePublicationConfig {
+        enabled: true,
+        external_zones: vec![ExternalPublicationZone {
+          domain: "apps.example.com".into(),
+          addresses: vec!["192.0.2.10".parse().unwrap()],
+          include_apex: false,
+          https_port: 443,
+          ca_cert_path: None,
+        }],
+        managed_records: vec![grant, duplicate],
+        ..Default::default()
+      }
+      .validate()
+      .is_err()
+    );
   }
 }

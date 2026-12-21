@@ -65,8 +65,12 @@ const en = {
   "dnsCleanup.service": "Original service",
   "dnsCleanup.record": "Provider record",
   "dnsCleanup.remove": "Delete record",
+  "dnsCleanup.removeSuperseded": "Delete old domain",
   "dnsCleanup.confirm":
     "Delete the owned DNS record for {host}? Traffic to this hostname will stop resolving.",
+  "dnsCleanup.confirmSuperseded":
+    "Delete the old DNS record for {host}? The active service now uses a verified replacement domain, and traffic to this hostname will stop resolving.",
+  "dnsCleanup.superseded": "Old domain of active service",
   "dnsCleanup.removed": "DNS record {host} deleted.",
   "dnsCleanup.pending": "Deletion pending",
   "dnsCleanup.retryAt": "Next attempt after {date}",
@@ -1069,7 +1073,11 @@ const zhCN: Record<MessageKey, string> = {
   "dnsCleanup.service": "原服务",
   "dnsCleanup.record": "厂商记录",
   "dnsCleanup.remove": "删除记录",
+  "dnsCleanup.removeSuperseded": "清理旧域名",
   "dnsCleanup.confirm": "删除 {host} 归 intrax 所有的 DNS 记录？删除后此主机名将不再解析。",
+  "dnsCleanup.confirmSuperseded":
+    "清理旧域名 {host} 的 DNS 记录？当前服务已使用验证通过的新域名，清理后旧主机名将不再解析。",
+  "dnsCleanup.superseded": "运行中服务的旧域名",
   "dnsCleanup.removed": "已删除 DNS 记录 {host}。",
   "dnsCleanup.pending": "等待删除",
   "dnsCleanup.retryAt": "{date} 后继续重试",

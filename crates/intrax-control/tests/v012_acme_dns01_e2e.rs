@@ -713,6 +713,9 @@ async fn managed_san_expands_once_and_retries_only_reload() {
     "enabled":true, "external_zones":[{"domain":"example.com","addresses":["192.0.2.1"]}],
     "managed_records":[{"service_id":"web","client_id":"connector","host":"web.example.com",
       "ingress_zone":"example.com","apply":true,"certificate":"acme",
+      "policy":{"provider":"alidns","zone":"example.com","ttl":600,"target":{"type":"A","value":"192.0.2.1"}}},
+      {"service_id":"web","client_id":"connector","host":"new.example.com",
+      "ingress_zone":"example.com","apply":true,"certificate":"acme",
       "policy":{"provider":"alidns","zone":"example.com","ttl":600,"target":{"type":"A","value":"192.0.2.1"}}}]
   })).unwrap();
   catalog.publication.configure(policy.clone()).unwrap();
@@ -741,6 +744,13 @@ async fn managed_san_expands_once_and_retries_only_reload() {
   assert_eq!(
     status.snapshot().domains,
     ["example.com", "web.example.com"]
+  );
+  let mut moved = catalog.get("web").unwrap();
+  moved.domain = Some("new.example.com".into());
+  catalog.update("web", moved, &Default::default()).unwrap();
+  assert_eq!(
+    status.snapshot().domains,
+    ["example.com", "new.example.com"]
   );
   let mut wildcard = cfg.clone();
   wildcard.domains.push("*.example.com".into());

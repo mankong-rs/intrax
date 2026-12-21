@@ -327,6 +327,11 @@ impl AcmeStatus {
         };
         if !matches!(&service.publication, Some(ServicePublication::Managed { zone }) if zone == &grant.ingress_zone)
           || validate_policy(policy, &service).is_err()
+          || service
+            .domain
+            .as_deref()
+            .and_then(|domain| intrax_core::tunnel::parse_domain_route(domain).ok())
+            .is_none_or(|route| !route.host.eq_ignore_ascii_case(&grant.host))
         {
           continue;
         }

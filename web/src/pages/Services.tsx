@@ -795,7 +795,14 @@ export function Services() {
 
   const doDnsCleanup = async (candidate: DnsCleanupCandidate) => {
     if (!dnsCleanup || cleaningHost) return;
-    if (!window.confirm(t("dnsCleanup.confirm", { host: candidate.host }))) return;
+    if (
+      !window.confirm(
+        t(candidate.superseded ? "dnsCleanup.confirmSuperseded" : "dnsCleanup.confirm", {
+          host: candidate.host,
+        }),
+      )
+    )
+      return;
     setError(null);
     setNotice(null);
     setCleaningHost(candidate.host);
@@ -1218,7 +1225,11 @@ export function Services() {
                               disabled={cleaningHost !== null}
                               onClick={() => void doDnsCleanup(candidate)}
                             >
-                              {t("dnsCleanup.remove")}
+                              {t(
+                                candidate.superseded
+                                  ? "dnsCleanup.removeSuperseded"
+                                  : "dnsCleanup.remove",
+                              )}
                             </Button>
                           </TableCell>
                         </TableRow>
@@ -1236,6 +1247,7 @@ export function Services() {
                       >
                         <span className="break-all font-mono text-foreground">{pending.host}</span>
                         <span>{pending.service_id}</span>
+                        {pending.superseded ? <span>{t("dnsCleanup.superseded")}</span> : null}
                         {pending.retry_at ? (
                           <span>
                             {t("dnsCleanup.retryAt", {

@@ -587,4 +587,47 @@ describe("Services page", () => {
     ).toBe(true);
     unmount();
   });
+
+  it("labels cleanup of a superseded domain and uses the old-domain warning", async () => {
+    useAppStore.setState({ role: "server", principal: { name: "admin", role: "admin" } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/services/dns-cleanup" && init?.method === "POST") {
+        return jsonResponse({ state: "removed", reason: null });
+      }
+      if (url === "/api/v1/services/dns-cleanup") {
+        return jsonResponse({
+          enabled: true,
+          revision: 9,
+          candidates: [
+            {
+              host: "old.apps.example.com",
+              service_id: "web",
+              client_id: "connector",
+              record_id: "123",
+              entry_generation: 4,
+              superseded: true,
+            },
+          ],
+          pending: [],
+          inventory: [],
+        });
+      }
+      if (url === "/api/v1/services") return jsonResponse({ revision: 9, services: [] });
+      return jsonResponse([]);
+    });
+    const { unmount } = render(<Services />);
+    fireEvent.click(await screen.findByRole("button", { name: "清理旧域名" }));
+    expect(window.confirm).toHaveBeenCalledWith(
+      "清理旧域名 old.apps.example.com 的 DNS 记录？当前服务已使用验证通过的新域名，清理后旧主机名将不再解析。",
+    );
+    expect(await screen.findByText("已删除 DNS 记录 old.apps.example.com。")).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => url === "/api/v1/services/dns-cleanup" && init?.method === "POST",
+      ),
+    ).toBe(true);
+    unmount();
+  });
 });

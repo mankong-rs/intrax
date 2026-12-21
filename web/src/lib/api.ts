@@ -559,6 +559,7 @@ export interface DnsCleanupCandidate {
   client_id: string;
   record_id: string;
   entry_generation: number;
+  superseded: boolean;
 }
 
 export interface DnsCleanupPending {
@@ -568,6 +569,7 @@ export interface DnsCleanupPending {
   record_id: string;
   retry_at: number;
   failures: number;
+  superseded: boolean;
 }
 
 export interface DnsCleanupList {
