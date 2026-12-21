@@ -1197,6 +1197,39 @@ admin 可通过 GET/POST /api/v1/auth/tokens 列出和创建 API token，POST /a
 
 完整的自动 DNS/证书发布、外部 IdP 联调、资源长测与跨平台验收仍按 v0.18 设计推进，当前不能作为本版发布完成的依据。
 
+### 业务 DNS 记录预览（开发中）
+
+已有通配解析和网关证书的服务可以继续使用 external 模式，无需生成业务记录。准备为一个未配置 publication 的托管服务规划独立解析时，可在服务端运行以下命令。默认只读本地文件，不需要云凭据。
+
+```bash
+intrax-server service --config server.toml dns-plan api --file dns-policy.json
+```
+
+假设服务路由为 `api.apps.example.com/v1`，云厂商托管区域为 `example.com`，`dns-policy.json` 可以写成以下内容。示例 IP 属于文档保留地址，使用时替换为管理员确认的入口。
+
+```json
+{
+  "provider": "alidns",
+  "zone": "example.com",
+  "target": {"type": "A", "value": "192.0.2.8"},
+  "ttl": 600
+}
+```
+
+- provider 可选 `"alidns"`、`"dnspod"` 或 `{"cloudflare":{"zone_id":"实际区域ID"}}`。预览只输出厂商名称。
+- target 支持 A、AAAA、CNAME。IP 类型须匹配，CNAME 使用小写完整域名，不能指向本身。TTL 范围为 60–86400 秒，厂商套餐可能有额外限制。
+- 命令从已保存的路由提取主机名和相对记录名。上例得到 `api.apps.example.com` 和 `api.apps`。仅允许托管区域的具体子域，暂不接受根域、通配符、组、HTTPS 透传或已配置 publication 的服务。
+- 加 `--check-provider` 会访问对应官方 API，只查询同名记录。使用进程环境中的 `INTRAX_ALICLOUD_ACCESS_KEY_ID` 与 `INTRAX_ALICLOUD_ACCESS_KEY_SECRET`、`INTRAX_TENCENTCLOUD_SECRET_ID` 与 `INTRAX_TENCENTCLOUD_SECRET_KEY`，或 `INTRAX_CF_API_TOKEN`。建议使用只读授权。命令不会读取 acme.sh 凭据或自动签发证书。
+
+| observation | 含义 |
+| --- | --- |
+| unchecked | 离线预览，未查询厂商 |
+| absent | 厂商未返回该名称的显式记录，通配解析仍可能生效 |
+| matching | 单条记录与目标等字段一致，归属仍需单独确认 |
+| conflict | 同名多条或内容、TTL、线路等不符合预期 |
+
+查询失败或分页数据不完整时命令返回错误。预览不会修改目录、申请记录所有权或写入 DNS。业务记录自动写入尚未接入服务发布流程，三家厂商均待隔离区域实测。
+
 ### 复用外部 DNS 与证书
 
 如果已有基础域/通配解析和 nginx + acme.sh 等外部证书管理器，受覆盖的服务可继续复用该入口与证书。在设计中的 external 发布模式下，intrax 负责路由、配置状态和上游健康，外部工具继续管理 DNS 与证书续期。外部工具配置了阿里云凭据，并不意味着 intrax 进程中已经设置了 INTRAX_ALICLOUD_* 环境变量；仅在显式启用原生 AliDNS 写操作时才需要接入相应凭据引用。公开证书可用于检查 SAN 与有效期，现有凭据文件不应暴露给面板。该发布模式仍在 v0.18 开发范围内。

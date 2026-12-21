@@ -827,6 +827,7 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
   use intrax_control::services::{ManagedService, ServiceCatalog};
 
   let mut config_path = "server.toml".to_string();
+  let mut check_provider = false;
   let mut file: Option<String> = None;
   let mut out: Option<String> = None;
   let mut id_flag: Option<String> = None;
@@ -857,6 +858,7 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
   while i < args.len() {
     match args[i].as_str() {
       "--config" => config_path = take_value(args, &mut i, "--config")?,
+      "--check-provider" => check_provider = true,
       "--file" => file = Some(take_value(args, &mut i, "--file")?),
       "--out" => out = Some(take_value(args, &mut i, "--out")?),
       "--id" => id_flag = Some(take_value(args, &mut i, "--id")?),
@@ -886,6 +888,9 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
       other => positional.push(other.to_string()),
     }
     i += 1;
+  }
+  if check_provider && positional.first().map(String::as_str) != Some("dns-plan") {
+    return Err("--check-provider requires service dns-plan".into());
   }
   let text = std::fs::read_to_string(&config_path)?;
   let (cfg, _) = intrax_control::config_file::parse_server_toml(&text)?;
@@ -1006,6 +1011,31 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     }
   };
   match positional.first().map(String::as_str) {
+    Some("dns-plan") => {
+      use intrax_control::dns_provider::records::{BusinessDns, Policy};
+      let [_, id] = positional.as_slice() else {
+        return Err(
+          "usage: intrax-server service dns-plan <id> --file <policy.json> [--check-provider]"
+            .into(),
+        );
+      };
+      let service = catalog
+        .get(id)
+        .ok_or_else(|| format!("service {id} not found"))?;
+      let policy: Policy = serde_json::from_str(&read_json(file)?)
+        .map_err(|_| "invalid DNS policy JSON (provider, zone, target, ttl)")?;
+      let mut plan=policy.plan(&service).map_err(|_|"invalid DNS policy or ineligible service route (requires an unmanaged concrete HTTP or terminated HTTPS domain within the zone)")?;
+      if check_provider {
+        let client =
+          BusinessDns::from_env(policy).map_err(|e| format!("DNS provider setup failed: {e:?}"))?;
+        plan.observation = tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()?
+          .block_on(client.inspect(&plan.host))
+          .map_err(|e| format!("DNS provider lookup failed: {e:?}"))?;
+      }
+      println!("{}", serde_json::to_string_pretty(&plan)?);
+    }
     Some("list") => {
       println!(
         "{}",
@@ -1105,7 +1135,7 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     }
     _ => {
       return Err(
-        "usage: intrax-server service [--config server.toml] list | get <id> | add --file <json> | update <id> --file <json> | remove <id> | export [--out file] | import <file>"
+        "usage: intrax-server service [--config server.toml] list | get <id> | dns-plan <id> --file <policy.json> [--check-provider] | add --file <json> | update <id> --file <json> | remove <id> | export [--out file] | import <file>"
           .into(),
       );
     }
@@ -1749,6 +1779,55 @@ mod cli_tests {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+  }
+
+  #[test]
+  fn service_dns_plan_is_read_only_and_rejects_other_zones() {
+    let dir = temp_dir("dns-plan");
+    let cfg = dir.join("server.toml");
+    std::fs::write(
+      &cfg,
+      r#"bind = "127.0.0.1"
+control_port = 7000
+tls_cert_path = "c"
+tls_key_path = "k"
+ca_cert_path = "ca"
+token = "test"
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+      let mut cmd = vec!["--config".into(), cfg.to_string_lossy().into_owned()];
+      cmd.extend(args.iter().map(|s| s.to_string()));
+      handle_service_cli(&cmd)
+    };
+    run(&[
+      "add",
+      "--id",
+      "api",
+      "--client",
+      "office",
+      "--type",
+      "http",
+      "--domain",
+      "api.apps.example.com/v1",
+      "--local-port",
+      "8080",
+    ])
+    .unwrap();
+    let catalog = dir.join("services.json");
+    let original = std::fs::read(&catalog).unwrap();
+    let path = dir.join("policy.json");
+    let policy = r#"{"provider":"alidns","zone":"example.com","target":{"type":"A","value":"192.0.2.8"},"ttl":600}"#;
+    std::fs::write(&path, policy).unwrap();
+    let path = path.to_str().unwrap();
+    run(&["dns-plan", "api", "--file", path]).unwrap();
+    std::fs::write(path, policy.replace("example.com", "other.example")).unwrap();
+    assert!(run(&["dns-plan", "api", "--file", path]).is_err());
+    assert!(run(&["remove", "api", "--check-provider"]).is_err());
+    assert_eq!(original, std::fs::read(catalog).unwrap());
+    assert!(!dir.join("service-dns.json").exists());
+    let _ = std::fs::remove_dir_all(dir);
   }
 
   #[test]

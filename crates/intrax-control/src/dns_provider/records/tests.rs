@@ -1,0 +1,497 @@
+use super::*;
+use crate::dns_provider::tests::{MockResponse, mock_http};
+use std::path::PathBuf;
+use std::sync::Arc;
+const ZONE: &str = "example.com";
+const HOST: &str = "web.apps.example.com";
+const SECRET: &str = "private-test-value";
+struct Temp(PathBuf);
+impl Temp {
+  fn new() -> Self {
+    let path = std::env::temp_dir().join(format!("intrax-dns-{}", random_nonce()));
+    std::fs::create_dir(&path).unwrap();
+    Self(path)
+  }
+  fn journal(&self) -> Journal {
+    Journal::new(&self.0)
+  }
+}
+impl Drop for Temp {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+fn client(policy: Policy, base: &str) -> Arc<BusinessDns> {
+  let zone = Some(policy.zone.clone());
+  let client = match policy.provider {
+    Provider::Alidns => Client::Ali(AlidnsProvider {
+      key_id: "id".into(),
+      key_secret: SECRET.into(),
+      base_url: base.into(),
+      zone,
+      timeout_secs: 10,
+    }),
+    Provider::Dnspod => Client::Pod(DnspodProvider {
+      secret_id: "id".into(),
+      secret_key: SECRET.into(),
+      endpoint: base.into(),
+      zone,
+      timeout_secs: 10,
+    }),
+    Provider::Cloudflare { .. } => Client::Cloudflare(CloudflareProvider {
+      token: SECRET.into(),
+      base_url: base.into(),
+      zone,
+      timeout_secs: 10,
+    }),
+  };
+  Arc::new(BusinessDns { policy, client })
+}
+fn ok(v: Value) -> MockResponse {
+  (200, vec![], v.to_string())
+}
+fn ali_policy() -> Policy {
+  Policy {
+    provider: Provider::Alidns,
+    zone: ZONE.into(),
+    target: Target::A("192.0.2.1".parse().unwrap()),
+    ttl: 600,
+  }
+}
+fn ali_list(rows: Vec<Value>) -> Value {
+  json!({"TotalCount":rows.len(),"DomainRecords":{"Record":rows}})
+}
+fn ali_row(p: &Policy) -> Value {
+  let (kind, value) = p.target.parts();
+  json!({"RR":"web.apps","DomainName":ZONE,"RecordId":"123","Type":kind,"Value":value,"TTL":600,"Status":"ENABLE","Locked":false,"Line":"default"})
+}
+
+#[tokio::test]
+async fn lifecycle_all_providers_and_types() {
+  for provider in [
+    Provider::Alidns,
+    Provider::Cloudflare {
+      zone_id: "zone1".into(),
+    },
+    Provider::Dnspod,
+  ] {
+    for target in [
+      ali_policy().target,
+      Target::Aaaa("2001:db8::1".parse().unwrap()),
+      Target::Cname("ingress.example.net".into()),
+    ] {
+      let p = Policy {
+        provider: provider.clone(),
+        target,
+        ..ali_policy()
+      };
+      let (kind, value) = p.target.parts();
+      let (empty, created, matching, deleted) = match provider {
+        Provider::Alidns => (
+          ali_list(vec![]),
+          json!({"RecordId":"123"}),
+          ali_list(vec![ali_row(&p)]),
+          json!({"RecordId":"123"}),
+        ),
+        Provider::Cloudflare { .. } => (
+          json!({"success":true,"result_info":{"total_count":0},"result":[]}),
+          json!({"success":true,"result":{"id":"123"}}),
+          json!({"success":true,"result_info":{"total_count":1},"result":[{"id":"123","name":HOST,"type":kind,"content":value,"ttl":600,"proxied":false}]}),
+          json!({"success":true,"result":{"id":"123"}}),
+        ),
+        Provider::Dnspod => (
+          json!({"Response":{"Error":{"Code":"ResourceNotFound.NoDataOfRecord"}}}),
+          json!({"Response":{"RecordId":123}}),
+          json!({"Response":{"RecordCountInfo":{"TotalCount":1},"RecordList":[{"RecordId":123,"Name":"web.apps","Type":kind,"Value":value,"TTL":600,"LineId":"0","Status":"ENABLE","Locked":0}]}}),
+          json!({"Response":{"RequestId":"confirmation"}}),
+        ),
+      };
+      let mock = mock_http(vec![
+        ok(empty.clone()),
+        ok(created),
+        ok(matching.clone()),
+        ok(matching.clone()),
+        ok(matching),
+        ok(deleted),
+        ok(empty),
+      ])
+      .await;
+      let c = client(p, &mock.base);
+      let dir = Temp::new();
+      let j = dir.journal();
+      let another = dir.journal();
+      let (a, b) = tokio::join!(
+        another.reconcile(c.clone(), "web", 1, HOST, Action::Ensure),
+        j.reconcile(c.clone(), "web", 1, HOST, Action::Ensure)
+      );
+      assert_eq!(a, Ok(Outcome::Verified));
+      assert_eq!(b, Ok(Outcome::Verified));
+      let path = dir.0.join("service-dns.json");
+      let persisted = std::fs::read_to_string(&path).unwrap();
+      assert!(!persisted.contains(SECRET));
+      assert!(persisted.contains("123"));
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+          std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+          0o600
+        );
+      }
+      let j = dir.journal();
+      assert_eq!(
+        j.reconcile(c.clone(), "other", 2, HOST, Action::Cleanup)
+          .await,
+        Err(Error::Conflict)
+      );
+      assert_eq!(
+        j.reconcile(c.clone(), "web", 2, HOST, Action::default())
+          .await,
+        Ok(Outcome::Retained)
+      );
+      assert_eq!(mock.requests.lock().unwrap().len(), 4);
+      assert_eq!(
+        j.reconcile(c.clone(), "web", 3, HOST, Action::Cleanup)
+          .await,
+        Ok(Outcome::Absent)
+      );
+      assert_eq!(
+        j.reconcile(c.clone(), "web", 1, HOST, Action::Ensure).await,
+        Err(Error::Stale)
+      );
+      assert_eq!(
+        j.reconcile(c, "web", 3, HOST, Action::Cleanup).await,
+        Ok(Outcome::Absent)
+      );
+      mock.task.await.unwrap();
+      let requests = mock.requests.lock().unwrap();
+      assert_eq!(requests.len(), 7);
+      let add = &requests[1];
+      let del = &requests[5];
+      match provider {
+        Provider::Alidns => {
+          assert!(
+            requests[0]
+              .target
+              .contains("SubDomain=web.apps.example.com")
+          );
+          for part in [
+            "Action=AddDomainRecord",
+            "RR=web.apps",
+            "TTL=600",
+            &format!("Type={kind}"),
+            &format!("Value={}", percent_encode(&value)),
+          ] {
+            assert!(add.target.contains(part))
+          }
+          assert!(
+            del.target.contains("Action=DeleteDomainRecord") && del.target.contains("RecordId=123")
+          );
+        }
+        Provider::Cloudflare { .. } => {
+          assert_eq!(add.method, "POST");
+          assert_eq!(
+            serde_json::from_str::<Value>(&add.body).unwrap(),
+            json!({"name":HOST,"type":kind,"content":value,"ttl":600,"proxied":false})
+          );
+          assert_eq!(del.method, "DELETE");
+          assert_eq!(del.target, "/zones/zone1/dns_records/123");
+        }
+        Provider::Dnspod => {
+          assert_eq!(add.header("x-tc-action"), Some("CreateRecord"));
+          assert_eq!(
+            serde_json::from_str::<Value>(&add.body).unwrap(),
+            json!({"Domain":ZONE,"SubDomain":"web.apps","RecordType":kind,"Value":value,"TTL":600,"RecordLine":"默认"})
+          );
+          assert_eq!(del.header("x-tc-action"), Some("DeleteRecord"));
+          assert_eq!(
+            serde_json::from_str::<Value>(&del.body).unwrap()["RecordId"],
+            123
+          );
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn lookup_must_prove_absence() {
+  let row = ali_row(&ali_policy());
+  for (response, error) in [
+    (ok(ali_list(vec![row.clone()])), Error::Conflict),
+    (
+      ok(ali_list(vec![row.clone(), row.clone()])),
+      Error::Conflict,
+    ),
+    (
+      ok(json!({"TotalCount":1,"DomainRecords":{"Record":[]}})),
+      Error::Incomplete,
+    ),
+    (
+      ok(json!({"Code":"Forbidden","Message":SECRET})),
+      Error::Rejected,
+    ),
+    (ok(json!({})), Error::Incomplete),
+    (
+      (
+        429,
+        vec![("Retry-After".into(), "42".into())],
+        SECRET.into(),
+      ),
+      Error::RateLimited(Some(Duration::from_secs(42))),
+    ),
+    ((503, vec![], SECRET.into()), Error::Transport),
+  ] {
+    let mock = mock_http(vec![response, ok(json!({}))]).await;
+    let dir = Temp::new();
+    let c = client(ali_policy(), &mock.base);
+    assert_eq!(
+      dir
+        .journal()
+        .reconcile(c, "web", 1, HOST, Action::Ensure)
+        .await,
+      Err(error)
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    mock.task.abort();
+  }
+}
+
+#[tokio::test]
+async fn lost_create_response_never_replayed_or_adopted() {
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    (500, vec![], SECRET.into()),
+    ok(ali_list(vec![ali_row(&ali_policy())])),
+  ])
+  .await;
+  let c = client(ali_policy(), &mock.base);
+  let dir = Temp::new();
+  for (generation, action) in [
+    (1, Action::Ensure),
+    (1, Action::Ensure),
+    (2, Action::Cleanup),
+  ] {
+    assert_eq!(
+      dir
+        .journal()
+        .reconcile(c.clone(), "web", generation, HOST, action)
+        .await,
+      Err(Error::Uncertain)
+    );
+  }
+  assert_eq!(mock.requests.lock().unwrap().len(), 2);
+  mock.task.abort();
+}
+
+#[tokio::test]
+async fn cleanup_refuses_manual_changes_and_resumes_after_failure() {
+  let row = ali_row(&ali_policy());
+  let mut changed = row.clone();
+  changed["TTL"] = json!(120);
+  let mut replaced = row.clone();
+  replaced["RecordId"] = json!("456");
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![row.clone()])),
+    ok(ali_list(vec![changed])),
+    ok(ali_list(vec![replaced])),
+    ok(ali_list(vec![row])),
+    (503, vec![], SECRET.into()),
+    ok(ali_list(vec![])),
+  ])
+  .await;
+  let c = client(ali_policy(), &mock.base);
+  let dir = Temp::new();
+  assert_eq!(
+    dir
+      .journal()
+      .reconcile(c.clone(), "web", 1, HOST, Action::Ensure)
+      .await,
+    Ok(Outcome::Verified)
+  );
+  for result in [
+    Err(Error::Conflict),
+    Err(Error::Conflict),
+    Err(Error::Transport),
+    Ok(Outcome::Absent),
+  ] {
+    assert_eq!(
+      dir
+        .journal()
+        .reconcile(c.clone(), "web", 2, HOST, Action::Cleanup)
+        .await,
+      result
+    );
+  }
+  mock.task.await.unwrap();
+  assert_eq!(
+    mock
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|r| r.target.contains("Action=DeleteDomainRecord"))
+      .count(),
+    1
+  );
+}
+
+#[tokio::test]
+async fn rejects_invalid_policy_host_and_corrupt_storage_before_network() {
+  let dir = Temp::new();
+  let c = client(ali_policy(), "http://127.0.0.1:1");
+  for host in [
+    ZONE,
+    "badexample.com",
+    "a.example.com.foreign",
+    "*.example.com",
+    "name.example.com/",
+  ] {
+    assert_eq!(
+      dir
+        .journal()
+        .reconcile(c.clone(), "web", 1, host, Action::Ensure)
+        .await,
+      Err(Error::Invalid)
+    );
+  }
+  let path = dir.0.join("service-dns.json");
+  assert!(!path.exists());
+  for p in [
+    Policy {
+      target: Target::Cname(HOST.into()),
+      ..ali_policy()
+    },
+    Policy {
+      ttl: 0,
+      ..ali_policy()
+    },
+    Policy {
+      provider: Provider::Cloudflare {
+        zone_id: "../zone".into(),
+      },
+      ..ali_policy()
+    },
+  ] {
+    assert_eq!(
+      dir
+        .journal()
+        .reconcile(
+          client(p, "http://127.0.0.1:1"),
+          "web",
+          1,
+          HOST,
+          Action::Ensure
+        )
+        .await,
+      Err(Error::Invalid)
+    );
+  }
+  std::fs::write(&path, "{}").unwrap();
+  assert_eq!(
+    dir
+      .journal()
+      .reconcile(c, "web", 1, HOST, Action::Ensure)
+      .await,
+    Err(Error::Storage)
+  );
+  assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
+}
+
+#[tokio::test]
+async fn dry_run_only_queries_and_never_assumes_ownership() {
+  let p = ali_policy();
+  let mut foreign = ali_row(&p);
+  foreign["Type"] = json!("CNAME");
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(ali_list(vec![ali_row(&p)])),
+    ok(ali_list(vec![foreign])),
+  ])
+  .await;
+  let c = client(p, &mock.base);
+  for result in [
+    Observation::Absent,
+    Observation::Matching,
+    Observation::Conflict,
+  ] {
+    assert_eq!(c.inspect(HOST).await, Ok(result));
+  }
+  mock.task.await.unwrap();
+  assert!(
+    mock
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .all(|r| r.target.contains("Action=DescribeSubDomainRecords"))
+  );
+}
+
+#[test]
+fn plan_is_limited_to_eligible_routes_and_hides_zone_id() {
+  let mut service:crate::services::ManagedService=serde_json::from_value(json!({
+   "id":"web","client_id":"office","domain":"WEB.apps.example.com/v1","tunnel_type":"http","local_host":"127.0.0.1","local_port":8080
+ })).unwrap();
+  let p = Policy {
+    provider: Provider::Cloudflare {
+      zone_id: "zone-private".into(),
+    },
+    ..ali_policy()
+  };
+  let plan = p.plan(&service).unwrap();
+  assert_eq!(plan.host, HOST);
+  assert_eq!(plan.relative_name, "web.apps");
+  assert_eq!(plan.observation, Observation::Unchecked);
+  assert!(
+    !serde_json::to_string(&plan)
+      .unwrap()
+      .contains("zone-private")
+  );
+  service.publication =
+    Some(crate::service_publication::ServicePublication::External { zone: ZONE.into() });
+  assert!(p.plan(&service).is_err());
+  service.publication = None;
+  service.tunnel_type = "https".into();
+  assert!(p.plan(&service).is_err());
+  service.tls_terminate = true;
+  assert!(p.plan(&service).is_ok());
+  service.domain = Some("*.example.com".into());
+  assert!(p.plan(&service).is_err());
+}
+
+#[tokio::test]
+async fn delayed_visibility_never_causes_duplicate_create() {
+  let p = ali_policy();
+  let mock = mock_http(vec![
+    ok(ali_list(vec![])),
+    ok(json!({"RecordId":"123"})),
+    ok(ali_list(vec![])),
+    ok(ali_list(vec![ali_row(&p)])),
+  ])
+  .await;
+  let c = client(p, &mock.base);
+  let dir = Temp::new();
+  for outcome in [Outcome::Pending, Outcome::Verified] {
+    assert_eq!(
+      dir
+        .journal()
+        .reconcile(c.clone(), "web", 1, HOST, Action::Ensure)
+        .await,
+      Ok(outcome)
+    );
+  }
+  mock.task.await.unwrap();
+  assert_eq!(
+    mock
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|r| r.target.contains("Action=AddDomainRecord"))
+      .count(),
+    1
+  );
+}

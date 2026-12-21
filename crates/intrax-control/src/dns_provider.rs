@@ -7,6 +7,8 @@
 //! - 重试：429/5xx/传输错误最多 3 次（遵守 `Retry-After`，否则指数退避），总时长受
 //!   `acme.dns_timeout_secs` 约束。
 
+pub mod records;
+
 use std::time::{Duration, Instant};
 
 use intrax_core::config::{AcmeConfig, DnsProviderKind};
@@ -818,22 +820,22 @@ mod tests {
   use tokio::net::TcpListener;
 
   /// 顺序响应 mock HTTP 服务：记录每个请求（method + path/query + headers + body）。
-  struct MockHttp {
-    base: String,
-    requests: std::sync::Arc<std::sync::Mutex<Vec<MockReq>>>,
-    task: tokio::task::JoinHandle<()>,
+  pub(super) struct MockHttp {
+    pub(super) base: String,
+    pub(super) requests: std::sync::Arc<std::sync::Mutex<Vec<MockReq>>>,
+    pub(super) task: tokio::task::JoinHandle<()>,
   }
 
   #[derive(Debug, Clone)]
-  struct MockReq {
-    method: String,
-    target: String,
+  pub(super) struct MockReq {
+    pub(super) method: String,
+    pub(super) target: String,
     headers: Vec<(String, String)>,
-    body: String,
+    pub(super) body: String,
   }
 
   impl MockReq {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
       self
         .headers
         .iter()
@@ -842,9 +844,9 @@ mod tests {
     }
   }
 
-  type MockResponse = (u16, Vec<(String, String)>, String);
+  pub(super) type MockResponse = (u16, Vec<(String, String)>, String);
 
-  async fn mock_http(responses: Vec<MockResponse>) -> MockHttp {
+  pub(super) async fn mock_http(responses: Vec<MockResponse>) -> MockHttp {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
