@@ -90,6 +90,10 @@ impl TunnelHandle {
     *self.spec.write().unwrap_or_else(|e| e.into_inner()) = spec;
     {
       let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      let now = tokio::time::Instant::now();
+      if st.last_refill > now {
+        st.last_refill = now;
+      }
       st.tokens = st.tokens.min(burst);
     }
     // 递增策略版本并唤醒正在按旧策略等待的 pump。
@@ -179,9 +183,14 @@ impl TunnelHandle {
     let burst = spec.burst_bytes.max(spec.egress_bps) as f64;
     let now = tokio::time::Instant::now();
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    let elapsed = now.duration_since(st.last_refill).as_secs_f64();
-    st.tokens = (st.tokens + elapsed * rate).min(burst);
-    st.last_refill = now;
+    let refill_at = if now > st.last_refill {
+      let elapsed = (now - st.last_refill).as_secs_f64();
+      st.tokens = (st.tokens + elapsed * rate).min(burst);
+      st.last_refill = now;
+      now
+    } else {
+      st.last_refill
+    };
 
     let need = n as f64;
     if st.tokens >= need {
@@ -189,10 +198,14 @@ impl TunnelHandle {
       Duration::ZERO
     } else {
       let deficit = need - st.tokens;
-      let wait = Duration::from_secs_f64(deficit / rate);
       st.tokens = 0.0;
-      st.last_refill = now + wait;
-      wait
+      let available_at = refill_at + Duration::from_secs_f64(deficit / rate);
+      st.last_refill = available_at;
+      if available_at > now {
+        available_at - now
+      } else {
+        Duration::ZERO
+      }
     }
   }
 }
@@ -726,6 +739,26 @@ mod tests {
     // 用尽后取 500 需约 0.5s
     let wait = h.acquire_delay(500);
     assert!((490..=510).contains(&wait.as_millis()), "wait={wait:?}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn concurrent_token_requests_do_not_overwrite_future_slots() {
+    let lim = Limiter::new(
+      LimitSpec {
+        egress_bps: 1000,
+        ..Default::default()
+      },
+      BTreeMap::new(),
+    );
+    let h = lim.handle("tcp:1", 0);
+    assert_eq!(h.acquire_delay(1000), Duration::ZERO);
+    let first = h.acquire_delay(1000);
+    let second = h.acquire_delay(1000);
+    assert!((990..=1010).contains(&first.as_millis()), "first={first:?}");
+    assert!(
+      (1990..=2010).contains(&second.as_millis()),
+      "second={second:?}"
+    );
   }
 
   #[test]

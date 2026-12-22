@@ -201,9 +201,11 @@ impl MuxClientPool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::cert::{ALPN_MUX, client_tls_config, generate_test_certs};
+  use crate::cert::{ALPN_MUX, client_tls_config, generate_test_certs, server_tls_config};
+  use crate::mux::{MUX_OPEN_TIMEOUT, MuxOptions, MuxServerHandshake, read_mux_bind};
   use intrax_core::{TunnelSelector, TunnelType};
   use tokio::net::TcpListener;
+  use tokio_rustls::TlsAcceptor;
 
   #[tokio::test]
   async fn pool_counts_connect_failure_as_fallback() {
@@ -224,5 +226,57 @@ mod tests {
     assert_eq!(snap.streams_opened, 0);
     assert_eq!(snap.fallback_total, 1);
     assert_eq!(snap.open_timeouts_total, 0);
+  }
+
+  #[tokio::test]
+  async fn pool_counts_open_timeout_as_fallback() {
+    let certs = generate_test_certs();
+    let cfg = client_tls_config(&certs, ALPN_MUX).unwrap();
+    let server_cfg = server_tls_config(&certs).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (open_tx, open_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut tls = TlsAcceptor::from(server_cfg).accept(tcp).await.unwrap();
+      let (bind, leftover) = read_mux_bind(&mut tls).await.unwrap();
+      let handshake = MuxServerHandshake {
+        bind,
+        transport: Box::new(tls),
+        leftover,
+      };
+      let mut server = handshake
+        .accept(
+          1,
+          MuxOptions {
+            auto_ack_open: false,
+            ..MuxOptions::default()
+          },
+        )
+        .await
+        .unwrap();
+      let incoming = server.accept().await.expect("client must send Open");
+      let _ = open_tx.send(());
+      tokio::time::sleep(Duration::from_secs(5)).await;
+      drop(incoming);
+    });
+    let pool = MuxClientPool::new(addr, cfg, 1, [0u8; 16], 1, 8);
+    let key = TunnelKey {
+      tunnel_type: TunnelType::Tcp,
+      selector: TunnelSelector::Port(12345),
+    };
+    let started = tokio::time::Instant::now();
+    assert!(pool.open_stream(1, &key).await.is_err());
+    assert!(started.elapsed() >= MUX_OPEN_TIMEOUT - Duration::from_millis(50));
+    tokio::time::timeout(Duration::from_secs(1), open_rx)
+      .await
+      .expect("server did not receive Open")
+      .unwrap();
+    let snap = pool.snapshot();
+    assert_eq!(snap.connections, 1);
+    assert_eq!(snap.streams_opened, 0);
+    assert_eq!(snap.open_timeouts_total, 1);
+    assert_eq!(snap.fallback_total, 1);
+    server_task.abort();
   }
 }
