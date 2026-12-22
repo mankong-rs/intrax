@@ -52,7 +52,9 @@ echo "== local Rust gates =="
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo deny check
+# 发布门禁使用本机已缓存的 RustSec advisory DB，避免 GitHub 不可达时中断本地发布；
+# 需要刷新数据库时单独执行 `cargo deny fetch`。
+cargo deny --offline --locked check
 
 echo "== dist plan / workflow check =="
 cargo dist plan --tag="$TAG"
