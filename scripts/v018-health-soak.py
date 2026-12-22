@@ -413,6 +413,7 @@ def run_soak(kind):
     os.chmod(root, 0o700)
     server_port, http_port, dash_port = free_port(), free_port(), free_port()
     server = client = slog = clog = load = None
+    result = None
     try:
         write_configs(root, server_port, http_port, dash_port, True)
         server, client, slog, clog = start_pair(root, kind, server_port, dash_port)
@@ -439,7 +440,9 @@ def run_soak(kind):
         else:
             final = wait_timeout_outcomes(dash_port, 120)
             metrics = api(dash_port, "/api/v1/system")
-        return {
+        tunnels = api(dash_port, "/api/v1/tunnels")
+        tunnel_errors = sum(int(t.get("errors", 0)) for t in tunnels)
+        result = {
             "kind": kind,
             "duration_seconds": round(time.time() - start, 3),
             "load": load_result,
@@ -453,13 +456,34 @@ def run_soak(kind):
             "max_stale": max((s["states"].get("stale", 0) for s in snapshots), default=0),
             "server_pid": server.pid,
             "client_pid": client.pid,
+            "tunnel_errors": tunnel_errors,
+            "runtime": metrics.get("runtime", {}),
         }
     finally:
         if load:
             load.end()
         if server or client:
             stop_pair(server, client, slog, clog)
+        if result is not None:
+            def log_count(name, marker):
+                try:
+                    with open(os.path.join(root, name), "rb") as f:
+                        return sum(1 for line in f if marker in line)
+                except OSError:
+                    return 0
+
+            client_log = f"client-{kind}.log"
+            server_log = f"server-{kind}.log"
+            result["logs"] = {
+                "client_warn": log_count(client_log, b" WARN"),
+                "client_error": log_count(client_log, b" ERROR"),
+                "client_panic": log_count(client_log, b"panicked at"),
+                "server_warn": log_count(server_log, b" WARN"),
+                "server_error": log_count(server_log, b" ERROR"),
+                "server_panic": log_count(server_log, b"panicked at"),
+            }
         shutil.rmtree(root, ignore_errors=True)
+    return result
 
 
 def sha256_file(path):
