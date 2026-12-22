@@ -2,7 +2,8 @@
 
 内网穿透 / 反向隧道工具：把内网服务通过一条受 mTLS 保护的控制通道暴露到公网服务器。
 
-- 当前发布：[`v0.19.2`](https://github.com/mankong-rs/intrax/releases/tag/v0.19.2)（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前发布：[`v0.20.0`](https://github.com/mankong-rs/intrax/releases/tag/v0.20.0)（变更见 [CHANGELOG.md](CHANGELOG.md)）
+- v0.20.0 在服务端 Settings 页增加 Share 与 Inspector 运行时热开关，支持在线启停、参数调整、持久化写回 `server.toml` 与审计；SIGHUP/面板 reload 同步支持两个配置段。
 - v0.18.0 已接入服务健康检查、管理面权限/SSO、角色绑定编辑、外部入口检查，以及[托管 DNS、原生 ACME 共享证书、受控清理与服务治理状态备份](docs/usage.md#托管-dns-与现有网关证书v018-实验功能)。AliDNS、Cloudflare、DNSPod 的真实业务记录、ACME staging 签发/续期/热替换，外部 Dex OIDC、无本地 tunnels 的 M4 综合流程和 128 服务长时可观测性均已实测。见 [设计](docs/superpowers/specs/2026-12-20-v0.18-service-health-design.md)、[DNSPod/ACME](docs/experiments/2026-12-21-v0.18-live-dnspod-validation.md)、[Cloudflare/ACME](docs/experiments/2026-12-21-v0.18-live-cloudflare-acme-validation.md)、[外部 IdP](docs/experiments/2026-12-21-v0.18-live-external-idp-validation.md)、[M4](docs/experiments/2026-12-21-v0.18-live-m4-validation.md) 与[健康检查长时验收](docs/experiments/2026-12-21-v0.18-health-soak-validation.md)。
 - 线协议：`v1.4`（详见 [docs/protocol.md](docs/protocol.md)）
 - 许可：[MIT](LICENSE)
@@ -71,7 +72,7 @@ intrax 由两个二进制组成：
 
 - **多服务端故障转移**：`[[servers]]` 按 priority 切换、指数退避、`failback="auto|manual"`；证书续期同样按 priority 回退备用服务端。
 - **隧道分组与健康检查（v0.11）**：相同隧道键 + `group` 的多成员负载均衡（`round_robin`/`least_connections`）、被动摘除/冷却/half-open 与可选主动 HTTP/TCP 健康探测；协议 v1.4 扩展能力。
-- **热更新**：SIGHUP/面板 reload 可热更新证书、token、`[limits]`、`[access]`、`[alerts]`、`[identity]`、`dashboard_tokens`、注册表与客户端多服务端/mux/轮换配置；端口/模式/存储路径等变更需重启。
+- **热更新**：SIGHUP/面板 reload 可热更新证书、token、`[limits]`、`[access]`、`[alerts]`、`[identity]`、`dashboard_tokens`、注册表、Share/Inspector 运行时字段与客户端多服务端/mux/轮换配置；Settings 页可直接保存 Share/Inspector 开关并立即生效。端口、模式、存储路径等变更需重启。
 - **数据与运维保护**：账本持久化（`ledger_dir`）、审计 JSONL 按大小轮转、备份/恢复 CLI、断言式证书到期/就绪检查（`/readyz`）。
 
 ### 可观测性与运维
@@ -302,8 +303,8 @@ intrax-client config validate --config client.toml [--check-files]
 ```
 
 - `--check-files` 检查证书/私钥/CA 可读与可解析、到期/临期告警、私钥权限、ACME 存储与 DNS hook、Enrollment CA 私钥与 `token_file` 位置等；不创建文件、不联网、不输出 secret。
-- **热加载**：服务端 SIGHUP/面板 reload 可热更新证书、token、`[limits]`、`[access]`、`[alerts]`、`[identity]`、`[[dashboard_tokens]]`、注册表与部分 mux 字段；客户端 SIGHUP 重新读取凭据、`[[servers]]`、failover、mux/面板 token 与 `[rotation]` 并重连。
-- **需重启**：`bind`/`control_bind`/`http_bind`/`https_bind`/`tunnel_bind`/端口、`transport`、`auth` 模式/`registry_file`、存储路径、`[linux]`、`[telemetry]`、`[enrollment]`、`[acme]`/`[share]`/`[inspector]`/`[oidc]`/`[http3]` 等；reload warnings 会明确提示。
+- **热加载**：服务端 SIGHUP/面板 reload 可热更新证书、token、`[limits]`、`[access]`、`[alerts]`、`[identity]`、`[[dashboard_tokens]]`、注册表、Share/Inspector 运行时字段与部分 mux 字段；客户端 SIGHUP 重新读取凭据、`[[servers]]`、failover、mux/面板 token 与 `[rotation]` 并重连。
+- **需重启**：`bind`/`control_bind`/`http_bind`/`https_bind`/`tunnel_bind`/端口、`transport`、`auth` 模式/`registry_file`、存储路径、`[linux]`、`[telemetry]`、`[enrollment]`、`[acme]`/`[oidc]`/`[http3]` 与 Share 的 `registry_file`/`cookie_secure`/公开端口等；reload warnings 会明确提示。
 - 修改配置前建议保留备份；解析/校验失败时进程保持旧运行态。发布后问题按补丁版本前向修复，已发布 tag 不移动。
 
 ---
@@ -405,7 +406,7 @@ npm run test:e2e  # Playwright（首次需 npx playwright install chromium）
   - Services（v0.17/v0.19）：托管服务列表（客户端在线状态、类型/入口/目标/ACL/上游 TLS/路由类别/实测吞吐/最近应用状态）；新建/编辑/删除、复制连接摘要、导出/导入 `services.json`；写操作需 admin，viewer 只读。
   - Clients：在线会话断开、稳定 `client_id`/版本/平台/协议/传输/流量；「客户端凭据」tab（创建/吊销/轮换 token/绑定指纹）；「注册令牌」tab（v0.15 一次性注册令牌、`allow_tunnels`/`client_expires_at`、复制反馈、证书剩余天数）。
   - System：版本/构建、主机/进程、配置摘要与出口容量利用率、Linux 探针与回退计数、证书有效期与剩余天数、账本/审计存储、ACME/Telemetry/Inspector/OIDC/Enrollment 卡片（含策略字段）。
-  - Shares / Inspector / Limits / Audit / Settings：分享管理、请求观测过滤/导出/SSE、限额实时用量与编辑（热写回）、审计过滤/CSV 导出、面板 token 与配置重载。
+  - Shares / Inspector / Limits / Audit / Settings：分享管理、请求观测过滤/导出/SSE、限额实时用量与编辑（热写回）、审计过滤/CSV 导出、面板 token、配置重载与服务端「运行时功能」卡片（Share/Inspector 热开关与参数保存）。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings。
   - Overview：连接状态/服务端版本/平台/协议/重连/uptime/mux/事件；Tunnels 支持增删改并写回 `client.toml`（服务器下发的托管隧道显示「服务端托管」且只读）；Logs 支持级别/关键词过滤与暂停刷新；System 展示证书有效期与「客户端证书自动轮换」卡片（v0.15.1+：配置、最近检查/成功/错误、证书到期；错误脱敏）。
 - **鉴权与语言**：默认面板仅监听 `127.0.0.1`；绑定非 loopback 时必须配置 token。配置 token 后首屏未授权会直接显示 token 输入框（保存后自动重试并进入面板），进入后可在 Settings 修改；支持 `viewer`/`admin` 角色与 `localStorage["intrax_locale"]` 语言切换（`zh-CN`/`en`，首次按浏览器语言自动选择）。面板鉴权失败与控制端口握手失败均按来源 IP 限速（60s/10 次 → 封禁 60s）。

@@ -246,7 +246,9 @@ dashboard_bind = "127.0.0.1"
 # timeout_secs = 5                        # 1..=30
 # trace_context = "off"                   # v0.11：off | propagate | generate（W3C traceparent/tracestate 与 Inspector trace_id）
 
-# v0.9：临时分享链接与访客会话（可选，默认关闭；变更需重启）
+# v0.9：临时分享链接与访客会话（可选，默认关闭）
+# v0.20：enabled/max_ttl_secs/session_ttl_secs/max_sessions 可在 Settings 或 reload 热更新；
+#        registry_file/cookie_secure/public_*_port 仍需重启。
 # 管理：intrax-server share --config server.toml create --tunnel https:app.example.com --ttl 3600 [--max-uses N] [--label TEXT] [--path-prefix /docs]
 #       /api/v1/shares 与面板 Shares 页；目标隧道需在 [access.tunnels] 配置 require_share=true。
 # [share]
@@ -262,6 +264,7 @@ dashboard_bind = "127.0.0.1"
 # v0.9：HTTP 请求观测 Inspector（可选，默认关闭；有界内存环形缓冲，不落盘、不捕获正文）
 # 面板 Inspector 页与 GET/DELETE /api/v1/inspector/events、GET /api/v1/inspector/stream（SSE 实时流）、
 # GET /api/v1/inspector/export?format=csv|jsonl（服务端导出）；默认剥离 query、不捕获 Header。
+# v0.20：全部字段支持在 Settings、PUT /api/v1/runtime-features 或 reload 中热更新。
 # [inspector]
 # enabled = false
 # max_events = 500                # 10..=5000

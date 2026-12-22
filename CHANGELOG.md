@@ -2,6 +2,16 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.20.0（2026-12-22）
+
+运行时功能热开关版本。线协议保持 v1.4，配置结构与默认值保持兼容。
+
+- **服务端 Settings 运行时功能卡片**：管理员可在 Web 控制台直接开关和调整 Share 链接与请求观测 Inspector，保存后立即应用并写回 `server.toml`；viewer 只读，旧后端显示不可用提示。
+- **Share 热更新**：`enabled`、`max_ttl_secs`、`session_ttl_secs`、`max_sessions` 可热切换；关闭会清空内存会话并保留 `shares.json`，重新开启会加载并校验注册表（损坏时拒绝开启）。`registry_file`、`cookie_secure`、公开端口仍为启动期字段。
+- **Inspector 热更新**：`enabled`、`max_events`、`capture_headers`、`strip_query` 可热切换；关闭会清空内存事件，调低缓冲上限会裁剪最旧事件并计入淘汰计数，关闭 Header 捕获会清除当前事件中的请求/响应 Header。
+- **配置写回与热加载**：新增 `GET/PUT /api/v1/runtime-features`；PUT 使用串行写锁、预检运行服务与注册表、保留 TOML 注释及其它配置段，并拒绝覆盖磁盘上已并发修改的可热更新字段（409）。SIGHUP 与 `POST /api/v1/config/reload` 同步热应用 Share/Inspector，仅对重启期字段给出 warnings；变更记录 `config.runtime_features_update` 审计。
+- **文档与验证**：设计见 [v0.20.0 设计](docs/superpowers/specs/2026-12-22-v0.20-runtime-feature-toggles-design.md)，验证结果见 [v0.20.0 验证记录](docs/experiments/2026-12-22-v0.20-runtime-feature-toggles-validation.md)。
+
 ## v0.19.2（2026-12-22）
 
 v0.19.1 面板与转发收口补丁。线协议、配置结构和默认值不变。

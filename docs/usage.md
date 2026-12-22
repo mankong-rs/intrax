@@ -244,7 +244,7 @@ require_share = true                    # 需要有效分享链接会话（需�
 
 ```toml
 [share]
-enabled = true                          # 需重启
+enabled = true                          # Settings/API 与 reload 可热更新
 registry_file = "/var/lib/intrax/shares.json" # 0600 原子写；mtime 热加载
 max_ttl_secs = 2592000                  # 创建链接最大有效期 1..=2592000（默认 30 天）
 session_ttl_secs = 86400                # 访客会话 Cookie 上限 60..=604800
@@ -265,7 +265,7 @@ public_https_port = 8443                # v0.10 可选：链接中展示的公�
 - 链接格式：`https://app.example.com/.well-known/intrax/share/<token>`（HTTP 隧道为 `http://...`；路径前缀隧道为 `https://app.example.com/docs/.well-known/intrax/share/<token>`，保留命名空间相对隧道路径前缀执行）；配置 `public_http_port`/`public_https_port` 且非默认端口时链接为 `http://host:18081/...`；可附加 `?next=/相对路径`（仅允许站内相对路径，拒绝 `//`/scheme/`..`/控制字符/反斜杠/`#`，且必须同时位于隧道路径前缀与分享 `path_prefix` 内）。访问该路径成功兑换后返回 `302` + `Set-Cookie: intrax_share=<sid>; Path=/; HttpOnly; SameSite=Lax[; Secure]`，随后跳转 `next`（未提供时默认分享 `path_prefix`，其次隧道路径前缀，最后 `/`）；普通请求无有效会话或访问范围超出 `path_prefix`/隧道前缀返回 `401`（不销毁会话）。Inspector 对 `<tunnel-prefix>/.well-known/intrax/share/<token>` 统一脱敏为 `<tunnel-prefix>/.well-known/intrax/share/<redacted>`。
 - `path_prefix`（可选，规范化如 `/docs`，不允许 `..`/query/fragment/控制字符，根 `/` 视为全路径；对路径前缀隧道必须位于隧道路径前缀内，如隧道 `/docs` 时可用 `/docs/private`，`/private` 拒绝）：把链接限定为只访问该路径前缀（边界匹配 `/docs` 或 `/docs/...`，不匹配 `/docs2`）；`next` 越出隧道前缀或分享前缀返回 400 且不消耗次数。
 - Token：32 字节 CSPRNG base64url，仅创建时显示一次，`shares.json` 仅存 SHA-256；`max_uses` 仅限制兑换次数（达到上限后再次兑换 410，已发放会话仍有效直到过期/撤销）；过期/撤销/达上限/不存在分别返回 410/410/410/404；兑换失败按来源 IP 限速（60s 内 10 次失败封禁 60s，429）。
-- 文件与并发：`shares.json` 0600 原子写；格式损坏时保留旧表并写 `share.registry_reload_failed` 审计/告警；`[share]` 字段变更需重启。重启后内存会话清空（访客需重新打开链接，未超 max_uses 时可用同一链接再次兑换）。
+- 文件与并发：`shares.json` 0600 原子写；格式损坏时保留旧表并写 `share.registry_reload_failed` 审计/告警。`enabled`、`max_ttl_secs`、`session_ttl_secs`、`max_sessions` 可经 Settings 页、`PUT /api/v1/runtime-features` 或 reload 热更新；关闭 Share 会立即清空内存会话但保留 `shares.json`，重新开启时重新加载并校验该文件（损坏则拒绝开启）。`registry_file`、`cookie_secure`、`public_http_port`、`public_https_port` 仍为启动期字段。进程重启后内存会话清空（访客需重新打开链接，未超 max_uses 时可用同一链接再次兑换）。
 - 管理 API：`GET /api/v1/shares`（返回 `{enabled, shares}`，无 token/哈希；viewer 可读）、`POST /api/v1/shares`（admin，body `{tunnel,label?,path_prefix?,ttl_secs,max_uses?}`，返回 `{share,url}`，url 仅此一次）、`POST /api/v1/shares/{id}/revoke`（admin）；viewer 写操作 403，未启用返回 501。审计 `share.create`/`share.revoke`/`share.redeem`（不记录 token）；指标 `intrax_share_enabled`、`intrax_share_redemptions_total{result}`、`intrax_share_sessions_active`。面板 **Shares** 页支持创建/复制一次性链接/列表/撤销。
 - 会话 Cookie 校验绑定分享 id 与隧道键；撤销/过期/注册表重载移除后立即失效；会话只存内存，不写盘。
 
@@ -273,12 +273,13 @@ public_https_port = 8443                # v0.10 可选：链接中展示的公�
 
 ```toml
 [inspector]
-enabled = true            # 需重启
+enabled = true            # Settings/API 与 reload 可热更新
 max_events = 500          # 环形缓冲事件数 10..=5000
 capture_headers = false   # 默认关闭；开启仅保存脱敏后的请求/响应头
 strip_query = true        # 默认剥离 query string，仅记录 path
 ```
 
+- Settings 页「运行时功能」卡片与 `GET/PUT /api/v1/runtime-features` 可在线开关 Inspector 并调整 `max_events`、`capture_headers`、`strip_query`。关闭会立即停止采集并清空内存事件；调低 `max_events` 会裁剪最旧事件并计入 `evicted_total`；关闭 `capture_headers` 会清除当前缓冲中已记录的请求/响应 Header。
 - 仅采集 HTTP / HTTPS **终结**请求（HTTPS 透传 `tls_terminate=false` 无法解析 HTTP，不采集）；HTTP/1.x。事件字段：`id/ts/request_id/tunnel/scheme/method/host/path/query_stripped/status/status_class/decision/client_ip/latency_ms/request_bytes/response_bytes/user_agent/request_headers/response_headers/error`；`decision` 含 `allow/oidc_redirect/deny_ip/deny_method/deny_rate_limit/deny_basic_auth/deny_share/deny_oidc/deny_admission/route_not_found/bad_request/forward_error`。
 - 有界内存环形缓冲，满时淘汰最旧并累加 `evicted_total`，不落盘、不进账本/审计、重启清空；默认不捕获正文、不记录 query（`strip_query=false` 时保留完整 target，注意 query 可能含敏感参数）、不捕获 Header。`capture_headers=true` 时 Header 总量上限 4 KiB/事件、值截断到 1 KiB，`Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`/`X-Api-Key`/`X-Auth-Token` 及名称含 `token/secret/password/api-key` 的字段统一替换为 `[REDACTED]`。
 - 启用时每个请求生成 16 hex `request_id`，覆盖/注入上游 `X-Request-Id` 并把同一值写入响应头（拒绝响应同样带）；`flow.relay` span 附带 `request_id` 属性；响应状态/Header 通过观察器解析（最多缓存 16 KiB 响应头，不改变转发字节），若 Inspector 开启则 HTTP/HTTPS 终结流走用户态 relay（跳过 splice 快路径，Linux kTLS 为 ktls_copy）。
@@ -744,9 +745,9 @@ timeout_secs = 5                        # 1..=30
 - 退出与安全：进程优雅退出时会尽力发送队列中尚未导出的 span（单次请求受 `timeout_secs` 限制）。仅发送脱敏指标/属性，不包含 token、证书/私钥或完整路径；HTTPS endpoint 使用系统根证书校验（不支持跳过 TLS 验证）。若 collector 需要认证头，用 `headers_env` 指向环境变量（例如 `OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20<token>"`），不要把凭据直接写入配置文件；非法/空头条目会被忽略且值中的 CR/LF 会被拒绝，`headers_configured` 反映是否成功解析出非空附加头（不回显值）。`[telemetry]` 变更需重启（reload warnings/客户端 SIGHUP 会提示）。
 
 `server.toml` 的 SIGHUP/面板重载会重新读取 TLS/HTTPS/CA/QUIC 证书、注册 token、identity、面板 tokens、
-`[limits]`、`[alerts]`、`[access]`、`clients.json` 注册表内容与 `ledger_flush_secs`；新连接/新请求生效、旧连接保持，
+`[limits]`、`[alerts]`、`[access]`、`clients.json` 注册表内容、`ledger_flush_secs`，以及 Share/Inspector 的运行时字段；新连接/新请求生效、旧连接保持，
 失败保留旧运行态并写错误审计/告警。QUIC 证书通过 `quinn::Endpoint::set_server_config` 热替换且旧连接不断开；
-`auth` 模式/registry_file、`bind`/`control_bind`/`http_bind`/`https_bind`/`tunnel_bind`/端口、审计日志路径/轮转参数、`data_mux*`、`ledger_dir`、`[linux]`、`[acme]`、`[telemetry]`、`[share]`、`[inspector]` 仍需重启
+`auth` 模式/registry_file、`bind`/`control_bind`/`http_bind`/`https_bind`/`tunnel_bind`/端口、审计日志路径/轮转参数、`data_mux*`、`ledger_dir`、`[linux]`、`[acme]`、`[telemetry]`，以及 Share 的 `registry_file`/`cookie_secure`/`public_*_port` 仍需重启
 （reload warnings 会明确列出）。客户端 SIGHUP 会重新读取证书/CA/token、多服务端 `[[servers]]` 列表、
 failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写日志；top-level `transport`/`[linux]`/`[telemetry]` 变更仍需重启。
 
@@ -810,7 +811,8 @@ curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/sessions
 
 ### 2.4 热加载与 Token 轮换
 
-修改 `server.toml` 后，以下字段可免重启热应用：`[limits]`（含隧道/客户端作用域）、`dashboard_token`。
+修改 `server.toml` 后，以下字段可免重启热应用：`[limits]`（含隧道/客户端作用域）、`dashboard_token`、
+Share 的 `enabled`/`max_ttl_secs`/`session_ttl_secs`/`max_sessions`，以及 Inspector 的全部配置字段。
 
 ```bash
 # Unix：向进程发送 SIGHUP；或调用面板 API（需 token）
@@ -818,10 +820,11 @@ kill -HUP <intrax-server-pid>
 curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:7500/api/v1/config/reload
 ```
 
-- 返回 `{"changed": [...], "warnings": [...]}`；`warnings` 列出需重启才生效的字段（bind/端口、auth 模式、data_mux*、ledger_dir、audit_log/audit_max_*、linux 等）。
+- 返回 `{"changed": [...], "warnings": [...]}`；`warnings` 列出需重启才生效的字段（bind/端口、auth 模式、data_mux*、ledger_dir、audit_log/audit_max_*、linux、Share 启动期字段等）。
 - 配置解析或校验失败时保持旧运行态，返回 400（SIGHUP 仅记录日志），并写 `config.reload` 错误审计。
 - 轮换 `dashboard_token` 后旧 token 立即对新请求失效，已有 `/ws` 连接会收到关闭帧；请在面板 Settings 更新 token。
 - 面板 Limits 页保存该页时已自动写回并热应用，无需额外 reload。
+- 面板 Settings 页「运行时功能」卡片可直接保存 Share/Inspector 并立即应用，同时写回 `server.toml`（保留注释与其它配置段）；写接口为 `PUT /api/v1/runtime-features`，仅 admin 可调用，变更记录 `config.runtime_features_update` 审计。磁盘上对应可热更新字段已被外部修改时返回 409，需先 reload。
 
 ## 3. 客户端
 
@@ -952,13 +955,13 @@ tls_terminate = true
 | **Tunnels** | 全部隧道：类型/路由/本地目标/owner/client 版本/流/速率/累计流量/配额/错误/`limited` 状态 | 排序、按 id/type/route/client 过滤 |
 | **Services**（v0.17） | 服务目录托管服务：名称/id、客户端与在线状态、类型、入口（域名或端口）、目标、ACL/上游 TLS 摘要、最近应用状态（applied/pending/rejected/offline 与拒绝原因） | 新建/编辑/删除、复制连接摘要、导出/导入 `services.json`；admin 写、viewer 只读；旧后端显示空列表/不支持提示 |
 | **Clients** | 在线会话：稳定 `client_id`（遗留显示 legacy）、客户端版本/平台/协议/传输、连接时长、隧道、实时流/速率/流量、版本偏差徽标（legacy 显示 unknown）；另有「客户端凭据」tab（含 v0.15 证书到期列/徽标）与「注册令牌」tab（一次性令牌创建/状态/撤销） | 过滤、刷新、**断开**某会话（踢下线）；注册令牌 admin 创建/撤销（token 仅创建时展示一次），viewer 只读；旧后端显示不支持提示 |
-| **Shares** | v0.9 临时分享链接列表（id/tunnel/label/status/expires/uses/created_by）；创建后一次性展示完整链接与复制按钮 | 新建分享（需 admin 且 `[share] enabled=true`）、撤销；viewer 只读；未启用/旧后端显示明确提示 |
-| **Inspector** | v0.9/v0.10 HTTP 请求事件表（时间/方法/host+path/状态/decision/延迟/客户端 IP/tunnel/request_id）、buffer/evicted 状态；详情 Sheet 展示脱敏 Header 与字节数 | 按 tunnel/method/status class/精确 status code/decision/path 搜索过滤、刷新/暂停自动刷新、当前结果导出 JSON/CSV、admin 清空；viewer 只读 |
+| **Shares** | v0.9 临时分享链接列表（id/tunnel/label/status/expires/uses/created_by）；创建后一次性展示完整链接与复制按钮 | 新建分享（需 admin 且 `[share] enabled=true`）、撤销；可在 Settings「运行时功能」在线开关与调整参数；viewer 只读；未启用/旧后端显示明确提示 |
+| **Inspector** | v0.9/v0.10 HTTP 请求事件表（时间/方法/host+path/状态/decision/延迟/客户端 IP/tunnel/request_id）、buffer/evicted 状态；详情 Sheet 展示脱敏 Header 与字节数 | 按 tunnel/method/status class/精确 status code/decision/path 搜索过滤、刷新/暂停自动刷新、当前结果导出 JSON/CSV、admin 清空；可在 Settings「运行时功能」在线开关与调整参数；viewer 只读 |
 | **Traffic** | 按区间的账本报表（需 `ledger_dir`）：总 egress/ingress/flows/errors、Top 隧道图与表、客户端表 | 今日/7 天/30 天/自定义区间、导出 CSV |
 | **Limits** | 实时用量（quota/used/reserved/remaining/limited）+ `[limits]` 编辑：隧道 `default`/per-tunnel，及客户端 `client_default`/per-client | 新增/移除客户端覆盖、保存并**热应用**（同时写回 `server.toml`） |
 | **Audit** | 审计 JSONL 最近事件（时间/action/actor/target/outcome/detail；需 `audit_log`） | 按 action/outcome 过滤、翻页加载、**导出 CSV**（当前过滤条件） |
 | **System** | 版本/构建（git sha/target/features）、主机/进程资源、脱敏配置摘要、Linux 探针能力（basic kTLS/online rekey/splice/enabled/降级原因）、流模式与 fallback、在线客户端版本分布、证书有效期状态、账本/审计存储占用、ACME/Telemetry/Inspector/OIDC/Enrollment（v0.15，端口/活跃令牌/证书客户端/临期数）状态卡片 | 复制版本、查看兼容性/降级原因与证书/存储健康（不展示 token/证书/私钥路径） |
-| **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、重载配置 | 保存 token、重载配置并查看 warnings |
+| **Settings** | 版本与构建摘要（入口到 System）、dashboard token 设置、Share/Inspector 运行时功能、重载配置 | 保存 token、热更新 Share/Inspector 并写回配置、重载配置并查看 warnings |
 
 典型操作：
 
@@ -1145,7 +1148,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | 旧后端访问 `/api/v1/services` 返回 404/501 | 服务端版本低于 v0.17 或目录服务未初始化；升级服务端并确认 `server.toml` 可读、同目录可写 |
 | 客户端配额不生效 | 确认隧道所属客户端配置了 `client_id`，且 `[limits.clients."<id>"]`/`client_default` 已热应用 |
 | Audit 页为空 | 服务端未配置 `audit_log` 或文件无权限；配置后重启服务端 |
-| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access（含 proxy_protocol）/registry/ledger_flush_secs；bind/control_bind/http_bind/https_bind/tunnel_bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/share/inspector/oidc 需重启 |
+| 热加载无变化/提示 warnings | 可热更新 limits/token/证书（TLS/HTTPS/CA/QUIC）/identity/alerts/access（含 proxy_protocol）/registry/ledger_flush_secs/Share 运行时字段/Inspector；bind/control_bind/http_bind/https_bind/tunnel_bind/端口/auth 模式/data_mux*/ledger_dir/audit_log/audit_max_*/acme/telemetry/oidc 及 Share 的 registry_file/cookie_secure/公开端口需重启 |
 | 面板 401 | 配置了 `dashboard_token`；在启动页或 Settings 填 token（浏览器 `localStorage`），或请求带 `Authorization: Bearer <token>` |
 | 面板 429 | 同一 IP 在 60 秒内鉴权失败达到 10 次被封禁 60 秒；等待 `Retry-After` 后重试或轮换 token（轮换会清空限速状态） |
 | 客户端握手错误码 10 / too many authentication failures | 同一对端 IP token 校验失败达到 10 次/60 秒被封禁 60 秒；确认客户端 token 正确，等待后重连（服务端重启会清空限速状态） |
@@ -1160,9 +1163,9 @@ curl -s -H "Authorization: Bearer <token>" \
 | ACME 启动失败/续期失败 | 查看日志与 `/api/v1/system.acme.last_error`（审计 `acme.failed`）；确认 `http_port` 公网可达（HTTP-01 路径 `/.well-known/acme-challenge/`）、域名指向正确、`directory_url`/`storage_dir` 可写；`directory_url` 变更需清理旧 `account.json`；首次无有效证书需能绑定 `http_port` |
 | ACME 证书未生效 | 确认启用时同时配置 `http_port` 与 `https_port`，HTTPS 终结证书自动使用 `<storage_dir>/cert.pem`/`key.pem`（控制面 mTLS 仍用 `tls_cert_path`/`ca_cert_path`）；续期成功后自动热替换，`/api/v1/system.certificates` kind=`acme` 可查看有效期 |
 | OTel 导出无数据/失败 | 检查 `telemetry.enabled=true`、`otlp_endpoint` http(s) 可达与 collector 的 `/v1/metrics`、`/v1/traces`；查看 `/api/v1/system.telemetry.last_error` 与 `intrax_telemetry_exports_total{signal,result}`；需要认证头时检查 `headers_env` 指向的环境变量是否为 `key=value,key2=value2` 且启动时已设置；`[telemetry]` 修改需重启 |
-| 分享链接创建失败/未生效 | 确认 `[share] enabled=true` 且目标隧道为 `http:`/`https:` 终结（`tls_terminate=true`）并在 `[access.tunnels]` 配置 `require_share=true`；`https` 透传不被允许；链接是否过期/撤销/已达 max_uses（410）或 token 错误（404）；查看 `/api/v1/system` 日志与 `share.*` 审计 |
+| 分享链接创建失败/未生效 | 确认 `[share] enabled=true`（或已在 Settings「运行时功能」开启）且目标隧道为 `http:`/`https:` 终结（`tls_terminate=true`）并在 `[access.tunnels]` 配置 `require_share=true`；`https` 透传不被允许；链接是否过期/撤销/已达 max_uses（410）或 token 错误（404）；查看 `/api/v1/system` 日志与 `share.*` 审计 |
 | 分享兑换后仍 401 | 浏览器未携带 `Cookie: intrax_share=...`（检查 cookie_secure：HTTP 部署使用 `always` 需要 TLS 关闭前置或改 `auto/never`）；分享已撤销/过期；服务端重启后会话清空（重新打开仍在有效期与次数内的链接）；请求 Host 需匹配目标隧道；请求路径超出分享 `path_prefix` 范围 |
-| Inspector 无事件/无 Header | 确认 `[inspector] enabled=true` 且访问的是 HTTP 或 HTTPS 终结隧道（`tls_terminate=false` 透传不采集）；`capture_headers=false` 时 Header 为未捕获；环形缓冲满会淘汰旧事件（看 `evicted_total`）；旧后端不支持会显示降级提示 |
+| Inspector 无事件/无 Header | 确认 `[inspector] enabled=true` 或已在 Settings「运行时功能」开启，且访问的是 HTTP 或 HTTPS 终结隧道（`tls_terminate=false` 透传不采集）；`capture_headers=false` 时 Header 为未捕获；环形缓冲满会淘汰旧事件（看 `evicted_total`）；关闭会清空内存事件；旧后端不支持会显示降级提示 |
 | HTTP 400/505/417/501 | 请求走私防护/语法校验：不要同时发送 `Content-Length` 与 `Transfer-Encoding`，不要重复/缺失 Host、非法 Header 或折叠行；`Expect` 仅支持 `100-continue`，`Transfer-Encoding` 仅支持 `chunked`；代理仅支持 HTTP/1.0、HTTP/1.1 |
 | 上游收到意外 Header/连接关闭 | 检查 `[access.tunnels]` Header 策略（禁止逐跳/转发敏感头，配置校验会报错）；上游每个请求固定 `Connection: close` 属预期；`X-Request-Id` 仅在 Inspector 启用时注入并覆盖上游值 |
 | 路径/通配符路由 404 或命中错误隧道 | 精确 host 优先于通配符，精确 host 存在但路径不匹配不会回退通配符；路径前缀按段边界且区分大小写（`/docs` 不匹配 `/docs2`）；通配符 `*.example.com` 不匹配裸域；HTTP/HTTPS 路由按端口隔离；访问规则/分享键需使用完整 metrics id（如 `http:app.example.com/docs`） |
