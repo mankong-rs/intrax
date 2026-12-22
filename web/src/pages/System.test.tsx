@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EnrollmentCard, RotationCard } from "@/components/system-panels";
+import { CapacityCard, EnrollmentCard, RotationCard } from "@/components/system-panels";
 import { System } from "./System";
 import { useAppStore } from "@/store/app";
 
@@ -17,6 +17,28 @@ afterEach(() => {
 });
 
 describe("System page", () => {
+  it("shows capacity utilization and 80/95 percent warnings", () => {
+    const { rerender, unmount } = render(
+      <CapacityCard
+        observedEgress={650000}
+        observedIngress={1200}
+        publicEgress={800000}
+        utilization={81.25}
+      />,
+    );
+    expect(screen.getByText("出口已超过参考值的 80%")).toBeInTheDocument();
+    rerender(
+      <CapacityCard
+        observedEgress={770000}
+        observedIngress={1200}
+        publicEgress={800000}
+        utilization={96.25}
+      />,
+    );
+    expect(screen.getByText("出口已超过参考值的 95%")).toBeInTheDocument();
+    unmount();
+  });
+
   it("renders build, host, config, fastpath degradation and peers", async () => {
     useAppStore.setState({
       role: "server",

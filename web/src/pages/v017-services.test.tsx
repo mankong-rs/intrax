@@ -34,6 +34,13 @@ const HTTP_SERVICE = {
   data_transport: "auto",
   traffic_class: "standard",
   upstream_pool: "off",
+  egress_bps: 1_500_000,
+  egress_limit_bps: 2_000_000,
+  active_flows: 4,
+  requests_total: 12,
+  response_bytes_total: 4096,
+  ttfb_p50_ms: 18.4,
+  ttfb_p95_ms: 42.2,
   proxy_protocol: null,
   key: "http:pve.apps.example.com",
   client_online: true,
@@ -97,6 +104,9 @@ describe("Services page", () => {
     expect(screen.getByText("route conflict with local tunnel")).toBeInTheDocument();
     expect(screen.getByText("pve.apps.example.com")).toBeInTheDocument();
     expect(screen.getByText("upstream https · pve.apps.example.com")).toBeInTheDocument();
+    expect(screen.getByText(/1\.4 MB\/s \/ 1\.9 MB\/s/)).toBeInTheDocument();
+    expect(screen.getByText(/4 flows · 12 req/)).toBeInTheDocument();
+    expect(screen.getByText(/TTFB 18\/42 ms/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "新增服务" })).not.toBeDisabled();
     unmount();
   });
