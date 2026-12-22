@@ -19,7 +19,7 @@
     "@radix-ui/react-select": "^2.5.0",
     "@radix-ui/react-separator": "^1.2.3",
     "@radix-ui/react-slot": "^1.5.3",
-    "@tabler/icons-react": "^3.59.0",
+    "@tabler/icons-react": "^3.60.0",
     "@tanstack/react-table": "^9.3.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -50,7 +50,7 @@
     "tailwindcss": "^4.3.5",
     "tw-animate-css": "^1.5.0",
     "typescript": "^7.0.2",
-    "vite-plus": "1.11.0"
+    "vite-plus": "1.11.1"
   },
   "overrides": {
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
