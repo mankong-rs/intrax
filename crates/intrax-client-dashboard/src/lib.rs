@@ -365,6 +365,8 @@ struct MuxView {
   queued_bytes: u64,
   control_frames_total: u64,
   flow_control_stalls_total: u64,
+  ping_timeouts_total: u64,
+  connections_evicted_total: u64,
 }
 
 #[derive(Serialize)]
@@ -447,6 +449,8 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
       queued_bytes: mux.queued_bytes,
       control_frames_total: mux.control_frames_total,
       flow_control_stalls_total: mux.flow_control_stalls_total,
+      ping_timeouts_total: mux.ping_timeouts_total,
+      connections_evicted_total: mux.connections_evicted_total,
     },
     servers: snap.servers,
     failover: snap.failover,
@@ -867,6 +871,12 @@ mod tests {
       renew_before_days: 14,
       check_interval_secs: 3600,
     });
+    state.set_mux_snapshot(&intrax_io::transport::MuxClientSnapshot {
+      enabled: true,
+      ping_timeouts_total: 2,
+      connections_evicted_total: 3,
+      ..Default::default()
+    });
     state.mark_rotation_success(1_800_000_000, 1_800_700_000);
     state.set_certificates(vec![intrax_io::cert::CertificateInfo {
       kind: "client".into(),
@@ -894,6 +904,8 @@ mod tests {
     assert!(text.contains("\"port\":7443"));
     assert!(text.contains("\"renew_before_days\":14"));
     assert!(text.contains("\"last_success_at\":1800000000"));
+    assert!(text.contains("\"ping_timeouts_total\":2"));
+    assert!(text.contains("\"connections_evicted_total\":3"));
   }
   #[tokio::test]
   async fn metrics_include_certificate_rotation_status() {

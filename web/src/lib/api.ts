@@ -90,6 +90,12 @@ async function getJson<T>(path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+export async function fetchMetricsText(): Promise<string> {
+  const res = await fetch("/metrics", { headers: authHeaders() });
+  if (!res.ok) throw new Error(`GET /metrics -> ${res.status}`);
+  return await res.text();
+}
+
 export function fetchLimits(): Promise<[string, LimitStatus][]> {
   return getJson("/api/v1/limits");
 }
@@ -258,6 +264,8 @@ export interface MuxInfo {
   streams_opened: number;
   fallback_total: number;
   open_timeouts_total?: number;
+  ping_timeouts_total?: number;
+  connections_evicted_total?: number;
   queued_frames?: number;
   queued_bytes?: number;
   control_frames_total?: number;
@@ -426,6 +434,8 @@ export interface SystemInfo {
   mux_queue_bytes?: number;
   mux_control_frames_total?: number;
   mux_flow_control_stalls_total?: number;
+  mux_ping_timeout_total?: number;
+  mux_connections_evicted_total?: number;
   mux?: MuxInfo | null;
   servers?: ServerStatus[] | null;
   failover?: FailoverStatus | null;

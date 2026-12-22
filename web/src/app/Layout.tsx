@@ -19,6 +19,7 @@ const titles: Record<string, MessageKey> = {
   "/logs": "nav.logs",
   "/settings": "nav.settings",
   "/system": "nav.system",
+  "/metrics-view": "nav.metrics",
 };
 
 export function Layout() {

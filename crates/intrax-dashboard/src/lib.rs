@@ -2202,6 +2202,8 @@ struct SystemView {
   mux_queue_bytes: u64,
   mux_control_frames_total: u64,
   mux_flow_control_stalls_total: u64,
+  mux_ping_timeout_total: u64,
+  mux_connections_evicted_total: u64,
   peers: PeersView,
   certificates: Vec<CertificateInfo>,
   storage: StorageSnapshot,
@@ -2329,6 +2331,8 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     mux_queue_bytes: mux_runtime.queued_bytes,
     mux_control_frames_total: mux_runtime.control_frames_total,
     mux_flow_control_stalls_total: mux_runtime.flow_control_stalls_total,
+    mux_ping_timeout_total: mux_runtime.ping_timeouts_total,
+    mux_connections_evicted_total: mux_runtime.connections_evicted_total,
     peers,
     certificates: state
       .certificates

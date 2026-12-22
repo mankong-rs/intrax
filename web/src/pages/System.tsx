@@ -143,6 +143,8 @@ export function System() {
                   streams_opened: data.mux.streams_opened,
                   fallback_total: data.mux.fallback_total,
                   open_timeouts_total: data.mux.open_timeouts_total,
+                  ping_timeouts_total: data.mux.ping_timeouts_total,
+                  connections_evicted_total: data.mux.connections_evicted_total,
                   queued_frames: data.mux.queued_frames,
                   queued_bytes: data.mux.queued_bytes,
                   control_frames_total: data.mux.control_frames_total,
@@ -161,6 +163,8 @@ export function System() {
                 queued_bytes: data.mux_queue_bytes,
                 control_frames_total: data.mux_control_frames_total,
                 flow_control_stalls_total: data.mux_flow_control_stalls_total,
+                ping_timeouts_total: data.mux_ping_timeout_total,
+                connections_evicted_total: data.mux_connections_evicted_total,
               }
         }
       />

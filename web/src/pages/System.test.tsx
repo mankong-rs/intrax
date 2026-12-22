@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CapacityCard, EnrollmentCard, RotationCard } from "@/components/system-panels";
+import { CapacityCard, EnrollmentCard, MuxCard, RotationCard } from "@/components/system-panels";
 import { System } from "./System";
 import { useAppStore } from "@/store/app";
 
@@ -17,6 +17,28 @@ afterEach(() => {
 });
 
 describe("System page", () => {
+  it("shows mux heartbeat timeout and connection eviction counters", () => {
+    const { unmount } = render(
+      <MuxCard
+        config={{ mode: "auto", connections: 4, streams: 512 }}
+        status={{
+          enabled: true,
+          connections: 3,
+          streams_opened: 20,
+          fallback_total: 0,
+          open_timeouts_total: 0,
+          ping_timeouts_total: 2,
+          connections_evicted_total: 4,
+        }}
+      />,
+    );
+    expect(screen.getByText("心跳超时")).toBeInTheDocument();
+    expect(screen.getByText("2")).toBeInTheDocument();
+    expect(screen.getByText("淘汰连接")).toBeInTheDocument();
+    expect(screen.getByText("4")).toBeInTheDocument();
+    unmount();
+  });
+
   it("shows capacity utilization and 80/95 percent warnings", () => {
     const { rerender, unmount } = render(
       <CapacityCard

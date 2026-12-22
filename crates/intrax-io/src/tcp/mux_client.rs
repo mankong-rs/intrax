@@ -184,6 +184,8 @@ impl MuxClientPool {
       queued_bytes: runtime.queued_bytes,
       control_frames_total: runtime.control_frames_total,
       flow_control_stalls_total: runtime.flow_control_stalls_total,
+      ping_timeouts_total: runtime.ping_timeouts_total,
+      connections_evicted_total: runtime.connections_evicted_total,
     }
   }
 

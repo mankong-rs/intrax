@@ -134,6 +134,8 @@ pub struct MuxStatus {
   pub queued_bytes: u64,
   pub control_frames_total: u64,
   pub flow_control_stalls_total: u64,
+  pub ping_timeouts_total: u64,
+  pub connections_evicted_total: u64,
 }
 
 /// 多服务端条目运行态快照。
@@ -292,6 +294,8 @@ pub struct ClientState {
   mux_queued_bytes: AtomicU64,
   mux_control_frames_total: AtomicU64,
   mux_flow_control_stalls_total: AtomicU64,
+  mux_ping_timeouts_total: AtomicU64,
+  mux_connections_evicted_total: AtomicU64,
   mux_mode: RwLock<String>,
   mux_connections_limit: AtomicU64,
   mux_streams_limit: AtomicU64,
@@ -343,6 +347,8 @@ impl ClientState {
       mux_queued_bytes: AtomicU64::new(0),
       mux_control_frames_total: AtomicU64::new(0),
       mux_flow_control_stalls_total: AtomicU64::new(0),
+      mux_ping_timeouts_total: AtomicU64::new(0),
+      mux_connections_evicted_total: AtomicU64::new(0),
       mux_mode: RwLock::new("off".into()),
       mux_connections_limit: AtomicU64::new(4),
       mux_streams_limit: AtomicU64::new(512),
@@ -469,6 +475,12 @@ impl ClientState {
     self
       .mux_flow_control_stalls_total
       .store(snapshot.flow_control_stalls_total, Ordering::Relaxed);
+    self
+      .mux_ping_timeouts_total
+      .store(snapshot.ping_timeouts_total, Ordering::Relaxed);
+    self
+      .mux_connections_evicted_total
+      .store(snapshot.connections_evicted_total, Ordering::Relaxed);
   }
 
   /// 初始化多服务端状态列表（按 priority 顺序传入）。
@@ -618,6 +630,8 @@ impl ClientState {
       queued_bytes: self.mux_queued_bytes.load(Ordering::Relaxed),
       control_frames_total: self.mux_control_frames_total.load(Ordering::Relaxed),
       flow_control_stalls_total: self.mux_flow_control_stalls_total.load(Ordering::Relaxed),
+      ping_timeouts_total: self.mux_ping_timeouts_total.load(Ordering::Relaxed),
+      connections_evicted_total: self.mux_connections_evicted_total.load(Ordering::Relaxed),
     }
   }
 

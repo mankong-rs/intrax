@@ -52,7 +52,7 @@ const clientNav = [
   { titleKey: "nav.settings", url: "/settings", icon: IconSettings },
 ] as const;
 
-const navSecondary = [{ titleKey: "nav.metrics", url: "/metrics", icon: IconReport }] as const;
+const navSecondary = [{ titleKey: "nav.metrics", url: "/metrics-view", icon: IconReport }] as const;
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const role = useAppStore((s) => s.role);

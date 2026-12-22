@@ -58,11 +58,11 @@ export function ManagementTokens() {
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         <div className="grid gap-3 sm:grid-cols-2">
-          <div>
+          <div className="flex flex-col gap-2">
             <Label htmlFor="api-token-name">{t("tokens.name")}</Label>
             <Input id="api-token-name" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
-          <div>
+          <div className="flex flex-col gap-2">
             <Label htmlFor="api-token-role">{t("tokens.role")}</Label>
             <Select value={role} onValueChange={(v) => setRole(v as "viewer" | "operator")}>
               <SelectTrigger id="api-token-role">
@@ -74,7 +74,7 @@ export function ManagementTokens() {
               </SelectContent>
             </Select>
           </div>
-          <div>
+          <div className="flex flex-col gap-2">
             <Label htmlFor="api-token-services">{t("tokens.services")}</Label>
             <Input
               id="api-token-services"
@@ -82,7 +82,7 @@ export function ManagementTokens() {
               onChange={(e) => setServices(e.target.value)}
             />
           </div>
-          <div>
+          <div className="flex flex-col gap-2">
             <Label htmlFor="api-token-hours">{t("tokens.hours")}</Label>
             <Input
               id="api-token-hours"
@@ -95,7 +95,7 @@ export function ManagementTokens() {
           </div>
           {role === "operator" ? (
             <>
-              <div>
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="api-token-clients">{t("tokens.clients")}</Label>
                 <Input
                   id="api-token-clients"
@@ -103,7 +103,7 @@ export function ManagementTokens() {
                   onChange={(e) => setClients(e.target.value)}
                 />
               </div>
-              <div>
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="api-token-domains">{t("tokens.domains")}</Label>
                 <Input
                   id="api-token-domains"
@@ -111,7 +111,7 @@ export function ManagementTokens() {
                   onChange={(e) => setDomains(e.target.value)}
                 />
               </div>
-              <div>
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="api-token-ports">{t("tokens.ports")}</Label>
                 <Input
                   id="api-token-ports"

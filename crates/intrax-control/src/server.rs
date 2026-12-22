@@ -36,6 +36,8 @@ use intrax_core::{
   TunnelKey, TunnelSelector, TunnelType, constant_time_eq, validate_client_id,
 };
 use intrax_io::error::IoError;
+#[cfg(target_os = "linux")]
+use intrax_io::forward::is_peer_disconnect;
 use intrax_io::forward::relay_halves;
 use intrax_io::limiter::{LimitedRead, Limiter, now_unix};
 use intrax_io::mux::{MuxOptions, MuxServerHandshake};
@@ -1667,24 +1669,24 @@ impl ServerCore {
           };
           let res =
             intrax_io::linux::splice_relay::relay_splice(ktls, tcp_socket, prefix, meters).await;
-          if let Ok(outcome) = &res
-            && outcome.fell_back
-          {
+          let fell_back = matches!(&res, Ok(outcome) if outcome.fell_back);
+          let failed = matches!(&res, Err(e) if !is_peer_disconnect(e));
+          if fell_back {
             self
               .runtime
               .linux_fastpath_fallback(LinuxFallbackReason::SpliceUnsupported);
           }
           if let Some(span) = flow_span.as_mut() {
             span.add_attr("fastpath", "splice");
-            span.set_failed(res.is_err());
+            span.set_failed(failed);
           }
           if let Some(c) = &tcounters {
-            c.flow_ended(res.is_err());
+            c.flow_ended(failed);
           }
           if let Some(c) = &ccounters {
-            c.flow_ended(res.is_err());
+            c.flow_ended(failed);
           }
-          if res.is_err() {
+          if failed {
             self.mark_member_failure(&key, &owner, "splice relay failed");
           } else {
             self.mark_member_success(&key, &owner);

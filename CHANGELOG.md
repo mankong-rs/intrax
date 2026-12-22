@@ -2,6 +2,17 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.19.2（2026-12-22）
+
+v0.19.1 面板与转发收口补丁。线协议、配置结构和默认值不变。
+
+- **面板指标页**：新增 `/metrics-view` 内置页面，使用当前登录 Bearer token 读取受保护的 `/metrics` 并展示文本，支持手动刷新与错误提示；侧边栏和顶部“指标”入口不再裸跳转因缺少 Authorization 而空白。
+- **Mux 面板补齐**：心跳超时与连接淘汰计数从连接池/运行态透传到客户端和服务器 `/api/v1/system`，并在 System 页 Mux 卡片显示。
+- **System 页布局**：卡片统一 `min-w-0`，字段值、Linux 快路径禁用原因和网格列允许收缩/换行；快路径计数改为随容器宽度 2/3/4 列，避免长文本把卡片撑出面板。
+- **管理 API 凭据**：管理 token 表单的 Label 与 Input 使用统一纵向间距，修复文字和输入框粘连。
+- **正常断连日志**：用户态和 kTLS/splice relay 将 `BrokenPipe`、`ConnectionReset`、`ConnectionAborted`、`NotConnected` 识别为对端正常断连，不再输出 Connector `relay failed` WARN，也不把访问方主动终止记为隧道/成员失败；超时、TLS 和协议错误仍按失败处理。
+- **验证**：见[验证记录](docs/experiments/2026-12-22-v0.19.2-panel-metrics-validation.md)。
+
 ## v0.19.1（2026-12-22）
 
 v0.19.0 生产 mux 长连接活性热修。线协议、配置结构和默认值不变，兼容 v0.19.0 及旧端点。

@@ -14,6 +14,8 @@ use intrax_core::{
   TunnelSelector, TunnelSpec, TunnelType,
 };
 use intrax_io::error::IoError;
+#[cfg(target_os = "linux")]
+use intrax_io::forward::is_peer_disconnect;
 use intrax_io::forward::relay_halves;
 use intrax_io::transport::{
   ControlChannel, DataOpener, DataRead, DataWrite, Dialer, MuxClientSnapshot,
@@ -199,6 +201,7 @@ fn spawn_connected_relay(
           }
           flow_guard.succeed();
         }
+        Err(e) if is_peer_disconnect(&e) => flow_guard.succeed(),
         Err(e) => tracing::warn!("splice relay failed: {e}"),
       }
       return;

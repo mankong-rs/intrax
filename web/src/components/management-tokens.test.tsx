@@ -23,7 +23,9 @@ describe("Management tokens", () => {
       return Response.json(records);
     });
     const { unmount } = render(<ManagementTokens />);
-    fireEvent.change(await screen.findByLabelText("名称"), { target: { value: "ci" } });
+    const nameLabel = await screen.findByLabelText("名称");
+    expect(nameLabel.parentElement).toHaveClass("flex", "flex-col", "gap-2");
+    fireEvent.change(nameLabel, { target: { value: "ci" } });
     fireEvent.change(screen.getByLabelText("允许的服务 ID（空表示无权限）"), {
       target: { value: "web" },
     });

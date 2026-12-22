@@ -25,6 +25,7 @@ const ClientTunnels = lazy(() =>
   import("@/pages/client/ClientTunnels").then((m) => ({ default: m.ClientTunnels })),
 );
 const Limits = lazy(() => import("@/pages/Limits").then((m) => ({ default: m.Limits })));
+const Metrics = lazy(() => import("@/pages/Metrics").then((m) => ({ default: m.Metrics })));
 const Overview = lazy(() => import("@/pages/Overview").then((m) => ({ default: m.Overview })));
 const Services = lazy(() => import("@/pages/Services").then((m) => ({ default: m.Services })));
 const Settings = lazy(() => import("@/pages/Settings").then((m) => ({ default: m.Settings })));
@@ -133,6 +134,7 @@ export function App() {
                 <Route path="audit" element={<Audit />} />
                 <Route path="settings" element={<Settings />} />
                 <Route path="system" element={<System />} />
+                <Route path="metrics-view" element={<Metrics />} />
               </>
             ) : (
               <>
@@ -141,6 +143,7 @@ export function App() {
                 <Route path="logs" element={<ClientLogs />} />
                 <Route path="settings" element={<Settings />} />
                 <Route path="system" element={<System />} />
+                <Route path="metrics-view" element={<Metrics />} />
               </>
             )}
           </Route>

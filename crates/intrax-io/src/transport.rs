@@ -86,6 +86,8 @@ pub struct MuxClientSnapshot {
   pub queued_bytes: u64,
   pub control_frames_total: u64,
   pub flow_control_stalls_total: u64,
+  pub ping_timeouts_total: u64,
+  pub connections_evicted_total: u64,
 }
 
 /// 数据流读半部分。

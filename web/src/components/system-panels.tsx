@@ -44,8 +44,8 @@ const WARN =
 
 function Field({ label, value }: { label: string; value: ReactNode }) {
   return (
-    <div className="flex flex-col gap-0.5">
-      <span className="text-xs text-muted-foreground">{label}</span>
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="break-words text-xs text-muted-foreground">{label}</span>
       <span className="break-all font-mono text-sm">{value ?? "—"}</span>
     </div>
   );
@@ -55,7 +55,7 @@ export function BuildInfoCard({ build }: { build?: BuildInfo | null }) {
   const { t } = useI18n();
   if (!build) {
     return (
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle>{t("system.build.title")}</CardTitle>
           <CardDescription>{t("system.build.descEmpty")}</CardDescription>
@@ -64,7 +64,7 @@ export function BuildInfoCard({ build }: { build?: BuildInfo | null }) {
     );
   }
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.build.title")}</CardTitle>
         <CardDescription>{t("system.build.desc")}</CardDescription>
@@ -107,7 +107,7 @@ export function HostProcessCard({
   const used = host?.memory_used_bytes ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.host.title")}</CardTitle>
         <CardDescription>{t("system.host.desc")}</CardDescription>
@@ -172,7 +172,7 @@ export function ConfigSummaryCard({
   const { t } = useI18n();
   if (!config) {
     return (
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle>{t("system.config.title")}</CardTitle>
           <CardDescription>{t("system.config.descEmpty")}</CardDescription>
@@ -183,7 +183,7 @@ export function ConfigSummaryCard({
   const server = "bind" in config ? config : null;
   const client = "server_addr" in config ? config : null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.config.title")}</CardTitle>
         <CardDescription>{t("system.config.desc")}</CardDescription>
@@ -297,7 +297,7 @@ export function CapacityCard({
   const { t } = useI18n();
   const pct = Math.min(100, Math.max(0, utilization));
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.capacity.title")}</CardTitle>
         <CardDescription>{t("system.capacity.desc")}</CardDescription>
@@ -363,7 +363,7 @@ export function FastpathCard({
   };
   const yesNo = (value: boolean) => (value ? t("system.fastpath.yes") : t("system.fastpath.no"));
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.fastpath.title")}</CardTitle>
         <CardDescription>{t("system.fastpath.desc")}</CardDescription>
@@ -381,11 +381,11 @@ export function FastpathCard({
           </Badge>
         </div>
         {p.disable_reason ? (
-          <div className="rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          <div className="break-words rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
             {p.disable_reason}
           </div>
         ) : null}
-        <div className="grid grid-cols-3 gap-3 md:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
           <Field label={t("system.fastpath.spliceFlows")} value={String(flows?.splice ?? 0)} />
           <Field label={t("system.fastpath.ktlsCopyFlows")} value={String(flows?.ktls_copy ?? 0)} />
           <Field
@@ -424,7 +424,7 @@ export function PeerCard({
   const { t } = useI18n();
   if (peers) {
     return (
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle>{t("system.peers.title")}</CardTitle>
           <CardDescription>
@@ -461,7 +461,7 @@ export function PeerCard({
     );
   }
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.peer.title")}</CardTitle>
         <CardDescription>{t("system.peer.desc")}</CardDescription>
@@ -502,7 +502,7 @@ export function CertificateCard({ certificates }: { certificates?: CertificateIn
   const { t } = useI18n();
   if (!certificates) {
     return (
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle>{t("system.certs.title")}</CardTitle>
           <CardDescription>{t("system.certs.descEmpty")}</CardDescription>
@@ -511,7 +511,7 @@ export function CertificateCard({ certificates }: { certificates?: CertificateIn
     );
   }
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.certs.title")}</CardTitle>
         <CardDescription>{t("system.certs.desc")}</CardDescription>
@@ -584,7 +584,7 @@ export function StorageCard({ storage }: { storage?: StorageSnapshot | null }) {
   const { t } = useI18n();
   if (!storage) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.storage.title")}</CardTitle>
         <CardDescription>{t("system.storage.desc")}</CardDescription>
@@ -623,6 +623,8 @@ export interface MuxCardStatus {
   streams_opened?: number;
   fallback_total?: number;
   open_timeouts_total?: number;
+  ping_timeouts_total?: number;
+  connections_evicted_total?: number;
   queued_frames?: number;
   queued_bytes?: number;
   control_frames_total?: number;
@@ -644,7 +646,7 @@ export function MuxCard({
   const { t } = useI18n();
   const enabled = status?.enabled;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.mux.title")}</CardTitle>
         <CardDescription>{t("system.mux.desc")}</CardDescription>
@@ -694,6 +696,18 @@ export function MuxCard({
               value={String(status.open_timeouts_total)}
             />
           ) : null}
+          {status?.ping_timeouts_total != null ? (
+            <Field
+              label={t("system.mux.pingTimeouts")}
+              value={String(status.ping_timeouts_total)}
+            />
+          ) : null}
+          {status?.connections_evicted_total != null ? (
+            <Field
+              label={t("system.mux.connectionEvictions")}
+              value={String(status.connections_evicted_total)}
+            />
+          ) : null}
           {status?.queued_frames != null ? (
             <Field
               label={t("system.mux.queue")}
@@ -735,7 +749,7 @@ export function AcmeCard({
   const { t } = useI18n();
   if (!acme) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.acme.title")}</CardTitle>
         <CardDescription>{t("system.acme.desc")}</CardDescription>
@@ -826,7 +840,7 @@ export function TelemetryCard({ telemetry }: { telemetry?: TelemetryStatus | nul
   const { t } = useI18n();
   if (!telemetry) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.telemetry.title")}</CardTitle>
         <CardDescription>{t("system.telemetry.desc")}</CardDescription>
@@ -897,7 +911,7 @@ export function InspectorCard({ inspector }: { inspector?: InspectorStatus | nul
   const { t } = useI18n();
   if (!inspector) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.inspector.title")}</CardTitle>
         <CardDescription>{t("system.inspector.desc")}</CardDescription>
@@ -928,7 +942,7 @@ export function OidcCard({ oidc }: { oidc?: OidcStatus | null }) {
   const { t } = useI18n();
   if (!oidc) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.oidc.title")}</CardTitle>
         <CardDescription>{t("system.oidc.desc")}</CardDescription>
@@ -977,7 +991,7 @@ export function EnrollmentCard({ enrollment }: { enrollment?: EnrollmentSummary 
   const { t } = useI18n();
   if (!enrollment) {
     return (
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle>{t("system.enrollment.title")}</CardTitle>
           <CardDescription>{t("system.enrollment.descEmpty")}</CardDescription>
@@ -986,7 +1000,7 @@ export function EnrollmentCard({ enrollment }: { enrollment?: EnrollmentSummary 
     );
   }
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>{t("system.enrollment.title")}</CardTitle>
@@ -1052,7 +1066,7 @@ export function RotationCard({ rotation }: { rotation?: RotationStatus | null })
   const { t } = useI18n();
   if (!rotation) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>{t("system.rotation.title")}</CardTitle>
@@ -1109,7 +1123,7 @@ export function ServersCard({
   const { t } = useI18n();
   if (!servers || servers.length === 0) return null;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle>{t("system.servers.title")}</CardTitle>
         <CardDescription>
@@ -1205,7 +1219,7 @@ export function Http3Card({ http3 }: { http3?: Http3Status | null }) {
   const { t } = useI18n();
   if (!http3) {
     return (
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle>{t("system.http3.title")}</CardTitle>
           <CardDescription>{t("system.http3.descEmpty")}</CardDescription>
@@ -1218,7 +1232,7 @@ export function Http3Card({ http3 }: { http3?: Http3Status | null }) {
   }
   const listening = http3.enabled && http3.listening;
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>{t("system.http3.title")}</CardTitle>

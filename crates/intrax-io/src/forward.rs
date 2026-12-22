@@ -6,6 +6,21 @@ use crate::transport::{DataRead, DataStream, DataWrite};
 
 pub const BUF_SIZE: usize = 64 * 1024;
 
+/// 对端在响应完成前关闭连接属于 TCP 转发的正常终止，不应升级为服务故障。
+pub fn is_peer_disconnect(error: &IoError) -> bool {
+  matches!(
+    error,
+    IoError::Io(io)
+      if matches!(
+        io.kind(),
+        std::io::ErrorKind::BrokenPipe
+          | std::io::ErrorKind::ConnectionReset
+          | std::io::ErrorKind::ConnectionAborted
+          | std::io::ErrorKind::NotConnected
+      )
+  )
+}
+
 /// 双向转发：DataStream ↔ TcpStream。任一端关闭即结束（另一侧被丢弃）。
 /// 无共享锁：split 出读/写半部分后两方向独立 pump，杜绝互锁。
 pub async fn relay(stream: Box<dyn DataStream>, socket: TcpStream) -> Result<(), IoError> {
@@ -47,17 +62,29 @@ where
     while a_done.is_none() || b_done.is_none() {
       tokio::select! {
         res = &mut a, if a_done.is_none() => {
-          let failed = res.is_err();
-          a_done = Some(res);
-          if failed {
-            break;
+          match res {
+            Ok(()) => a_done = Some(Ok(())),
+            Err(e) if is_peer_disconnect(&e) => {
+              a_done = Some(Ok(()));
+              break;
+            }
+            Err(e) => {
+              a_done = Some(Err(e));
+              break;
+            }
           }
         }
         res = &mut b, if b_done.is_none() => {
-          let failed = res.is_err();
-          b_done = Some(res);
-          if failed {
-            break;
+          match res {
+            Ok(()) => b_done = Some(Ok(())),
+            Err(e) if is_peer_disconnect(&e) => {
+              b_done = Some(Ok(()));
+              break;
+            }
+            Err(e) => {
+              b_done = Some(Err(e));
+              break;
+            }
           }
         }
       }
@@ -218,6 +245,24 @@ mod tests {
     let mut buf = [0u8; 4];
     external.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"late");
+  }
+
+  #[test]
+  fn peer_disconnect_classification_is_narrow() {
+    for kind in [
+      std::io::ErrorKind::BrokenPipe,
+      std::io::ErrorKind::ConnectionReset,
+      std::io::ErrorKind::ConnectionAborted,
+      std::io::ErrorKind::NotConnected,
+    ] {
+      assert!(is_peer_disconnect(&IoError::Io(std::io::Error::from(kind))));
+    }
+    assert!(!is_peer_disconnect(&IoError::Io(std::io::Error::from(
+      std::io::ErrorKind::TimedOut
+    ))));
+    assert!(!is_peer_disconnect(&IoError::Protocol(
+      intrax_core::IntraxError::InvalidData("bad frame".into())
+    )));
   }
 
   #[tokio::test]
