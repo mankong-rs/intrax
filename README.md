@@ -416,7 +416,7 @@ npm run test:e2e  # Playwright（首次需 npx playwright install chromium）
 ## 8. 开发与测试
 
 ```bash
-# 格式、静态检查与测试（CI 使用 --no-fail-fast 便于一次看到全部失败项）
+# 格式、静态检查与测试（--no-fail-fast 便于一次看到全部失败项）
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --no-fail-fast
@@ -442,34 +442,52 @@ TAR=gtar scripts/package-config-examples.sh
 
 ## 9. 发布
 
-使用 cargo-dist 构建跨平台 Release（Linux/macOS `aarch64`/`x86_64`、Windows `x86_64`）。**每个最终 commit SHA 只跑一次完整 CI**，禁止分支 push 与 `main` push 重复运行，也禁止先推 tag 再等 CI：
+使用本地跨平台构建发布 macOS/Linux/Windows 五个目标（macOS/Linux `aarch64`/`x86_64` 与
+Windows `x86_64`），不再依赖 GitHub-hosted CI 或自动 Release 构建 runner。
+本地 macOS 主机需要：
 
 ```bash
-# 1. 在功能/修复分支完成本地门禁；冻结 commit 后只触发一次完整 CI（含 Windows）
-gh workflow run ci.yml --ref <final-branch>
-gh run list --limit 5
-gh run view <run-id> --json status,conclusion,jobs
+rustup target add aarch64-apple-darwin x86_64-apple-darwin \
+  aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu x86_64-pc-windows-msvc
+rustup component add llvm-tools
+cargo install cargo-zigbuild cargo-xwin --locked
+brew install zig gnu-tar
+```
 
-# 2. 该 SHA 全绿后 fast-forward 合并并推送 main（main push 不重复触发 CI）
+发布流程：
+
+```bash
+# 1. 在功能/修复分支完成开发和本地门禁，fast-forward 合并并推送 main
 git checkout main && git pull --ff-only origin main
 git merge --ff-only feat/vX.Y-<topic>   # 或 fix/<topic>
 git push origin main
 
-# 3. 在干净 main 执行发布前强制门禁；脚本会校验精确 HEAD SHA 已有成功 CI
+# 2. 在干净 main 执行发布前强制门禁；脚本会跑本地全量门禁并实际构建、打包五个目标
 scripts/release-preflight.sh vX.Y.Z
 
-# 4. 才创建并推送版本 tag
+# 3. 创建并推送版本 tag（不会触发 GitHub 构建 workflow）
 git tag vX.Y.Z
 git push origin vX.Y.Z
+
+# 4. 复用已校验的本地产物上传 GitHub Release
+scripts/release-local.sh vX.Y.Z --skip-build --publish
 ```
 
 发布产物与校验：
 
-- GitHub Release 包含三平台二进制归档、`.sha256`、shell 安装脚本、`source.tar.gz`、`sha256.sum` 与 `intrax-config-examples.tar.gz`（及 `.sha256`）。
-- `intrax-config-examples.tar.gz` 含与版本一致的 `VERSION`、`README.md` 部署说明、服务端/客户端配置示例与 systemd 单元；由 `scripts/package-config-examples.sh` 生成，连续两次生成 SHA-256 必须一致。
-- 公开仓库启用 GitHub artifact attestations（`gh attestation verify <artifact> --repo mankong-rs/intrax`）；配置签名密钥时额外上传 `sha256.sum.asc` 与可选公钥，未配置时工作流显式标注未签名。
-- 发布后检查 `Release` 与 `CI` 全绿、资产数量与归档内 `VERSION`；已发布 tag 不移动，问题通过补丁版本前向修复。
-- 本地发布前门禁（同时由 preflight 校验）：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked --no-fail-fast`、`cargo deny check`、前端 `npm run check && npm run test && npm run build`、`cargo dist plan --tag=vX.Y.Z`、`cargo dist generate --check`、配置示例归档确定性。
+- GitHub Release 包含 `intrax-server`/`intrax-client` 的 5 目标二进制归档及 `.sha256`、
+  2 个 shell 安装脚本、`source.tar.gz`（及 `.sha256`）、`sha256.sum`、
+  `intrax-config-examples.tar.gz`（及 `.sha256`）与 `dist-manifest.json`，共 28 个资产。
+- `scripts/release-local.sh` 在打包后自动校验全部 `.sha256`、`sha256.sum`、归档内可执行文件
+  和配置归档 `VERSION`；`intrax-config-examples.tar.gz` 连续两次生成必须 SHA-256 一致。
+- 本地发布不产生 GitHub artifact attestations；校验和以 `sha256.sum` 与各资产 `.sha256`
+  为准。仓库现有 `release-sign.yml` 可在配置 `GPG_PRIVATE_KEY` secret 时为 `sha256.sum`
+  上传 GPG 签名，不阻塞本地发布。
+- 发布后检查资产数量、校验和与归档内 `VERSION`；已发布 tag 不移动，问题通过补丁版本前向修复。
+- preflight 本地门禁：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、
+  `cargo test --workspace --locked --no-fail-fast`、`cargo deny check`、前端
+  `npm run check && npm run test && npm run build`、`cargo dist plan --tag=vX.Y.Z`、
+  `cargo dist generate --check`、配置示例归档确定性，以及五目标本地 release 构建。
 
 完整细节与事故案例见 [docs/development-workflow.md](docs/development-workflow.md)。
 

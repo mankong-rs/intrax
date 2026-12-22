@@ -46,11 +46,11 @@ cd web && npm run check && npm run test && npm run build && cd ..
 cargo dist plan --tag=vX.Y.Z
 cargo dist generate --check
 
-# 发布前强制门禁（最终 SHA 的完整 CI 成功后运行；见“发布顺序”）
+# 发布前强制门禁（本地全量门禁 + 五目标跨平台构建与打包；见“发布顺序”）
 scripts/release-preflight.sh vX.Y.Z
 ```
 
-- 不要等 CI 才发现格式、编译、lint、依赖或 dist 配置问题。
+- 所有门禁在本地完成，不使用 GitHub-hosted CI 等待 runner。
 - macOS 本地不会编译/运行 `#[cfg(target_os = "linux")]` 模块；涉及 Linux 改动必须同步到
   Linux x86_64 测试环境执行 `cargo clippy --workspace --all-targets --locked -- -D warnings`
   与 `cargo test --workspace --locked`，并运行对应 `linux_ktls_*` 集成测试（需要内核
@@ -75,27 +75,26 @@ scripts/release-preflight.sh vX.Y.Z
   `#[cfg(unix)]`。
 - 测试与实现不得依赖“连接被拒绝立即返回”这类平台相关的网络时序（Windows 上回环连接被拒
   约 2 秒才返回）；判断本地目标是否可达必须以显式结果为准（v0.11.3 起客户端在本地拨号成功后
-  才打开数据流）。CI 的 `cargo test` 使用 `--no-fail-fast`，本地排查 Windows 失败时同样加上，
-  避免一个失败掩盖后续失败。
+  才打开数据流）。本地 `cargo test` 排查失败时使用 `--no-fail-fast`，避免一个失败掩盖后续失败。
 - `crates/intrax-control/tests/toml_path_guard.rs` 会随 `cargo test --workspace` 扫描仓库并
   拦截上述危险插值，并拦截 `dns_hook` 硬编码 `"/...` 的 Unix 绝对路径字面量（它是唯一用
-  `Path::is_absolute()` 校验的字段）；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须先在
-  最终 SHA 的 Ubuntu/macOS/Windows CI 全绿后才能合并。
+  `Path::is_absolute()` 校验的字段）；不得删除、跳过或放宽该守卫。新增 TOML/配置测试必须
+  在本地通过完整测试，并用 `scripts/release-local.sh` 验证 Windows/Linux/macOS 五目标均可
+  编译打包后才能合并或发布；涉及平台运行语义的改动还需在对应 Linux/Windows 环境实测。
 
 ### 发布顺序（强制）
 
-- 每个最终 commit SHA 只跑一次完整 CI，禁止在分支 push 和 `main` push 各重复跑一遍。
+- 不再使用 GitHub Actions 自动测试或自动构建 Release；GitHub Actions 仅保留可选的
+  发布后说明/签名与手动基准等辅助流程。
   固定顺序：
-  1. 在功能/fix 分支正常开发和提交；普通 push 不触发 CI，先完成本地全量门禁；
-  2. 冻结最终 SHA 后只触发一次完整跨平台 CI（含 Windows）。可执行
-     `gh workflow run ci.yml --ref <final-branch>`，或把 draft PR 转为 ready for review
-     触发 `ready_for_review`。修改代码后 final SHA 会变化，才需要为新 SHA 再跑一次；
-  3. 该 SHA 的 CI 全部作业成功后，在本地用 **fast-forward** 把同一 SHA 合入 `main` 并推送。
-     禁止 squash、rebase 或额外 merge commit，否则 SHA 会变化，CI 结果不能复用。
-     `main` push 不再触发重复 CI；
-  4. 在 `main` 上运行 `scripts/release-preflight.sh vX.Y.Z`（校验 tag 不存在、版本一致、
-     精确 HEAD SHA 已有一条成功 CI，以及本地 Rust/前端/deny/dist/配置归档确定性）；
-  5. 才允许 `git tag vX.Y.Z && git push origin vX.Y.Z`。
+  1. 在功能/fix 分支正常开发和提交，完成本地全量门禁；
+  2. 用 fast-forward 合入 `main` 并推送；
+  3. 在干净 `main` 上运行 `scripts/release-preflight.sh vX.Y.Z`（校验 tag 不存在、版本一致、
+     本地 Rust/前端/deny/dist/配置归档确定性，并通过 `scripts/release-local.sh` 构建打包
+     macOS/Linux/Windows 五目标）；
+  4. 才允许 `git tag vX.Y.Z && git push origin vX.Y.Z`；
+  5. 运行 `scripts/release-local.sh vX.Y.Z --skip-build --publish` 上传本地构建的 28 个
+     Release 资产，并核对 Release 资产、校验和与归档 `VERSION`。
 - 已发布 tag 不得移动/删除；坏 tag 只能 patch 前向修复，且每个 patch 也必须完整走上述
   门禁，禁止凭猜测连续补丁发布。
 
@@ -116,14 +115,15 @@ scripts/release-preflight.sh vX.Y.Z
 - Linux 快路径配置 `[linux] ktls/zero_copy` 当前默认 `off`；在完成性能基准、ARM64 强制
   环境验证和默认值决策前不要改成默认 `auto`。
 - 发布配置要点：
-  - `dist-workspace.toml`：cargo-dist 0.31.0，`github-build-setup` 指向
-    `.github/workflows/dist/build-setup.yml`（必须位于 `dist/` 子目录）；
+  - `dist-workspace.toml`：cargo-dist 0.31.0，使用 `hosting = "github"` 生成安装脚本
+    下载地址；不配置 GitHub CI/release 构建工作流；
   - 配置示例附件由 `scripts/package-config-examples.sh` 生成到
     `target/distrib-extra/`（不要写到 `target/distrib/`，否则 dist 复制时会把文件截断为 0）；
   - 附件只配置在 `server/Cargo.toml` 的 `[package.metadata.dist]` 中，同时列出
     `.tar.gz` 与 `.sha256`，避免在两个 app 下重复上传；
   - 生成归档需要 GNU tar（macOS 用 `TAR=gtar`）；连续两次生成必须 SHA-256 一致；
-  - 推送 tag 后观察 `CI` 与 `Release` 全绿，并检查 Release 资产、校验和与归档 `VERSION`。
+  - 发布由本地 `scripts/release-local.sh` 完成五目标构建和资产校验，再通过 `gh` 上传
+    GitHub Release；不要使用 GitHub-hosted build runner。
 - 完整流程、检查清单和发布后事故处理见 `docs/development-workflow.md`。
 
 ### 环境相关
@@ -154,10 +154,9 @@ cargo test -p intrax-io --test linux_ktls_m0 --test linux_ktls_stream \
   --test linux_ktls_rekey --locked -- --test-threads=1
 cargo test -p intrax-control --test linux_ktls_splice_e2e --locked
 
-# 发布前观察
-gh workflow run ci.yml --ref <final-branch>
-gh run list --limit 5
-gh run watch <run-id> --exit-status
+# 本地发布构建与上传
+scripts/release-preflight.sh vX.Y.Z
+scripts/release-local.sh vX.Y.Z --skip-build --publish
 gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,assets
 ```
 

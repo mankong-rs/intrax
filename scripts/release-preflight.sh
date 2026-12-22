@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 发布前强制门禁：版本/tag 检查、该 commit 的完整 CI 成功、本地全量门禁与配置归档确定性。
+# 发布前强制门禁：版本/tag 检查、本地全量门禁、五目标本地发布构建与配置归档确定性。
 # 用法: scripts/release-preflight.sh vX.Y.Z
 set -euo pipefail
 
@@ -42,44 +42,6 @@ PY
 )"
 [[ "$CARGO_VERSION" == "$VERSION" ]] || die "Cargo.toml version ($CARGO_VERSION) != $VERSION"
 
-# 硬门禁：当前 main HEAD 对应的精确 SHA 必须已有一条完整的成功 CI（Linux/macOS/Windows、
-# web、compat 等）。CI 可在最终分支 commit 通过 workflow_dispatch 或 ready-for-review PR 触发；
-# fast-forward 合并 main 后 SHA 不变，无需在 main 上重复运行同一组作业。
-command -v gh >/dev/null 2>&1 || die "gh CLI required to verify CI status before tagging"
-CI_RUNS="$(gh api "repos/{owner}/{repo}/actions/workflows/ci.yml/runs?head_sha=${HEAD_SHA}&per_page=20")"
-CI_RUNS_JSON="$CI_RUNS" HEAD_SHA_CHECK="$HEAD_SHA" python3 - <<'PY'
-import json, os, sys
-head = os.environ["HEAD_SHA_CHECK"]
-data = json.loads(os.environ["CI_RUNS_JSON"])
-runs = [r for r in data.get("workflow_runs", []) if r.get("head_sha") == head]
-if not runs:
-    print(
-        f"no CI run found for {head}; run `gh workflow run CI --ref <final-branch>` "
-        "or mark a draft PR ready for review once before tagging",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-successes = [
-    r
-    for r in runs
-    if r.get("status") == "completed" and r.get("conclusion") == "success"
-]
-if not successes:
-    recent = "\n  ".join(
-        f"{r.get('databaseId')}: status={r.get('status')} "
-        f"conclusion={r.get('conclusion')} event={r.get('event')}"
-        for r in runs[:3]
-    )
-    print("CI has no successful completed run for " + head + ":\n  " + recent, file=sys.stderr)
-    print("wait for CI success (including test (windows-latest)) before tagging; never tag first and wait for CI", file=sys.stderr)
-    sys.exit(1)
-chosen = successes[0]
-print(
-    f"CI verified for {head}: run {chosen.get('id')} "
-    f"event={chosen.get('event')} conclusion=success"
-)
-PY
-
 # 前端门禁先跑：`vp build` 会清空 web/dist（连同 .intrax-inputs 指纹）。随后 Rust 门禁编译
 # intrax-dashboard-web 时 build.rs 发现指纹缺失，会重新构建前端并写回指纹，最后的检查才有意义。
 echo "== frontend gates =="
@@ -96,6 +58,9 @@ echo "== dist plan / workflow check =="
 cargo dist plan --tag="$TAG"
 cargo dist generate --check
 
+echo "== local five-target release build =="
+scripts/release-local.sh "$TAG"
+
 echo "== config examples archive determinism =="
 TAR_BIN="${TAR:-}"
 if [[ -z "$TAR_BIN" ]]; then
@@ -111,10 +76,15 @@ FIRST_HASH="$(sha256_file "$ARCHIVE")"
 TAR="$TAR_BIN" sh scripts/package-config-examples.sh >/dev/null
 SECOND_HASH="$(sha256_file "$ARCHIVE")"
 [[ "$FIRST_HASH" == "$SECOND_HASH" ]] || die "config archive is not deterministic ($FIRST_HASH vs $SECOND_HASH)"
+RELEASE_ARCHIVE="target/release-local/$TAG/intrax-config-examples.tar.gz"
+[[ -f "$RELEASE_ARCHIVE" ]] || die "release config archive missing: $RELEASE_ARCHIVE"
+RELEASE_HASH="$(sha256_file "$RELEASE_ARCHIVE")"
+[[ "$RELEASE_HASH" == "$FIRST_HASH" ]] || die "release config archive hash differs ($RELEASE_HASH vs $FIRST_HASH)"
 ARCHIVE_VERSION="$(tar -xOzf "$ARCHIVE" intrax-config-examples/VERSION | tr -d '\r\n')"
 [[ "$ARCHIVE_VERSION" == "$VERSION" ]] || die "archive VERSION ($ARCHIVE_VERSION) != $VERSION"
 [[ -f web/dist/.intrax-inputs ]] || die "web/dist/.intrax-inputs missing after frontend build"
 [[ -z "$(git status --porcelain)" ]] || die "working tree became dirty during preflight"
 
-echo "release preflight OK for $TAG (CI green, local gates passed, archive $FIRST_HASH)"
+echo "release preflight OK for $TAG (local gates passed, five-target build ready, archive $FIRST_HASH)"
 echo "next: git tag $TAG && git push origin $TAG"
+echo "then:  scripts/release-local.sh $TAG --skip-build --publish"

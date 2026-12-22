@@ -2,7 +2,7 @@
 
 本文把 intrax 的版本规划、分支提交、本地验证、Linux 实测、前端协作和
 cargo-dist 发布固化为可重复执行的流程。版本发布前按本文逐项执行，避免把问题留到
-CI 或发布之后。
+发布之后。
 
 相关文档：[README](../README.md) · [使用指南](usage.md) · [协议参考](protocol.md) · [路线图](roadmap.md) · [安全策略](../SECURITY.md) · [贡献指南](../CONTRIBUTING.md) · [变更日志](../CHANGELOG.md)
 
@@ -94,7 +94,7 @@ git checkout -b feat/vX.Y-<topic>
 
 ## 3. 本地验证门禁
 
-提交合并或打 tag 前，必须在本地执行以下检查；不要等 CI 或 Release 才发现错误：
+提交合并或打 tag 前，必须在本地执行以下检查；发布与测试不再依赖 GitHub-hosted CI：
 
 ```bash
 # Rust 格式、静态检查与测试
@@ -112,7 +112,7 @@ npm run test
 npm run build
 cd ..
 
-# cargo-dist 配置与工作流一致性
+# cargo-dist 配置与产物规划
 cargo dist plan --tag=vX.Y.Z
 cargo dist generate --check
 ```
@@ -122,7 +122,8 @@ cargo dist generate --check
 - 所有检查必须实际通过；不能把 skip/未运行当作通过，必须在结论中说明。
 - macOS 本地不会编译/运行 `cfg(target_os = "linux")` 模块，涉及 Linux 改动必须额外在
   Linux 环境验证（见第 4 节）。
-- 涉及依赖/特性/平台条件编译改动时，额外做跨平台编译或 CI 等价检查。
+- 涉及依赖/特性/平台条件编译改动时，运行 `scripts/release-local.sh`（或发布 preflight）
+  实际编译并打包五个目标；Windows/Linux 运行语义改动还需在对应环境实测。
 
 ---
 
@@ -136,8 +137,8 @@ cargo dist generate --check
 - 需要平台绝对路径的断言按平台生成（Unix `/tmp/...`，Windows `C:\...`）；Unix 文件
   权限/可执行位测试用 `#[cfg(unix)]` 标记。
 - `crates/intrax-control/tests/toml_path_guard.rs` 在 `cargo test --workspace` 中扫描仓库
-  并阻止危险插值；不得删除或放宽。新增 TOML/配置测试必须先在最终 SHA 的 CI（Ubuntu/macOS/
-  Windows）通过再合并 main，禁止只看本机测试结果。
+  并阻止危险插值；不得删除或放宽。新增 TOML/配置测试必须先在本地完整测试通过，并通过
+  `scripts/release-local.sh` 验证 Windows/Linux/macOS 五目标可编译打包后再合并或发布。
 
 ## 4. Linux 平台与快路径专项验证
 
@@ -204,9 +205,9 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 2. 修改根 `Cargo.toml` 版本号（例如 `0.3.1`），更新 `Cargo.lock`。
 3. 更新 `README.md` / `docs/usage.md` 中示例 tag、变更说明与已知限制；如为补丁版本，
    说明修复内容与兼容性影响。
-4. 执行第 3、4 节全部门禁；为最终分支 SHA 触发一次三平台 CI，全绿后 fast-forward
-   合入 `main`，再运行 `scripts/release-preflight.sh vX.Y.Z` 确认该 SHA 已有成功 CI，
-   且 `cargo dist plan --tag=vX.Y.Z` 的产物列表与附件唯一。
+4. 执行第 3、4 节全部门禁，将最终提交 fast-forward 合入 `main` 并推送，然后运行
+   `scripts/release-preflight.sh vX.Y.Z`。该脚本在本地完成 Rust/前端/deny/dist/配置归档
+   门禁，并调用 `scripts/release-local.sh` 实际构建、打包五个发行目标。
 
 ### 6.2 配置示例附件约定
 
@@ -224,73 +225,55 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 
 ### 6.3 发行工作流配置约束
 
-- `.github/workflows/release.yml` 由 `cargo dist generate --mode ci` 生成，修改
-  `dist-workspace.toml` 后运行 `cargo dist generate --mode ci` 并提交；
-  `cargo dist generate --check` 必须通过。
-- `dist-workspace.toml` 的 `github-build-setup = "dist/build-setup.yml"` 指向
-  `.github/workflows/dist/build-setup.yml`（该文件必须位于 `dist/` 子目录，不能放在
-  workflows 根目录，否则 GitHub 会把它识别成独立 workflow）。
-- `aarch64-apple-darwin` 在 `[dist.github-custom-runners]` 中使用 `macos-15`（Arm64）；
-  不要使用会随 GitHub 迁移而漂移到新系统的 `macos-latest`，macOS 26 Arm64 公共 runner
-  曾长期排队导致发布卡住。CI 的 macOS 作业同步固定为 `macos-15`。
-- 非发布本地演练可用 `cargo dist build --tag=vX.Y.Z --artifacts=global --allow-dirty`
-  （仅验证配置与全局产物，不执行上传）；不要用 `dist host` 的 upload/release 步骤
-  做无授权的本地检查。
+- 仓库不使用 GitHub-hosted CI 或自动 Release 构建。`.github/workflows/ci.yml` 与
+  `.github/workflows/release.yml` 已移除；GitHub Actions 仅保留可选的发布后说明/签名与
+  基准辅助流程，测试和发行构建一律在本地完成。
+- `dist-workspace.toml` 使用 `hosting = "github"` 生成安装脚本下载地址，不设置
+  `ci = "github"`/`github-attestations`/`github-custom-runners`。
+- 发布构建由 `scripts/release-local.sh` 驱动：
+  - macOS x86_64/AArch64 使用本机 Rust 交叉/原生编译；
+  - Linux x86_64/AArch64 使用 `cargo-zigbuild` + Zig；
+  - Windows x86_64 MSVC 使用 `cargo-xwin` + `llvm-ar`（`rustup llvm-tools`）。
+- 每个目标的 `cargo-dist` JSON manifest 必须先写入临时文件，成功后再移动到
+  `target/distrib/<target>-dist-manifest.json`；直接把 stdout 重定向到
+  `target/distrib/*-dist-manifest.json` 会让 `dist` 读到空文件并报 JSON EOF 错误。
+- 本地产物输出到 `target/release-local/vX.Y.Z/`，由脚本校验 28 个资产及校验和后再上传。
 
-### 6.4 合并、打 tag 与观察
+### 6.4 合并、打 tag 与本地发布
 
-**每个最终 commit SHA 只跑一次完整 CI。禁止先打 tag 再等 CI，也禁止分支 push
-与 `main` push 对同一 SHA 重复运行 CI。** 顺序固定：
+不再等待 GitHub runner。顺序固定：
 
 ```bash
-# 0) 在功能/fix 分支完成开发和本地全量门禁；普通 push 不触发 CI
-# 1) commit 冻结后仅为这个 SHA 触发一次完整 CI（含 Windows）
-gh workflow run ci.yml --ref <final-branch>
-gh run list --limit 5
-gh run view <run-id> --json status,conclusion,jobs
-
-#    也可使用 draft PR，并在最终 commit 上只执行一次 ready_for_review 触发
-
-# 2) CI 全绿后，用 fast-forward 保持同一 SHA 合入 main，不创建 merge commit
+# 1) 在功能/fix 分支完成开发和本地门禁，fast-forward 合入 main
 git checkout main
 git pull --ff-only origin main
 git merge --ff-only feat/vX.Y-<topic>
 git push origin main
 
-# 3) 在干净 main 上执行发布前强制门禁（校验 tag 不存在、版本一致、精确 HEAD SHA
-#    已有完整成功 CI、本地 Rust/前端/deny/dist/配置归档确定性）；失败则禁止打 tag
+# 2) 本地全量门禁 + 五目标 release 构建打包；失败则禁止打 tag
 scripts/release-preflight.sh vX.Y.Z
 
-# 4) 才允许创建并推送版本 tag（轻量 tag，与现有历史一致）
+# 3) 创建并推送版本 tag（不会触发 GitHub 构建）
 git tag vX.Y.Z
 git push origin vX.Y.Z
+
+# 4) 复用已校验的本地产物创建/更新 GitHub Release
+scripts/release-local.sh vX.Y.Z --skip-build --publish
 ```
 
-- CI 触发条件仅为 `workflow_dispatch` 与指向 `main` 且从 draft 转为 ready 的
-  `pull_request`（`.github/workflows/ci.yml`）；普通分支 push 与 `main` push 均不触发。
-  同一 workflow 并发组使用 `cancel-in-progress`，旧冻结尝试可自动取消。
-- 只有最终 commit SHA 改变时才重新触发一次 CI；fast-forward 合并保留 SHA，因此
-  `main` 上直接复用该成功记录。若使用 squash、rebase 或 merge commit 改变了 SHA，
-  preflight 会因找不到该 SHA 的成功 CI 而拒绝打 tag。
-- 违反此顺序导致坏 tag 时：不移动/删除已发布 tag，按 patch 前向修复，且 patch 同样
-  必须走最终 SHA 单次 CI → fast-forward main → `scripts/release-preflight.sh` 门禁；v0.11.0/v0.11.1
-  的 Windows TOML 路径事故即为教训（详见
-  `docs/experiments/2026-12-19-release-process-retrospective.md`）。
-
-推送 tag 后触发 `Release`；达到最终 SHA 的 CI 已在前一步完成：
-
-```bash
-gh run list --limit 5
-gh run watch <run-id> --exit-status
-gh run view <run-id> --json status,conclusion,jobs
-```
+- `scripts/release-local.sh` 只写 `target/` 下的产物，不修改源码树；`--publish` 要求
+  工作区干净、`HEAD` 恰为目标 tag 且 tag 已推送到 `origin`。
+- 本地 macOS 构建环境依赖见 README 第 9 节（Zig、`cargo-zigbuild`、`cargo-xwin`、
+  `cargo-dist 0.31.0`、`llvm-tools`、GNU tar）。
+- 违反顺序导致坏 tag 时：不移动/删除已发布 tag，按 patch 前向修复，并同样完成本地
+  preflight、五目标构建和本地发布。
 
 ### 6.5 发布后验收
 
-1. `Release` 所有作业成功（plan、各 target build、global artifacts、host、announce）。
+1. `scripts/release-local.sh vX.Y.Z --publish` 成功并通过 28 个资产的校验和与归档内容检查。
 2. `gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,assets` 检查：
    - Linux x86_64/ARM64、macOS x86_64/ARM64、Windows 二进制及 `.sha256` 齐全；
-   - installer、`source.tar.gz`、`sha256.sum` 齐全；
+   - installer、`source.tar.gz`、`sha256.sum`、`dist-manifest.json` 齐全；
    - `intrax-config-examples.tar.gz` 与 `.sha256` 各只有一份；
    - 下载归档确认 `VERSION` 与 tag 一致。
 3. 记录发布结果、已知限制与回滚方式（见 `docs/experiments/` 或发布说明）。默认关闭的
@@ -302,7 +285,7 @@ gh run view <run-id> --json status,conclusion,jobs
 - 在 `main` 上新建 `fix/<topic>` 分支修复并补回归测试；验证通过后升 patch 版本
   （如 `0.3.1`），按第 6 节流程发布新 tag，并在发布说明中写明与上一版本的差异和
   回滚建议。
-- v0.3.0 → v0.3.1 即为此流程案例：ARM64 CI 发现旧内核 kTLS 在线换钥返回 `EBUSY`，
+- v0.3.0 → v0.3.1 即为此流程案例：ARM64 测试发现旧内核 kTLS 在线换钥返回 `EBUSY`，
   修复启动探针与测试能力分级后补发 v0.3.1。
 
 ---
@@ -318,5 +301,6 @@ gh run view <run-id> --json status,conclusion,jobs
 - [ ] `cargo dist plan --tag=vX.Y.Z` 与 `cargo dist generate --check`
 - [ ] 配置示例归档确定性、`VERSION`、`.sha256`、systemd verify
 - [ ] 版本号、`Cargo.lock`、README/usage 示例 tag 一致
-- [ ] 最终 SHA 的完整 `CI` 全绿后 fast-forward 合并 `main`，推送 tag 后 `Release` 全绿
-- [ ] GitHub Release 资产与校验和验收通过，记录已知限制
+- [ ] `scripts/release-preflight.sh vX.Y.Z` 通过（含五目标本地 release 构建打包）
+- [ ] tag 已推送，`scripts/release-local.sh vX.Y.Z --skip-build --publish` 上传成功
+- [ ] GitHub Release 28 项资产与校验和验收通过，记录已知限制
