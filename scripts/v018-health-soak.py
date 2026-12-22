@@ -419,8 +419,9 @@ def run_soak(kind):
         server, client, slog, clog = start_pair(root, kind, server_port, dash_port)
         if kind == "success":
             wait_healthy(dash_port)
-            load = Load(http_port, ARGS.rps)
-            load.begin()
+            if ARGS.rps > 0:
+                load = Load(http_port, ARGS.rps)
+                load.begin()
         start = time.time()
         end = start + ARGS.duration
         snapshots = []
@@ -506,6 +507,8 @@ def main():
     p.add_argument("--tmp-dir", default=tempfile.gettempdir())
     p.add_argument("--output", required=True)
     ARGS = p.parse_args()
+    if ARGS.rps < 0:
+        p.error("--rps must be >= 0")
     if not os.path.isfile(ARGS.server_bin) or not os.access(ARGS.server_bin, os.X_OK):
         p.error(f"server binary is not executable: {ARGS.server_bin}")
     if not os.path.isfile(ARGS.client_bin) or not os.access(ARGS.client_bin, os.X_OK):
