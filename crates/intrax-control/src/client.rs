@@ -15,7 +15,7 @@ use intrax_core::{
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
-use intrax_io::transport::{ControlChannel, DataRead, DataWrite, Dialer};
+use intrax_io::transport::{ControlChannel, DataOpener, DataRead, DataWrite, Dialer};
 use intrax_metrics::{CountingRead, CountingWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -439,6 +439,100 @@ impl Client {
     })
   }
 
+  #[allow(clippy::too_many_arguments)]
+  async fn handle_open_flow(
+    &self,
+    control: &mut dyn ControlChannel,
+    specs: &HashMap<TunnelKey, TunnelSpec>,
+    open: OpenFlow,
+    dial_tx: &mpsc::UnboundedSender<LocalDial>,
+    local_dial_timeout: Duration,
+    data_opener: Option<&Arc<dyn DataOpener>>,
+    open_limit: &Arc<tokio::sync::Semaphore>,
+    mux_refresh_tx: &mpsc::UnboundedSender<()>,
+  ) {
+    let OpenFlow {
+      stream_id,
+      tunnel_key,
+    } = open;
+    let Some(spec) = specs.get(&tunnel_key) else {
+      tracing::warn!("OpenFlow for unknown tunnel: {tunnel_key:?}");
+      return;
+    };
+    let counters = self
+      .state
+      .as_ref()
+      .and_then(|s| s.metrics().tunnel(&metrics_id(&tunnel_key)));
+    let mut flow_span = self.telemetry.as_ref().and_then(|t| t.span("flow.relay"));
+    if let Some(span) = flow_span.as_mut() {
+      span.add_attr("tunnel", metrics_id(&tunnel_key));
+      span.add_attr("stream_id", stream_id.to_string());
+    }
+    let flow_guard = ClientFlowGuard::start(counters.clone(), flow_span);
+    if spec.tunnel_type == TunnelType::Udp {
+      // UDP 本地无 TCP 拨号：先开数据流、再桥接（通道提供打开句柄时同样并发打开）。
+      let host = spec.local_host.clone();
+      let port = spec.local_port;
+      if let Some(opener) = data_opener {
+        let opener = opener.clone();
+        let open_limit = open_limit.clone();
+        let mux_refresh = mux_refresh_tx.clone();
+        let tunnel_type = spec.tunnel_type;
+        tokio::spawn(async move {
+          let _permit = open_limit.acquire().await.ok();
+          let opened = opener.open(stream_id, &tunnel_key, tunnel_type).await;
+          let _ = mux_refresh.send(());
+          match opened {
+            Ok(stream) => {
+              let (dr, dw) = stream.split();
+              let (dr, dw) = counted_halves(dr, dw, &counters);
+              let mut flow_guard = flow_guard;
+              if udp_client_bridge(dr, dw, (host.as_str(), port))
+                .await
+                .is_ok()
+              {
+                flow_guard.succeed();
+              }
+            }
+            Err(e) => tracing::warn!("open data stream failed: {e}"),
+          }
+        });
+      } else {
+        match control
+          .open_data(stream_id, &tunnel_key, spec.tunnel_type)
+          .await
+        {
+          Ok(stream) => {
+            let (dr, dw) = stream.split();
+            let (dr, dw) = counted_halves(dr, dw, &counters);
+            tokio::spawn(async move {
+              let mut flow_guard = flow_guard;
+              if udp_client_bridge(dr, dw, (host.as_str(), port))
+                .await
+                .is_ok()
+              {
+                flow_guard.succeed();
+              }
+            });
+          }
+          Err(e) => tracing::warn!("open data stream failed: {e}"),
+        }
+      }
+    } else {
+      // v0.11.3：先完成本地拨号，拨号结束后由控制循环打开数据流（见 LocalDial）。
+      spawn_local_dial(
+        dial_tx.clone(),
+        stream_id,
+        tunnel_key,
+        spec.tunnel_type,
+        spec,
+        counters,
+        flow_guard,
+        local_dial_timeout,
+      );
+    }
+  }
+
   /// 轻量探测更高优先级 server：仅完成 TLS/Hello 握手后关闭，不影响当前会话。
   async fn probe_server(
     &self,
@@ -694,7 +788,8 @@ impl Client {
 
     let mut specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     let all_specs = self.desired_specs.lock().unwrap().clone();
-    let mut remote_pending: Option<RemoteConfig> = None;
+    let mut remote_pending: Vec<RemoteConfig> = Vec::new();
+    let mut pending_open_flows: Vec<OpenFlow> = Vec::new();
     for spec in &all_specs {
       if spec.group.is_some() && !supports_groups {
         tracing::warn!(
@@ -744,7 +839,11 @@ impl Client {
           }
           // v0.17：服务端可能在本地隧道注册完成前下发 RemoteConfig，暂存后统一应用。
           Message::RemoteConfig(rc) => {
-            remote_pending = Some(rc);
+            remote_pending.push(rc);
+          }
+          // UDP listener 建好后服务端会立即下发展开流；注册尚未结束，先按序缓存。
+          Message::OpenFlow(flow) => {
+            pending_open_flows.push(flow);
           }
           _ => {}
         }
@@ -769,7 +868,7 @@ impl Client {
     let mut pending_specs: HashMap<TunnelKey, TunnelSpec> = HashMap::new();
     let local_keys: HashSet<TunnelKey> = all_specs.iter().filter_map(spec_id).collect();
     let mut remote_specs: BTreeMap<String, TunnelSpec> = BTreeMap::new();
-    if let Some(rc) = remote_pending.take() {
+    for rc in remote_pending {
       let result = apply_remote_config(
         &mut control,
         rc,
@@ -791,6 +890,20 @@ impl Client {
     let open_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_OPENS));
     // 打开任务完成后通知循环刷新 mux 统计（连接数/已开流数/回退数）；任务本身不能再借用控制通道。
     let (mux_refresh_tx, mut mux_refresh_rx) = mpsc::unbounded_channel::<()>();
+    for flow in pending_open_flows {
+      self
+        .handle_open_flow(
+          control.as_mut(),
+          &specs,
+          flow,
+          &dial_tx,
+          local_dial_timeout,
+          data_opener.as_ref(),
+          &open_limit,
+          &mux_refresh_tx,
+        )
+        .await;
+    }
 
     loop {
       let cmd_fut = async {
@@ -839,83 +952,19 @@ impl Client {
           let msg = match incoming { Ok(m) => m, Err(_) => return Err(IoError::Closed) };
           last_seen = tokio::time::Instant::now();
           match msg {
-            Message::OpenFlow(OpenFlow { stream_id, tunnel_key }) => {
-              if let Some(spec) = specs.get(&tunnel_key) {
-                let counters = self
-                  .state
-                  .as_ref()
-                  .and_then(|s| s.metrics().tunnel(&metrics_id(&tunnel_key)));
-                let mut flow_span = self.telemetry.as_ref().and_then(|t| t.span("flow.relay"));
-                if let Some(span) = flow_span.as_mut() {
-                  span.add_attr("tunnel", metrics_id(&tunnel_key));
-                  span.add_attr("stream_id", stream_id.to_string());
-                }
-                let flow_guard = ClientFlowGuard::start(counters.clone(), flow_span);
-                if spec.tunnel_type == TunnelType::Udp {
-                  // UDP 本地无 TCP 拨号：先开数据流、再桥接（通道提供打开句柄时同样并发打开）。
-                  let host = spec.local_host.clone();
-                  let port = spec.local_port;
-                  if let Some(opener) = &data_opener {
-                    let opener = opener.clone();
-                    let open_limit = open_limit.clone();
-                    let mux_refresh = mux_refresh_tx.clone();
-                    let tunnel_type = spec.tunnel_type;
-                    tokio::spawn(async move {
-                      let _permit = open_limit.acquire().await.ok();
-                      let opened = opener.open(stream_id, &tunnel_key, tunnel_type).await;
-                      let _ = mux_refresh.send(());
-                      match opened {
-                        Ok(stream) => {
-                          let (dr, dw) = stream.split();
-                          let (dr, dw) = counted_halves(dr, dw, &counters);
-                          let mut flow_guard = flow_guard;
-                          if udp_client_bridge(dr, dw, (host.as_str(), port))
-                            .await
-                            .is_ok()
-                          {
-                            flow_guard.succeed();
-                          }
-                        }
-                        Err(e) => tracing::warn!("open data stream failed: {e}"),
-                      }
-                    });
-                  } else {
-                    match control
-                      .open_data(stream_id, &tunnel_key, spec.tunnel_type)
-                      .await
-                    {
-                      Ok(stream) => {
-                        let (dr, dw) = stream.split();
-                        let (dr, dw) = counted_halves(dr, dw, &counters);
-                        tokio::spawn(async move {
-                          let mut flow_guard = flow_guard;
-                          if udp_client_bridge(dr, dw, (host.as_str(), port))
-                            .await
-                            .is_ok()
-                          {
-                            flow_guard.succeed();
-                          }
-                        });
-                      }
-                      Err(e) => tracing::warn!("open data stream failed: {e}"),
-                    }
-                  }
-                } else {
-                  // v0.11.3：先完成本地拨号，拨号结束后由控制循环打开数据流（见 LocalDial）。
-                  spawn_local_dial(
-                    dial_tx.clone(),
-                    stream_id,
-                    tunnel_key.clone(),
-                    spec.tunnel_type,
-                    spec,
-                    counters,
-                    flow_guard,
-                    local_dial_timeout,
-                  );
-                }
-              } else {
-                tracing::warn!("OpenFlow for unknown tunnel: {tunnel_key:?}");
-              }
+            Message::OpenFlow(open) => {
+              self
+                .handle_open_flow(
+                  control.as_mut(),
+                  &specs,
+                  open,
+                  &dial_tx,
+                  local_dial_timeout,
+                  data_opener.as_ref(),
+                  &open_limit,
+                  &mux_refresh_tx,
+                )
+                .await;
             }
             Message::Pong(_) => {
               if let Some(t) = ping_at.take()
@@ -1639,6 +1688,178 @@ mod flow_open_tests {
     let _ = gate_tx.send(true);
     session.abort();
     accept_task.abort();
+  }
+
+  struct RecordingUdpOpener {
+    opened: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+  }
+
+  #[async_trait::async_trait]
+  impl DataOpener for RecordingUdpOpener {
+    async fn open(
+      &self,
+      stream_id: u32,
+      _: &TunnelKey,
+      _: TunnelType,
+    ) -> Result<Box<dyn DataStream>, IoError> {
+      self
+        .opened
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(stream_id);
+      Ok(Box::new(EmptyStream))
+    }
+  }
+
+  struct MultiTunnelControl {
+    incoming: VecDeque<Message>,
+    opener: Arc<RecordingUdpOpener>,
+  }
+
+  #[async_trait::async_trait]
+  impl ControlChannel for MultiTunnelControl {
+    async fn send(&mut self, _: &Message) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Message, IoError> {
+      match self.incoming.pop_front() {
+        Some(msg) => Ok(msg),
+        None => std::future::pending().await,
+      }
+    }
+
+    async fn open_data(
+      &mut self,
+      _: u32,
+      _: &TunnelKey,
+      _: TunnelType,
+    ) -> Result<Box<dyn DataStream>, IoError> {
+      Err(IoError::Unsupported)
+    }
+
+    async fn close(&mut self) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    fn data_opener(&self) -> Option<Arc<dyn DataOpener>> {
+      Some(self.opener.clone())
+    }
+  }
+
+  struct RegistrationOpenFlowDialer {
+    incoming: Vec<Message>,
+    opener: Arc<RecordingUdpOpener>,
+  }
+
+  #[async_trait::async_trait]
+  impl Dialer for RegistrationOpenFlowDialer {
+    async fn connect_control(&self) -> Result<Box<dyn ControlChannel>, IoError> {
+      Err(IoError::Unsupported)
+    }
+
+    async fn connect_server(&self, _: &ServerEndpoint) -> Result<Box<dyn ControlChannel>, IoError> {
+      Ok(Box::new(MultiTunnelControl {
+        incoming: self.incoming.iter().cloned().collect(),
+        opener: self.opener.clone(),
+      }))
+    }
+  }
+
+  #[tokio::test]
+  async fn udp_open_flows_arriving_during_registration_are_buffered() {
+    const TUNNELS: usize = 16;
+    const RECONNECTS: usize = 30;
+
+    let specs: Vec<TunnelSpec> = (0..TUNNELS)
+      .map(|i| TunnelSpec {
+        tunnel_type: TunnelType::Udp,
+        local_host: "127.0.0.1".into(),
+        local_port: 9,
+        public_port: Some(41000 + i as u16),
+        domain: None,
+        tls_terminate: false,
+        group: None,
+        extra: vec![],
+      })
+      .collect();
+    let keys: Vec<TunnelKey> = (0..TUNNELS)
+      .map(|i| TunnelKey {
+        tunnel_type: TunnelType::Udp,
+        selector: TunnelSelector::Port(41000 + i as u16),
+      })
+      .collect();
+
+    let mut incoming = vec![Message::HelloResponse(HelloResponse {
+      negotiated_version: ProtocolVersion::CURRENT,
+      session_id: 1,
+      error: None,
+      server_version: Some("0.19.0".into()),
+      server_platform: None,
+      mux_token: None,
+    })];
+    // T0、T1 先完成；之后每次注册下一个 UDP 隧道时都会夹带前一条隧道的 OpenFlow。
+    for i in 0..TUNNELS {
+      incoming.push(Message::TunnelOpened(TunnelOpened {
+        tunnel_key: Some(keys[i].clone()),
+        error: None,
+      }));
+      if i >= 1 {
+        incoming.push(Message::OpenFlow(OpenFlow {
+          stream_id: (i - 1) as u32,
+          tunnel_key: keys[i - 1].clone(),
+        }));
+      }
+    }
+    incoming.push(Message::OpenFlow(OpenFlow {
+      stream_id: (TUNNELS - 1) as u32,
+      tunnel_key: keys[TUNNELS - 1].clone(),
+    }));
+
+    for _ in 0..RECONNECTS {
+      let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+      let opener = Arc::new(RecordingUdpOpener {
+        opened: opened.clone(),
+      });
+      let client = Client::new(ClientConfig {
+        tunnels: specs.clone(),
+        ..ClientConfig::default()
+      });
+      let dialer = RegistrationOpenFlowDialer {
+        incoming: incoming.clone(),
+        opener,
+      };
+      let server = ServerEndpoint {
+        name: "primary".into(),
+        addr: "127.0.0.1".into(),
+        port: 1,
+        priority: 0,
+        transport: None,
+        token: None,
+      };
+      let connected = AtomicBool::new(false);
+      let session = tokio::spawn(async move {
+        let mut cmd_rx = None;
+        client
+          .session(&dialer, &server, "token", &mut cmd_rx, &connected, &[])
+          .await
+      });
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+      loop {
+        if opened.lock().unwrap_or_else(|e| e.into_inner()).len() == TUNNELS {
+          break;
+        }
+        assert!(
+          tokio::time::Instant::now() < deadline,
+          "UDP OpenFlow buffered during registration was lost"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+      }
+      let mut ids = opened.lock().unwrap_or_else(|e| e.into_inner()).clone();
+      ids.sort_unstable();
+      assert_eq!(ids, (0..TUNNELS as u32).collect::<Vec<_>>());
+      session.abort();
+    }
   }
 
   #[test]
