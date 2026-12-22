@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::error::IoError;
-use crate::mux::{MuxConnection, MuxOptions, MuxStream, connect_mux};
+use crate::mux::{MUX_OPEN_TIMEOUT, MuxConnection, MuxOptions, MuxStream, connect_mux};
 use crate::transport::MuxClientSnapshot;
 
 const MUX_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -137,9 +137,21 @@ impl MuxClientPool {
     let attempts = conns.len();
     let start = self.rr.fetch_add(1, Ordering::Relaxed) % attempts;
     let mut last_err = IoError::Closed;
+    let deadline = tokio::time::Instant::now() + MUX_OPEN_TIMEOUT;
     for offset in 0..attempts {
       let conn = conns[(start + offset) % attempts].clone();
-      match conn.open_stream(stream_id, key.clone()).await {
+      let remaining_attempts = attempts - offset;
+      let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if remaining.is_zero() {
+        last_err = timeout_err("mux open");
+        break;
+      }
+      // 单次打开的总预算为 2s，并在池内各连接间均分剩余时间，避免 N 条坏连接串行等 N*2s。
+      let attempt_timeout = remaining / remaining_attempts as u32;
+      match conn
+        .open_stream_with_timeout(stream_id, key.clone(), attempt_timeout)
+        .await
+      {
         Ok(stream) => {
           self.streams_opened.fetch_add(1, Ordering::Relaxed);
           return Ok(stream);

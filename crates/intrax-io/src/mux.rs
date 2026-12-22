@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use intrax_core::TunnelKey;
@@ -18,19 +19,22 @@ use intrax_core::mux::{
   encode_open_payload, encode_u32,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::error::IoError;
 use crate::transport::{DataRead, DataStream, DataWrite};
 
-const FRAME_QUEUE_CAPACITY: usize = 256;
+const CONTROL_QUEUE_CAPACITY: usize = 256;
 const INCOMING_QUEUE_CAPACITY: usize = 64;
-/// 单次 write 拆分的目标大小（字节），同时受窗口与 64 KiB 帧上限约束。
-const WRITE_CHUNK_TARGET: usize = 64 * 1024;
-/// writer 批量写上限（减少 TLS/TCP 小写入与 flush 次数）。
-const WRITE_BATCH_MAX_BYTES: usize = 512 * 1024;
+/// 单次 write 拆分的目标大小（字节），让底层 TLS write 不必承载大块数据而阻塞控制帧。
+/// 减去帧头后，DATA 帧编码总长仍不超过 32 KiB。
+const WRITE_CHUNK_TARGET: usize = 32 * 1024 - MUX_HEADER_LEN;
+const WRITE_SLICE_TARGET: usize = 32 * 1024;
+const MAX_QUEUED_FRAMES_PER_STREAM: usize = 256;
 const STREAM_UPDATE_THRESHOLD_CAP: u32 = 64 * 1024;
 const CONN_UPDATE_THRESHOLD_CAP: u32 = 512 * 1024;
+/// 客户端等待 MUX_OPEN_ACK 的上限，必须小于服务端等待数据流的 10 秒超时。
+pub(crate) const MUX_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxOptions {
@@ -95,6 +99,7 @@ struct StreamShared {
   id: u32,
   shared: Weak<MuxShared>,
   send: Arc<Semaphore>,
+  queue_slots: Arc<Semaphore>,
   recv_available: AtomicU32,
   pending_window_update: AtomicU32,
   update_threshold: u32,
@@ -148,6 +153,9 @@ impl StreamShared {
     };
     self.remote_fin.store(true, Ordering::Release);
     self.local_fin.store(true, Ordering::Release);
+    if let Some(shared) = self.shared.upgrade() {
+      shared.scheduler.cancel_stream(self.id);
+    }
     if discarded > 0
       && let Some(shared) = self.shared.upgrade()
     {
@@ -189,8 +197,93 @@ impl StreamShared {
   }
 }
 
+struct QueuedStreamFrame {
+  frame: MuxFrame,
+  stream_window: Option<OwnedSemaphorePermit>,
+  conn_window: Option<OwnedSemaphorePermit>,
+  _queue_slot: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct DataSchedulerState {
+  queues: HashMap<u32, VecDeque<QueuedStreamFrame>>,
+  ready: VecDeque<u32>,
+}
+
+/// 每流有界的数据/FIN 队列。每个数据帧在入队前已取得流级和连接级窗口许可，
+/// 因而排队字节天然受现有 mux flow-control 窗口约束。
+struct DataScheduler {
+  state: Mutex<DataSchedulerState>,
+  notify: Notify,
+  closed: AtomicBool,
+}
+
+impl DataScheduler {
+  fn new() -> Self {
+    Self {
+      state: Mutex::new(DataSchedulerState::default()),
+      notify: Notify::new(),
+      closed: AtomicBool::new(false),
+    }
+  }
+
+  fn enqueue(&self, stream_id: u32, frame: QueuedStreamFrame) -> bool {
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    if self.closed.load(Ordering::Acquire) {
+      return false;
+    }
+    let was_empty = state
+      .queues
+      .get(&stream_id)
+      .is_none_or(|queue| queue.is_empty());
+    state.queues.entry(stream_id).or_default().push_back(frame);
+    if was_empty {
+      state.ready.push_back(stream_id);
+    }
+    drop(state);
+    self.notify.notify_one();
+    true
+  }
+
+  fn pop(&self) -> Option<QueuedStreamFrame> {
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(stream_id) = state.ready.pop_front() {
+      let Some(queue) = state.queues.get_mut(&stream_id) else {
+        continue;
+      };
+      let item = queue.pop_front();
+      let more = !queue.is_empty();
+      if more {
+        state.ready.push_back(stream_id);
+      } else {
+        state.queues.remove(&stream_id);
+      }
+      if item.is_some() {
+        return item;
+      }
+    }
+    None
+  }
+
+  fn cancel_stream(&self, stream_id: u32) {
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.queues.remove(&stream_id);
+    state.ready.retain(|id| *id != stream_id);
+  }
+
+  fn close(&self) {
+    self.closed.store(true, Ordering::Release);
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.queues.clear();
+    state.ready.clear();
+    drop(state);
+    self.notify.notify_waiters();
+  }
+}
+
 struct MuxShared {
-  frame_tx: mpsc::Sender<MuxFrame>,
+  control_tx: mpsc::Sender<MuxFrame>,
+  scheduler: DataScheduler,
   streams: Mutex<HashMap<u32, Arc<StreamShared>>>,
   pending_opens: Mutex<HashMap<u32, oneshot::Sender<Result<(), u32>>>>,
   conn_send: Arc<Semaphore>,
@@ -206,7 +299,57 @@ impl MuxShared {
     if self.closed.load(Ordering::Acquire) {
       return Err(IoError::Closed);
     }
-    self.frame_tx.send(frame).await.map_err(|_| IoError::Closed)
+    self
+      .control_tx
+      .send(frame)
+      .await
+      .map_err(|_| IoError::Closed)
+  }
+
+  fn enqueue_data(
+    &self,
+    stream_id: u32,
+    frame: MuxFrame,
+    stream_window: OwnedSemaphorePermit,
+    conn_window: OwnedSemaphorePermit,
+    queue_slot: OwnedSemaphorePermit,
+  ) -> Result<(), IoError> {
+    if self.closed.load(Ordering::Acquire) {
+      return Err(IoError::Closed);
+    }
+    let queued = QueuedStreamFrame {
+      frame,
+      stream_window: Some(stream_window),
+      conn_window: Some(conn_window),
+      _queue_slot: queue_slot,
+    };
+    if self.scheduler.enqueue(stream_id, queued) {
+      Ok(())
+    } else {
+      Err(IoError::Closed)
+    }
+  }
+
+  fn enqueue_fin(
+    &self,
+    stream_id: u32,
+    frame: MuxFrame,
+    queue_slot: OwnedSemaphorePermit,
+  ) -> Result<(), IoError> {
+    if self.closed.load(Ordering::Acquire) {
+      return Err(IoError::Closed);
+    }
+    let queued = QueuedStreamFrame {
+      frame,
+      stream_window: None,
+      conn_window: None,
+      _queue_slot: queue_slot,
+    };
+    if self.scheduler.enqueue(stream_id, queued) {
+      Ok(())
+    } else {
+      Err(IoError::Closed)
+    }
   }
 
   /// 从同步上下文/ Drop 中非阻塞补发控制帧（队列满时异步等待）。
@@ -220,7 +363,7 @@ impl MuxShared {
         let _ = shared.send_frame(frame).await;
       });
     } else {
-      let _ = self.frame_tx.try_send(frame);
+      let _ = self.control_tx.try_send(frame);
     }
   }
 
@@ -228,6 +371,7 @@ impl MuxShared {
     if self.closed.swap(true, Ordering::AcqRel) {
       return;
     }
+    self.scheduler.close();
     let streams: Vec<Arc<StreamShared>> = self
       .streams
       .lock()
@@ -257,6 +401,7 @@ impl MuxShared {
       id,
       shared: Arc::downgrade(self),
       send: Arc::new(Semaphore::new(opts.initial_stream_window as usize)),
+      queue_slots: Arc::new(Semaphore::new(MAX_QUEUED_FRAMES_PER_STREAM)),
       recv_available: AtomicU32::new(opts.initial_stream_window),
       pending_window_update: AtomicU32::new(0),
       update_threshold,
@@ -437,10 +582,11 @@ impl MuxConnection {
   where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
-    let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE_CAPACITY);
+    let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
     let shared = Arc::new(MuxShared {
-      frame_tx,
+      control_tx,
+      scheduler: DataScheduler::new(),
       streams: Mutex::new(HashMap::new()),
       pending_opens: Mutex::new(HashMap::new()),
       conn_send: Arc::new(Semaphore::new(options.initial_connection_window as usize)),
@@ -458,7 +604,7 @@ impl MuxConnection {
     });
     let shared_w = shared.clone();
     let writer = tokio::spawn(async move {
-      run_writer(write_half, frame_rx, shared_w).await;
+      run_writer(write_half, control_rx, shared_w).await;
     });
     Self {
       shared,
@@ -496,6 +642,17 @@ impl MuxConnection {
     stream_id: u32,
     tunnel_key: TunnelKey,
   ) -> Result<MuxStream, IoError> {
+    self
+      .open_stream_with_timeout(stream_id, tunnel_key, MUX_OPEN_TIMEOUT)
+      .await
+  }
+
+  pub(crate) async fn open_stream_with_timeout(
+    &self,
+    stream_id: u32,
+    tunnel_key: TunnelKey,
+    open_timeout: Duration,
+  ) -> Result<MuxStream, IoError> {
     if stream_id == 0 {
       return Err(IoError::Protocol(intrax_core::IntraxError::InvalidData(
         "mux stream_id must be non-zero".into(),
@@ -532,52 +689,39 @@ impl MuxConnection {
       0,
       encode_open_payload(&tunnel_key),
     );
-    if let Err(e) = self.shared.send_frame(open).await {
-      self
-        .shared
-        .pending_opens
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&stream_id);
-      self
-        .shared
-        .streams
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&stream_id);
-      return Err(e);
-    }
-    match rx.await {
-      Ok(Ok(())) => Ok(MuxStream { shared: stream }),
-      Ok(Err(code)) => {
-        self
-          .shared
-          .streams
-          .lock()
-          .unwrap_or_else(|e| e.into_inner())
-          .remove(&stream_id);
+    let opened = tokio::time::timeout(open_timeout, async {
+      self.shared.send_frame(open).await?;
+      rx.await.map_err(|_| IoError::Closed)
+    })
+    .await;
+    match opened {
+      Ok(Ok(Ok(()))) => Ok(MuxStream { shared: stream }),
+      Ok(Ok(Err(code))) => {
+        abandon_open(&self.shared, stream_id, &stream, code, false);
         Err(IoError::Protocol(intrax_core::IntraxError::StreamClosed {
           stream_id: code,
         }))
       }
+      Ok(Err(e)) => {
+        abandon_open(&self.shared, stream_id, &stream, MUX_ERR_CANCELLED, false);
+        Err(e)
+      }
       Err(_) => {
-        self
-          .shared
-          .streams
-          .lock()
-          .unwrap_or_else(|e| e.into_inner())
-          .remove(&stream_id);
-        Err(IoError::Closed)
+        abandon_open(&self.shared, stream_id, &stream, MUX_ERR_CANCELLED, true);
+        Err(IoError::Io(std::io::Error::new(
+          std::io::ErrorKind::TimedOut,
+          "mux open timeout",
+        )))
       }
     }
   }
 
   /// 主动关闭连接（发送 GOAWAY 后关闭底层任务）。
   pub async fn shutdown(&self, code: u32) {
-    if !self.shared.closed.swap(true, Ordering::AcqRel) {
+    if !self.shared.closed.load(Ordering::Acquire) {
       let _ = self
         .shared
-        .frame_tx
+        .control_tx
         .send(MuxFrame::new(
           0,
           MuxFrameType::Goaway,
@@ -585,70 +729,136 @@ impl MuxConnection {
           encode_u32(code),
         ))
         .await;
+      self.shared.close_all();
     }
-    let streams: Vec<Arc<StreamShared>> = self
-      .shared
-      .streams
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .values()
-      .cloned()
-      .collect();
-    for s in streams {
-      s.mark_reset(code);
-    }
+  }
+}
+
+fn abandon_open(
+  shared: &Arc<MuxShared>,
+  stream_id: u32,
+  stream: &Arc<StreamShared>,
+  code: u32,
+  send_reset: bool,
+) {
+  shared
+    .pending_opens
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .remove(&stream_id);
+  stream.mark_reset(code);
+  shared
+    .streams
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .remove(&stream_id);
+  if send_reset {
+    shared.send_frame_nonblocking(MuxFrame::new(
+      stream_id,
+      MuxFrameType::Reset,
+      0,
+      encode_u32(code),
+    ));
   }
 }
 
 async fn run_writer<S: AsyncWrite + Unpin>(
   mut write: S,
-  mut rx: mpsc::Receiver<MuxFrame>,
+  mut control_rx: mpsc::Receiver<MuxFrame>,
   shared: Arc<MuxShared>,
 ) {
-  let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES.min(128 * 1024));
+  let mut encoded = Vec::with_capacity(WRITE_SLICE_TARGET + 128);
+  let mut control_open = true;
+  let mut consecutive_control = 0usize;
   loop {
-    let Some(frame) = rx.recv().await else {
-      break;
-    };
-    batch.clear();
-    let mut current = Some(frame);
-    let mut disconnected = false;
-    while let Some(frame) = current.take() {
-      let frame_len = MUX_HEADER_LEN + frame.payload.len();
-      if !batch.is_empty() && batch.len() + frame_len > WRITE_BATCH_MAX_BYTES {
-        if write.write_all(&batch).await.is_err() {
-          shared.close_all();
-          return;
+    if control_open && consecutive_control < 16 {
+      match control_rx.try_recv() {
+        Ok(frame) => {
+          encoded.clear();
+          if frame.encode_into(&mut encoded).is_err() {
+            shared.close_all();
+            return;
+          }
+          if write_encoded(&mut write, &encoded).await.is_err() {
+            shared.close_all();
+            return;
+          }
+          consecutive_control = consecutive_control.saturating_add(1);
+          continue;
         }
-        batch.clear();
+        Err(mpsc::error::TryRecvError::Empty) => {}
+        Err(mpsc::error::TryRecvError::Disconnected) => control_open = false,
       }
-      if frame.encode_into(&mut batch).is_err() {
+    }
+
+    // 控制帧长期持续到达时也不允许数据流完全饥饿；正常负载下每轮仍优先控制帧。
+    if let Some(queued) = shared.scheduler.pop() {
+      if write_queued_frame(&mut write, queued, &mut encoded)
+        .await
+        .is_err()
+      {
         shared.close_all();
         return;
       }
-      if batch.len() < WRITE_BATCH_MAX_BYTES {
-        match rx.try_recv() {
-          Ok(next) => current = Some(next),
-          Err(mpsc::error::TryRecvError::Empty) => break,
-          Err(mpsc::error::TryRecvError::Disconnected) => {
-            disconnected = true;
-            break;
-          }
-        }
-      }
+      consecutive_control = 0;
+      continue;
     }
-    if write.write_all(&batch).await.is_err() {
-      shared.close_all();
-      return;
-    }
-    if write.flush().await.is_err() {
-      shared.close_all();
-      return;
-    }
-    if disconnected {
+
+    if shared.closed.load(Ordering::Acquire) {
       break;
     }
+    if !control_open {
+      break;
+    }
+
+    tokio::select! {
+      biased;
+      control = control_rx.recv() => {
+        let Some(frame) = control else {
+          control_open = false;
+          continue;
+        };
+        encoded.clear();
+        if frame.encode_into(&mut encoded).is_err() {
+          shared.close_all();
+          return;
+        }
+        if write_encoded(&mut write, &encoded).await.is_err() {
+          shared.close_all();
+          return;
+        }
+        consecutive_control = consecutive_control.saturating_add(1);
+      }
+      _ = shared.scheduler.notify.notified() => {}
+    }
   }
+}
+
+async fn write_queued_frame<S: AsyncWrite + Unpin>(
+  write: &mut S,
+  mut queued: QueuedStreamFrame,
+  encoded: &mut Vec<u8>,
+) -> Result<(), IoError> {
+  encoded.clear();
+  queued
+    .frame
+    .encode_into(encoded)
+    .map_err(IoError::Protocol)?;
+  write_encoded(write, encoded).await?;
+  if let Some(permit) = queued.stream_window.take() {
+    permit.forget();
+  }
+  if let Some(permit) = queued.conn_window.take() {
+    permit.forget();
+  }
+  Ok(())
+}
+
+async fn write_encoded<S: AsyncWrite + Unpin>(write: &mut S, bytes: &[u8]) -> Result<(), IoError> {
+  for chunk in bytes.chunks(WRITE_SLICE_TARGET) {
+    write.write_all(chunk).await?;
+  }
+  write.flush().await.map_err(IoError::from)
 }
 
 async fn process_decoder(
@@ -1006,6 +1216,13 @@ impl StreamShared {
         return Err(IoError::Closed);
       }
       let want = (buf.len() - off).min(self.max_chunk);
+      // 每流队列同时限制帧数，避免大量极小写把连接窗口切成海量小帧。
+      let queue_slot = self
+        .queue_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| IoError::Closed)?;
       let stream_perm = self
         .send
         .clone()
@@ -1025,6 +1242,7 @@ impl StreamShared {
         || shared.closed.load(Ordering::Acquire)
         || self.local_fin.load(Ordering::Acquire)
       {
+        drop(queue_slot);
         drop(stream_perm);
         drop(conn_perm);
         return Err(IoError::Closed);
@@ -1035,14 +1253,8 @@ impl StreamShared {
         0,
         buf[off..off + want].to_vec(),
       );
-      if let Err(e) = shared.send_frame(frame).await {
-        drop(stream_perm);
-        drop(conn_perm);
-        return Err(e);
-      }
-      // permit 在帧成功写入前已经扣减窗口；接收方通过 WINDOW_UPDATE 补充。
-      stream_perm.forget();
-      conn_perm.forget();
+      // 窗口许可随帧进入每流队列；writer 真正写出后才消耗额度，取消时自动归还。
+      shared.enqueue_data(self.id, frame, stream_perm, conn_perm, queue_slot)?;
       off += want;
     }
     Ok(())
@@ -1052,14 +1264,25 @@ impl StreamShared {
     if self.local_fin.swap(true, Ordering::AcqRel) {
       return Ok(());
     }
-    let res = self
-      .send_frame(MuxFrame::new(
-        self.id,
-        MuxFrameType::Fin,
-        MUX_FLAG_FIN,
-        vec![],
-      ))
-      .await;
+    let Some(shared) = self.shared.upgrade() else {
+      return Err(IoError::Closed);
+    };
+    let queue_slot = self
+      .queue_slots
+      .clone()
+      .acquire_owned()
+      .await
+      .map_err(|_| IoError::Closed)?;
+    if self.reset.load(Ordering::Acquire) || shared.closed.load(Ordering::Acquire) {
+      drop(queue_slot);
+      return Err(IoError::Closed);
+    }
+    // FIN 与 DATA 共用每流队列，保证排在已提交的数据之后；控制队列仍可优先发送其他流。
+    let res = shared.enqueue_fin(
+      self.id,
+      MuxFrame::new(self.id, MuxFrameType::Fin, MUX_FLAG_FIN, vec![]),
+      queue_slot,
+    );
     self.maybe_cleanup();
     res
   }
@@ -1224,6 +1447,21 @@ mod tests {
       initial_stream_window: 4096,
       initial_connection_window: 16384,
       auto_ack_open: true,
+    }
+  }
+
+  async fn read_wire_frame(
+    io: &mut tokio::io::DuplexStream,
+    decoder: &mut MuxStreamDecoder,
+  ) -> MuxFrame {
+    let mut buf = [0u8; 4096];
+    loop {
+      if let Some(frame) = decoder.try_next().unwrap() {
+        return frame;
+      }
+      let n = io.read(&mut buf).await.unwrap();
+      assert!(n > 0, "peer closed while waiting for mux frame");
+      decoder.push(&buf[..n]);
     }
   }
 
@@ -1657,5 +1895,146 @@ mod tests {
       client.active_streams(),
       server.active_streams()
     );
+  }
+
+  #[tokio::test]
+  async fn open_timeout_cleans_pending_stream_and_notifies_peer() {
+    let (a, b) = tokio::io::duplex(4096);
+    let client = MuxConnection::start(a, false, small_opts());
+    let server = MuxConnection::start(
+      b,
+      true,
+      MuxOptions {
+        auto_ack_open: false,
+        ..small_opts()
+      },
+    );
+    let err = match client
+      .open_stream_with_timeout(1, key(2222), Duration::from_millis(50))
+      .await
+    {
+      Ok(_) => panic!("open must time out without OpenAck"),
+      Err(e) => e,
+    };
+    assert!(matches!(
+      err,
+      IoError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut
+    ));
+    assert_eq!(client.active_streams(), 0);
+    assert!(
+      client
+        .shared
+        .pending_opens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    );
+    let cleared = tokio::time::timeout(Duration::from_secs(1), async {
+      while server.active_streams() != 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await;
+    assert!(cleared.is_ok(), "late Open/Reset left stream on peer");
+  }
+
+  #[tokio::test]
+  async fn open_control_frame_preempts_queued_large_stream_data() {
+    let options = MuxOptions {
+      max_streams: 8,
+      initial_stream_window: MUX_INITIAL_STREAM_WINDOW,
+      initial_connection_window: MUX_INITIAL_CONNECTION_WINDOW,
+      auto_ack_open: true,
+    };
+    let (a, mut peer) = tokio::io::duplex(4096);
+    let client = MuxConnection::start(a, false, options);
+    let mut decoder = MuxStreamDecoder::new();
+
+    let open1 = client.open_stream(1, key(2222));
+    tokio::pin!(open1);
+    let first = tokio::select! {
+      frame = read_wire_frame(&mut peer, &mut decoder) => frame,
+      _ = &mut open1 => panic!("open completed before OpenAck"),
+    };
+    assert_eq!(first.kind, MuxFrameType::Open);
+    assert_eq!(first.stream_id, 1);
+    peer
+      .write_all(
+        &MuxFrame::new(
+          1,
+          MuxFrameType::OpenAck,
+          0,
+          encode_u32(options.initial_stream_window),
+        )
+        .encode()
+        .unwrap(),
+      )
+      .await
+      .unwrap();
+    peer.flush().await.unwrap();
+    let mut stream1 = open1.await.unwrap();
+
+    // 对端暂停读取，让首个 32 KiB DATA 帧填满 4 KiB duplex 缓冲并阻塞 writer。
+    let payload = vec![7u8; 96 * 1024];
+    stream1.write(&payload).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let open2 = client.open_stream(2, key(2223));
+    tokio::pin!(open2);
+
+    let in_progress = tokio::time::timeout(Duration::from_secs(1), async {
+      tokio::select! {
+        frame = read_wire_frame(&mut peer, &mut decoder) => frame,
+        _ = &mut open2 => panic!("Open completed before OpenAck"),
+      }
+    })
+    .await
+    .expect("first data frame did not resume");
+    assert_eq!(in_progress.kind, MuxFrameType::Data);
+    assert_eq!(in_progress.stream_id, 1);
+
+    let next = tokio::time::timeout(Duration::from_secs(1), async {
+      tokio::select! {
+        frame = read_wire_frame(&mut peer, &mut decoder) => frame,
+        _ = &mut open2 => panic!("Open completed before OpenAck"),
+      }
+    })
+    .await
+    .expect("Open was blocked behind queued data");
+    assert_eq!(
+      (next.kind, next.stream_id),
+      (MuxFrameType::Open, 2),
+      "new stream Open must be written before queued bulk data"
+    );
+    peer
+      .write_all(
+        &MuxFrame::new(
+          2,
+          MuxFrameType::OpenAck,
+          0,
+          encode_u32(options.initial_stream_window),
+        )
+        .encode()
+        .unwrap(),
+      )
+      .await
+      .unwrap();
+    peer.flush().await.unwrap();
+    let stream2 = tokio::time::timeout(Duration::from_secs(1), open2)
+      .await
+      .expect("OpenAck ignored")
+      .unwrap();
+    assert_eq!(stream2.stream_id(), 2);
+
+    let mut data_seen = in_progress.payload.len();
+    while data_seen < payload.len() {
+      let frame = read_wire_frame(&mut peer, &mut decoder).await;
+      assert_eq!(frame.kind, MuxFrameType::Data);
+      assert_eq!(frame.stream_id, 1);
+      data_seen += frame.payload.len();
+    }
+    assert_eq!(data_seen, payload.len());
+    drop(stream2);
+    drop(stream1);
   }
 }
