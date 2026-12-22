@@ -35,7 +35,7 @@ import type {
   FastpathFlows,
   FastpathFallbacks,
 } from "@/lib/api";
-import { formatBytes, formatDuration } from "@/lib/format";
+import { formatBps, formatBytes, formatDuration } from "@/lib/format";
 
 const OK =
   "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300";
@@ -236,6 +236,12 @@ export function ConfigSummaryCard({
                 value={`${server.data_mux} (${server.data_mux_connections ?? "—"} conns × ${server.data_mux_streams ?? "—"} streams)`}
               />
             ) : null}
+            {server.public_egress_bps ? (
+              <Field
+                label={t("system.config.capacity")}
+                value={formatBps(server.public_egress_bps)}
+              />
+            ) : null}
           </>
         ) : null}
         {client ? (
@@ -272,6 +278,57 @@ export function ConfigSummaryCard({
             </Badge>
           </div>
         </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function CapacityCard({
+  observedEgress,
+  observedIngress,
+  publicEgress,
+  utilization,
+}: {
+  observedEgress: number;
+  observedIngress: number;
+  publicEgress: number;
+  utilization: number;
+}) {
+  const { t } = useI18n();
+  const pct = Math.min(100, Math.max(0, utilization));
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{t("system.capacity.title")}</CardTitle>
+        <CardDescription>{t("system.capacity.desc")}</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <Field label={t("system.capacity.observedEgress")} value={formatBps(observedEgress)} />
+          <Field label={t("system.capacity.observedIngress")} value={formatBps(observedIngress)} />
+          <Field
+            label={t("system.capacity.reference")}
+            value={publicEgress > 0 ? formatBps(publicEgress) : "—"}
+          />
+          <Field
+            label={t("system.capacity.utilization")}
+            value={publicEgress > 0 ? `${utilization.toFixed(1)}%` : "—"}
+          />
+        </div>
+        {publicEgress > 0 ? (
+          <>
+            <Progress value={pct} />
+            {utilization >= 95 ? (
+              <Badge variant="outline" className={WARN}>
+                {t("system.capacity.critical")}
+              </Badge>
+            ) : utilization >= 80 ? (
+              <Badge variant="outline" className={WARN}>
+                {t("system.capacity.high")}
+              </Badge>
+            ) : null}
+          </>
+        ) : null}
       </CardContent>
     </Card>
   );
@@ -565,6 +622,11 @@ export interface MuxCardStatus {
   total_connections?: number;
   streams_opened?: number;
   fallback_total?: number;
+  open_timeouts_total?: number;
+  queued_frames?: number;
+  queued_bytes?: number;
+  control_frames_total?: number;
+  flow_control_stalls_total?: number;
   auth_failures?: number;
 }
 
@@ -625,6 +687,30 @@ export function MuxCard({
           />
           {status?.fallback_total != null ? (
             <Field label={t("system.mux.fallbackTotal")} value={String(status.fallback_total)} />
+          ) : null}
+          {status?.open_timeouts_total != null ? (
+            <Field
+              label={t("system.mux.openTimeouts")}
+              value={String(status.open_timeouts_total)}
+            />
+          ) : null}
+          {status?.queued_frames != null ? (
+            <Field
+              label={t("system.mux.queue")}
+              value={`${status.queued_frames} / ${formatBytes(status.queued_bytes ?? 0)}`}
+            />
+          ) : null}
+          {status?.control_frames_total != null ? (
+            <Field
+              label={t("system.mux.controlFrames")}
+              value={String(status.control_frames_total)}
+            />
+          ) : null}
+          {status?.flow_control_stalls_total != null ? (
+            <Field
+              label={t("system.mux.flowStalls")}
+              value={String(status.flow_control_stalls_total)}
+            />
           ) : null}
           {status?.auth_failures != null ? (
             <Field label={t("system.mux.authFailures")} value={String(status.auth_failures)} />

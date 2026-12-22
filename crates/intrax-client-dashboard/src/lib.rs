@@ -82,6 +82,10 @@ struct TunnelBody {
   tls_terminate: bool,
   #[serde(default)]
   group: Option<String>,
+  #[serde(default)]
+  data_transport: Option<String>,
+  #[serde(default)]
+  traffic_class: Option<String>,
 }
 
 impl TunnelBody {
@@ -93,16 +97,33 @@ impl TunnelBody {
       "https" => intrax_core::TunnelType::Https,
       other => return Err(format!("unknown type {other}")),
     };
-    Ok(intrax_core::TunnelSpec {
-      tunnel_type: ty,
-      local_host: self.local_host.clone(),
-      local_port: self.local_port,
-      public_port: self.public_port,
-      domain: self.domain.clone(),
-      tls_terminate: self.tls_terminate,
-      group: self.group.clone(),
-      extra: vec![],
-    })
+    let data_transport = match self.data_transport.as_deref() {
+      None => intrax_core::DataTransport::default(),
+      Some(v) => intrax_core::DataTransport::parse(v)
+        .ok_or_else(|| format!("invalid data_transport {v:?}"))?,
+    };
+    let traffic_class = match self.traffic_class.as_deref() {
+      None => intrax_core::TrafficClass::default(),
+      Some(v) => {
+        intrax_core::TrafficClass::parse(v).ok_or_else(|| format!("invalid traffic_class {v:?}"))?
+      }
+    };
+    Ok(
+      intrax_core::TunnelSpec {
+        tunnel_type: ty,
+        local_host: self.local_host.clone(),
+        local_port: self.local_port,
+        public_port: self.public_port,
+        domain: self.domain.clone(),
+        tls_terminate: self.tls_terminate,
+        group: self.group.clone(),
+        extra: vec![],
+      }
+      .with_flow_policy(intrax_core::FlowRoutingPolicy {
+        data_transport,
+        traffic_class,
+      }),
+    )
   }
 }
 
@@ -339,6 +360,11 @@ struct MuxView {
   connections: u64,
   streams_opened: u64,
   fallback_total: u64,
+  open_timeouts_total: u64,
+  queued_frames: u64,
+  queued_bytes: u64,
+  control_frames_total: u64,
+  flow_control_stalls_total: u64,
 }
 
 #[derive(Serialize)]
@@ -416,6 +442,11 @@ async fn system_handler(State(s): State<AppState>) -> Json<SystemView> {
       connections: mux.connections,
       streams_opened: mux.streams_opened,
       fallback_total: mux.fallback_total,
+      open_timeouts_total: mux.open_timeouts_total,
+      queued_frames: mux.queued_frames,
+      queued_bytes: mux.queued_bytes,
+      control_frames_total: mux.control_frames_total,
+      flow_control_stalls_total: mux.flow_control_stalls_total,
     },
     servers: snap.servers,
     failover: snap.failover,
@@ -492,6 +523,8 @@ async fn tunnels_handler(State(s): State<AppState>) -> Json<Vec<TunnelStatus>> {
             domain: spec.domain.clone(),
             tls_terminate: spec.tls_terminate,
             group: spec.group.clone(),
+            data_transport: spec.flow_policy().data_transport.as_str().to_string(),
+            traffic_class: spec.flow_policy().traffic_class.as_str().to_string(),
             managed: false,
             active_flows: met.map(|x| x.active_flows).unwrap_or(0),
             total_flows: met.map(|x| x.total_flows).unwrap_or(0),
@@ -580,6 +613,30 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
   text.push_str(&format!(
     "intrax_mux_fallbacks_total {}\n",
     snap.mux.fallback_total
+  ));
+  text.push_str("# TYPE intrax_mux_open_timeout_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_open_timeout_total {}\n",
+    snap.mux.open_timeouts_total
+  ));
+  text.push_str("# TYPE intrax_mux_queue_depth gauge\n");
+  text.push_str(&format!(
+    "intrax_mux_queue_depth{{mode=\"frames\"}} {}\n",
+    snap.mux.queued_frames
+  ));
+  text.push_str(&format!(
+    "intrax_mux_queue_depth{{mode=\"bytes\"}} {}\n",
+    snap.mux.queued_bytes
+  ));
+  text.push_str("# TYPE intrax_mux_control_frames_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_control_frames_total {}\n",
+    snap.mux.control_frames_total
+  ));
+  text.push_str("# TYPE intrax_mux_flow_control_stalls_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_flow_control_stalls_total {}\n",
+    snap.mux.flow_control_stalls_total
   ));
   let fp = s.client.fastpath_snapshot();
   text.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");

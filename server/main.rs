@@ -892,6 +892,9 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
   let mut upstream_scheme_flag: Option<String> = None;
   let mut upstream_sni_flag: Option<String> = None;
   let mut upstream_ca_flag: Option<String> = None;
+  let mut data_transport_flag: Option<String> = None;
+  let mut traffic_class_flag: Option<String> = None;
+  let mut upstream_pool_flag: Option<String> = None;
   let mut proxy_protocol_flag: Option<String> = None;
   let mut positional: Vec<String> = Vec::new();
   let mut i = 0usize;
@@ -926,6 +929,11 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
       }
       "--upstream-sni" => upstream_sni_flag = Some(take_value(args, &mut i, "--upstream-sni")?),
       "--upstream-ca" => upstream_ca_flag = Some(take_value(args, &mut i, "--upstream-ca")?),
+      "--data-transport" => {
+        data_transport_flag = Some(take_value(args, &mut i, "--data-transport")?)
+      }
+      "--traffic-class" => traffic_class_flag = Some(take_value(args, &mut i, "--traffic-class")?),
+      "--upstream-pool" => upstream_pool_flag = Some(take_value(args, &mut i, "--upstream-pool")?),
       "--proxy-protocol" => {
         proxy_protocol_flag = Some(take_value(args, &mut i, "--proxy-protocol")?)
       }
@@ -973,6 +981,9 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         upstream_sni: None,
         upstream_ca_cert_path: None,
         proxy_protocol: None,
+        data_transport: "auto".into(),
+        traffic_class: "standard".into(),
+        upstream_pool: "off".into(),
       });
       if let Some(v) = &id_flag {
         svc.id = v.trim().to_string();
@@ -1030,6 +1041,15 @@ fn handle_service_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
       }
       if let Some(v) = &upstream_ca_flag {
         svc.upstream_ca_cert_path = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+      }
+      if let Some(v) = &data_transport_flag {
+        svc.data_transport = v.trim().to_string();
+      }
+      if let Some(v) = &traffic_class_flag {
+        svc.traffic_class = v.trim().to_string();
+      }
+      if let Some(v) = &upstream_pool_flag {
+        svc.upstream_pool = v.trim().to_string();
       }
       if let Some(v) = &proxy_protocol_flag {
         svc.proxy_protocol = match v.as_str() {

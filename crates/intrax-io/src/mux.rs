@@ -5,9 +5,9 @@
 //! 控制面的 session/mux_token 绑定由上层在建立连接前完成。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use intrax_core::TunnelKey;
@@ -35,6 +35,46 @@ const STREAM_UPDATE_THRESHOLD_CAP: u32 = 64 * 1024;
 const CONN_UPDATE_THRESHOLD_CAP: u32 = 512 * 1024;
 /// 客户端等待 MUX_OPEN_ACK 的上限，必须小于服务端等待数据流的 10 秒超时。
 pub(crate) const MUX_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+static MUX_QUEUED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static MUX_QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+static MUX_CONTROL_FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MUX_FLOW_CONTROL_STALLS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxRuntimeSnapshot {
+  pub queued_frames: u64,
+  pub queued_bytes: u64,
+  pub control_frames_total: u64,
+  pub flow_control_stalls_total: u64,
+}
+
+pub fn runtime_snapshot() -> MuxRuntimeSnapshot {
+  MuxRuntimeSnapshot {
+    queued_frames: MUX_QUEUED_FRAMES.load(Ordering::Relaxed),
+    queued_bytes: MUX_QUEUED_BYTES.load(Ordering::Relaxed),
+    control_frames_total: MUX_CONTROL_FRAMES_TOTAL.load(Ordering::Relaxed),
+    flow_control_stalls_total: MUX_FLOW_CONTROL_STALLS_TOTAL.load(Ordering::Relaxed),
+  }
+}
+
+pub fn render_runtime_prometheus() -> String {
+  let s = runtime_snapshot();
+  format!(
+    "# TYPE intrax_mux_queue_depth gauge\nintrax_mux_queue_depth{{mode=\"frames\"}} {}\nintrax_mux_queue_depth{{mode=\"bytes\"}} {}\n# TYPE intrax_mux_control_frames_total counter\nintrax_mux_control_frames_total {}\n# TYPE intrax_mux_flow_control_stalls_total counter\nintrax_mux_flow_control_stalls_total {}\n",
+    s.queued_frames, s.queued_bytes, s.control_frames_total, s.flow_control_stalls_total
+  )
+}
+
+fn record_control_frame() {
+  MUX_CONTROL_FRAMES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_flow_stall(wait: Duration) {
+  if wait >= Duration::from_millis(1) {
+    MUX_FLOW_CONTROL_STALLS_TOTAL.fetch_add(1, Ordering::Relaxed);
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxOptions {
@@ -232,6 +272,7 @@ impl DataScheduler {
     if self.closed.load(Ordering::Acquire) {
       return false;
     }
+    let frame_bytes = (MUX_HEADER_LEN + frame.frame.payload.len()) as u64;
     let was_empty = state
       .queues
       .get(&stream_id)
@@ -240,6 +281,8 @@ impl DataScheduler {
     if was_empty {
       state.ready.push_back(stream_id);
     }
+    MUX_QUEUED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    MUX_QUEUED_BYTES.fetch_add(frame_bytes, Ordering::Relaxed);
     drop(state);
     self.notify.notify_one();
     true
@@ -259,6 +302,14 @@ impl DataScheduler {
         state.queues.remove(&stream_id);
       }
       if item.is_some() {
+        MUX_QUEUED_FRAMES.fetch_sub(1, Ordering::Relaxed);
+        MUX_QUEUED_BYTES.fetch_sub(
+          item
+            .as_ref()
+            .map(|frame| (MUX_HEADER_LEN + frame.frame.payload.len()) as u64)
+            .unwrap_or(0),
+          Ordering::Relaxed,
+        );
         return item;
       }
     }
@@ -267,15 +318,32 @@ impl DataScheduler {
 
   fn cancel_stream(&self, stream_id: u32) {
     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.queues.remove(&stream_id);
+    if let Some(queue) = state.queues.remove(&stream_id) {
+      let frames = queue.len() as u64;
+      let bytes: u64 = queue
+        .iter()
+        .map(|frame| (MUX_HEADER_LEN + frame.frame.payload.len()) as u64)
+        .sum();
+      MUX_QUEUED_FRAMES.fetch_sub(frames, Ordering::Relaxed);
+      MUX_QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
     state.ready.retain(|id| *id != stream_id);
   }
 
   fn close(&self) {
     self.closed.store(true, Ordering::Release);
     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let frames: u64 = state.queues.values().map(|q| q.len() as u64).sum();
+    let bytes: u64 = state
+      .queues
+      .values()
+      .flat_map(|q| q.iter())
+      .map(|frame| (MUX_HEADER_LEN + frame.frame.payload.len()) as u64)
+      .sum();
     state.queues.clear();
     state.ready.clear();
+    MUX_QUEUED_FRAMES.fetch_sub(frames, Ordering::Relaxed);
+    MUX_QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     drop(state);
     self.notify.notify_waiters();
   }
@@ -303,7 +371,9 @@ impl MuxShared {
       .control_tx
       .send(frame)
       .await
-      .map_err(|_| IoError::Closed)
+      .map_err(|_| IoError::Closed)?;
+    record_control_frame();
+    Ok(())
   }
 
   fn enqueue_data(
@@ -719,7 +789,7 @@ impl MuxConnection {
   /// 主动关闭连接（发送 GOAWAY 后关闭底层任务）。
   pub async fn shutdown(&self, code: u32) {
     if !self.shared.closed.load(Ordering::Acquire) {
-      let _ = self
+      let sent = self
         .shared
         .control_tx
         .send(MuxFrame::new(
@@ -729,6 +799,9 @@ impl MuxConnection {
           encode_u32(code),
         ))
         .await;
+      if sent.is_ok() {
+        record_control_frame();
+      }
       self.shared.close_all();
     }
   }
@@ -1223,12 +1296,15 @@ impl StreamShared {
         .acquire_owned()
         .await
         .map_err(|_| IoError::Closed)?;
+      let stream_wait = Instant::now();
       let stream_perm = self
         .send
         .clone()
         .acquire_many_owned(want as u32)
         .await
         .map_err(|_| IoError::Closed)?;
+      record_flow_stall(stream_wait.elapsed());
+      let conn_wait = Instant::now();
       let conn_perm = match shared
         .conn_send
         .clone()
@@ -1238,6 +1314,7 @@ impl StreamShared {
         Ok(p) => p,
         Err(_) => return Err(IoError::Closed),
       };
+      record_flow_stall(conn_wait.elapsed());
       if self.reset.load(Ordering::Acquire)
         || shared.closed.load(Ordering::Acquire)
         || self.local_fin.load(Ordering::Acquire)

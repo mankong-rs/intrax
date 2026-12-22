@@ -33,6 +33,8 @@ const emptyForm: TunnelInput = {
   domain: null,
   tls_terminate: false,
   group: null,
+  data_transport: "auto",
+  traffic_class: "standard",
 };
 
 function TunnelForm({
@@ -152,6 +154,46 @@ function TunnelForm({
             onChange={(e) => setForm({ ...form, group: e.target.value.trim() || null })}
           />
         </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="tunnel-data-transport" className="text-xs">
+            {t("services.dataTransport")}
+          </Label>
+          <Select
+            value={form.data_transport ?? "auto"}
+            onValueChange={(value) => setForm({ ...form, data_transport: value })}
+          >
+            <SelectTrigger id="tunnel-data-transport" className="w-28">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["auto", "mux", "direct"].map((mode) => (
+                <SelectItem key={mode} value={mode}>
+                  {mode}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="tunnel-traffic-class" className="text-xs">
+            {t("services.trafficClass")}
+          </Label>
+          <Select
+            value={form.traffic_class ?? "standard"}
+            onValueChange={(value) => setForm({ ...form, traffic_class: value })}
+          >
+            <SelectTrigger id="tunnel-traffic-class" className="w-32">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["standard", "interactive", "bulk"].map((kind) => (
+                <SelectItem key={kind} value={kind}>
+                  {kind}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
         <div className="flex items-center gap-2 pb-2">
           <Checkbox
             id="tunnel-tls-terminate"
@@ -197,6 +239,8 @@ export function ClientTunnels() {
     domain: tunnel.domain,
     tls_terminate: tunnel.tls_terminate,
     group: tunnel.group ?? null,
+    data_transport: tunnel.data_transport,
+    traffic_class: tunnel.traffic_class,
   });
 
   const columns: Column<ClientTunnel>[] = [

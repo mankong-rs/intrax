@@ -1,10 +1,11 @@
 # intrax 线路协议参考
 
-> 当前版本（v0.17.x）：控制/数据线路协议仍为 **v1.4**；v0.17 在既有能力协商框架内新增可选扩展 `EXT_REMOTE_CONFIG = 3` 与两条扩展消息（`0x0101`/`0x0102`），未改变帧格式或版本号。
+> 当前版本（v0.19.x）：控制/数据线路协议仍为 **v1.4**。v0.19 新增可选能力 `EXT_FLOW_ROUTING = 4`、`OpenFlow` 的非 critical TLV tag `3 = OF_TRANSPORT_HINT`，以及 `TunnelSpec` 的非 critical TLV tag `8 = SPEC_DATA_TRANSPORT`、`9 = SPEC_TRAFFIC_CLASS`；未改变帧格式或版本号。
 > - v0.15 客户端零信任接入/证书轮换使用独立 TLS 1.3 TCP 监听、ALPN `intrax-enroll` 与单请求/响应 JSON，不属于本文控制/数据面帧协议（不改变控制面协商）。
 > - HTTP/3 访客终结（QUIC/h3）、HTTP/2/h2c、上游 TLS/连接池、ACME DNS-01、OIDC、分享、Inspector、告警签名等均为服务端本地或 HTTP 层能力，线协议仍 v1.4。
 > - v0.16 反向代理适配（独立监听绑定、可信代理 X-Forwarded-Proto/X-Request-Id、TCP PROXY protocol v1/v2）同样只涉及服务端配置与本地 TCP/HTTP 行为，未新增帧/TLV/能力位。
 > - v0.17 服务目录远程配置使用扩展消息 `RemoteConfig`/`RemoteConfigResult` 与扩展 ID `3 = EXT_REMOTE_CONFIG`；仅双方能力交集包含该扩展时服务端才向稳定 `client_id` 会话下发，旧端不协商则不发送/不期待，静态隧道保持原行为。
+> - v0.19 数据面路由提示只在双方能力交集包含 `EXT_FLOW_ROUTING=4` 时发送，取值 `0=Mux`、`1=Direct`、`2=MuxBulk`。旧端忽略未知非 critical TLV，继续 mux/逐流回退。
 > - `FlowClosed` 复用既有消息类型（由 `HelloResponse.server_version >= 0.12.0` 门控）；旧客户端/旧服务端按 `v1.4` 协商规则保持兼容。
 
 本文件描述 intrax 控制面/数据面的线路格式。实现以 `crates/intrax-core` 为准。
@@ -81,6 +82,7 @@
     `HelloResponse` tag 8 `mux_token` 为 16 字节会话绑定 token（非 critical，仅双方协商 v1.3 且启用 mux 时下发）。
   - v1.4 新增可选隧道分组能力：`Capabilities.extensions` 扩展 ID `2 = EXT_TUNNEL_GROUP`；`TunnelSpec` 新增可选非 critical TLV tag `7 = SPEC_GROUP`（UTF-8 1..64 字节，`[A-Za-z0-9._-]`，UDP 隧道禁止使用）；带 `group` 的注册要求双方协商版本 ≥1.4 且具备该扩展，否则返回 `ERR_TUNNEL_GROUP=15`（fail-closed，不静默降级）；非分组隧道仍兼容 v1.3。
   - v0.17 新增可选远程配置能力：`Capabilities.extensions` 扩展 ID `3 = EXT_REMOTE_CONFIG`（协议版本仍 `1.4`；能力交集不含该 ID 时服务端不发送 `RemoteConfig`，旧客户端/旧服务端行为不变）。
+  - v0.19 新增可选流路由能力：`Capabilities.extensions` 扩展 ID `4 = EXT_FLOW_ROUTING`。`OpenFlow` tag 3 为 1 字节提示，未知或非法长度按未提供忽略。`TunnelSpec` tag 8 接受 `auto|mux|direct`，tag 9 接受 `standard|interactive|bulk`，非法值或重复 tag 拒绝。提示只用于性能路由，不参与鉴权。
   - 空值、超长、非法字符/未知 transport 等非法可选字段按“未提供”忽略；TLV 结构损坏/重复 tag/未知 critical 仍按既有协议错误处理。v1.0/v1.1 对端忽略未知非 critical tag 并协商到较低 minor。
 - `capabilities` 交集决定可用传输（`tcp`/`quic`）、隧道类型与扩展 ID。
 - 远程配置扩展消息 TLV（`0x0101`/`0x0102`，tags 见 `crates/intrax-core/src/tags.rs`）：
@@ -109,6 +111,8 @@ TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 
 
 `stream_id` 等待有 10s 超时；会话结束清理其 `pending`。
 
+v0.19 客户端等待 mux `OpenAck` 的总预算为 2 秒，超时后清理本地 pending/stream 并发送 `Reset(MUX_ERR_CANCELLED)`，随后仍可用同一 `stream_id` 建立逐流 `DataOpen`。服务端以先到且匹配 owner/tunnel key 的合法数据流为准，迟到竞争方被拒绝。
+
 ## 8. 计量方向
 
 - `egress`：服务端 → 访客（从隧道读到、写向访客 socket）= 计费方向。
@@ -135,5 +139,6 @@ TLS 1.3（ring 提供者；启用 tls12）。控制与数据均要求 mTLS（CA 
   （payload=错误码 `u32`）、`10=Ping`。
 - `flags`：bit0 `FIN`、bit1 `ACK`、bit2 `ERR`；错误码常量见 `intrax-core::mux`（1 protocol、
   2 flow_control、3 stream_limit、4 unknown_stream、5 cancelled、6 auth、7 internal）。
+- v0.19 只调整用户态队列与写入边界：控制帧高优先，DATA/FIN 按流有界公平调度，单次写入不超过 32 KiB；帧格式、窗口和错误码不变。
 - 流控初始窗口：单流 256 KiB、连接 4 MiB；`stream_id` 由服务端 `OpenFlow` 分配，客户端只能对
   pending stream 发 `Open`，服务端校验控制会话/mux token/owner/tunnel key 后回 `OpenAck`。

@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   AcmeCard,
   BuildInfoCard,
+  CapacityCard,
   CertificateCard,
   ConfigSummaryCard,
   EnrollmentCard,
@@ -110,6 +111,14 @@ export function System() {
         <HostProcessCard host={data.host} process={data.process} />
         <ConfigSummaryCard config={data.config} />
       </div>
+      {role === "server" ? (
+        <CapacityCard
+          observedEgress={data.observed_egress_bps ?? 0}
+          observedIngress={data.observed_ingress_bps ?? 0}
+          publicEgress={data.public_egress_bps ?? 0}
+          utilization={data.egress_utilization_percent ?? 0}
+        />
+      ) : null}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <FastpathCard
           probe={data.fastpath?.probe}
@@ -133,6 +142,11 @@ export function System() {
                   connections: data.mux.connections,
                   streams_opened: data.mux.streams_opened,
                   fallback_total: data.mux.fallback_total,
+                  open_timeouts_total: data.mux.open_timeouts_total,
+                  queued_frames: data.mux.queued_frames,
+                  queued_bytes: data.mux.queued_bytes,
+                  control_frames_total: data.mux.control_frames_total,
+                  flow_control_stalls_total: data.mux.flow_control_stalls_total,
                 }
               : null
             : {
@@ -143,6 +157,10 @@ export function System() {
                 total_connections: data.runtime?.mux_connections_total ?? 0,
                 streams_opened: data.runtime?.mux_streams_total ?? 0,
                 auth_failures: data.runtime?.mux_auth_failures_total ?? 0,
+                queued_frames: data.mux_queue_frames,
+                queued_bytes: data.mux_queue_bytes,
+                control_frames_total: data.mux_control_frames_total,
+                flow_control_stalls_total: data.mux_flow_control_stalls_total,
               }
         }
       />

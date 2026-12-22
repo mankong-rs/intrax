@@ -10,12 +10,14 @@ use intrax_core::msg::{
   RemoteConfigResult, TunnelClosed, valid_remote_service_id,
 };
 use intrax_core::{
-  ClientConfig, IntraxError, Message, ProtocolVersion, TunnelKey, TunnelSelector, TunnelSpec,
-  TunnelType,
+  ClientConfig, FlowTransportHint, IntraxError, Message, ProtocolVersion, TunnelKey,
+  TunnelSelector, TunnelSpec, TunnelType,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
-use intrax_io::transport::{ControlChannel, DataOpener, DataRead, DataWrite, Dialer};
+use intrax_io::transport::{
+  ControlChannel, DataOpener, DataRead, DataWrite, Dialer, MuxClientSnapshot,
+};
 use intrax_metrics::{CountingRead, CountingWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -46,6 +48,7 @@ struct LocalDial {
   stream_id: u32,
   tunnel_key: TunnelKey,
   tunnel_type: TunnelType,
+  transport_hint: Option<FlowTransportHint>,
   /// 成功：见 `DialConnected`；失败：(原因, 流守卫)。
   result: Result<DialConnected, (String, ClientFlowGuard)>,
 }
@@ -79,6 +82,7 @@ fn spawn_local_dial(
   counters: Option<Arc<intrax_metrics::Counters>>,
   guard: ClientFlowGuard,
   timeout: Duration,
+  transport_hint: Option<FlowTransportHint>,
 ) {
   let host = spec.local_host.clone();
   let port = spec.local_port;
@@ -110,6 +114,7 @@ fn spawn_local_dial(
       stream_id,
       tunnel_key,
       tunnel_type,
+      transport_hint,
       result,
     });
   });
@@ -454,6 +459,7 @@ impl Client {
     let OpenFlow {
       stream_id,
       tunnel_key,
+      transport_hint,
     } = open;
     let Some(spec) = specs.get(&tunnel_key) else {
       tracing::warn!("OpenFlow for unknown tunnel: {tunnel_key:?}");
@@ -480,7 +486,9 @@ impl Client {
         let tunnel_type = spec.tunnel_type;
         tokio::spawn(async move {
           let _permit = open_limit.acquire().await.ok();
-          let opened = opener.open(stream_id, &tunnel_key, tunnel_type).await;
+          let opened = opener
+            .open(stream_id, &tunnel_key, tunnel_type, transport_hint)
+            .await;
           let _ = mux_refresh.send(());
           match opened {
             Ok(stream) => {
@@ -529,6 +537,7 @@ impl Client {
         counters,
         flow_guard,
         local_dial_timeout,
+        transport_hint,
       );
     }
   }
@@ -735,7 +744,7 @@ impl Client {
     let flow_closed_supported = supports_flow_closed(resp.server_version.as_deref());
     let local_dial_timeout = Duration::from_secs(cfg.local_dial_timeout_secs.max(1));
     if let Some(st) = &self.state {
-      st.set_mux_status(false, 0, 0, 0);
+      st.set_mux_snapshot(&MuxClientSnapshot::default());
     }
     if let Some(token) = resp.mux_token
       && cfg.data_mux == DataMuxMode::Auto
@@ -759,12 +768,7 @@ impl Client {
     if let Some(st) = &self.state
       && let Some(m) = control.mux_snapshot()
     {
-      st.set_mux_status(
-        m.enabled,
-        m.connections as u64,
-        m.streams_opened,
-        m.fallback_total,
-      );
+      st.set_mux_snapshot(&m);
     }
     tracing::info!("session established");
     connected.store(true, Ordering::Relaxed);
@@ -1026,18 +1030,14 @@ impl Client {
             stream_id,
             tunnel_key,
             tunnel_type,
+            transport_hint,
             result,
           } = dial;
           // mux 状态只能在循环里刷新：打开任务不能再借用控制通道。
           if let Some(st) = &self.state
             && let Some(m) = control.mux_snapshot()
           {
-            st.set_mux_status(
-              m.enabled,
-              m.connections as u64,
-              m.streams_opened,
-              m.fallback_total,
-            );
+            st.set_mux_snapshot(&m);
           }
           // v0.12：拨号失败且服务端 >= 0.12.0 时直接发送 FlowClosed 结束 pending flow，
           // 不再为失败拨号建立数据连接（旧服务端保持 v0.11.3 的“开流后立即关闭”以传 EOF）。
@@ -1065,7 +1065,9 @@ impl Client {
             tokio::spawn(async move {
               // 并发握手数封顶：突发短连接/HTTP 请求不会同时发起无限多个 TLS 握手。
               let _permit = open_limit.acquire().await.ok();
-              let opened = opener.open(stream_id, &tunnel_key, tunnel_type).await;
+              let opened = opener
+                .open(stream_id, &tunnel_key, tunnel_type, transport_hint)
+                .await;
               // 打开后让会话循环读取最新 mux 统计（连接数/已开流数/回退数）。
               let _ = mux_refresh.send(());
               let stream = match opened {
@@ -1112,12 +1114,7 @@ impl Client {
           if let Some(st) = &self.state
             && let Some(m) = control.mux_snapshot()
           {
-            st.set_mux_status(
-              m.enabled,
-              m.connections as u64,
-              m.streams_opened,
-              m.fallback_total,
-            );
+            st.set_mux_snapshot(&m);
           }
         }
         maybe = cmd_fut => {
@@ -1472,6 +1469,7 @@ mod flow_open_tests {
       _: u32,
       _: &TunnelKey,
       _: TunnelType,
+      _: Option<FlowTransportHint>,
     ) -> Result<Box<dyn DataStream>, IoError> {
       self.in_flight.fetch_add(1, Ordering::SeqCst);
       let mut gate = self.gate.clone();
@@ -1596,6 +1594,7 @@ mod flow_open_tests {
         incoming.push_back(Message::OpenFlow(OpenFlow {
           stream_id,
           tunnel_key: self.key.clone(),
+          transport_hint: None,
         }));
       }
       incoming.push_back(Message::Ping(Ping { seq: 7 }));
@@ -1692,6 +1691,7 @@ mod flow_open_tests {
 
   struct RecordingUdpOpener {
     opened: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    hints: std::sync::Arc<std::sync::Mutex<Vec<Option<FlowTransportHint>>>>,
   }
 
   #[async_trait::async_trait]
@@ -1701,12 +1701,18 @@ mod flow_open_tests {
       stream_id: u32,
       _: &TunnelKey,
       _: TunnelType,
+      transport_hint: Option<FlowTransportHint>,
     ) -> Result<Box<dyn DataStream>, IoError> {
       self
         .opened
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(stream_id);
+      self
+        .hints
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(transport_hint);
       Ok(Box::new(EmptyStream))
     }
   }
@@ -1808,18 +1814,21 @@ mod flow_open_tests {
         incoming.push(Message::OpenFlow(OpenFlow {
           stream_id: (i - 1) as u32,
           tunnel_key: keys[i - 1].clone(),
+          transport_hint: None,
         }));
       }
     }
     incoming.push(Message::OpenFlow(OpenFlow {
       stream_id: (TUNNELS - 1) as u32,
       tunnel_key: keys[TUNNELS - 1].clone(),
+      transport_hint: None,
     }));
 
     for _ in 0..RECONNECTS {
       let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
       let opener = Arc::new(RecordingUdpOpener {
         opened: opened.clone(),
+        hints: Arc::new(std::sync::Mutex::new(Vec::new())),
       });
       let client = Client::new(ClientConfig {
         tunnels: specs.clone(),
@@ -1860,6 +1869,67 @@ mod flow_open_tests {
       assert_eq!(ids, (0..TUNNELS as u32).collect::<Vec<_>>());
       session.abort();
     }
+  }
+
+  #[tokio::test]
+  async fn open_flow_transport_hint_is_forwarded_to_data_opener() {
+    let key = TunnelKey {
+      tunnel_type: TunnelType::Udp,
+      selector: TunnelSelector::Port(41100),
+    };
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Udp,
+      local_host: "127.0.0.1".into(),
+      local_port: 9,
+      public_port: Some(41100),
+      domain: None,
+      tls_terminate: false,
+      group: None,
+      extra: vec![],
+    };
+    let specs = HashMap::from([(key.clone(), spec)]);
+    let hints = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let opener = Arc::new(RecordingUdpOpener {
+      opened: Arc::new(std::sync::Mutex::new(Vec::new())),
+      hints: hints.clone(),
+    });
+    let mut control = MultiTunnelControl {
+      incoming: VecDeque::new(),
+      opener: opener.clone(),
+    };
+    let client = Client::new(ClientConfig::default());
+    let (dial_tx, _dial_rx) = mpsc::unbounded_channel();
+    let (mux_tx, _mux_rx) = mpsc::unbounded_channel();
+    let open_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_OPENS));
+    let data_opener: Arc<dyn DataOpener> = opener;
+    client
+      .handle_open_flow(
+        &mut control,
+        &specs,
+        OpenFlow {
+          stream_id: 7,
+          tunnel_key: key,
+          transport_hint: Some(FlowTransportHint::MuxBulk),
+        },
+        &dial_tx,
+        Duration::from_secs(1),
+        Some(&data_opener),
+        &open_limit,
+        &mux_tx,
+      )
+      .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+      if !hints.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        break;
+      }
+      assert!(tokio::time::Instant::now() < deadline);
+      tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+      *hints.lock().unwrap_or_else(|e| e.into_inner()),
+      vec![Some(FlowTransportHint::MuxBulk)]
+    );
   }
 
   #[test]

@@ -235,6 +235,7 @@ impl DataOpener for QuicDataOpener {
     stream_id: u32,
     key: &TunnelKey,
     tunnel_type: TunnelType,
+    _transport_hint: Option<intrax_core::FlowTransportHint>,
   ) -> Result<Box<dyn DataStream>, IoError> {
     let (send, recv) = self
       .conn
@@ -303,7 +304,7 @@ impl ControlChannel for QuicControlChannel {
     QuicDataOpener {
       conn: self.conn.clone(),
     }
-    .open(stream_id, key, tunnel_type)
+    .open(stream_id, key, tunnel_type, None)
     .await
   }
 

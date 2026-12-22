@@ -1,8 +1,9 @@
 use crate::capability::TunnelType;
 use crate::error::IntraxError;
+use crate::routing::{DataTransport, FlowRoutingPolicy, TrafficClass};
 use crate::tags::{
-  KEY_DOMAIN, KEY_PORT, KEY_TYPE, SPEC_DOMAIN, SPEC_GROUP, SPEC_LOCAL_HOST, SPEC_LOCAL_PORT,
-  SPEC_PUBLIC_PORT, SPEC_TLS_TERMINATE, SPEC_TYPE,
+  KEY_DOMAIN, KEY_PORT, KEY_TYPE, SPEC_DATA_TRANSPORT, SPEC_DOMAIN, SPEC_GROUP, SPEC_LOCAL_HOST,
+  SPEC_LOCAL_PORT, SPEC_PUBLIC_PORT, SPEC_TLS_TERMINATE, SPEC_TRAFFIC_CLASS, SPEC_TYPE,
 };
 use crate::tlv::{Tlv, decode_tlvs, encode_tlvs, find_tlv};
 use crate::wire::{Reader, vec_bool, vec_str, vec_u16};
@@ -299,7 +300,84 @@ impl TunnelSpec {
       }
       TunnelType::Ext(_) => {}
     }
+    let mut data_transport = None;
+    let mut traffic_class = None;
+    for tlv in &self.extra {
+      match tlv.tag {
+        SPEC_DATA_TRANSPORT => {
+          if data_transport.is_some() {
+            return Err(IntraxError::InvalidData(
+              "duplicate tunnel data_transport".into(),
+            ));
+          }
+          data_transport = Some(parse_extra_str(tlv)?);
+          if DataTransport::parse(data_transport.as_deref().unwrap_or_default()).is_none() {
+            return Err(IntraxError::InvalidData(
+              "tunnel data_transport must be auto|mux|direct".into(),
+            ));
+          }
+        }
+        SPEC_TRAFFIC_CLASS => {
+          if traffic_class.is_some() {
+            return Err(IntraxError::InvalidData(
+              "duplicate tunnel traffic_class".into(),
+            ));
+          }
+          traffic_class = Some(parse_extra_str(tlv)?);
+          if TrafficClass::parse(traffic_class.as_deref().unwrap_or_default()).is_none() {
+            return Err(IntraxError::InvalidData(
+              "tunnel traffic_class must be standard|interactive|bulk".into(),
+            ));
+          }
+        }
+        _ => {}
+      }
+    }
     Ok(())
+  }
+
+  pub fn flow_policy(&self) -> FlowRoutingPolicy {
+    let data_transport = self
+      .extra
+      .iter()
+      .find(|t| t.tag == SPEC_DATA_TRANSPORT)
+      .and_then(|t| extra_str(t).ok())
+      .and_then(DataTransport::parse)
+      .unwrap_or_default();
+    let traffic_class = self
+      .extra
+      .iter()
+      .find(|t| t.tag == SPEC_TRAFFIC_CLASS)
+      .and_then(|t| extra_str(t).ok())
+      .and_then(TrafficClass::parse)
+      .unwrap_or_default();
+    FlowRoutingPolicy {
+      data_transport,
+      traffic_class,
+    }
+  }
+
+  pub fn with_flow_policy(mut self, policy: FlowRoutingPolicy) -> Self {
+    self.set_flow_policy(policy);
+    self
+  }
+
+  pub fn set_flow_policy(&mut self, policy: FlowRoutingPolicy) {
+    self
+      .extra
+      .retain(|t| !matches!(t.tag, SPEC_DATA_TRANSPORT | SPEC_TRAFFIC_CLASS));
+    if policy.data_transport != DataTransport::Auto {
+      self.extra.push(Tlv::new(
+        SPEC_DATA_TRANSPORT,
+        vec_str(policy.data_transport.as_str()),
+      ));
+    }
+    if policy.traffic_class != TrafficClass::Standard {
+      self.extra.push(Tlv::new(
+        SPEC_TRAFFIC_CLASS,
+        vec_str(policy.traffic_class.as_str()),
+      ));
+    }
   }
 
   pub fn to_tlv(&self, tag: u16) -> Tlv {
@@ -353,6 +431,21 @@ impl TunnelSpec {
     spec.validate()?;
     Ok(spec)
   }
+}
+
+fn extra_str(tlv: &Tlv) -> Result<&str, IntraxError> {
+  let mut r = Reader::new(&tlv.value);
+  let value = r.read_str()?;
+  if r.remaining() != 0 {
+    return Err(IntraxError::InvalidData(
+      "trailing bytes in string TLV".into(),
+    ));
+  }
+  Ok(value)
+}
+
+fn parse_extra_str(tlv: &Tlv) -> Result<String, IntraxError> {
+  extra_str(tlv).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -531,5 +624,35 @@ mod tests {
     udp.tunnel_type = TunnelType::Udp;
     udp.public_port = Some(5353);
     assert!(udp.validate().is_err());
+  }
+
+  #[test]
+  fn flow_routing_policy_round_trips_in_optional_tlvs() {
+    let policy = FlowRoutingPolicy {
+      data_transport: DataTransport::Direct,
+      traffic_class: TrafficClass::Bulk,
+    };
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 9000,
+      public_port: None,
+      domain: Some("media.example.com".into()),
+      tls_terminate: false,
+      group: None,
+      extra: vec![],
+    }
+    .with_flow_policy(policy);
+    assert_eq!(spec.flow_policy(), policy);
+    let encoded = spec.to_tlv(1);
+    let decoded = TunnelSpec::from_tlv(&encoded).unwrap();
+    assert_eq!(decoded.flow_policy(), policy);
+
+    let mut invalid = spec;
+    invalid.extra.push(Tlv::new(
+      SPEC_DATA_TRANSPORT,
+      vec_str("definitely-not-a-mode"),
+    ));
+    assert!(invalid.validate().is_err());
   }
 }

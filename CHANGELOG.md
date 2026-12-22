@@ -2,6 +2,19 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.19.0（开发中，2026-12-22）
+
+媒体数据面可靠性与出口可观测版本。线协议保持 v1.4，新增路由能力通过可选扩展协商，旧端保持原行为。
+
+- **mux 调度重构**：控制帧进入独立高优先有界队列，DATA/FIN 按流排队并公平轮转，每流最多 256 个待发帧，底层单次写入不超过 32 KiB。窗口许可随帧入队，取消或重置时自动归还，writer 成功写出后才消耗额度。
+- **打开超时与回退**：客户端等待 `OPEN_ACK` 的单次总预算为 2 秒，池内连接分享剩余时间。超时会清理 pending/stream 状态并发送 `RESET`，全部 mux 连接失败后由既有逐流 `DataOpen` 接管，不把单次 mux 超时直接记为成员不健康。
+- **流路由能力**：新增 `EXT_FLOW_ROUTING=4` 与可选 `OpenFlow.transport_hint`。服务/隧道支持 `data_transport="auto|mux|direct"` 与 `traffic_class="standard|interactive|bulk"`，`auto` 下 Range、Upgrade 与 bulk 走直连，显式 bulk+mux 在连接数大于 1 时使用独立池。客户端与服务端旧版本忽略未知可选 TLV。
+- **托管服务能力**：`ManagedService`、API、CLI、Services 页与客户端 Tunnels 页支持路由字段，托管服务新增 `upstream_pool="off|on"`，仅允许 HTTP/HTTPS 终结服务开启。Range/Upgrade 开启上游连接池时跳过旧连接复用，避免复用可能来自 mux 的上游连接。
+- **两个数据面修复**：客户端注册期间收到 `OpenFlow` 时按序缓存，修复多条 UDP 隧道并发注册丢流。周期健康探针改为优雅半关闭，探针桥接任务不再直接 abort，避免 Connector 收到无 `close_notify` 的 EOF 并累计误报。
+- **容量与观测**：新增可选 `[capacity].public_egress_bps`，System 页显示实测出口/入口、参考容量与利用率，80%/95% 给出提示。Services 页与 API 显示服务实测吞吐、`egress_bps` 上限、活跃流、请求数、响应字节与近 512 样本 TTFB p50/p95。Prometheus 增加 `intrax_http_response_duration_seconds` 直方图、`intrax_http_response_bytes_total`、mux queue depth、control frames、flow-control stalls 与 open timeout 指标。
+- **本地验证**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 635 passed / 8 ignored / 0 failed、`cargo deny check`、前端 25 files / 88 tests 与生产构建、Helm lint/template、`cargo dist plan --tag=v0.19.0`、`cargo dist generate --check` 均通过；配置归档两次生成一致，SHA-256 `c200d215bc7687df837bcad6ff0ded80523074751367c6f0b86db16ef3a7e3f1`，`VERSION=0.19.0`。新增回归覆盖 16 条 UDP 隧道连续 30 次重连、新流 OPEN 抢占阻塞数据、2 秒打开超时清理、流路由能力协商与探针关闭。
+- **发布前待完成**：Linux x86_64/ARM64 实测与混合负载长稳、旧端三种组合回归、24 小时周期健康检查、生产副本验证、最终 SHA CI、dist/preflight 和 Release 资产校验。`data_mux` 默认值仍为 `off`，在 M1–M4 性能门禁全部通过前不改为 `auto`。
+
 ## v0.18.0（2026-12-21，已发布）
 
 服务治理与自动发布版本，合并原拟 v0.18/v0.19/v0.20 范围；线协议保持 v1.4，新增能力默认关闭，既有配置行为保持兼容。

@@ -8,7 +8,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use intrax_core::config::{TunnelAccessRule, UpstreamPoolToggle, UpstreamScheme};
 use intrax_core::msg::{RemoteConfigResult, RemoteTunnel, valid_remote_service_id};
 use intrax_core::tunnel::{TunnelKey, TunnelSelector, normalize_route_domain};
-use intrax_core::{TunnelSpec, TunnelType};
+use intrax_core::{DataTransport, FlowRoutingPolicy, TrafficClass, TunnelSpec, TunnelType};
 use serde::{Deserialize, Serialize};
 
 pub const SERVICES_FILE_VERSION: u32 = 1;
@@ -17,6 +17,18 @@ const MAX_NAME_LEN: usize = 128;
 
 fn default_upstream_scheme() -> String {
   "http".into()
+}
+
+fn default_data_transport() -> String {
+  "auto".into()
+}
+
+fn default_traffic_class() -> String {
+  "standard".into()
+}
+
+fn default_upstream_pool() -> String {
+  "off".into()
 }
 
 fn now_unix() -> u64 {
@@ -60,6 +72,15 @@ pub struct ManagedService {
   pub upstream_ca_cert_path: Option<String>,
   #[serde(default)]
   pub proxy_protocol: Option<bool>,
+  /// v0.19：`auto|mux|direct`，控制数据面传输选择。
+  #[serde(default = "default_data_transport")]
+  pub data_transport: String,
+  /// v0.19：`standard|interactive|bulk`，用于路由和观测。
+  #[serde(default = "default_traffic_class")]
+  pub traffic_class: String,
+  /// v0.19：HTTP/HTTPS 终止服务的上游连接复用池是否开启。
+  #[serde(default = "default_upstream_pool")]
+  pub upstream_pool: String,
 }
 
 impl ManagedService {
@@ -97,7 +118,8 @@ impl ManagedService {
       tls_terminate: self.tls_terminate,
       group: self.group.clone(),
       extra: Vec::new(),
-    };
+    }
+    .with_flow_policy(self.flow_policy()?);
     spec
       .validate()
       .map_err(|e| format!("service {}: {e}", display_id(&self.id)))?;
@@ -148,15 +170,44 @@ impl ManagedService {
         ));
       }
     };
+    let upstream_pool = match self.upstream_pool.as_str() {
+      "off" => UpstreamPoolToggle::Off,
+      "on" => UpstreamPoolToggle::On,
+      other => {
+        return Err(format!(
+          "service {}: upstream_pool must be off|on (got {other:?})",
+          self.id
+        ));
+      }
+    };
     Ok(TunnelAccessRule {
       allow_cidrs: self.allow_cidrs.clone(),
       deny_cidrs: self.deny_cidrs.clone(),
       upstream_scheme: scheme,
       upstream_sni: self.upstream_sni.clone(),
       upstream_ca_cert_path: self.upstream_ca_cert_path.clone(),
-      upstream_pool: UpstreamPoolToggle::Off,
+      upstream_pool,
       proxy_protocol: self.proxy_protocol,
       ..TunnelAccessRule::default()
+    })
+  }
+
+  pub fn flow_policy(&self) -> Result<FlowRoutingPolicy, String> {
+    let data_transport = DataTransport::parse(&self.data_transport).ok_or_else(|| {
+      format!(
+        "service {}: data_transport must be auto|mux|direct (got {:?})",
+        self.id, self.data_transport
+      )
+    })?;
+    let traffic_class = TrafficClass::parse(&self.traffic_class).ok_or_else(|| {
+      format!(
+        "service {}: traffic_class must be standard|interactive|bulk (got {:?})",
+        self.id, self.traffic_class
+      )
+    })?;
+    Ok(FlowRoutingPolicy {
+      data_transport,
+      traffic_class,
     })
   }
 
@@ -188,6 +239,15 @@ impl ManagedService {
     intrax_core::validate_client_id(&self.client_id)
       .map_err(|e| format!("service {}: client_id: {e}", self.id))?;
     let _ = self.tunnel_spec()?;
+    if self.upstream_pool == "on" {
+      let ty = self.tunnel_type()?;
+      if !(ty == TunnelType::Http || (ty == TunnelType::Https && self.tls_terminate)) {
+        return Err(format!(
+          "service {}: upstream_pool=\"on\" requires an HTTP/HTTPS-terminating service",
+          self.id
+        ));
+      }
+    }
     let key_id = self.key_id()?;
     let rule = self.access_rule()?;
     rule
@@ -715,6 +775,9 @@ mod tests {
       upstream_sni: Some("pve.example.com".into()),
       upstream_ca_cert_path: None,
       proxy_protocol: None,
+      data_transport: "auto".into(),
+      traffic_class: "standard".into(),
+      upstream_pool: "off".into(),
     }
   }
 
@@ -738,6 +801,9 @@ mod tests {
       upstream_sni: None,
       upstream_ca_cert_path: None,
       proxy_protocol: None,
+      data_transport: "auto".into(),
+      traffic_class: "standard".into(),
+      upstream_pool: "off".into(),
     }
   }
 
@@ -816,6 +882,32 @@ mod tests {
     let mut bad_ca = http_service("ca", "pve-gw", "ca.apps.example.com");
     bad_ca.upstream_ca_cert_path = Some("/etc/passwd".into());
     assert!(cat.create(bad_ca, &BTreeSet::new()).is_err());
+  }
+
+  #[test]
+  fn flow_routing_and_upstream_pool_are_applied_to_service_spec_and_rule() {
+    let tmp = TempDir::new("routing");
+    let mut svc = http_service("media", "media-gw", "media.apps.example.com");
+    svc.data_transport = "direct".into();
+    svc.traffic_class = "bulk".into();
+    svc.upstream_pool = "on".into();
+    svc.validate(&tmp.0).unwrap();
+    let policy = svc.flow_policy().unwrap();
+    assert_eq!(policy.data_transport, DataTransport::Direct);
+    assert_eq!(policy.traffic_class, TrafficClass::Bulk);
+    assert_eq!(svc.tunnel_spec().unwrap().flow_policy(), policy);
+    assert_eq!(
+      svc.access_rule().unwrap().upstream_pool,
+      UpstreamPoolToggle::On
+    );
+
+    let mut tcp = tcp_service("db", "db-gw", 25434);
+    tcp.upstream_pool = "on".into();
+    assert!(tcp.validate(&tmp.0).unwrap_err().contains("HTTP/HTTPS"));
+
+    let mut bad = http_service("bad-route", "media-gw", "bad.apps.example.com");
+    bad.data_transport = "fast".into();
+    assert!(bad.validate(&tmp.0).is_err());
   }
 
   #[test]

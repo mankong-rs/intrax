@@ -56,6 +56,8 @@ pub const TC_KEY: u16 = 1;
 // OpenFlow
 pub const OF_STREAM_ID: u16 = 1;
 pub const OF_KEY: u16 = 2;
+/// v0.19（协议 v1.4 可选扩展）：服务端对本次 flow 的传输建议（1 字节枚举）。
+pub const OF_TRANSPORT_HINT: u16 = 3;
 
 // FlowClosed
 pub const FC_STREAM_ID: u16 = 1;
@@ -83,6 +85,10 @@ pub const SPEC_DOMAIN: u16 = 5;
 pub const SPEC_TLS_TERMINATE: u16 = 6;
 /// v0.11（协议 v1.4）：隧道组名（UTF-8 1..=64，[A-Za-z0-9._-]；非 critical）。
 pub const SPEC_GROUP: u16 = 7;
+/// v0.19（协议 v1.4 可选扩展）：`auto|mux|direct`。
+pub const SPEC_DATA_TRANSPORT: u16 = 8;
+/// v0.19（协议 v1.4 可选扩展）：`standard|interactive|bulk`。
+pub const SPEC_TRAFFIC_CLASS: u16 = 9;
 
 // TunnelKey 嵌套
 pub const KEY_TYPE: u16 = 1;

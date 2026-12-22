@@ -196,6 +196,7 @@ export interface ServerSystemConfig {
   data_mux?: string;
   data_mux_connections?: number;
   data_mux_streams?: number;
+  public_egress_bps?: number;
   linux: LinuxConfigView;
 }
 
@@ -256,6 +257,11 @@ export interface MuxInfo {
   connections: number;
   streams_opened: number;
   fallback_total: number;
+  open_timeouts_total?: number;
+  queued_frames?: number;
+  queued_bytes?: number;
+  control_frames_total?: number;
+  flow_control_stalls_total?: number;
 }
 
 export interface ServerStatus {
@@ -412,6 +418,14 @@ export interface SystemInfo {
     fallbacks: FastpathFallbacks;
   } | null;
   runtime?: SystemRuntime | null;
+  observed_egress_bps?: number;
+  observed_ingress_bps?: number;
+  public_egress_bps?: number;
+  egress_utilization_percent?: number;
+  mux_queue_frames?: number;
+  mux_queue_bytes?: number;
+  mux_control_frames_total?: number;
+  mux_flow_control_stalls_total?: number;
   mux?: MuxInfo | null;
   servers?: ServerStatus[] | null;
   failover?: FailoverStatus | null;
@@ -669,6 +683,9 @@ export interface ManagedService {
   upstream_scheme: string;
   upstream_sni: string | null;
   upstream_ca_cert_path: string | null;
+  data_transport: string;
+  traffic_class: string;
+  upstream_pool: string;
   proxy_protocol: boolean | null;
 }
 
@@ -692,6 +709,14 @@ export interface ServiceView extends ManagedService {
   status: string;
   reject_reason?: string | null;
   last_result?: RemoteConfigResultInfo | null;
+  egress_bps?: number;
+  ingress_bps?: number;
+  egress_limit_bps?: number;
+  active_flows?: number;
+  requests_total?: number;
+  response_bytes_total?: number;
+  ttfb_p50_ms?: number;
+  ttfb_p95_ms?: number;
 }
 
 export function checkServiceHealth(id: string): Promise<ServiceHealthStatus> {
@@ -774,6 +799,8 @@ export interface ClientTunnel {
   domain: string | null;
   tls_terminate: boolean;
   group?: string | null;
+  data_transport: string;
+  traffic_class: string;
   /** v0.17：由服务端服务目录远程下发（本地只读）。 */
   managed?: boolean;
   active_flows: number;
@@ -953,6 +980,8 @@ export interface TunnelInput {
   domain?: string | null;
   tls_terminate: boolean;
   group?: string | null;
+  data_transport?: string;
+  traffic_class?: string;
 }
 
 export function addTunnel(t: TunnelInput): Promise<void> {

@@ -416,7 +416,7 @@ pub(crate) async fn open_connect_flow(
         .with_header("Retry-After", "1"),
     );
   }
-  let flow = match core.open_http_flow(&grant.key, None, None).await {
+  let flow = match core.open_http_flow(&grant.key, None, None, true).await {
     Ok(f) => f,
     Err(e) => {
       return Err(match e.as_str() {

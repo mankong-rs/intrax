@@ -61,6 +61,15 @@ impl ParsedRequest {
   pub fn is_head(&self) -> bool {
     self.method.eq_ignore_ascii_case("HEAD")
   }
+
+  /// v0.19：Range 与 Upgrade 请求在自动模式下走独立数据连接，避免大响应占用交互 mux。
+  pub fn prefers_direct_flow(&self) -> bool {
+    self.upgrade
+      || self.headers.iter().any(|(name, value)| {
+        (name.eq_ignore_ascii_case("range") && !value.trim().is_empty())
+          || (name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty())
+      })
+  }
 }
 
 fn header_token_char(b: u8) -> bool {
@@ -1044,6 +1053,7 @@ pub(crate) fn finish_http_event(
   error: Option<String>,
 ) {
   inspector.http.record_request(tunnel, status);
+  inspector.http.record_response_bytes(tunnel, resp_bytes);
   if let Some(id) = event_id {
     inspector.finish_event(
       id,
@@ -1391,6 +1401,7 @@ where
   }
   let idempotent = method_idempotent(&req.method);
   let request_host = req.host.as_deref();
+  let request_prefers_direct = req.prefers_direct_flow();
   let acquire_res = if plan.upgrade_requested {
     crate::upstream_pool::open_unpooled_h1(
       core,
@@ -1399,6 +1410,7 @@ where
       request_host,
       plan.request_id.as_deref(),
       plan.trace.trace_id.as_deref(),
+      true,
     )
     .await
   } else {
@@ -1410,6 +1422,7 @@ where
       plan.request_id.as_deref(),
       plan.trace.trace_id.as_deref(),
       true,
+      request_prefers_direct,
     )
     .await
   };
@@ -1464,6 +1477,7 @@ where
             plan.request_id.as_deref(),
             plan.trace.trace_id.as_deref(),
             false,
+            request_prefers_direct,
           )
           .await
           {
@@ -1627,6 +1641,7 @@ where
         return false;
       }
     };
+    inspector.http.record_ttfb(&tunnel, started.elapsed());
     let upstream_http10 = raw.starts_with(b"HTTP/1.0");
     let (resp, framing) = match parse_response_head(&raw, plan.method_is_head) {
       Ok(v) => v,
@@ -2037,6 +2052,24 @@ mod tests {
     let p = parse_request_head(head).unwrap();
     assert!(!p.keep_alive);
     assert_eq!(p.body, RequestBody::None);
+  }
+
+  #[test]
+  fn range_and_upgrade_requests_prefer_direct_data_flow() {
+    let plain = parse_request_head(b"GET /api HTTP/1.1\r\nHost: app.example.com\r\n\r\n").unwrap();
+    assert!(!plain.prefers_direct_flow());
+
+    let range = parse_request_head(
+      b"GET /video.mp4 HTTP/1.1\r\nHost: media.example.com\r\nRange: bytes=0-1048575\r\n\r\n",
+    )
+    .unwrap();
+    assert!(range.prefers_direct_flow());
+
+    let upgrade = parse_request_head(
+      b"GET /ws HTTP/1.1\r\nHost: app.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .unwrap();
+    assert!(upgrade.prefers_direct_flow());
   }
 
   #[test]

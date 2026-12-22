@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use intrax_core::TunnelSpec;
 use intrax_core::config::{LinuxConfig, RotationConfig, ServerEndpoint};
 use intrax_io::cert::CertificateInfo;
+use intrax_io::transport::MuxClientSnapshot;
 use intrax_metrics::MetricsRegistry;
 use serde::Serialize;
 
@@ -128,6 +129,11 @@ pub struct MuxStatus {
   pub connections: u64,
   pub streams_opened: u64,
   pub fallback_total: u64,
+  pub open_timeouts_total: u64,
+  pub queued_frames: u64,
+  pub queued_bytes: u64,
+  pub control_frames_total: u64,
+  pub flow_control_stalls_total: u64,
 }
 
 /// 多服务端条目运行态快照。
@@ -176,6 +182,10 @@ pub struct TunnelStatus {
   pub domain: Option<String>,
   pub tls_terminate: bool,
   pub group: Option<String>,
+  /// v0.19：auto|mux|direct。
+  pub data_transport: String,
+  /// v0.19：standard|interactive|bulk。
+  pub traffic_class: String,
   /// v0.17：该隧道由服务端服务目录远程下发（不写入本地 client.toml）。
   pub managed: bool,
   pub active_flows: u64,
@@ -277,6 +287,11 @@ pub struct ClientState {
   mux_connections: AtomicU64,
   mux_streams_opened: AtomicU64,
   mux_fallback_total: AtomicU64,
+  mux_open_timeouts_total: AtomicU64,
+  mux_queued_frames: AtomicU64,
+  mux_queued_bytes: AtomicU64,
+  mux_control_frames_total: AtomicU64,
+  mux_flow_control_stalls_total: AtomicU64,
   mux_mode: RwLock<String>,
   mux_connections_limit: AtomicU64,
   mux_streams_limit: AtomicU64,
@@ -323,6 +338,11 @@ impl ClientState {
       mux_connections: AtomicU64::new(0),
       mux_streams_opened: AtomicU64::new(0),
       mux_fallback_total: AtomicU64::new(0),
+      mux_open_timeouts_total: AtomicU64::new(0),
+      mux_queued_frames: AtomicU64::new(0),
+      mux_queued_bytes: AtomicU64::new(0),
+      mux_control_frames_total: AtomicU64::new(0),
+      mux_flow_control_stalls_total: AtomicU64::new(0),
       mux_mode: RwLock::new("off".into()),
       mux_connections_limit: AtomicU64::new(4),
       mux_streams_limit: AtomicU64::new(512),
@@ -423,21 +443,32 @@ impl ClientState {
     }
   }
 
-  pub fn set_mux_status(
-    &self,
-    enabled: bool,
-    connections: u64,
-    streams_opened: u64,
-    fallback_total: u64,
-  ) {
-    self.mux_enabled.store(enabled, Ordering::Relaxed);
-    self.mux_connections.store(connections, Ordering::Relaxed);
+  pub fn set_mux_snapshot(&self, snapshot: &MuxClientSnapshot) {
+    self.mux_enabled.store(snapshot.enabled, Ordering::Relaxed);
+    self
+      .mux_connections
+      .store(snapshot.connections as u64, Ordering::Relaxed);
     self
       .mux_streams_opened
-      .store(streams_opened, Ordering::Relaxed);
+      .store(snapshot.streams_opened, Ordering::Relaxed);
     self
       .mux_fallback_total
-      .store(fallback_total, Ordering::Relaxed);
+      .store(snapshot.fallback_total, Ordering::Relaxed);
+    self
+      .mux_open_timeouts_total
+      .store(snapshot.open_timeouts_total, Ordering::Relaxed);
+    self
+      .mux_queued_frames
+      .store(snapshot.queued_frames, Ordering::Relaxed);
+    self
+      .mux_queued_bytes
+      .store(snapshot.queued_bytes, Ordering::Relaxed);
+    self
+      .mux_control_frames_total
+      .store(snapshot.control_frames_total, Ordering::Relaxed);
+    self
+      .mux_flow_control_stalls_total
+      .store(snapshot.flow_control_stalls_total, Ordering::Relaxed);
   }
 
   /// 初始化多服务端状态列表（按 priority 顺序传入）。
@@ -582,6 +613,11 @@ impl ClientState {
       connections: self.mux_connections.load(Ordering::Relaxed),
       streams_opened: self.mux_streams_opened.load(Ordering::Relaxed),
       fallback_total: self.mux_fallback_total.load(Ordering::Relaxed),
+      open_timeouts_total: self.mux_open_timeouts_total.load(Ordering::Relaxed),
+      queued_frames: self.mux_queued_frames.load(Ordering::Relaxed),
+      queued_bytes: self.mux_queued_bytes.load(Ordering::Relaxed),
+      control_frames_total: self.mux_control_frames_total.load(Ordering::Relaxed),
+      flow_control_stalls_total: self.mux_flow_control_stalls_total.load(Ordering::Relaxed),
     }
   }
 
@@ -809,6 +845,8 @@ impl ClientState {
           domain: spec.domain.clone(),
           tls_terminate: spec.tls_terminate,
           group: spec.group.clone(),
+          data_transport: spec.flow_policy().data_transport.as_str().to_string(),
+          traffic_class: spec.flow_policy().traffic_class.as_str().to_string(),
           managed: managed.contains(id),
           active_flows: m.map(|t| t.active_flows).unwrap_or(0),
           total_flows: m.map(|t| t.total_flows).unwrap_or(0),

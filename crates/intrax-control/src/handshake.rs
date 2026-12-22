@@ -1,5 +1,6 @@
 use intrax_core::capability::{
-  Capabilities, EXT_DATA_MUX, EXT_REMOTE_CONFIG, EXT_TUNNEL_GROUP, Transport, TunnelType, negotiate,
+  Capabilities, EXT_DATA_MUX, EXT_FLOW_ROUTING, EXT_REMOTE_CONFIG, EXT_TUNNEL_GROUP, Transport,
+  TunnelType, negotiate,
 };
 use intrax_core::msg::Hello;
 use intrax_core::{IntraxError, ProtocolVersion, constant_time_eq};
@@ -19,6 +20,7 @@ pub fn server_capabilities() -> Capabilities {
   caps.extensions.insert(EXT_DATA_MUX);
   caps.extensions.insert(EXT_TUNNEL_GROUP);
   caps.extensions.insert(EXT_REMOTE_CONFIG);
+  caps.extensions.insert(EXT_FLOW_ROUTING);
   caps
 }
 

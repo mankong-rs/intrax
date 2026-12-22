@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use intrax_core::config::ServerEndpoint;
-use intrax_core::{Message, TunnelKey, TunnelType};
+use intrax_core::{FlowTransportHint, Message, TunnelKey, TunnelType};
 
 use crate::error::IoError;
 use crate::mux::MuxServerHandshake;
@@ -70,6 +70,7 @@ pub trait DataOpener: Send + Sync {
     stream_id: u32,
     key: &TunnelKey,
     tunnel_type: TunnelType,
+    transport_hint: Option<FlowTransportHint>,
   ) -> Result<Box<dyn DataStream>, IoError>;
 }
 
@@ -80,6 +81,11 @@ pub struct MuxClientSnapshot {
   pub connections: usize,
   pub streams_opened: u64,
   pub fallback_total: u64,
+  pub open_timeouts_total: u64,
+  pub queued_frames: u64,
+  pub queued_bytes: u64,
+  pub control_frames_total: u64,
+  pub flow_control_stalls_total: u64,
 }
 
 /// 数据流读半部分。

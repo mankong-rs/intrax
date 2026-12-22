@@ -15,6 +15,8 @@ pub const EXT_DATA_MUX: u16 = 1;
 pub const EXT_TUNNEL_GROUP: u16 = 2;
 /// 扩展能力 ID：服务端下发远程服务配置（v0.17，协议 v1.4 可选扩展）。
 pub const EXT_REMOTE_CONFIG: u16 = 3;
+/// 扩展能力 ID：服务端可通过 `OpenFlow.transport_hint` 建议 mux/直连/独立 bulk 池。
+pub const EXT_FLOW_ROUTING: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TunnelType {

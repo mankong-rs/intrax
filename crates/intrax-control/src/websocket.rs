@@ -707,9 +707,10 @@ pub(crate) async fn open_h2_ws_upstream(
   request_id: Option<&str>,
   trace_id: Option<&str>,
 ) -> Result<H2WsUpstream, WsOpenError> {
-  let lease = crate::upstream_pool::open_unpooled_h2(core, key, rule, host, request_id, trace_id)
-    .await
-    .map_err(WsOpenError::Acquire)?;
+  let lease =
+    crate::upstream_pool::open_unpooled_h2(core, key, rule, host, request_id, trace_id, true)
+      .await
+      .map_err(WsOpenError::Acquire)?;
   let Some(send_req) = lease.send_handle() else {
     lease.discard();
     return Err(WsOpenError::Handshake(
@@ -960,6 +961,7 @@ pub(crate) async fn serve_h2_ws(
     host_opt,
     request_id.as_deref(),
     trace_id.as_deref(),
+    true,
   )
   .await
   {

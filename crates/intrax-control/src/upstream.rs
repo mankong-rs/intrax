@@ -596,7 +596,9 @@ pub(crate) async fn open_probe_io(
     }
     let _ = dw.shutdown().await;
   });
-  let bridge = BridgeTasks::new(reader_task, writer_task, false);
+  // 主动探针结束也必须先让 writer_task 向隧道发 FIN/close_notify；直接 abort 会让
+  // Connector 侧 TLS 读到 unexpected EOF，并污染隧道错误计数。
+  let bridge = BridgeTasks::new(reader_task, writer_task, true);
   let io = match tls {
     None => ProbeIoInner::Plain(client_io),
     Some(t) => match tls_wrap(client_io, t, handshake_timeout).await {
@@ -616,6 +618,11 @@ pub(crate) async fn open_probe_io(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use async_trait::async_trait;
+  use intrax_io::error::IoError;
+  use intrax_io::transport::{DataRead, DataStream, DataWrite};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
 
   fn rule(scheme: UpstreamScheme, sni: Option<&str>) -> TunnelAccessRule {
     TunnelAccessRule {
@@ -728,5 +735,70 @@ mod tests {
     })
     .await
     .expect("graceful bridge should let writer task observe EOF and finish");
+  }
+
+  struct PendingRead;
+
+  #[async_trait]
+  impl DataRead for PendingRead {
+    async fn read(&mut self, _: &mut [u8]) -> Result<usize, IoError> {
+      std::future::pending().await
+    }
+  }
+
+  struct ShutdownWrite(Arc<AtomicBool>);
+
+  #[async_trait]
+  impl DataWrite for ShutdownWrite {
+    async fn write(&mut self, _: &[u8]) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    async fn shutdown(&mut self) -> Result<(), IoError> {
+      self.0.store(true, Ordering::SeqCst);
+      Ok(())
+    }
+  }
+
+  struct ShutdownStream(Arc<AtomicBool>);
+
+  #[async_trait]
+  impl DataStream for ShutdownStream {
+    async fn read(&mut self, _: &mut [u8]) -> Result<usize, IoError> {
+      std::future::pending().await
+    }
+
+    async fn write(&mut self, _: &[u8]) -> Result<(), IoError> {
+      Ok(())
+    }
+
+    async fn shutdown(&mut self) -> Result<(), IoError> {
+      self.0.store(true, Ordering::SeqCst);
+      Ok(())
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn DataRead>, Box<dyn DataWrite>) {
+      (Box::new(PendingRead), Box::new(ShutdownWrite(self.0)))
+    }
+  }
+
+  #[tokio::test]
+  async fn probe_io_drop_shuts_down_tunnel_stream() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let probe = open_probe_io(
+      Box::new(ShutdownStream(shutdown.clone())),
+      None,
+      Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    drop(probe);
+    tokio::time::timeout(Duration::from_millis(400), async {
+      while !shutdown.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .expect("probe drop must send tunnel FIN/close_notify");
   }
 }

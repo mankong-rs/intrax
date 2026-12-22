@@ -43,6 +43,7 @@ pub(crate) struct MuxClientPool {
   connections: AtomicUsize,
   streams_opened: AtomicU64,
   fallback_total: AtomicU64,
+  open_timeouts_total: AtomicU64,
 }
 
 impl MuxClientPool {
@@ -66,15 +67,22 @@ impl MuxClientPool {
       connections: AtomicUsize::new(0),
       streams_opened: AtomicU64::new(0),
       fallback_total: AtomicU64::new(0),
+      open_timeouts_total: AtomicU64::new(0),
     }
   }
 
   pub(crate) fn snapshot(&self) -> MuxClientSnapshot {
+    let runtime = crate::mux::runtime_snapshot();
     MuxClientSnapshot {
       enabled: true,
       connections: self.connections.load(Ordering::Relaxed),
       streams_opened: self.streams_opened.load(Ordering::Relaxed),
       fallback_total: self.fallback_total.load(Ordering::Relaxed),
+      open_timeouts_total: self.open_timeouts_total.load(Ordering::Relaxed),
+      queued_frames: runtime.queued_frames,
+      queued_bytes: runtime.queued_bytes,
+      control_frames_total: runtime.control_frames_total,
+      flow_control_stalls_total: runtime.flow_control_stalls_total,
     }
   }
 
@@ -157,6 +165,12 @@ impl MuxClientPool {
           return Ok(stream);
         }
         Err(e) => {
+          if matches!(
+            &e,
+            IoError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut
+          ) {
+            self.open_timeouts_total.fetch_add(1, Ordering::Relaxed);
+          }
           last_err = e;
           if conn.is_closed() {
             let mut inner = self.inner.lock().await;
@@ -209,5 +223,6 @@ mod tests {
     assert_eq!(snap.connections, 0);
     assert_eq!(snap.streams_opened, 0);
     assert_eq!(snap.fallback_total, 1);
+    assert_eq!(snap.open_timeouts_total, 0);
   }
 }

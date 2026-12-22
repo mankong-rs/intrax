@@ -6,7 +6,7 @@ pub mod runtime;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
@@ -60,11 +60,101 @@ const HISTORY_MAX: usize = 720; // 5s × 720 = 1h
 const HISTORY_INTERVAL: Duration = Duration::from_secs(5);
 const WS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 
+#[derive(Default)]
+struct TrafficTrackerState {
+  at: Option<Instant>,
+  total_egress: u64,
+  total_ingress: u64,
+  tunnel_egress: std::collections::HashMap<String, u64>,
+  tunnel_ingress: std::collections::HashMap<String, u64>,
+  cached: TrafficRates,
+}
+
+#[derive(Clone, Default)]
+struct TrafficRates {
+  egress_bps: u64,
+  ingress_bps: u64,
+  tunnel_egress_bps: std::collections::HashMap<String, u64>,
+  tunnel_ingress_bps: std::collections::HashMap<String, u64>,
+}
+
+/// v0.19：用相邻快照差分得到当前吞吐，不改动数据转发热路径。
+#[derive(Clone, Default)]
+struct TrafficTracker {
+  inner: Arc<std::sync::Mutex<TrafficTrackerState>>,
+}
+
+impl TrafficTracker {
+  fn sample(&self, snapshot: &Snapshot) -> TrafficRates {
+    let now = Instant::now();
+    let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let current_egress: std::collections::HashMap<String, u64> = snapshot
+      .tunnels
+      .iter()
+      .map(|t| (t.id.clone(), t.bytes_egress))
+      .collect();
+    let current_ingress: std::collections::HashMap<String, u64> = snapshot
+      .tunnels
+      .iter()
+      .map(|t| (t.id.clone(), t.bytes_ingress))
+      .collect();
+    if let Some(at) = state.at {
+      let elapsed = now.saturating_duration_since(at);
+      // 多个页面并发轮询同一个 tracker 时复用短时间内的结果，避免极小时间窗造成尖峰。
+      if elapsed < Duration::from_millis(500) {
+        return state.cached.clone();
+      }
+      let secs = elapsed.as_secs_f64().max(0.001);
+      let mut rates = TrafficRates {
+        egress_bps: ((snapshot
+          .total_bytes_egress
+          .saturating_sub(state.total_egress)) as f64
+          / secs) as u64,
+        ingress_bps: ((snapshot
+          .total_bytes_ingress
+          .saturating_sub(state.total_ingress)) as f64
+          / secs) as u64,
+        tunnel_egress_bps: std::collections::HashMap::new(),
+        tunnel_ingress_bps: std::collections::HashMap::new(),
+      };
+      for (id, cur) in &current_egress {
+        let prev = state.tunnel_egress.get(id).copied().unwrap_or(*cur);
+        let bps = ((cur.saturating_sub(prev)) as f64 / secs) as u64;
+        if bps > 0 {
+          rates.tunnel_egress_bps.insert(id.clone(), bps);
+        }
+      }
+      for (id, cur) in &current_ingress {
+        let prev = state.tunnel_ingress.get(id).copied().unwrap_or(*cur);
+        let bps = ((cur.saturating_sub(prev)) as f64 / secs) as u64;
+        if bps > 0 {
+          rates.tunnel_ingress_bps.insert(id.clone(), bps);
+        }
+      }
+      state.cached = rates.clone();
+      state.at = Some(now);
+      state.total_egress = snapshot.total_bytes_egress;
+      state.total_ingress = snapshot.total_bytes_ingress;
+      state.tunnel_egress = current_egress;
+      state.tunnel_ingress = current_ingress;
+      rates
+    } else {
+      state.at = Some(now);
+      state.total_egress = snapshot.total_bytes_egress;
+      state.total_ingress = snapshot.total_bytes_ingress;
+      state.tunnel_egress = current_egress;
+      state.tunnel_ingress = current_ingress;
+      TrafficRates::default()
+    }
+  }
+}
+
 #[derive(Clone)]
 struct AppState {
   management: Arc<management_auth::ManagementAuth>,
   registry: Arc<MetricsRegistry>,
   history: Arc<Mutex<VecDeque<HistoryPoint>>>,
+  traffic: TrafficTracker,
   ledger: Option<Arc<Ledger>>,
   limiter: Option<Arc<Limiter>>,
   config_path: Option<std::path::PathBuf>,
@@ -158,6 +248,7 @@ pub async fn serve(
     management,
     registry: ctx.registry,
     history: Arc::new(Mutex::new(VecDeque::new())),
+    traffic: TrafficTracker::default(),
     ledger: ctx.ledger,
     limiter: ctx.limiter,
     config_path: ctx.config_path,
@@ -1090,6 +1181,14 @@ struct ServiceView {
   last_result: Option<RemoteConfigResultInfo>,
   health_status: intrax_control::service_health::ServiceHealthView,
   publication_status: intrax_control::service_publication::PublicationView,
+  egress_bps: u64,
+  ingress_bps: u64,
+  egress_limit_bps: u64,
+  active_flows: u64,
+  requests_total: u64,
+  response_bytes_total: u64,
+  ttfb_p50_ms: f64,
+  ttfb_p95_ms: f64,
 }
 
 #[derive(Serialize)]
@@ -1133,6 +1232,20 @@ fn service_audit(
 async fn service_views(state: &AppState) -> Option<ServicesListView> {
   let catalog = state.services.as_ref()?;
   let (revision, entries) = catalog.snapshot();
+  let registry_snapshot = state.registry.snapshot();
+  let traffic = state.traffic.sample(&registry_snapshot);
+  let http_metrics: std::collections::BTreeMap<String, _> = state
+    .core
+    .as_ref()
+    .map(|core| {
+      core
+        .http_tunnel_metrics()
+        .into_iter()
+        .map(|m| (m.tunnel.clone(), m))
+        .collect()
+    })
+    .unwrap_or_default();
+  let now = now_unix();
   let online: std::collections::BTreeMap<String, String> = match &state.core {
     Some(core) => core
       .sessions()
@@ -1181,8 +1294,23 @@ async fn service_views(state: &AppState) -> Option<ServicesListView> {
       Some(core) => core.service_publication_view(&service.id).await,
       None => intrax_control::service_publication::PublicationView::empty("disabled"),
     };
+    let key = service.key_id().unwrap_or_default();
+    let egress_bps = traffic.tunnel_egress_bps.get(&key).copied().unwrap_or(0);
+    let ingress_bps = traffic.tunnel_ingress_bps.get(&key).copied().unwrap_or(0);
+    let egress_limit_bps = state
+      .limiter
+      .as_ref()
+      .map(|limiter| limiter.status_for(&key, now).egress_bps)
+      .unwrap_or(0);
+    let active_flows = registry_snapshot
+      .tunnels
+      .iter()
+      .find(|t| t.id == key)
+      .map(|t| t.active_flows)
+      .unwrap_or(0);
+    let http = http_metrics.get(&key);
     services.push(ServiceView {
-      key: service.key_id().unwrap_or_default(),
+      key,
       service,
       client_online,
       status: status.into(),
@@ -1190,6 +1318,14 @@ async fn service_views(state: &AppState) -> Option<ServicesListView> {
       last_result,
       health_status,
       publication_status,
+      egress_bps,
+      ingress_bps,
+      egress_limit_bps,
+      active_flows,
+      requests_total: http.map(|m| m.requests_total).unwrap_or(0),
+      response_bytes_total: http.map(|m| m.response_bytes_total).unwrap_or(0),
+      ttfb_p50_ms: http.map(|m| m.ttfb_p50_ms).unwrap_or(0.0),
+      ttfb_p95_ms: http.map(|m| m.ttfb_p95_ms).unwrap_or(0.0),
     });
   }
   Some(ServicesListView { revision, services })
@@ -2014,6 +2150,7 @@ struct ServerConfigView {
   data_mux: String,
   data_mux_connections: u32,
   data_mux_streams: u32,
+  public_egress_bps: u64,
   linux: LinuxConfigView,
 }
 
@@ -2057,6 +2194,14 @@ struct SystemView {
   config: ServerConfigView,
   fastpath: FastpathView,
   runtime: RuntimeSnapshot,
+  observed_egress_bps: u64,
+  observed_ingress_bps: u64,
+  public_egress_bps: u64,
+  egress_utilization_percent: f64,
+  mux_queue_frames: u64,
+  mux_queue_bytes: u64,
+  mux_control_frames_total: u64,
+  mux_flow_control_stalls_total: u64,
   peers: PeersView,
   certificates: Vec<CertificateInfo>,
   storage: StorageSnapshot,
@@ -2074,6 +2219,18 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
   let runtime = state.runtime_metrics.snapshot();
   let fp = state.runtime_metrics.fastpath_snapshot();
   let cfg = &state.config;
+  let traffic = state.traffic.sample(&state.registry.snapshot());
+  let mux_runtime = state
+    .core
+    .as_ref()
+    .map(|core| core.mux_runtime_snapshot())
+    .unwrap_or_default();
+  let public_egress_bps = cfg.capacity.public_egress_bps;
+  let egress_utilization_percent = if public_egress_bps == 0 {
+    0.0
+  } else {
+    traffic.egress_bps as f64 * 100.0 / public_egress_bps as f64
+  };
   let config = ServerConfigView {
     config_path: state.config_path.as_ref().map(|p| p.display().to_string()),
     transport: state.transport.clone(),
@@ -2096,6 +2253,7 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
     data_mux: cfg.data_mux.as_str().to_string(),
     data_mux_connections: cfg.data_mux_connections,
     data_mux_streams: cfg.data_mux_streams,
+    public_egress_bps: cfg.capacity.public_egress_bps,
     linux: LinuxConfigView {
       ktls: cfg.linux.ktls.as_str().to_string(),
       zero_copy: cfg.linux.zero_copy.as_str().to_string(),
@@ -2163,6 +2321,14 @@ async fn system_handler(State(state): State<AppState>) -> Json<SystemView> {
       },
     },
     runtime,
+    observed_egress_bps: traffic.egress_bps,
+    observed_ingress_bps: traffic.ingress_bps,
+    public_egress_bps,
+    egress_utilization_percent,
+    mux_queue_frames: mux_runtime.queued_frames,
+    mux_queue_bytes: mux_runtime.queued_bytes,
+    mux_control_frames_total: mux_runtime.control_frames_total,
+    mux_flow_control_stalls_total: mux_runtime.flow_control_stalls_total,
     peers,
     certificates: state
       .certificates
@@ -3553,6 +3719,7 @@ mod tests {
       management: management_auth::ManagementAuth::new(Default::default()),
       registry: Arc::new(MetricsRegistry::new()),
       history: Arc::new(Mutex::new(VecDeque::new())),
+      traffic: TrafficTracker::default(),
       ledger: None,
       limiter: Some(limiter.clone()),
       config_path: Some(std::path::PathBuf::from("not-used.toml")),
@@ -3620,6 +3787,7 @@ mod tests {
       management: management_auth::ManagementAuth::new(Default::default()),
       registry: Arc::new(MetricsRegistry::new()),
       history: Arc::new(Mutex::new(VecDeque::new())),
+      traffic: TrafficTracker::default(),
       ledger: None,
       limiter,
       config_path,
@@ -4696,6 +4864,9 @@ daily_egress_bytes = 1
       upstream_sni: None,
       upstream_ca_cert_path: None,
       proxy_protocol: None,
+      data_transport: "auto".into(),
+      traffic_class: "standard".into(),
+      upstream_pool: "off".into(),
     }
   }
 

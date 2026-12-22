@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use intrax_core::capability::{EXT_DATA_MUX, EXT_REMOTE_CONFIG, EXT_TUNNEL_GROUP};
+use intrax_core::capability::{
+  EXT_DATA_MUX, EXT_FLOW_ROUTING, EXT_REMOTE_CONFIG, EXT_TUNNEL_GROUP,
+};
 use intrax_core::config::{
   AccessConfig, AuthMode, DataMuxMode, Http2Config, Http3Config, IdentityBind, IdentityConfig,
   LbConfig, LbStrategy, LinuxConfig, LinuxToggle, ServerConfig, TraceContextMode,
@@ -30,8 +32,8 @@ use intrax_core::mux::{
 };
 use intrax_core::{
   ERR_AUTH_RATE_LIMITED, ERR_CLIENT_TAKEOVER_TIMEOUT, ERR_IDENTITY_MISMATCH, ERR_INVALID_CLIENT_ID,
-  ERR_TUNNEL_ACL, ERR_TUNNEL_GROUP, IntraxError, Message, ProtocolVersion, TunnelKey,
-  TunnelSelector, TunnelType, constant_time_eq, validate_client_id,
+  ERR_TUNNEL_ACL, ERR_TUNNEL_GROUP, FlowTransportHint, IntraxError, Message, ProtocolVersion,
+  TunnelKey, TunnelSelector, TunnelType, constant_time_eq, validate_client_id,
 };
 use intrax_io::error::IoError;
 use intrax_io::forward::relay_halves;
@@ -152,6 +154,8 @@ pub struct Session {
   pub client_cert_fingerprint: Option<String>,
   /// 本会话协商到 EXT_REMOTE_CONFIG（仅新客户端可接收服务目录下发）。
   pub supports_remote_config: bool,
+  /// 本会话协商到 EXT_FLOW_ROUTING（可接收 OpenFlow.transport_hint）。
+  pub supports_flow_routing: bool,
   pub connected_since: u64,
   pub outbound: mpsc::UnboundedSender<Message>,
   pub kick: Arc<tokio::sync::Notify>,
@@ -819,13 +823,41 @@ impl ServerCore {
     ),
     IoError,
   > {
-    let outbound = self
+    self.begin_flow_for_routed(key, owner, false).await
+  }
+
+  /// v0.19：结合服务路由策略与请求特征，向支持能力协商的客户端下发传输提示。
+  async fn begin_flow_for_routed(
+    &self,
+    key: &TunnelKey,
+    owner: &str,
+    request_prefers_direct: bool,
+  ) -> Result<
+    (
+      u32,
+      mpsc::UnboundedSender<Message>,
+      oneshot::Receiver<Box<dyn DataStream>>,
+    ),
+    IoError,
+  > {
+    let session = self
       .clients
       .read()
       .await
       .get(owner)
-      .map(|s| s.outbound.clone())
+      .cloned()
       .ok_or(IoError::Closed)?;
+    let policy = self
+      .registry
+      .read()
+      .await
+      .member(key, owner)
+      .map(|member| member.spec.flow_policy())
+      .unwrap_or_default();
+    let transport_hint = session
+      .supports_flow_routing
+      .then(|| policy.transport_hint(request_prefers_direct));
+    let outbound = session.outbound.clone();
     let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
     let (tx, rx) = oneshot::channel();
     self.pending.lock().await.insert(
@@ -839,6 +871,7 @@ impl ServerCore {
     let _ = outbound.send(Message::OpenFlow(OpenFlow {
       stream_id: sid,
       tunnel_key: key.clone(),
+      transport_hint,
     }));
     Ok((sid, outbound, rx))
   }
@@ -876,13 +909,14 @@ impl ServerCore {
     if !exists {
       return Err("member not registered".into());
     }
-    let outbound = self
+    let session = self
       .clients
       .read()
       .await
       .get(owner)
-      .map(|s| s.outbound.clone())
+      .cloned()
       .ok_or_else(|| "client offline".to_string())?;
+    let outbound = session.outbound.clone();
     let sid = self.stream_id.fetch_add(1, Ordering::Relaxed) as u32;
     let (tx, rx) = oneshot::channel();
     self.pending.lock().await.insert(
@@ -901,6 +935,9 @@ impl ServerCore {
     let _ = outbound.send(Message::OpenFlow(OpenFlow {
       stream_id: sid,
       tunnel_key: key.clone(),
+      transport_hint: session
+        .supports_flow_routing
+        .then_some(FlowTransportHint::Direct),
     }));
     match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), rx).await {
       Ok(Ok(stream)) => Ok(stream),
@@ -943,7 +980,9 @@ impl ServerCore {
           Err(e) => return (false, Some(format!("tcp open: {e}"))),
         };
         let mut buf = [0u8; 1];
-        match tokio::time::timeout(Duration::from_millis(150), stream.read(&mut buf)).await {
+        let outcome = tokio::time::timeout(Duration::from_millis(150), stream.read(&mut buf)).await;
+        let _ = stream.shutdown().await;
+        match outcome {
           Ok(Ok(0)) => (false, Some("local service closed".into())),
           Ok(Ok(_)) => (true, None),
           Ok(Err(e)) => (false, Some(format!("tcp read: {e}"))),
@@ -1017,6 +1056,7 @@ impl ServerCore {
               Err(e) => return (false, Some(format!("http read: {e}"))),
             }
           }
+          let _ = raw.shutdown().await;
           return health_status_result(&head, cfg);
         }
         if want_h2 {
@@ -1051,6 +1091,7 @@ impl ServerCore {
             Err(e) => return (false, Some(format!("http read: {e}"))),
           }
         }
+        let _ = io.shutdown().await;
         health_status_result(&head, cfg)
       }
       _ => (true, None),
@@ -1330,6 +1371,7 @@ impl ServerCore {
     key: &TunnelKey,
     request_id: Option<&str>,
     trace_id: Option<&str>,
+    request_prefers_direct: bool,
   ) -> Result<FlowExchange, String> {
     let id = metrics_id(key);
     let target = match self.select_flow_target(key, now_unix()).await {
@@ -1382,7 +1424,10 @@ impl ServerCore {
         span.add_attr("trace_id", tid.to_string());
       }
     }
-    let (sid, outbound, rx) = match self.begin_flow_for(key, &owner).await {
+    let (sid, outbound, rx) = match self
+      .begin_flow_for_routed(key, &owner, request_prefers_direct)
+      .await
+    {
       Ok(v) => v,
       Err(e) => {
         if let Some(span) = flow_span.as_mut() {
@@ -1782,6 +1827,15 @@ impl ServerCore {
       .read()
       .unwrap_or_else(|e| e.into_inner())
       .clone()
+  }
+
+  /// v0.19：服务级 HTTP 滚动吞吐/TTFB 观测快照。
+  pub fn http_tunnel_metrics(&self) -> Vec<crate::inspector::HttpTunnelMetricsView> {
+    self.inspector.http.tunnel_stats()
+  }
+
+  pub fn mux_runtime_snapshot(&self) -> intrax_io::mux::MuxRuntimeSnapshot {
+    intrax_io::mux::runtime_snapshot()
   }
 
   /// 按隧道键读取当前访问规则（服务目录规则优先，其次静态 [access.tunnels]；无规则返回默认放行）。
@@ -2217,6 +2271,7 @@ impl ServerCore {
     out.push_str(&self.upstream_pool.render_prometheus());
     out.push_str(&self.websocket_metrics.render_prometheus());
     out.push_str(&self.http3_state.render_prometheus());
+    out.push_str(&intrax_io::mux::render_runtime_prometheus());
     out
   }
 
@@ -2761,6 +2816,7 @@ impl ServerCore {
         client_transport,
         client_cert_fingerprint: peer_fingerprint.clone(),
         supports_remote_config: caps.supports_extension(EXT_REMOTE_CONFIG),
+        supports_flow_routing: caps.supports_extension(EXT_FLOW_ROUTING),
         connected_since: crate::state::now_unix(),
         outbound: outbound_tx.clone(),
         kick: kick.clone(),
@@ -4358,6 +4414,7 @@ mod session_tests {
       client_transport: None,
       client_cert_fingerprint: None,
       supports_remote_config: false,
+      supports_flow_routing: false,
       connected_since: 0,
       outbound: out_tx,
       kick,
@@ -4366,6 +4423,116 @@ mod session_tests {
     assert!(!wait_session_done(&session, Duration::from_millis(20)).await);
     done_tx.send(true).unwrap();
     assert!(wait_session_done(&session, Duration::from_millis(20)).await);
+  }
+
+  #[tokio::test]
+  async fn flow_routing_hint_requires_negotiated_capability_and_follows_service_policy() {
+    let core = test_core();
+    let spec = TunnelSpec {
+      tunnel_type: TunnelType::Http,
+      local_host: "127.0.0.1".into(),
+      local_port: 9000,
+      public_port: None,
+      domain: Some("media.route.test".into()),
+      tls_terminate: false,
+      group: None,
+      extra: vec![],
+    }
+    .with_flow_policy(intrax_core::FlowRoutingPolicy {
+      data_transport: intrax_core::DataTransport::Auto,
+      traffic_class: intrax_core::TrafficClass::Bulk,
+    });
+    let key = core
+      .registry
+      .write()
+      .await
+      .register(&spec, "owner")
+      .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (done_tx, _) = tokio::sync::watch::channel(false);
+    core.clients.write().await.insert(
+      "owner".into(),
+      Arc::new(Session {
+        session_id: 1,
+        client_id: None,
+        client_key: "owner".into(),
+        protocol_version: ProtocolVersion::CURRENT,
+        client_version: None,
+        client_platform: None,
+        client_transport: Some("tcp".into()),
+        client_cert_fingerprint: None,
+        supports_remote_config: true,
+        supports_flow_routing: true,
+        connected_since: 0,
+        outbound: tx,
+        kick: Arc::new(tokio::sync::Notify::new()),
+        done: done_tx,
+      }),
+    );
+    let (_sid, _out, pending) = core
+      .begin_flow_for_routed(&key, "owner", false)
+      .await
+      .unwrap();
+    let msg = rx.recv().await.unwrap();
+    assert!(
+      matches!(
+        msg,
+        Message::OpenFlow(OpenFlow {
+          transport_hint: Some(FlowTransportHint::Direct),
+          ..
+        })
+      ),
+      "unexpected OpenFlow: {msg:?}"
+    );
+    drop(pending);
+    let (_sid, _out, pending) = core
+      .begin_flow_for_routed(&key, "owner", true)
+      .await
+      .unwrap();
+    let msg = rx.recv().await.unwrap();
+    assert!(matches!(
+      msg,
+      Message::OpenFlow(OpenFlow {
+        transport_hint: Some(FlowTransportHint::Direct),
+        ..
+      })
+    ));
+    drop(pending);
+
+    // 未协商 EXT_FLOW_ROUTING 的旧会话不会收到未知 TLV。
+    let (legacy_tx, mut legacy_rx) = mpsc::unbounded_channel();
+    let (legacy_done, _) = tokio::sync::watch::channel(false);
+    core.clients.write().await.insert(
+      "owner".into(),
+      Arc::new(Session {
+        session_id: 2,
+        client_id: None,
+        client_key: "owner".into(),
+        protocol_version: ProtocolVersion::CURRENT,
+        client_version: None,
+        client_platform: None,
+        client_transport: Some("tcp".into()),
+        client_cert_fingerprint: None,
+        supports_remote_config: false,
+        supports_flow_routing: false,
+        connected_since: 0,
+        outbound: legacy_tx,
+        kick: Arc::new(tokio::sync::Notify::new()),
+        done: legacy_done,
+      }),
+    );
+    let (_sid, _out, pending) = core
+      .begin_flow_for_routed(&key, "owner", true)
+      .await
+      .unwrap();
+    assert!(matches!(
+      legacy_rx.recv().await.unwrap(),
+      Message::OpenFlow(OpenFlow {
+        transport_hint: None,
+        ..
+      })
+    ));
+    drop(pending);
   }
 
   #[tokio::test]
@@ -4693,6 +4860,7 @@ mod session_tests {
         client_transport: None,
         client_cert_fingerprint: None,
         supports_remote_config: false,
+        supports_flow_routing: false,
         connected_since: 0,
         outbound: tx,
         kick: kick.clone(),

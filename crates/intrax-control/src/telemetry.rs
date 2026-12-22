@@ -708,6 +708,20 @@ pub fn client_status_metrics(status: &ClientStatus) -> Vec<TelemetryMetric> {
     TelemetryMetric::gauge_u64("intrax.mux.connections_active", status.mux.connections),
     TelemetryMetric::counter_u64("intrax.mux.streams_total", status.mux.streams_opened),
     TelemetryMetric::counter_u64("intrax.mux.fallbacks_total", status.mux.fallback_total),
+    TelemetryMetric::counter_u64(
+      "intrax.mux.open_timeouts_total",
+      status.mux.open_timeouts_total,
+    ),
+    TelemetryMetric::gauge_u64("intrax.mux.queue_frames", status.mux.queued_frames),
+    TelemetryMetric::gauge_u64("intrax.mux.queue_bytes", status.mux.queued_bytes),
+    TelemetryMetric::counter_u64(
+      "intrax.mux.control_frames_total",
+      status.mux.control_frames_total,
+    ),
+    TelemetryMetric::counter_u64(
+      "intrax.mux.flow_control_stalls_total",
+      status.mux.flow_control_stalls_total,
+    ),
   ];
   for t in &status.tunnels {
     let attrs = |m: TelemetryMetric| m.with_attr("tunnel", t.id.clone());

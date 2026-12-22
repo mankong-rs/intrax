@@ -98,6 +98,7 @@ mod tests {
   use super::*;
   use crate::capability::{Capabilities, Transport, TunnelType};
   use crate::msg::{FlowClosed, Hello, OpenFlow, Ping, Pong, TunnelOpened};
+  use crate::routing::FlowTransportHint;
   use crate::tunnel::{TunnelKey, TunnelSelector};
   use crate::version::ProtocolVersion;
   use std::collections::BTreeSet;
@@ -134,6 +135,7 @@ mod tests {
       Message::OpenFlow(OpenFlow {
         stream_id: 3,
         tunnel_key: key.clone(),
+        transport_hint: Some(FlowTransportHint::Direct),
       }),
       Message::FlowClosed(FlowClosed { stream_id: 3 }),
       Message::TunnelOpened(TunnelOpened {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use intrax_core::config::{LinuxConfig, LinuxToggle};
 use intrax_core::msg::DataOpen;
-use intrax_core::{Codec, Message, TunnelKey, TunnelType};
+use intrax_core::{Codec, FlowTransportHint, Message, TunnelKey, TunnelType};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -323,6 +323,8 @@ struct TcpDataShared {
   data_config: Arc<rustls::ClientConfig>,
   /// 控制握手后启用数据面多路复用时写入。
   mux: Mutex<Option<Arc<MuxClientPool>>>,
+  /// 显式 `traffic_class=bulk` + `data_transport=mux` 使用的独立连接池。
+  bulk_mux: Mutex<Option<Arc<MuxClientPool>>>,
   #[cfg(target_os = "linux")]
   ktls_backoff: Mutex<KtlsBackoff>,
 }
@@ -350,8 +352,12 @@ impl DataOpener for TcpDataOpener {
     stream_id: u32,
     key: &TunnelKey,
     tunnel_type: TunnelType,
+    transport_hint: Option<FlowTransportHint>,
   ) -> Result<Box<dyn DataStream>, IoError> {
-    self.0.open(stream_id, key, tunnel_type).await
+    self
+      .0
+      .open(stream_id, key, tunnel_type, transport_hint)
+      .await
   }
 }
 
@@ -361,18 +367,30 @@ impl TcpDataShared {
     stream_id: u32,
     key: &TunnelKey,
     _tunnel_type: TunnelType,
+    transport_hint: Option<FlowTransportHint>,
   ) -> Result<Box<dyn DataStream>, IoError> {
     let addr = self.server_addr;
     let config = self.data_config.clone();
 
-    let pool = self.mux.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(pool) = pool {
-      match pool.open_stream(stream_id, key).await {
-        Ok(stream) => return Ok(Box::new(stream)),
-        Err(e) => {
-          tracing::warn!(
-            "mux stream {stream_id} open failed ({e}); falling back to per-flow data connection"
-          );
+    if transport_hint != Some(FlowTransportHint::Direct) {
+      let normal = self.mux.lock().unwrap_or_else(|e| e.into_inner()).clone();
+      let bulk = self
+        .bulk_mux
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+      let pool = match transport_hint {
+        Some(FlowTransportHint::MuxBulk) => bulk.or(normal),
+        _ => normal,
+      };
+      if let Some(pool) = pool {
+        match pool.open_stream(stream_id, key).await {
+          Ok(stream) => return Ok(Box::new(stream)),
+          Err(e) => {
+            tracing::warn!(
+              "mux stream {stream_id} open failed ({e}); falling back to per-flow data connection"
+            );
+          }
         }
       }
     }
@@ -448,6 +466,7 @@ impl TcpControlChannel {
         server_addr,
         data_config,
         mux: Mutex::new(None),
+        bulk_mux: Mutex::new(None),
         #[cfg(target_os = "linux")]
         ktls_backoff: Mutex::new(KtlsBackoff::default()),
       })),
@@ -499,22 +518,49 @@ impl ControlChannel for TcpControlChannel {
     let data = self.data.as_ref().ok_or(IoError::Unsupported)?;
     let mut cfg = (*data.data_config).clone();
     cfg.alpn_protocols = vec![ALPN_MUX.to_vec()];
+    let normal_connections = if connections > 1 {
+      connections - 1
+    } else {
+      connections
+    };
     let pool = Arc::new(MuxClientPool::new(
       data.server_addr,
-      Arc::new(cfg),
+      Arc::new(cfg.clone()),
       session_id,
       token,
-      connections,
+      normal_connections,
       max_streams,
     ));
     *data.mux.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
+    *data.bulk_mux.lock().unwrap_or_else(|e| e.into_inner()) = if connections > 1 {
+      Some(Arc::new(MuxClientPool::new(
+        data.server_addr,
+        Arc::new(cfg),
+        session_id,
+        token,
+        1,
+        max_streams,
+      )))
+    } else {
+      None
+    };
     Ok(())
   }
 
   fn mux_snapshot(&self) -> Option<MuxClientSnapshot> {
     let data = self.data.as_ref()?;
     let mux = data.mux.lock().unwrap_or_else(|e| e.into_inner());
-    mux.as_ref().map(|p| p.snapshot())
+    let mut snapshot = mux.as_ref()?.snapshot();
+    drop(mux);
+    let bulk = data.bulk_mux.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pool) = bulk.as_ref() {
+      let b = pool.snapshot();
+      snapshot.connections += b.connections;
+      snapshot.streams_opened += b.streams_opened;
+      snapshot.fallback_total += b.fallback_total;
+      snapshot.open_timeouts_total += b.open_timeouts_total;
+    }
+    Some(snapshot)
   }
 
   fn data_opener(&self) -> Option<Arc<dyn DataOpener>> {
@@ -542,7 +588,7 @@ impl ControlChannel for TcpControlChannel {
       .data
       .as_ref()
       .ok_or(IoError::Unsupported)?
-      .open(stream_id, key, _tunnel_type)
+      .open(stream_id, key, _tunnel_type, None)
       .await
   }
 

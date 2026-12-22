@@ -940,9 +940,10 @@ async fn open_h1_conn(
   host: Option<&str>,
   request_id: Option<&str>,
   trace_id: Option<&str>,
+  request_prefers_direct: bool,
 ) -> Result<(UpstreamConn, String), AcquireError> {
   let flow = core
-    .open_http_flow(key, request_id, trace_id)
+    .open_http_flow(key, request_id, trace_id, request_prefers_direct)
     .await
     .map_err(AcquireError::Flow)?;
   let owner = flow.cleanup.owner().to_string();
@@ -967,9 +968,19 @@ pub(crate) async fn open_unpooled_h1(
   host: Option<&str>,
   request_id: Option<&str>,
   trace_id: Option<&str>,
+  request_prefers_direct: bool,
 ) -> Result<H1Lease, AcquireError> {
   let pool = core.upstream_pool().clone();
-  let (conn, _owner) = open_h1_conn(core, key, rule, host, request_id, trace_id).await?;
+  let (conn, _owner) = open_h1_conn(
+    core,
+    key,
+    rule,
+    host,
+    request_id,
+    trace_id,
+    request_prefers_direct,
+  )
+  .await?;
   Ok(H1Lease::unpooled(pool, conn))
 }
 
@@ -981,13 +992,24 @@ pub(crate) async fn open_unpooled_h2(
   host: Option<&str>,
   request_id: Option<&str>,
   trace_id: Option<&str>,
+  request_prefers_direct: bool,
 ) -> Result<H2Lease, AcquireError> {
   let pool = core.upstream_pool().clone();
-  let (slot, _owner) = create_h2_slot(core, key, rule, host, request_id, trace_id).await?;
+  let (slot, _owner) = create_h2_slot(
+    core,
+    key,
+    rule,
+    host,
+    request_id,
+    trace_id,
+    request_prefers_direct,
+  )
+  .await?;
   slot.active.store(1, Ordering::Release);
   Ok(H2Lease::unpooled(pool, slot))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn acquire_h1_upstream(
   core: &ServerCore,
   key: &TunnelKey,
@@ -996,16 +1018,27 @@ pub(crate) async fn acquire_h1_upstream(
   request_id: Option<&str>,
   trace_id: Option<&str>,
   allow_reuse: bool,
+  request_prefers_direct: bool,
 ) -> Result<H1Lease, AcquireError> {
   let pool = core.upstream_pool().clone();
   if rule.upstream_pool != UpstreamPoolToggle::On {
-    let (conn, _owner) = open_h1_conn(core, key, rule, host, request_id, trace_id).await?;
+    let (conn, _owner) = open_h1_conn(
+      core,
+      key,
+      rule,
+      host,
+      request_id,
+      trace_id,
+      request_prefers_direct,
+    )
+    .await?;
     return Ok(H1Lease::unpooled(pool, conn));
   }
   let sig = pool_sig(rule, key, host);
   let deadline = tokio::time::Instant::now() + pool.drain_timeout();
   loop {
-    if allow_reuse {
+    // Range/Upgrade 等自动直连请求不复用既有可能来自 mux 的上游连接。
+    if allow_reuse && !request_prefers_direct {
       while let Some((bk, slot)) = pool.take_h1_idle_candidate(key, &sig) {
         if !core
           .pool_owner_available(key, &bk.owner, crate::state::now_unix())
@@ -1027,7 +1060,17 @@ pub(crate) async fn acquire_h1_upstream(
       }
     }
     if pool.reserve_opening(key) {
-      match open_h1_conn(core, key, rule, host, request_id, trace_id).await {
+      match open_h1_conn(
+        core,
+        key,
+        rule,
+        host,
+        request_id,
+        trace_id,
+        request_prefers_direct,
+      )
+      .await
+      {
         Ok((conn, owner)) => {
           let bk = BucketKey {
             tunnel: key.clone(),
@@ -1047,7 +1090,16 @@ pub(crate) async fn acquire_h1_upstream(
       }
     }
     if tokio::time::Instant::now() >= deadline {
-      let (conn, _owner) = open_h1_conn(core, key, rule, host, request_id, trace_id).await?;
+      let (conn, _owner) = open_h1_conn(
+        core,
+        key,
+        rule,
+        host,
+        request_id,
+        trace_id,
+        request_prefers_direct,
+      )
+      .await?;
       pool.record_reuse(key, false);
       return Ok(H1Lease::unpooled(pool, conn));
     }
@@ -1066,9 +1118,19 @@ async fn create_h2_slot(
   host: Option<&str>,
   request_id: Option<&str>,
   trace_id: Option<&str>,
+  request_prefers_direct: bool,
 ) -> Result<(Arc<H2Slot>, String), AcquireError> {
   let cfg = core.upstream_pool().config().clone();
-  let (conn, owner) = open_h1_conn(core, key, rule, host, request_id, trace_id).await?;
+  let (conn, owner) = open_h1_conn(
+    core,
+    key,
+    rule,
+    host,
+    request_id,
+    trace_id,
+    request_prefers_direct,
+  )
+  .await?;
   let cleanup = conn.cleanup_arc();
   let handshake_timeout = core.upstream_handshake_timeout();
   let (send, h2conn) =
@@ -1110,6 +1172,7 @@ async fn create_h2_slot(
   Ok((slot, owner))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn acquire_h2_upstream(
   core: &ServerCore,
   key: &TunnelKey,
@@ -1118,17 +1181,27 @@ pub(crate) async fn acquire_h2_upstream(
   request_id: Option<&str>,
   trace_id: Option<&str>,
   allow_reuse: bool,
+  request_prefers_direct: bool,
 ) -> Result<H2Lease, AcquireError> {
   let pool = core.upstream_pool().clone();
   if rule.upstream_pool != UpstreamPoolToggle::On {
-    let (slot, _owner) = create_h2_slot(core, key, rule, host, request_id, trace_id).await?;
+    let (slot, _owner) = create_h2_slot(
+      core,
+      key,
+      rule,
+      host,
+      request_id,
+      trace_id,
+      request_prefers_direct,
+    )
+    .await?;
     slot.active.store(1, Ordering::Release);
     return Ok(H2Lease::unpooled(pool, slot));
   }
   let sig = pool_sig(rule, key, host);
   let deadline = tokio::time::Instant::now() + pool.drain_timeout();
   loop {
-    if allow_reuse {
+    if allow_reuse && !request_prefers_direct {
       let candidates = pool.h2_reuse_candidates(key, &sig);
       for (bk, slot) in candidates {
         if !core
@@ -1149,7 +1222,17 @@ pub(crate) async fn acquire_h2_upstream(
       }
     }
     if pool.reserve_opening(key) {
-      match create_h2_slot(core, key, rule, host, request_id, trace_id).await {
+      match create_h2_slot(
+        core,
+        key,
+        rule,
+        host,
+        request_id,
+        trace_id,
+        request_prefers_direct,
+      )
+      .await
+      {
         Ok((slot, owner)) => {
           let bk = BucketKey {
             tunnel: key.clone(),
@@ -1167,7 +1250,16 @@ pub(crate) async fn acquire_h2_upstream(
       }
     }
     if tokio::time::Instant::now() >= deadline {
-      let (slot, _owner) = create_h2_slot(core, key, rule, host, request_id, trace_id).await?;
+      let (slot, _owner) = create_h2_slot(
+        core,
+        key,
+        rule,
+        host,
+        request_id,
+        trace_id,
+        request_prefers_direct,
+      )
+      .await?;
       slot.active.store(1, Ordering::Release);
       pool.record_reuse(key, false);
       return Ok(H2Lease::unpooled(pool, slot));

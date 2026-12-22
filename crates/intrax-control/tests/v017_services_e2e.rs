@@ -150,6 +150,9 @@ fn service(id: &str, client_id: &str, domain: &str, port: u16) -> ManagedService
     upstream_sni: None,
     upstream_ca_cert_path: None,
     proxy_protocol: None,
+    data_transport: "auto".into(),
+    traffic_class: "standard".into(),
+    upstream_pool: "off".into(),
   }
 }
 

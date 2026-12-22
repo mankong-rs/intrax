@@ -1,5 +1,5 @@
 use intrax_core::config::{
-  AccessConfig, AcmeChallengeType, AcmeConfig, AlertsConfig, AuthConfig, AuthMode,
+  AccessConfig, AcmeChallengeType, AcmeConfig, AlertsConfig, AuthConfig, AuthMode, CapacityConfig,
   CookieSecureMode, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_AUDIT_MAX_FILES, DEFAULT_DATA_MUX_CONNECTIONS,
   DEFAULT_DATA_MUX_STREAMS, DEFAULT_ENROLLMENT_CERT_VALIDITY_DAYS,
   DEFAULT_ENROLLMENT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_ENROLLMENT_MAX_CONNECTIONS,
@@ -13,7 +13,10 @@ use intrax_core::config::{
   Rfc2136TsigAlgorithm, RotationConfig, ServerEndpoint, ShareConfig, TelemetryConfig,
   TraceContextMode, TunnelAccessRule, UpstreamPoolConfig, UpstreamPoolToggle, UpstreamScheme,
 };
-use intrax_core::{ClientConfig, IntraxError, ServerConfig, Transport, TunnelSpec, TunnelType};
+use intrax_core::{
+  ClientConfig, DataTransport, FlowRoutingPolicy, IntraxError, ServerConfig, TrafficClass,
+  Transport, TunnelSpec, TunnelType,
+};
 use serde::Deserialize;
 
 fn default_transport() -> String {
@@ -906,6 +909,8 @@ pub struct ServerToml {
   pub upstream_pool: UpstreamPoolToml,
   #[serde(default)]
   pub enrollment: EnrollmentToml,
+  #[serde(default)]
+  pub capacity: CapacityToml,
 }
 
 #[derive(Deserialize, Default)]
@@ -1109,6 +1114,13 @@ pub struct ClientToml {
   pub rotation: RotationToml,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityToml {
+  #[serde(default)]
+  pub public_egress_bps: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerEntryToml {
@@ -1135,6 +1147,10 @@ pub struct TunnelToml {
   pub tls_terminate: bool,
   #[serde(default)]
   pub group: Option<String>,
+  #[serde(default)]
+  pub data_transport: Option<String>,
+  #[serde(default)]
+  pub traffic_class: Option<String>,
 }
 
 impl TunnelToml {
@@ -1150,7 +1166,23 @@ impl TunnelToml {
         )));
       }
     };
-    Ok(TunnelSpec {
+    let data_transport = match self.data_transport.as_deref() {
+      None => DataTransport::default(),
+      Some(v) => DataTransport::parse(v).ok_or_else(|| {
+        IntraxError::InvalidData(format!(
+          "data_transport must be auto|mux|direct (got {v:?})"
+        ))
+      })?,
+    };
+    let traffic_class = match self.traffic_class.as_deref() {
+      None => TrafficClass::default(),
+      Some(v) => TrafficClass::parse(v).ok_or_else(|| {
+        IntraxError::InvalidData(format!(
+          "traffic_class must be standard|interactive|bulk (got {v:?})"
+        ))
+      })?,
+    };
+    let spec = TunnelSpec {
       tunnel_type,
       local_host: self.local_host.clone(),
       local_port: self.local_port,
@@ -1159,7 +1191,13 @@ impl TunnelToml {
       tls_terminate: self.tls_terminate,
       group: self.group.clone(),
       extra: vec![],
-    })
+    }
+    .with_flow_policy(FlowRoutingPolicy {
+      data_transport,
+      traffic_class,
+    });
+    spec.validate()?;
+    Ok(spec)
   }
 }
 
@@ -1260,6 +1298,9 @@ pub fn parse_server_toml(input: &str) -> Result<(ServerConfig, Transport), Strin
     lb: parse_lb(t.lb)?,
     upstream_pool: parse_upstream_pool(t.upstream_pool)?,
     enrollment: parse_enrollment(t.enrollment)?,
+    capacity: CapacityConfig {
+      public_egress_bps: t.capacity.public_egress_bps,
+    },
     limits: intrax_core::config::LimitsConfig {
       default: t.limits.default.into(),
       tunnels: t
@@ -1526,6 +1567,19 @@ pub fn write_client_tunnels(path: &std::path::Path, tunnels: &[TunnelSpec]) -> R
     t.insert("tls_terminate", toml_edit::value(spec.tls_terminate));
     if let Some(group) = &spec.group {
       t.insert("group", toml_edit::value(group.as_str()));
+    }
+    let policy = spec.flow_policy();
+    if policy.data_transport != DataTransport::Auto {
+      t.insert(
+        "data_transport",
+        toml_edit::value(policy.data_transport.as_str()),
+      );
+    }
+    if policy.traffic_class != TrafficClass::Standard {
+      t.insert(
+        "traffic_class",
+        toml_edit::value(policy.traffic_class.as_str()),
+      );
     }
     aot.push(t);
   }
@@ -1957,7 +2011,11 @@ burst_bytes = 1000
       tls_terminate: false,
       group: None,
       extra: vec![],
-    };
+    }
+    .with_flow_policy(intrax_core::FlowRoutingPolicy {
+      data_transport: DataTransport::Direct,
+      traffic_class: TrafficClass::Bulk,
+    });
     write_client_tunnels(&path, &[spec]).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("# client"));
@@ -1965,6 +2023,30 @@ burst_bytes = 1000
     assert!(text.contains("client_id = \"office-nas\""), "text={text}");
     assert!(text.contains("[[tunnels]]"), "text={text}");
     assert!(text.contains("public_port = 2222"), "text={text}");
+    assert!(text.contains("data_transport = \"direct\""), "text={text}");
+    assert!(text.contains("traffic_class = \"bulk\""), "text={text}");
+  }
+
+  #[test]
+  fn client_tunnel_flow_routing_and_capacity_reference_parse() {
+    let text = CLIENT_TOML.replace(
+      "public_port = 2222\n",
+      "public_port = 2222\ndata_transport = \"mux\"\ntraffic_class = \"bulk\"\n",
+    );
+    let (cfg, _) = parse_client_toml(&text).unwrap();
+    let policy = cfg.tunnels[0].flow_policy();
+    assert_eq!(policy.data_transport, DataTransport::Mux);
+    assert_eq!(policy.traffic_class, TrafficClass::Bulk);
+    assert!(
+      parse_client_toml(&text.replace("data_transport = \"mux\"", "data_transport = \"fast\""))
+        .is_err()
+    );
+
+    let (server, _) = parse_server_toml(&format!(
+      "{SERVER_TOML}\n[capacity]\npublic_egress_bps = 800000\n"
+    ))
+    .unwrap();
+    assert_eq!(server.capacity.public_egress_bps, 800_000);
   }
 
   #[cfg(unix)]

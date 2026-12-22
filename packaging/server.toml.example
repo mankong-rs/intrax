@@ -192,6 +192,11 @@ dashboard_bind = "127.0.0.1"
 # data_mux_connections = 4    # 客户端持久数据连接池上限 1..=16
 # data_mux_streams = 512      # 单连接最大流数 1..=4096
 
+# v0.19：公网出口容量参考（仅用于 System 页利用率与告警展示，不参与限速）。
+# 实际限速仍使用 [limits.tunnels.<id>].egress_bps 或 [limits.default]。
+# [capacity]
+# public_egress_bps = 800000  # 字节/秒；0（默认）表示只展示实测吞吐
+
 # [linux]
 # ktls = "auto"
 # zero_copy = "auto"

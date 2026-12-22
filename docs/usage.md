@@ -622,6 +622,34 @@ data_mux_streams = 512      # 单连接最大流数，1..=4096（协商取双方
   `intrax_mux_streams_total`、`intrax_mux_fallbacks_total`；`/api/v1/system` 与 System 页展示 mux 配置和计数。
 - 服务端 `data_mux*` 变更需重启（reload warnings 提示）；客户端 `data_mux*` 可随 SIGHUP 热更新并在重连后生效。首版 mux 数据连接走用户态 TLS。
 
+#### 流路由、控制优先调度与出口容量（v0.19）
+
+```toml
+# client.toml 的 [[tunnels]] 或服务目录 ManagedService JSON 均可设置
+data_transport = "auto"    # auto | mux | direct
+traffic_class = "standard" # standard | interactive | bulk
+
+# server.toml（可选，仅作为容量展示参考）
+[capacity]
+public_egress_bps = 0      # 字节/秒；0 表示只展示观测吞吐
+```
+
+- **mux 调度**：`OPEN`/`OPEN_ACK`/`WINDOW_UPDATE`/`RESET`/`GOAWAY` 进入独立高优先控制队列；
+  DATA/FIN 进入每流有界队列并由 writer 公平调度。底层单次写不超过 32 KiB，新流打开等待
+  `OPEN_ACK` 超过 2 秒即清理双端流表并回退逐流 `DataOpen`，不会把成员标记为不健康。
+- **自动直连**：`data_transport="auto"` 下，普通 API 请求可使用 mux；HTTP `Range`、`Upgrade`
+  以及 `traffic_class="bulk"` 直接走独立数据连接。`direct` 强制直连；`mux` 优先 mux，失败仍
+  回退直连。显式 `mux` + `bulk` 在连接池数量大于 1 时使用独立 bulk 池，交互连接保留给普通流量。
+- **能力协商**：服务端仅在连接协商到 `EXT_FLOW_ROUTING=4` 时在 `OpenFlow` 中附带可选的
+  `transport_hint`（`Mux`/`Direct`/`MuxBulk`）。字段保持 v1.4，旧客户端忽略未知可选 TLV 并继续
+  原有 mux/逐流行为；提示只影响性能路由，不参与鉴权和访问控制。
+- **容量参考**：System 页显示实测出口/入口与 `public_egress_bps` 利用率，超过 80% 显示提示，
+  超过 95% 显示严重提示；它不会自动限速。需要保护交互流量时，使用
+  `[limits.tunnels."http:s3.example.com"].egress_bps` 给 bulk 服务设置明确上限。
+- **媒体带宽**：`峰值码率 × 同时观看人数 × 1.5` 应小于云主机公网出口。高码率视频应直传
+  OSS/CDN；经 Intrax/RustFS 播放时建议 S3 服务配置 `data_transport="direct"`、
+  `traffic_class="bulk"`，并为该隧道配置 `egress_bps` headroom。
+
 #### 主动告警（v0.6，可选，默认关闭）
 
 ```toml
@@ -725,7 +753,7 @@ failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写�
 服务端可将 HTTP/TCP 服务集中保存为「服务目录」，并按客户端下发远程配置，免去逐台修改 `client.toml`/重启客户端：
 
 - **存储**：`<server.toml 所在目录>/services.json`（version=1，权限 0600，原子写并 fsync；首次写入时创建）。不修改 `server.toml` 字段，也不引入新配置键。
-- **字段**（每条服务）：`id`（1..=64 `[A-Za-z0-9._-]`）、`name`、`client_id`、`tunnel_type`（仅 `tcp`/`http`/`https`；UDP 不在服务目录范围）、`local_host`、`local_port`、`public_port`（tcp 必填，http/https 必须为空）、`domain`（http/https 必填，支持路径前缀与通配符）、`tls_terminate`、`group`、`allow_cidrs`/`deny_cidrs`、`upstream_scheme`（`http|https`）、`upstream_sni`、`upstream_ca_cert_path`、`proxy_protocol`（`null` 继承全局 / `true` / `false`）。
+- **字段**（每条服务）：`id`（1..=64 `[A-Za-z0-9._-]`）、`name`、`client_id`、`tunnel_type`（仅 `tcp`/`http`/`https`；UDP 不在服务目录范围）、`local_host`、`local_port`、`public_port`（tcp 必填，http/https 必须为空）、`domain`（http/https 必填，支持路径前缀与通配符）、`tls_terminate`、`group`、`allow_cidrs`/`deny_cidrs`、`upstream_scheme`（`http|https`）、`upstream_sni`、`upstream_ca_cert_path`、`proxy_protocol`（`null` 继承全局 / `true` / `false`），以及 v0.19 可选 `data_transport`（默认 `auto`）、`traffic_class`（默认 `standard`）、`upstream_pool`（默认 `off`；仅 HTTP/HTTPS 终结服务可设为 `on`）。
 - **校验**：复用 `TunnelSpec` 与 `[access.tunnels]` 访问策略校验；`upstream_ca_cert_path` 必须为绝对路径、位于 `tls_cert_path` 所在证书目录内、不含 `./..`、存在且可被 PEM 解析（防止任意文件读取）；同一 id/隧道键唯一；若与静态 `[access.tunnels]` 规则同键，创建/更新返回 400（静态规则保持原优先级）；校验或写盘失败不改变内存状态。每次成功增删改/导入 `revision` 递增。
 - **访问策略合并**：`ServerCore::access_rule` 优先读取服务目录中该隧道键的规则（含访客 IP CIDR、上游 HTTPS/SNI/CA、`proxy_protocol`）；现有客户端注册表 `allow_tunnels`/mTLS/token 校验仍在 `OpenTunnel` 阶段生效，不被绕过。
 - **远程下发协议**：线协议仍为 v1.4，新增可选能力扩展 `EXT_REMOTE_CONFIG=3`；仅当客户端与服务端在 `Hello` 能力交集中同时声明该扩展时才启用。消息类型 `0x0101 RemoteConfig`（`revision` + 最多 128 条 `service_id`/`TunnelSpec`）与 `0x0102 RemoteConfigResult`（`revision`、`applied`、`rejected[{service_id,reason}]`）。
@@ -735,7 +763,7 @@ failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写�
   - 服务端仅在内存保存每客户端最近一次回报；面板 `status` 为 `offline`（客户端离线）/`applied`（最近回报 revision 等于当前且包含该 id）/`rejected`（最近同 revision 回报拒绝并展示原因）/`pending`（等待回报）。服务端重启后需客户端重新连接/回报才恢复为 `applied`。
   - 不协商该扩展的旧客户端不会收到 `RemoteConfig`，其静态隧道完全保持原行为；旧服务端也不会要求该能力。
 - **HTTP API**（服务端面板 Bearer 鉴权；viewer 只读，写操作需 admin）：
-  - `GET /api/v1/services` → `{revision, services:[{...service, key, client_online, status, reject_reason?, last_result?}]}`
+  - `GET /api/v1/services` → `{revision, services:[{...service, key, client_online, status, reject_reason?, last_result?, egress_bps?, ingress_bps?, egress_limit_bps?}]}`
   - `POST /api/v1/services`、`PUT /api/v1/services/{id}`、`DELETE /api/v1/services/{id}`
   - `GET /api/v1/services/export`（下载 `services.json`）、`POST /api/v1/services/import`（整表 JSON 原子替换，revision 递增）
   - 写操作审计：`service.create`/`service.update`/`service.delete`/`service.import`（target 为 `service:<id>` 或 `services`，detail 不含 token/密钥）。
@@ -753,7 +781,7 @@ failover/failback、`data_mux*` 与面板 tokens，成功后触发重连并写�
   intrax-server service --config server.toml export --out services.json
   intrax-server service --config server.toml import services.json
   ```
-  `--file` 接受完整 `ManagedService` JSON；`update` 未提供的字段沿用现有值；`--allow`/`--deny` 可重复或逗号分隔；`--proxy-protocol inherit|true|false`。
+  `--file` 接受完整 `ManagedService` JSON；`update` 未提供的字段沿用现有值；`--allow`/`--deny` 可重复或逗号分隔；`--proxy-protocol inherit|true|false`；v0.19 支持 `--data-transport auto|mux|direct`、`--traffic-class standard|interactive|bulk`、`--upstream-pool off|on`。
 - CLI 运行注意：`service` 子命令离线读写 `<config_dir>/services.json`，运行中的服务端只在启动时加载该文件并在内存中维护目录；需要在线生效请使用面板/API（`POST/PUT/DELETE /api/v1/services`），或停止/重启服务端后再用 CLI。`client`/`service` CLI 应使用与服务端进程相同的运行用户（如 `runuser -u intrax -- intrax-server ...`），避免 root 原子重写 `clients.json`/`services.json` 后权限为 `root:root 0600` 导致服务端无法读取/热加载。
 - 客户端配置兼容（v0.17.1）：纯远程托管客户端可以省略本地 `[[tunnels]]`（或写 `tunnels = []`）；Helm 生成的 `client.toml` 会显式包含 `tunnels = []`。本地静态隧道仍按原格式配置。
 

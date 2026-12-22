@@ -329,6 +329,7 @@ pub(crate) async fn forward_visitor_to_h1(
   respond: &mut VisitorResponder,
   _protocol: &'static str,
 ) {
+  let request_prefers_direct = parsed.prefers_direct_flow();
   let content_length: Option<u64> = parsed
     .headers
     .iter()
@@ -359,6 +360,7 @@ pub(crate) async fn forward_visitor_to_h1(
     plan.request_id.as_deref(),
     plan.trace.trace_id.as_deref(),
     true,
+    request_prefers_direct,
   )
   .await
   {
@@ -401,6 +403,7 @@ pub(crate) async fn forward_visitor_to_h1(
             plan.request_id.as_deref(),
             plan.trace.trace_id.as_deref(),
             false,
+            request_prefers_direct,
           )
           .await
           {
@@ -570,6 +573,10 @@ pub(crate) async fn forward_visitor_to_h1(
         return;
       }
     };
+    plan
+      .inspector
+      .http
+      .record_ttfb(&plan.tunnel, plan.started.elapsed());
     let upstream_http10 = raw.starts_with(b"HTTP/1.0");
     let (head, framing) = match parse_response_head(&raw, parsed.is_head()) {
       Ok(v) => v,
@@ -845,6 +852,7 @@ pub(crate) async fn forward_visitor_to_h2(
   }
   let request_end = visitor_req.is_end_stream();
   let request_host = parsed.host.as_deref();
+  let request_prefers_direct = parsed.prefers_direct_flow();
   let idempotent = matches!(parsed.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
   let mut lease = match crate::upstream_pool::acquire_h2_upstream(
     core,
@@ -854,6 +862,7 @@ pub(crate) async fn forward_visitor_to_h2(
     plan.request_id.as_deref(),
     plan.trace.trace_id.as_deref(),
     true,
+    request_prefers_direct,
   )
   .await
   {
@@ -891,6 +900,7 @@ pub(crate) async fn forward_visitor_to_h2(
             plan.request_id.as_deref(),
             plan.trace.trace_id.as_deref(),
             false,
+            request_prefers_direct,
           )
           .await
           {
@@ -964,6 +974,7 @@ pub(crate) async fn forward_visitor_to_h2(
             plan.request_id.as_deref(),
             plan.trace.trace_id.as_deref(),
             false,
+            request_prefers_direct,
           )
           .await
           {
@@ -1066,6 +1077,10 @@ pub(crate) async fn forward_visitor_to_h2(
       return;
     }
   };
+  plan
+    .inspector
+    .http
+    .record_ttfb(&plan.tunnel, plan.started.elapsed());
   let status = response.status().as_u16();
   let upstream_headers = match h2_header_pairs(response.headers()) {
     Ok(h) => h,

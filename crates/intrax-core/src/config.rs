@@ -1840,6 +1840,8 @@ pub struct ServerConfig {
   pub upstream_pool: UpstreamPoolConfig,
   /// v0.15：客户端零信任接入/注册与证书轮换端点（默认关闭）。
   pub enrollment: EnrollmentConfig,
+  /// v0.19：公网出口容量参考（默认 0，仅观测展示）。
+  pub capacity: CapacityConfig,
 }
 
 impl Default for ServerConfig {
@@ -1892,6 +1894,7 @@ impl Default for ServerConfig {
       lb: LbConfig::default(),
       upstream_pool: UpstreamPoolConfig::default(),
       enrollment: EnrollmentConfig::default(),
+      capacity: CapacityConfig::default(),
     }
   }
 }
@@ -1951,6 +1954,7 @@ impl ServerConfig {
     self.lb.validate()?;
     self.upstream_pool.validate()?;
     self.enrollment.validate()?;
+    self.capacity.validate()?;
     if self.enrollment.enabled {
       if self.auth.mode != AuthMode::Registry {
         return Err(IntraxError::InvalidData(
@@ -2269,6 +2273,20 @@ pub const DEFAULT_UPSTREAM_POOL_MAX_STREAMS_PER_CONN: usize = 100;
 pub const DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_UPSTREAM_POOL_MAX_LIFETIME_SECS: u64 = 600;
 pub const DEFAULT_UPSTREAM_POOL_DRAIN_TIMEOUT_SECS: u64 = 5;
+
+/// v0.19：公网出口容量参考（仅观测/展示，不参与限速）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CapacityConfig {
+  /// 公网出口上限（字节/秒）；0 表示不计算利用率。
+  pub public_egress_bps: u64,
+}
+
+impl CapacityConfig {
+  pub fn validate(&self) -> Result<(), IntraxError> {
+    // 仅作为参考展示，不在核心配置层限制上限。
+    Ok(())
+  }
+}
 
 /// v0.12：上游连接复用池全局配置（`[upstream_pool]`）。
 #[derive(Debug, Clone, PartialEq, Eq)]

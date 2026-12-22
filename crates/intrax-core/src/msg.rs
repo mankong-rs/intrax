@@ -1,6 +1,7 @@
 use crate::capability::{Capabilities, TunnelType};
 use crate::codec::FrameEnvelope;
 use crate::error::IntraxError;
+use crate::routing::FlowTransportHint;
 use crate::tags::{
   DO_KEY, DO_STREAM_ID, DO_TUNNEL_TYPE, ERR_CODE, ERR_MSG, FC_STREAM_ID, HB_SEQ,
   HELLO_CAPABILITIES, HELLO_CLIENT_ID, HELLO_CLIENT_PLATFORM, HELLO_CLIENT_TRANSPORT,
@@ -9,8 +10,9 @@ use crate::tags::{
   MTYPE_ERROR, MTYPE_FLOW_CLOSED, MTYPE_HEARTBEAT, MTYPE_HELLO, MTYPE_HELLO_RESPONSE,
   MTYPE_OPEN_FLOW, MTYPE_OPEN_TUNNEL, MTYPE_PING, MTYPE_PONG, MTYPE_REMOTE_CONFIG,
   MTYPE_REMOTE_CONFIG_RESULT, MTYPE_TUNNEL_CLOSED, MTYPE_TUNNEL_OPENED, OF_KEY, OF_STREAM_ID,
-  OT_SPEC, PING_SEQ, PONG_SEQ, RC_ENTRY, RC_REVISION, RCE_SERVICE_ID, RCE_SPEC, RR_APPLIED,
-  RR_REJECTED, RR_REVISION, RRE_REASON, RRE_SERVICE_ID, TC_KEY, TO_ERR_CODE, TO_ERR_MSG, TO_KEY,
+  OF_TRANSPORT_HINT, OT_SPEC, PING_SEQ, PONG_SEQ, RC_ENTRY, RC_REVISION, RCE_SERVICE_ID, RCE_SPEC,
+  RR_APPLIED, RR_REJECTED, RR_REVISION, RRE_REASON, RRE_SERVICE_ID, TC_KEY, TO_ERR_CODE,
+  TO_ERR_MSG, TO_KEY,
 };
 use crate::tlv::{Tlv, decode_tlvs, encode_tlvs, find_tlv};
 use crate::tunnel::{TunnelKey, TunnelSpec};
@@ -388,14 +390,23 @@ impl FromTlvs for TunnelClosed {
 pub struct OpenFlow {
   pub stream_id: u32,
   pub tunnel_key: TunnelKey,
+  /// v0.19：服务端仅在协商到 `EXT_FLOW_ROUTING` 后填写的传输提示。
+  pub transport_hint: Option<FlowTransportHint>,
 }
 
 impl ToTlvs for OpenFlow {
   fn to_tlvs(&self) -> Vec<Tlv> {
-    vec![
+    let mut out = vec![
       Tlv::new(OF_STREAM_ID, crate::wire::vec_u32(self.stream_id)),
       self.tunnel_key.to_tlv(OF_KEY),
-    ]
+    ];
+    if let Some(hint) = self.transport_hint {
+      out.push(Tlv::new(
+        OF_TRANSPORT_HINT,
+        crate::wire::vec_u8(hint.to_u8()),
+      ));
+    }
+    out
   }
 }
 
@@ -417,9 +428,13 @@ impl FromTlvs for OpenFlow {
         ));
       }
     };
+    let transport_hint = find_tlv(tlvs, OF_TRANSPORT_HINT)?
+      .and_then(|t| (t.value.len() == 1).then_some(t.value[0]))
+      .and_then(FlowTransportHint::from_u8);
     Ok(OpenFlow {
       stream_id,
       tunnel_key,
+      transport_hint,
     })
   }
 }
@@ -1076,6 +1091,7 @@ mod tests {
     round_trip(Message::OpenFlow(OpenFlow {
       stream_id: 7,
       tunnel_key: key,
+      transport_hint: Some(FlowTransportHint::MuxBulk),
     }));
     round_trip(Message::FlowClosed(FlowClosed { stream_id: 7 }));
     round_trip(Message::DataOpen(DataOpen {

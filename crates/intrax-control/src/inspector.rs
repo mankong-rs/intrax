@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use intrax_core::config::InspectorConfig;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,54 @@ use intrax_io::transport::{DataRead, DataWrite};
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_HEADER_VALUE_BYTES: usize = 1024;
 const MAX_RESPONSE_HEAD: usize = 16 * 1024;
+const TTFB_WINDOW: usize = 512;
+const TTFB_BUCKETS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
+
+/// v0.19：服务级 HTTP 滚动观测（不保存请求正文、Header 或 query）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HttpTunnelMetricsView {
+  pub tunnel: String,
+  pub requests_total: u64,
+  pub response_bytes_total: u64,
+  pub ttfb_samples: u64,
+  pub ttfb_p50_ms: f64,
+  pub ttfb_p95_ms: f64,
+}
+
+#[derive(Default)]
+struct TtfbStats {
+  samples: VecDeque<f64>,
+  buckets: [u64; 9],
+  total_count: u64,
+  total_sum: f64,
+}
+
+impl TtfbStats {
+  fn record(&mut self, seconds: f64) {
+    let seconds = seconds.max(0.0);
+    if self.samples.len() >= TTFB_WINDOW {
+      self.samples.pop_front();
+    }
+    self.samples.push_back(seconds);
+    let idx = TTFB_BUCKETS
+      .iter()
+      .position(|bound| seconds <= *bound)
+      .unwrap_or(TTFB_BUCKETS.len());
+    self.buckets[idx] += 1;
+    self.total_count += 1;
+    self.total_sum += seconds;
+  }
+
+  fn quantile_ms(&self, q: f64) -> f64 {
+    if self.samples.is_empty() {
+      return 0.0;
+    }
+    let mut values: Vec<f64> = self.samples.iter().copied().collect();
+    values.sort_by(|a, b| a.total_cmp(b));
+    let rank = ((values.len() - 1) as f64 * q).round() as usize;
+    values[rank] * 1000.0
+  }
+}
 
 fn now_unix_f64() -> f64 {
   SystemTime::now()
@@ -279,6 +327,8 @@ impl Drop for SsePermit {
 pub struct HttpMetrics {
   requests: Mutex<BTreeMap<(String, String), u64>>,
   rate_limited: Mutex<BTreeMap<String, u64>>,
+  response_bytes: Mutex<BTreeMap<String, u64>>,
+  ttfb: Mutex<BTreeMap<String, TtfbStats>>,
 }
 
 impl HttpMetrics {
@@ -291,6 +341,55 @@ impl HttpMetrics {
   pub fn record_rate_limited(&self, tunnel: &str) {
     let mut map = self.rate_limited.lock().unwrap_or_else(|e| e.into_inner());
     *map.entry(tunnel.to_string()).or_insert(0) += 1;
+  }
+
+  pub fn record_response_bytes(&self, tunnel: &str, bytes: u64) {
+    let mut map = self
+      .response_bytes
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    *map.entry(tunnel.to_string()).or_insert(0) += bytes;
+  }
+
+  pub fn record_ttfb(&self, tunnel: &str, elapsed: Duration) {
+    let mut map = self.ttfb.lock().unwrap_or_else(|e| e.into_inner());
+    map
+      .entry(tunnel.to_string())
+      .or_default()
+      .record(elapsed.as_secs_f64());
+  }
+
+  pub fn tunnel_stats(&self) -> Vec<HttpTunnelMetricsView> {
+    let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+    let response_bytes = self
+      .response_bytes
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let ttfb = self.ttfb.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = BTreeSet::new();
+    names.extend(requests.keys().map(|(tunnel, _)| tunnel.clone()));
+    names.extend(response_bytes.keys().cloned());
+    names.extend(ttfb.keys().cloned());
+    names
+      .into_iter()
+      .map(|tunnel| {
+        let requests_total = requests
+          .iter()
+          .filter(|((name, _), _)| name == &tunnel)
+          .map(|(_, count)| *count)
+          .sum();
+        let response_bytes_total = response_bytes.get(&tunnel).copied().unwrap_or(0);
+        let stats = ttfb.get(&tunnel);
+        HttpTunnelMetricsView {
+          tunnel: tunnel.clone(),
+          requests_total,
+          response_bytes_total,
+          ttfb_samples: stats.map(|s| s.samples.len() as u64).unwrap_or(0),
+          ttfb_p50_ms: stats.map(|s| s.quantile_ms(0.50)).unwrap_or(0.0),
+          ttfb_p95_ms: stats.map(|s| s.quantile_ms(0.95)).unwrap_or(0.0),
+        }
+      })
+      .collect()
   }
 
   pub fn request_points(&self) -> Vec<(String, String, u64)> {
@@ -321,6 +420,48 @@ impl HttpMetrics {
       ));
     }
     drop(reqs);
+    out.push_str("# TYPE intrax_http_response_bytes_total counter\n");
+    let bytes = self
+      .response_bytes
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    for (tunnel, total) in bytes.iter() {
+      out.push_str(&format!(
+        "intrax_http_response_bytes_total{{tunnel=\"{}\"}} {total}\n",
+        escape_label(tunnel)
+      ));
+    }
+    drop(bytes);
+    let ttfb = self.ttfb.lock().unwrap_or_else(|e| e.into_inner());
+    if !ttfb.is_empty() {
+      out.push_str(
+        "# HELP intrax_http_response_duration_seconds Upstream TTFB to response headers\n",
+      );
+      out.push_str("# TYPE intrax_http_response_duration_seconds histogram\n");
+      for (tunnel, stats) in ttfb.iter() {
+        let mut cumulative = 0u64;
+        for (idx, bound) in TTFB_BUCKETS.iter().enumerate() {
+          cumulative += stats.buckets[idx];
+          out.push_str(&format!(
+            "intrax_http_response_duration_seconds_bucket{{tunnel=\"{}\",le=\"{bound}\"}} {cumulative}\n",
+            escape_label(tunnel)
+          ));
+        }
+        cumulative += stats.buckets[TTFB_BUCKETS.len()];
+        out.push_str(&format!(
+          "intrax_http_response_duration_seconds_bucket{{tunnel=\"{}\",le=\"+Inf\"}} {cumulative}\n",
+          escape_label(tunnel)
+        ));
+        out.push_str(&format!(
+          "intrax_http_response_duration_seconds_sum{{tunnel=\"{}\"}} {}\nintrax_http_response_duration_seconds_count{{tunnel=\"{}\"}} {}\n",
+          escape_label(tunnel),
+          stats.total_sum,
+          escape_label(tunnel),
+          stats.total_count
+        ));
+      }
+    }
+    drop(ttfb);
     out.push_str("# TYPE intrax_http_rate_limited_total counter\n");
     let limited = self.rate_limited.lock().unwrap_or_else(|e| e.into_inner());
     for (tunnel, count) in limited.iter() {
@@ -1083,10 +1224,22 @@ mod tests {
     insp.http.record_request("https:a", Some(404));
     insp.http.record_request("https:a", None);
     insp.http.record_rate_limited("https:a");
+    insp.http.record_response_bytes("https:a", 4096);
+    insp.http.record_ttfb("https:a", Duration::from_millis(120));
+    insp.http.record_ttfb("https:a", Duration::from_millis(40));
     let p = insp.render_prometheus();
     assert!(p.contains("intrax_http_requests_total{tunnel=\"https:a\",status_class=\"2xx\"} 1"));
     assert!(p.contains("intrax_http_requests_total{tunnel=\"https:a\",status_class=\"4xx\"} 1"));
     assert!(p.contains("intrax_http_requests_total{tunnel=\"https:a\",status_class=\"other\"} 1"));
     assert!(p.contains("intrax_http_rate_limited_total{tunnel=\"https:a\"} 1"));
+    assert!(p.contains("intrax_http_response_bytes_total{tunnel=\"https:a\"} 4096"));
+    assert!(
+      p.contains("intrax_http_response_duration_seconds_bucket{tunnel=\"https:a\",le=\"0.05\"} 1")
+    );
+    assert!(p.contains("intrax_http_response_duration_seconds_count{tunnel=\"https:a\"} 2"));
+    let stats = insp.http.tunnel_stats();
+    assert_eq!(stats[0].requests_total, 3);
+    assert_eq!(stats[0].response_bytes_total, 4096);
+    assert!(stats[0].ttfb_p50_ms >= 40.0 && stats[0].ttfb_p50_ms <= 120.0);
   }
 }

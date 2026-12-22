@@ -46,6 +46,7 @@ import {
   type ServiceView,
 } from "@/lib/api";
 import { usePolling } from "@/lib/hooks";
+import { formatBps, formatBytes } from "@/lib/format";
 import { useAppStore } from "@/store/app";
 
 function emptyService(): ManagedService {
@@ -65,6 +66,9 @@ function emptyService(): ManagedService {
     upstream_scheme: "http",
     upstream_sni: null,
     upstream_ca_cert_path: null,
+    data_transport: "auto",
+    traffic_class: "standard",
+    upstream_pool: "off",
     proxy_protocol: null,
   };
 }
@@ -113,6 +117,8 @@ function ServiceForm({
       r.host === form.domain?.trim().split("/")[0]?.toLowerCase(),
   );
   const upstreamHttps = isDomain && form.upstream_scheme === "https";
+  const upstreamPoolAllowed =
+    form.tunnel_type === "http" || (form.tunnel_type === "https" && form.tls_terminate);
 
   const submit = async () => {
     setError(null);
@@ -152,6 +158,9 @@ function ServiceForm({
       upstream_scheme: isDomain ? form.upstream_scheme : "http",
       upstream_sni: upstreamHttps ? form.upstream_sni?.trim() || null : null,
       upstream_ca_cert_path: upstreamHttps ? form.upstream_ca_cert_path?.trim() || null : null,
+      data_transport: form.data_transport,
+      traffic_class: form.traffic_class,
+      upstream_pool: upstreamPoolAllowed ? form.upstream_pool : "off",
       proxy_protocol: isTcp ? form.proxy_protocol : null,
     };
     setSaving(true);
@@ -298,6 +307,70 @@ function ServiceForm({
               placeholder={t("services.optional")}
               onChange={(e) => setForm({ ...form, group: e.target.value || null })}
             />
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-data-transport" className="text-xs">
+              {t("services.dataTransport")}
+            </Label>
+            <Select
+              value={form.data_transport}
+              onValueChange={(value) => setForm({ ...form, data_transport: value })}
+            >
+              <SelectTrigger id="service-data-transport" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {["auto", "mux", "direct"].map((mode) => (
+                  <SelectItem key={mode} value={mode}>
+                    {mode}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-traffic-class" className="text-xs">
+              {t("services.trafficClass")}
+            </Label>
+            <Select
+              value={form.traffic_class}
+              onValueChange={(value) => setForm({ ...form, traffic_class: value })}
+            >
+              <SelectTrigger id="service-traffic-class" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {["standard", "interactive", "bulk"].map((kind) => (
+                  <SelectItem key={kind} value={kind}>
+                    {kind}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="service-upstream-pool" className="text-xs">
+              {t("services.upstreamPool")}
+            </Label>
+            <Select
+              value={upstreamPoolAllowed ? form.upstream_pool : "off"}
+              disabled={!upstreamPoolAllowed}
+              onValueChange={(value) => setForm({ ...form, upstream_pool: value })}
+            >
+              <SelectTrigger id="service-upstream-pool" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {["off", "on"].map((mode) => (
+                  <SelectItem key={mode} value={mode}>
+                    {mode}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
 
@@ -1045,6 +1118,24 @@ export function Services() {
                         ) : null}
                         {svc.proxy_protocol != null ? (
                           <span>proxy_protocol={String(svc.proxy_protocol)}</span>
+                        ) : null}
+                        <span>
+                          {svc.data_transport}/{svc.traffic_class}
+                          {svc.upstream_pool === "on" ? " · upstream_pool=on" : ""}
+                        </span>
+                        {svc.egress_bps ? (
+                          <span>
+                            {formatBps(svc.egress_bps)}
+                            {svc.egress_limit_bps ? ` / ${formatBps(svc.egress_limit_bps)}` : ""}
+                          </span>
+                        ) : null}
+                        {(svc.active_flows ?? 0) > 0 || (svc.requests_total ?? 0) > 0 ? (
+                          <span>
+                            {svc.active_flows ?? 0} flows · {svc.requests_total ?? 0} req ·{" "}
+                            {formatBytes(svc.response_bytes_total ?? 0)}
+                            {" · "}TTFB {Math.round(svc.ttfb_p50_ms ?? 0)}/
+                            {Math.round(svc.ttfb_p95_ms ?? 0)} ms
+                          </span>
                         ) : null}
                       </div>
                     </TableCell>

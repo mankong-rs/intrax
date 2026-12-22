@@ -74,6 +74,9 @@ local_host = "127.0.0.1"
 local_port = 22
 public_port = 2222
 # group = "web"              # v0.11：同键多客户端分组（TCP/HTTP/HTTPS；TCP 需显式 public_port；需服务端协议 v1.4+）
+# v0.19：按隧道选择数据面与流量类别（默认 auto / standard）
+# data_transport = "auto"   # auto | mux | direct；auto 下 Range/Upgrade/bulk 直连
+# traffic_class = "standard" # standard | interactive | bulk
 
 # [[tunnels]]
 # type = "udp"

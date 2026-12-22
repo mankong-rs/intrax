@@ -52,6 +52,7 @@ intrax 由两个二进制组成：
 - **HTTP/2/gRPC 与 WebSocket**：HTTPS ALPN 默认支持 `h2` + `http/1.1`；支持 h2c 上游（`upstream_http2`）、RFC 8441 h2 WebSocket 与固定目标 CONNECT 隧道；`enable_h2c`、WebSocket、CONNECT 隧道默认关闭。
 - **HTTP/3 终结**：`[http3] enabled=true` 时在 `https_port` 绑定 UDP（QUIC/h3，默认关闭，需与 `https_port` 同端口）。
 - **上游 TLS 与连接复用**：`[access.tunnels]` 支持 `upstream_scheme="https"`、`upstream_sni`、`upstream_ca_cert_path`；可选上游连接池（`upstream_pool="on"`，默认 `off`）。
+- **媒体数据面隔离（v0.19）**：mux 改为独立控制高优先队列、每流有界队列与 32 KiB 写切片，流打开 2 秒超时后回退逐流连接；服务/隧道可用 `data_transport="auto|mux|direct"` 与 `traffic_class="standard|interactive|bulk"`，`auto` 下 Range/Upgrade/bulk 直连，显式 bulk+mux 使用独立池。可选 `[capacity] public_egress_bps` 只用于观测利用率，不参与限速。
 - **反向代理前置（v0.16）**：可选 `control_bind`/`http_bind`/`https_bind`/`tunnel_bind` 独立监听地址；`[access] trusted_proxies` 决定是否信任 `X-Forwarded-Proto`/`X-Request-Id`；`[access] proxy_protocol=true` 让 TCP 隧道默认接受来自可信代理的 PROXY protocol（v1/v2，兼容 nginx 默认 v1），并可按隧道 `[access.tunnels."tcp:<port>"] proxy_protocol` 覆盖。
 - **服务目录与远程配置（v0.17）**：服务端面板 **Services** 页 / API / CLI 统一管理 HTTP/TCP 服务（目标客户端、域名或端口、本地目标、访客 ACL、上游 HTTPS/SNI/CA、`proxy_protocol`），保存到 `<config_dir>/services.json`（`0600` 原子写）；通过协议 v1.4 可选扩展 `EXT_REMOTE_CONFIG`（消息 `0x0101`/`0x0102`）向目标客户端下发 `RemoteConfig` 并回报 applied/rejected，客户端按 diff 增删改托管隧道且不写回 `client.toml`，本地静态隧道冲突时整条拒绝并保留本地配置；旧版客户端/服务端不协商该扩展，行为不变。
 - **Kubernetes Connector（v0.17）**：`packaging/docker/Dockerfile.client` 客户端镜像与 `packaging/helm/intrax-connector/` Helm Chart（非 root、探针、可选 ServiceMonitor、证书自动轮换可写卷、`clientToml` 兼容旧服务端），可在集群内运行 connector 直接访问 ClusterIP/Service DNS，配合服务目录由服务端下发隧道，无需 NodePort 或重启 Pod。
@@ -87,6 +88,8 @@ intrax 由两个二进制组成：
 | 线协议 | v1.4 | 未更改帧/TLV 版本；v0.17 新增可选能力扩展 `EXT_REMOTE_CONFIG`（不协商则该功能不启用） |
 | `[enrollment]` / `[rotation]` | 关闭 | 需显式启用并配置 CA 私钥/服务端端口 |
 | `data_mux` | `off` | 两端同时 `auto` 且协议 v1.3 协商成功才启用 |
+| 服务/隧道路由字段 | `auto` / `standard` | `data_transport`、`traffic_class`；旧端忽略未知可选提示并保持原行为 |
+| `[capacity] public_egress_bps` | `0` | 仅作为出口利用率参考；实际限速仍由 `[limits]` 控制 |
 | `[linux] ktls/zero_copy` | `off` | 需真实 Linux 探针；性能基准与默认值决策仍挂起 |
 | `[http3]` | 关闭 | 需 `https_port` 且 `port == https_port` |
 | `[upstream_pool]` | 关闭 | 按隧道 `upstream_pool="on"` 启用 |
@@ -257,6 +260,7 @@ curl -s http://127.0.0.1:7500/readyz    # 200/503：深度检查 JSON {ready, ch
 | `ledger_dir` / `ledger_flush_secs` / `ledger_retain_days` | string? / `60` / u32? | 流量账本目录、flush 周期与保留天数（缺省仅进程内计量） |
 | `audit_log` / `audit_max_bytes` / `audit_max_files` | string? / 64 MiB / `5` | 审计 JSONL 路径与轮转（`audit_max_bytes=0` 关闭轮转，保留 1..=100 个文件） |
 | `data_mux` / `data_mux_connections` / `data_mux_streams` | `off` / `4` / `512` | TCP 数据面多路复用（`off|auto`，需两端同时启用） |
+| `[capacity] public_egress_bps` | u64 / `0` | v0.19 公网出口容量参考（字节/秒）；只展示利用率与告警，不限速 |
 | `[limits]` | table? | 默认/按隧道/按客户端的每日 egress 字节配额与令牌桶速率 |
 | `[enrollment]` | table? | 客户端注册与证书轮换端点（默认关闭；详见 [使用指南](docs/usage.md)） |
 | `[auth]` / `[identity]` / `[access]` | table? | 客户端凭据注册表、证书指纹绑定、访客访问策略；`[access] trusted_proxies` 同时约束可信 `X-Forwarded-Proto`/`X-Request-Id`，`proxy_protocol=true` 启用 TCP PROXY protocol v1/v2（仅可信代理，可按 TCP 隧道规则覆盖） |
@@ -280,7 +284,7 @@ curl -s http://127.0.0.1:7500/readyz    # 200/503：深度检查 JSON {ready, ch
 | `token` | string | 客户端 token；多服务端可由每个 `[[servers]]` 的 `token` 覆盖 |
 | `client_cert_path` / `client_key_path` / `ca_cert_path` | string / 必填 | 客户端证书、私钥与 CA |
 | `transport` | string / `tcp` | `tcp` 或 `quic` |
-| `[[tunnels]]` | list | 隧道声明：`type`（`tcp|udp|http|https`）、`local_host`、`local_port`、`public_port`（tcp/udp 必填）、`domain`（http/https 必填）、`tls_terminate`（默认 false）、`group`（可选） |
+| `[[tunnels]]` | list | 隧道声明：`type`（`tcp|udp|http|https`）、`local_host`、`local_port`、`public_port`（tcp/udp 必填）、`domain`（http/https 必填）、`tls_terminate`（默认 false）、`group`（可选）、v0.19 `data_transport`（默认 `auto`）、`traffic_class`（默认 `standard`） |
 | `dashboard_port` / `dashboard_bind` / `dashboard_token` | u16? / `127.0.0.1` / string? | 可选客户端面板与鉴权 |
 | `data_mux` / `data_mux_connections` / `data_mux_streams` | `off` / `4` / `512` | TCP 数据面多路复用 |
 | `local_dial_timeout_secs` | u64 / `10` | 本地目标拨号超时（1..=60） |
@@ -398,9 +402,9 @@ npm run test:e2e  # Playwright（首次需 npx playwright install chromium）
 ### 7.2 页面与能力
 
 - **服务端面板**：Overview / Tunnels / **Services** / Clients / Shares / Inspector / Traffic / Limits / Audit / System / Settings。
-  - Services（v0.17）：托管服务列表（客户端在线状态、类型/入口/目标/ACL/上游 TLS/最近应用状态）；新建/编辑/删除、复制连接摘要、导出/导入 `services.json`；写操作需 admin，viewer 只读。
+  - Services（v0.17/v0.19）：托管服务列表（客户端在线状态、类型/入口/目标/ACL/上游 TLS/路由类别/实测吞吐/最近应用状态）；新建/编辑/删除、复制连接摘要、导出/导入 `services.json`；写操作需 admin，viewer 只读。
   - Clients：在线会话断开、稳定 `client_id`/版本/平台/协议/传输/流量；「客户端凭据」tab（创建/吊销/轮换 token/绑定指纹）；「注册令牌」tab（v0.15 一次性注册令牌、`allow_tunnels`/`client_expires_at`、复制反馈、证书剩余天数）。
-  - System：版本/构建、主机/进程、配置摘要、Linux 探针与回退计数、证书有效期与剩余天数、账本/审计存储、ACME/Telemetry/Inspector/OIDC/Enrollment 卡片（含策略字段）。
+  - System：版本/构建、主机/进程、配置摘要与出口容量利用率、Linux 探针与回退计数、证书有效期与剩余天数、账本/审计存储、ACME/Telemetry/Inspector/OIDC/Enrollment 卡片（含策略字段）。
   - Shares / Inspector / Limits / Audit / Settings：分享管理、请求观测过滤/导出/SSE、限额实时用量与编辑（热写回）、审计过滤/CSV 导出、面板 token 与配置重载。
 - **客户端面板**：Overview / Tunnels / Logs / System / Settings。
   - Overview：连接状态/服务端版本/平台/协议/重连/uptime/mux/事件；Tunnels 支持增删改并写回 `client.toml`（服务器下发的托管隧道显示「服务端托管」且只读）；Logs 支持级别/关键词过滤与暂停刷新；System 展示证书有效期与「客户端证书自动轮换」卡片（v0.15.1+：配置、最近检查/成功/错误、证书到期；错误脱敏）。
