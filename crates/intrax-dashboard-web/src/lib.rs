@@ -861,6 +861,7 @@ mod tests {
   #[test]
   fn metrics_is_protected() {
     assert!(is_protected("/metrics"));
+    assert!(!is_protected("/observability"));
     assert!(is_protected("/api/v1/status"));
     assert!(is_protected("/ws"));
     assert!(!is_protected("/assets/x.js"));

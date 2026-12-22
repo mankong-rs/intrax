@@ -134,7 +134,7 @@ export function App() {
                 <Route path="audit" element={<Audit />} />
                 <Route path="settings" element={<Settings />} />
                 <Route path="system" element={<System />} />
-                <Route path="metrics-view" element={<Metrics />} />
+                <Route path="observability" element={<Metrics />} />
               </>
             ) : (
               <>
@@ -143,7 +143,7 @@ export function App() {
                 <Route path="logs" element={<ClientLogs />} />
                 <Route path="settings" element={<Settings />} />
                 <Route path="system" element={<System />} />
-                <Route path="metrics-view" element={<Metrics />} />
+                <Route path="observability" element={<Metrics />} />
               </>
             )}
           </Route>

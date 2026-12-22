@@ -55,7 +55,7 @@ export function SiteHeader({ title }: { title: string }) {
             {dark ? <IconSun /> : <IconMoon />}
           </Button>
           <Button variant="ghost" asChild size="sm" className="hidden sm:flex">
-            <a href="/metrics-view">/metrics</a>
+            <a href="/observability">/metrics</a>
           </Button>
         </div>
       </div>
