@@ -621,6 +621,7 @@ data_mux_streams = 512      # 单连接最大流数，1..=4096（协商取双方
   `intrax_mux_auth_failures_total`；客户端 `/metrics` 另有 `intrax_mux_enabled`、`intrax_mux_connections_active`、
   `intrax_mux_streams_total`、`intrax_mux_fallbacks_total`；`/api/v1/system` 与 System 页展示 mux 配置和计数。
 - 服务端 `data_mux*` 变更需重启（reload warnings 提示）；客户端 `data_mux*` 可随 SIGHUP 热更新并在重连后生效。首版 mux 数据连接走用户态 TLS。
+- mux 数据连接两端每 15 秒发送 `Ping` 并在 5 秒内等待 `Ping ACK`，防止 NAT/LB 把空闲连接静默丢弃；连续打开失败时客户端会短暂熔断并直接回退逐流数据连接。
 
 #### 流路由、控制优先调度与出口容量（v0.19）
 

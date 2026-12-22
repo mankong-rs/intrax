@@ -13,10 +13,10 @@ use async_trait::async_trait;
 use intrax_core::TunnelKey;
 use intrax_core::mux::{
   MUX_ERR_CANCELLED, MUX_ERR_FLOW_CONTROL, MUX_ERR_INTERNAL, MUX_ERR_PROTOCOL,
-  MUX_ERR_STREAM_LIMIT, MUX_FLAG_ERR, MUX_FLAG_FIN, MUX_HEADER_LEN, MUX_INITIAL_CONNECTION_WINDOW,
-  MUX_INITIAL_STREAM_WINDOW, MUX_MAX_FRAME_PAYLOAD, MUX_MAX_STREAMS_PER_CONNECTION, MuxBind,
-  MuxBindAck, MuxFrame, MuxFrameType, MuxStreamDecoder, decode_open_payload, decode_u32,
-  encode_open_payload, encode_u32,
+  MUX_ERR_STREAM_LIMIT, MUX_FLAG_ACK, MUX_FLAG_ERR, MUX_FLAG_FIN, MUX_HEADER_LEN,
+  MUX_INITIAL_CONNECTION_WINDOW, MUX_INITIAL_STREAM_WINDOW, MUX_MAX_FRAME_PAYLOAD,
+  MUX_MAX_STREAMS_PER_CONNECTION, MuxBind, MuxBindAck, MuxFrame, MuxFrameType, MuxStreamDecoder,
+  decode_open_payload, decode_u32, encode_open_payload, encode_u32,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -35,11 +35,15 @@ const STREAM_UPDATE_THRESHOLD_CAP: u32 = 64 * 1024;
 const CONN_UPDATE_THRESHOLD_CAP: u32 = 512 * 1024;
 /// 客户端等待 MUX_OPEN_ACK 的上限，必须小于服务端等待数据流的 10 秒超时。
 pub(crate) const MUX_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+const MUX_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const MUX_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static MUX_QUEUED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MUX_QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 static MUX_CONTROL_FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static MUX_FLOW_CONTROL_STALLS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MUX_PING_TIMEOUTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MUX_CONNECTIONS_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MuxRuntimeSnapshot {
@@ -47,6 +51,8 @@ pub struct MuxRuntimeSnapshot {
   pub queued_bytes: u64,
   pub control_frames_total: u64,
   pub flow_control_stalls_total: u64,
+  pub ping_timeouts_total: u64,
+  pub connections_evicted_total: u64,
 }
 
 pub fn runtime_snapshot() -> MuxRuntimeSnapshot {
@@ -55,14 +61,21 @@ pub fn runtime_snapshot() -> MuxRuntimeSnapshot {
     queued_bytes: MUX_QUEUED_BYTES.load(Ordering::Relaxed),
     control_frames_total: MUX_CONTROL_FRAMES_TOTAL.load(Ordering::Relaxed),
     flow_control_stalls_total: MUX_FLOW_CONTROL_STALLS_TOTAL.load(Ordering::Relaxed),
+    ping_timeouts_total: MUX_PING_TIMEOUTS_TOTAL.load(Ordering::Relaxed),
+    connections_evicted_total: MUX_CONNECTIONS_EVICTED_TOTAL.load(Ordering::Relaxed),
   }
 }
 
 pub fn render_runtime_prometheus() -> String {
   let s = runtime_snapshot();
   format!(
-    "# TYPE intrax_mux_queue_depth gauge\nintrax_mux_queue_depth{{mode=\"frames\"}} {}\nintrax_mux_queue_depth{{mode=\"bytes\"}} {}\n# TYPE intrax_mux_control_frames_total counter\nintrax_mux_control_frames_total {}\n# TYPE intrax_mux_flow_control_stalls_total counter\nintrax_mux_flow_control_stalls_total {}\n",
-    s.queued_frames, s.queued_bytes, s.control_frames_total, s.flow_control_stalls_total
+    "# TYPE intrax_mux_queue_depth gauge\nintrax_mux_queue_depth{{mode=\"frames\"}} {}\nintrax_mux_queue_depth{{mode=\"bytes\"}} {}\n# TYPE intrax_mux_control_frames_total counter\nintrax_mux_control_frames_total {}\n# TYPE intrax_mux_flow_control_stalls_total counter\nintrax_mux_flow_control_stalls_total {}\n# TYPE intrax_mux_ping_timeout_total counter\nintrax_mux_ping_timeout_total {}\n# TYPE intrax_mux_connections_evicted_total counter\nintrax_mux_connections_evicted_total {}\n",
+    s.queued_frames,
+    s.queued_bytes,
+    s.control_frames_total,
+    s.flow_control_stalls_total,
+    s.ping_timeouts_total,
+    s.connections_evicted_total
   )
 }
 
@@ -74,6 +87,10 @@ fn record_flow_stall(wait: Duration) {
   if wait >= Duration::from_millis(1) {
     MUX_FLOW_CONTROL_STALLS_TOTAL.fetch_add(1, Ordering::Relaxed);
   }
+}
+
+pub(crate) fn record_connection_evicted() {
+  MUX_CONNECTIONS_EVICTED_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +368,7 @@ impl DataScheduler {
 
 struct MuxShared {
   control_tx: mpsc::Sender<MuxFrame>,
+  last_pong_tx: watch::Sender<u64>,
   scheduler: DataScheduler,
   streams: Mutex<HashMap<u32, Arc<StreamShared>>>,
   pending_opens: Mutex<HashMap<u32, oneshot::Sender<Result<(), u32>>>>,
@@ -652,10 +670,33 @@ impl MuxConnection {
   where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
+    Self::start_with_liveness(
+      io,
+      is_server,
+      options,
+      leftover,
+      MUX_HEARTBEAT_INTERVAL,
+      MUX_HEARTBEAT_TIMEOUT,
+    )
+  }
+
+  fn start_with_liveness<S>(
+    io: S,
+    is_server: bool,
+    options: MuxOptions,
+    leftover: Vec<u8>,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
+  ) -> Self
+  where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+  {
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
+    let (last_pong_tx, _) = watch::channel(0u64);
     let shared = Arc::new(MuxShared {
       control_tx,
+      last_pong_tx,
       scheduler: DataScheduler::new(),
       streams: Mutex::new(HashMap::new()),
       pending_opens: Mutex::new(HashMap::new()),
@@ -676,11 +717,17 @@ impl MuxConnection {
     let writer = tokio::spawn(async move {
       run_writer(write_half, control_rx, shared_w).await;
     });
+    let heartbeat = {
+      let shared = shared.clone();
+      tokio::spawn(async move {
+        run_heartbeat(shared, heartbeat_interval, heartbeat_timeout).await;
+      })
+    };
     Self {
       shared,
       incoming_rx,
       is_server,
-      tasks: vec![reader, writer],
+      tasks: vec![reader, writer, heartbeat],
     }
   }
 
@@ -803,6 +850,68 @@ impl MuxConnection {
         record_control_frame();
       }
       self.shared.close_all();
+    }
+  }
+
+  pub(crate) fn close_now(&self) {
+    self.shared.close_all();
+  }
+}
+
+async fn run_heartbeat(shared: Arc<MuxShared>, interval: Duration, timeout: Duration) {
+  if interval.is_zero() || timeout.is_zero() {
+    return;
+  }
+  let mut last_pong_rx = shared.last_pong_tx.subscribe();
+  let mut seq = 0u64;
+  loop {
+    tokio::time::sleep(interval).await;
+    if shared.closed.load(Ordering::Acquire) {
+      return;
+    }
+    seq = seq.saturating_add(1);
+    let payload = seq.to_be_bytes().to_vec();
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(
+      timeout,
+      shared.send_frame(MuxFrame::new(0, MuxFrameType::Ping, 0, payload)),
+    )
+    .await
+    {
+      Ok(Ok(())) => {}
+      Ok(Err(_)) => {
+        shared.close_all();
+        return;
+      }
+      Err(_) => {
+        MUX_PING_TIMEOUTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("mux heartbeat enqueue timeout after {timeout:?}");
+        shared.close_all();
+        return;
+      }
+    }
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let acked = if *last_pong_rx.borrow_and_update() >= seq {
+      true
+    } else {
+      tokio::time::timeout(remaining, async {
+        loop {
+          if last_pong_rx.changed().await.is_err() {
+            return false;
+          }
+          if *last_pong_rx.borrow_and_update() >= seq {
+            return true;
+          }
+        }
+      })
+      .await
+      .unwrap_or(false)
+    };
+    if !acked {
+      MUX_PING_TIMEOUTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+      tracing::warn!("mux heartbeat timeout after {timeout:?}");
+      shared.close_all();
+      return;
     }
   }
 }
@@ -1186,11 +1295,27 @@ async fn handle_frame(
       return false;
     }
     MuxFrameType::Ping => {
+      if frame.flags & MUX_FLAG_ACK != 0 {
+        if frame.payload.len() == 8 {
+          let mut bytes = [0u8; 8];
+          bytes.copy_from_slice(&frame.payload);
+          let seq = u64::from_be_bytes(bytes);
+          shared.last_pong_tx.send_if_modified(|current| {
+            if seq > *current {
+              *current = seq;
+              true
+            } else {
+              false
+            }
+          });
+        }
+        return true;
+      }
       let _ = shared
         .send_frame(MuxFrame::new(
           0,
           MuxFrameType::Ping,
-          intrax_core::mux::MUX_FLAG_ACK,
+          MUX_FLAG_ACK,
           frame.payload,
         ))
         .await;
@@ -2113,5 +2238,114 @@ mod tests {
     assert_eq!(data_seen, payload.len());
     drop(stream2);
     drop(stream1);
+  }
+
+  #[tokio::test]
+  async fn ping_ack_is_consumed_and_ping_request_is_acknowledged() {
+    let (a, mut peer) = tokio::io::duplex(4096);
+    let conn = MuxConnection::start_with_liveness(
+      a,
+      true,
+      small_opts(),
+      Vec::new(),
+      Duration::ZERO,
+      Duration::ZERO,
+    );
+    let mut decoder = MuxStreamDecoder::new();
+    let payload = 7u64.to_be_bytes().to_vec();
+    peer
+      .write_all(
+        &MuxFrame::new(0, MuxFrameType::Ping, 0, payload.clone())
+          .encode()
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    let reply = tokio::time::timeout(
+      Duration::from_secs(1),
+      read_wire_frame(&mut peer, &mut decoder),
+    )
+    .await
+    .expect("Ping request was not answered");
+    assert_eq!(reply.kind, MuxFrameType::Ping);
+    assert_eq!(reply.flags, MUX_FLAG_ACK);
+    assert_eq!(reply.payload, payload);
+
+    peer
+      .write_all(
+        &MuxFrame::new(
+          0,
+          MuxFrameType::Ping,
+          MUX_FLAG_ACK,
+          7u64.to_be_bytes().to_vec(),
+        )
+        .encode()
+        .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert!(
+      tokio::time::timeout(
+        Duration::from_millis(50),
+        read_wire_frame(&mut peer, &mut decoder),
+      )
+      .await
+      .is_err(),
+      "Ping ACK must be consumed without echoing another ACK"
+    );
+    assert!(!conn.is_closed());
+  }
+
+  #[tokio::test]
+  async fn heartbeat_exchange_keeps_both_ends_open() {
+    let (a, b) = tokio::io::duplex(4096);
+    let client = MuxConnection::start_with_liveness(
+      a,
+      false,
+      small_opts(),
+      Vec::new(),
+      Duration::from_millis(15),
+      Duration::from_millis(500),
+    );
+    let server = MuxConnection::start_with_liveness(
+      b,
+      true,
+      small_opts(),
+      Vec::new(),
+      Duration::from_millis(15),
+      Duration::from_millis(500),
+    );
+    let mut pong = client.shared.last_pong_tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(1), async {
+      while *pong.borrow() == 0 {
+        pong.changed().await.unwrap();
+      }
+    })
+    .await
+    .expect("heartbeat ACK was not received");
+    assert!(!client.is_closed());
+    assert!(!server.is_closed());
+  }
+
+  #[tokio::test]
+  async fn heartbeat_timeout_closes_silent_connection() {
+    let before = runtime_snapshot().ping_timeouts_total;
+    let (a, _silent_peer) = tokio::io::duplex(4096);
+    let conn = MuxConnection::start_with_liveness(
+      a,
+      false,
+      small_opts(),
+      Vec::new(),
+      Duration::from_millis(10),
+      Duration::from_millis(20),
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+      while !conn.is_closed() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .expect("silent mux connection was not closed after heartbeat timeout");
+    assert!(runtime_snapshot().ping_timeouts_total > before);
   }
 }

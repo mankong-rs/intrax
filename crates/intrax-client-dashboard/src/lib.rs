@@ -638,6 +638,17 @@ async fn metrics_handler(State(s): State<AppState>) -> impl IntoResponse {
     "intrax_mux_flow_control_stalls_total {}\n",
     snap.mux.flow_control_stalls_total
   ));
+  let mux_runtime = intrax_io::mux::runtime_snapshot();
+  text.push_str("# TYPE intrax_mux_ping_timeout_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_ping_timeout_total {}\n",
+    mux_runtime.ping_timeouts_total
+  ));
+  text.push_str("# TYPE intrax_mux_connections_evicted_total counter\n");
+  text.push_str(&format!(
+    "intrax_mux_connections_evicted_total {}\n",
+    mux_runtime.connections_evicted_total
+  ));
   let fp = s.client.fastpath_snapshot();
   text.push_str("# TYPE intrax_linux_fastpath_flows_total counter\n");
   for (mode, v) in [

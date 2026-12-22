@@ -2,6 +2,15 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.19.1（2026-12-22）
+
+v0.19.0 生产 mux 长连接活性热修。线协议、配置结构和默认值不变，兼容 v0.19.0 及旧端点。
+
+- **mux 数据连接心跳**：两端每 15 秒发送带 8 字节递增序号的 `Ping`，5 秒内未收到匹配 `Ping ACK` 就关闭连接并累计 `intrax_mux_ping_timeout_total`；收到 ACK 只更新活性状态，不再回显 ACK。
+- **连接池熔断与淘汰**：单次开流在首个超时或断连连接上立即停止，只淘汰该连接；连续两次失败后进入 30 秒熔断，期间请求直接回退逐流数据连接，冷却后仅放行一个新建连接探针。新建立连接优先服务当前请求，连接满载仍可切换其它 mux 连接。
+- **观测**：新增 `intrax_mux_ping_timeout_total`、`intrax_mux_connections_evicted_total`，客户端 `/metrics` 与服务端 Prometheus 均可采集。
+- **验证**：见[验证记录](docs/experiments/2026-12-22-v0.19.1-mux-liveness-validation.md)。
+
 ## v0.19.0（开发中，2026-12-22）
 
 媒体数据面可靠性与出口可观测版本。线协议保持 v1.4，新增路由能力通过可选扩展协商，旧端保持原行为。
