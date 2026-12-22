@@ -2,7 +2,7 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
-## v0.19.0（开发中，2026-12-22）
+## v0.19.0（2026-12-22，已发布）
 
 媒体数据面可靠性与出口可观测版本。线协议保持 v1.4，新增路由能力通过可选扩展协商，旧端保持原行为。
 
@@ -13,7 +13,7 @@
 - **数据面修复**：客户端注册期间收到 `OpenFlow` 时按序缓存，修复多条 UDP 隧道并发注册丢流。周期健康探针改为优雅半关闭，探针桥接任务不再直接 abort，避免 Connector 收到无 `close_notify` 的 EOF 并累计误报。共享令牌桶按未来可用时间串行预留并发请求，修复多路流同时取令牌时覆盖未来槽位、突破隧道 `egress_bps` 的问题；800KB/s 参考/600KB/s 限速实测由异常 1.16MB/s 恢复为约 601KB/s。
 - **容量与观测**：新增可选 `[capacity].public_egress_bps`，System 页显示实测出口/入口、参考容量与利用率，80%/95% 给出提示。Services 页与 API 显示服务实测吞吐、`egress_bps` 上限、活跃流、请求数、响应字节与近 512 样本 TTFB p50/p95。Prometheus 增加 `intrax_http_response_duration_seconds` 直方图、`intrax_http_response_bytes_total`、mux queue depth、control frames、flow-control stalls 与 open timeout 指标。
 - **验证结果**：macOS 本地 `fmt`、`clippy -D warnings`、635 passed / 4 ignored / 0 failed、`cargo deny check`、前端 25 files / 89 tests 与生产构建、Helm lint/template、`cargo dist plan --tag=v0.19.0`、`cargo dist generate --check` 通过；配置归档两次生成一致，SHA-256 `c200d215bc7687df837bcad6ff0ded80523074751367c6f0b86db16ef3a7e3f1`，`VERSION=0.19.0`。Linux x86_64 实机 `fmt`/`clippy`/`cargo test` 为 662 passed / 4 ignored / 0 failed，kTLS/splice 测试实际执行无 skip。Linux x86_64 与 ARM64 二进制 smoke、容量参考/限速、v0.18 三组合 TCP/HTTP/Range/模拟 K8s API/UDP 兼容、三种 mux 路径的 4MB/64MB Range 各 100 次和 30 分钟 1/8/32 路混合负载均通过；混合负载 9003/9003 API 为 200，P95 最高 8.979ms，Range 全为 206 且 SHA/Content-Range 无错，mux 0 打开超时/0 回退、队列清空。
-- **发布前待完成**：24 小时纯周期健康探针仍在 ARM64 测试机运行；跨公网云主机↔K8s 生产拓扑、最终 SHA 跨平台 CI、`scripts/release-preflight.sh v0.19.0`、tag 与 Release 资产校验尚未执行。`data_mux` 默认值仍为 `off`，在长时门禁与生产验证全部通过前不改为 `auto`。
+- **发布结果与现场观测**：最终 SHA `30c3647e0e68e3462e43d519c635061791c3e50c`，CI `50961492506` 11/11 成功，Release `50963263158` 全绿并发布 28 个资产，配置归档 `VERSION=0.19.0`。按用户决定未等待 24 小时纯探针，云主机与 K8s Connector 随后升级并显式启用 `data_mux="auto"`，`app-s3` 设为 `auto` + `bulk`；受控请求确认 S3 bulk 直连、API mux 生效。随后 10 分钟现场观测发现 mux 数据连接空闲后进入半开状态，standard 请求重复耗尽 2 秒并 fallback，详见 [生产观测](docs/experiments/2026-12-22-v0.19-production-observation.md) 与 [v0.20.0 规划](docs/superpowers/specs/2026-12-22-v0.20-mux-liveness-media-capacity-design.md)。`data_mux` 代码默认值仍为 `off`。
 
 ## v0.18.0（2026-12-21，已发布）
 
