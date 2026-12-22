@@ -718,6 +718,7 @@ pub(crate) async fn forward_visitor_to_h1(
         let size = match usize::from_str_radix(size_part, 16) {
           Ok(n) => n,
           Err(_) => {
+            flow.mark_failed();
             error = Some("invalid response chunk size".into());
             break;
           }
@@ -727,6 +728,7 @@ pub(crate) async fn forward_visitor_to_h1(
           loop {
             trailers_count += 1;
             if trailers_count > TRAILERS_MAX {
+              flow.mark_failed();
               error = Some("too many response trailers".into());
               break;
             }
@@ -743,11 +745,13 @@ pub(crate) async fn forward_visitor_to_h1(
             let ttext = String::from_utf8_lossy(&tline);
             let trimmed = ttext.trim_end_matches("\r\n");
             let Some((name, value)) = trimmed.split_once(':') else {
+              flow.mark_failed();
               error = Some("invalid response trailer".into());
               break;
             };
             let lower = name.trim().to_ascii_lowercase();
             if !valid_header_name(&lower) || !valid_header_value(value.trim()) {
+              flow.mark_failed();
               error = Some("invalid response trailer header".into());
               break;
             }
@@ -792,6 +796,7 @@ pub(crate) async fn forward_visitor_to_h1(
           }
         };
         if crlf != b"\r\n" {
+          flow.mark_failed();
           error = Some("invalid response chunk terminator".into());
           break;
         }
@@ -821,13 +826,14 @@ pub(crate) async fn forward_visitor_to_h1(
     },
     ResponseFraming::NoBody => {}
   }
-  if error.is_some() {
-    flow.mark_failed();
-  }
+  // 上游读取/协议错误在发生处直接标记 flow 失败；访客写失败不标记故障，
+  // 但响应未完整转发，因此这里仍禁止复用该上游连接。
+  let incomplete = error.is_some();
   finish_h2_event(&plan, Some(status), req_bytes, resp_bytes, error);
   let leftover = rbuf.take_remaining();
   let reusable = lease.is_pooled()
     && !lease.failed_flag()
+    && !incomplete
     && response_reusable
     && upstream_response_keep_alive(upstream_http10, &head.headers)
     && leftover.is_empty();
@@ -1206,10 +1212,6 @@ pub(crate) async fn forward_visitor_to_h2(
     }
   }
   let failed = error.is_some();
-  if failed {
-    // 已经发送响应头后出错，尽力重置 visitor stream。
-    lease.mark_failed();
-  }
   finish_h2_event(
     &plan,
     Some(status),

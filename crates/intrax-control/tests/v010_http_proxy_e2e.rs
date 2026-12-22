@@ -13,6 +13,7 @@ use intrax_io::cert::{
   ALPN_CONTROL, ALPN_DATA, client_tls_config, generate_test_certs, server_tls_config,
 };
 use intrax_io::tcp::{TcpAcceptor, TcpDialer};
+use intrax_metrics::MetricsRegistry;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -218,6 +219,15 @@ async fn spawn_backend() -> Backend {
             out.extend_from_slice(&body);
             out
           }
+          "/huge" => {
+            const BODY_LEN: usize = 16 * 1024 * 1024;
+            let mut out = format!(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {BODY_LEN}\r\nX-Backend: yes\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            out.extend(std::iter::repeat_n(b'x', BODY_LEN));
+            out
+          }
           "/204" => b"HTTP/1.1 204 No Content\r\nX-Backend: yes\r\nConnection: close\r\n\r\n".to_vec(),
           _ => {
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nX-Backend: yes\r\nConnection: close\r\n\r\nok"
@@ -252,6 +262,7 @@ struct TestEnv {
   http_port: u16,
   core: intrax_control::server::ServerCore,
   inspector: Arc<intrax_control::inspector::Inspector>,
+  metrics: Arc<MetricsRegistry>,
 }
 
 async fn spawn_env(
@@ -277,6 +288,8 @@ async fn spawn_env(
   let server = Server::new(server_cfg).with_inspector(Arc::new(
     intrax_control::inspector::Inspector::new(inspector),
   ));
+  let metrics = Arc::new(MetricsRegistry::new());
+  let server = server.with_metrics(metrics.clone());
   let core = server.core_handle();
   let inspector_handle = server.inspector_handle();
   tokio::spawn(intrax_control::http::http_router_with_listener(
@@ -311,6 +324,7 @@ async fn spawn_env(
     http_port,
     core,
     inspector: inspector_handle,
+    metrics,
   }
 }
 
@@ -978,4 +992,65 @@ async fn websocket_upgrade_roundtrip() {
     tokio::time::sleep(Duration::from_millis(10)).await;
   }
   assert!(found, "inspector should record upgrade status 101");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // SO_LINGER=0 forces a deterministic TCP reset after the visitor aborts.
+async fn visitor_abort_does_not_mark_http_tunnel_failure() {
+  let backend = spawn_backend().await;
+  let env = spawn_env(
+    vec![http_tunnel("app.example.com", backend.addr.port())],
+    AccessConfig::default(),
+    InspectorConfig {
+      enabled: true,
+      max_events: 10,
+      ..Default::default()
+    },
+  )
+  .await;
+
+  let mut visitor = Visitor::connect(env.http_port).await;
+  visitor
+    .send(b"GET /huge HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+    .await;
+  let head = visitor.read_head().await.unwrap();
+  assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200 OK"));
+  assert!(!visitor.read_exact(4096).await.is_empty());
+  tokio::time::sleep(Duration::from_millis(30)).await;
+  visitor
+    .stream
+    .set_linger(Some(std::time::Duration::ZERO))
+    .unwrap();
+  drop(visitor);
+
+  let mut counters = None;
+  for _ in 0..300 {
+    let snapshot = env.metrics.snapshot();
+    if let Some(tunnel) = snapshot
+      .tunnels
+      .iter()
+      .find(|tunnel| tunnel.id == "http:app.example.com")
+      && tunnel.total_flows >= 1
+      && tunnel.active_flows == 0
+    {
+      counters = Some((tunnel.total_flows, tunnel.errors));
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  let (total_flows, errors) = counters.expect("flow did not finish after visitor abort");
+  assert!(total_flows >= 1);
+  assert_eq!(errors, 0);
+
+  let view = env.inspector.query(&InspectorQuery {
+    limit: 10,
+    ..Default::default()
+  });
+  assert!(
+    view
+      .events
+      .iter()
+      .any(|event| event.path == "/huge" && event.status == Some(200) && event.error.is_none()),
+    "visitor abort should be recorded as a normal completed response"
+  );
 }

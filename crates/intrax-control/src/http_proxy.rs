@@ -8,6 +8,7 @@ use bytes::Bytes;
 use intrax_core::TunnelKey;
 use intrax_core::config::TunnelAccessRule;
 use intrax_io::error::IoError;
+use intrax_io::forward::{is_peer_disconnect, is_peer_disconnect_io};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::access;
@@ -334,6 +335,27 @@ struct ConnBuf<S> {
 enum BodyErr {
   Visitor(String),
   Upstream(String),
+}
+
+#[derive(Debug)]
+enum ResponseBodyError {
+  Visitor(std::io::Error),
+  Upstream(String),
+}
+
+impl std::fmt::Display for ResponseBodyError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Visitor(e) => write!(f, "visitor write failed: {e}"),
+      Self::Upstream(e) => write!(f, "{e}"),
+    }
+  }
+}
+
+impl From<String> for ResponseBodyError {
+  fn from(value: String) -> Self {
+    Self::Upstream(value)
+  }
 }
 
 impl std::fmt::Display for BodyErr {
@@ -667,7 +689,7 @@ impl FlowBuf {
     flow: &mut U,
     conn: &mut ConnBuf<S>,
     resp_bytes: &mut u64,
-  ) -> Result<(), String>
+  ) -> Result<(), ResponseBodyError>
   where
     S: AsyncRead + AsyncWrite + Unpin,
     U: UpstreamIo,
@@ -677,7 +699,9 @@ impl FlowBuf {
         let n = self.fill(flow).await?;
         if n == 0 {
           flow.mark_failed();
-          return Err("unexpected eof in response body".into());
+          return Err(ResponseBodyError::Upstream(
+            "unexpected eof in response body".into(),
+          ));
         }
       }
       let take = (left as usize).min(self.available()).min(64 * 1024);
@@ -685,8 +709,7 @@ impl FlowBuf {
       self.pos += take;
       left -= take as u64;
       if let Err(e) = conn.io.write_all(&chunk).await {
-        flow.mark_failed();
-        return Err(format!("visitor write failed: {e}"));
+        return Err(ResponseBodyError::Visitor(e));
       }
       *resp_bytes += take as u64;
     }
@@ -698,7 +721,7 @@ impl FlowBuf {
     flow: &mut U,
     conn: &mut ConnBuf<S>,
     resp_bytes: &mut u64,
-  ) -> Result<(), String>
+  ) -> Result<(), ResponseBodyError>
   where
     S: AsyncRead + AsyncWrite + Unpin,
     U: UpstreamIo,
@@ -707,8 +730,7 @@ impl FlowBuf {
     loop {
       let line = self.read_line(flow, MAX_LINE_SIZE).await?;
       if let Err(e) = conn.io.write_all(&line).await {
-        flow.mark_failed();
-        return Err(format!("visitor write failed: {e}"));
+        return Err(ResponseBodyError::Visitor(e));
       }
       *resp_bytes += line.len() as u64;
       let text = String::from_utf8_lossy(&line);
@@ -718,19 +740,22 @@ impl FlowBuf {
         .next()
         .unwrap_or("")
         .trim();
-      let size = usize::from_str_radix(size_part, 16)
-        .map_err(|_| "invalid response chunk size".to_string())?;
+      let size = usize::from_str_radix(size_part, 16).map_err(|_| {
+        flow.mark_failed();
+        ResponseBodyError::Upstream("invalid response chunk size".into())
+      })?;
       if size == 0 {
         loop {
           trailers += 1;
           if trailers > 100 {
             flow.mark_failed();
-            return Err("too many response trailers".into());
+            return Err(ResponseBodyError::Upstream(
+              "too many response trailers".into(),
+            ));
           }
           let tline = self.read_line(flow, MAX_LINE_SIZE).await?;
           if let Err(e) = conn.io.write_all(&tline).await {
-            flow.mark_failed();
-            return Err(format!("visitor write failed: {e}"));
+            return Err(ResponseBodyError::Visitor(e));
           }
           *resp_bytes += tline.len() as u64;
           if tline == b"\r\n" {
@@ -744,11 +769,12 @@ impl FlowBuf {
       let crlf = self.read_line(flow, 2).await?;
       if crlf != b"\r\n" {
         flow.mark_failed();
-        return Err("invalid response chunk terminator".into());
+        return Err(ResponseBodyError::Upstream(
+          "invalid response chunk terminator".into(),
+        ));
       }
       if let Err(e) = conn.io.write_all(&crlf).await {
-        flow.mark_failed();
-        return Err(format!("visitor write failed: {e}"));
+        return Err(ResponseBodyError::Visitor(e));
       }
       *resp_bytes += 2;
     }
@@ -759,7 +785,7 @@ impl FlowBuf {
     flow: &mut U,
     conn: &mut ConnBuf<S>,
     resp_bytes: &mut u64,
-  ) -> Result<(), String>
+  ) -> Result<(), ResponseBodyError>
   where
     S: AsyncRead + AsyncWrite + Unpin,
     U: UpstreamIo,
@@ -770,8 +796,7 @@ impl FlowBuf {
         let chunk = self.data[self.pos..self.pos + take].to_vec();
         self.pos += take;
         if let Err(e) = conn.io.write_all(&chunk).await {
-          flow.mark_failed();
-          return Err(format!("visitor write failed: {e}"));
+          return Err(ResponseBodyError::Visitor(e));
         }
         *resp_bytes += take as u64;
         continue;
@@ -1541,12 +1566,8 @@ where
   let mut flow = &mut lease;
 
   if plan.expect_continue
-    && conn
-      .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-      .await
-      .is_err()
+    && let Err(e) = conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await
   {
-    flow.mark_failed();
     finish_http_event(
       &inspector,
       event_id,
@@ -1555,7 +1576,7 @@ where
       None,
       req_bytes,
       0,
-      Some("visitor write failed before request body".into()),
+      (!is_peer_disconnect(&e)).then(|| "visitor write failed before request body".into()),
     );
     return false;
   }
@@ -1566,7 +1587,6 @@ where
     RequestBody::Chunked => conn.forward_chunked_body(&mut flow, &mut req_bytes).await,
   };
   if let Err(e) = body_res {
-    flow.mark_failed();
     let is_upstream = matches!(e, BodyErr::Upstream(_));
     let msg = e.to_string();
     if is_upstream {
@@ -1714,8 +1734,7 @@ where
     if let Some(id) = event_id {
       inspector.set_response(id, 101, resp_headers);
     }
-    if conn.write_all(&rewritten).await.is_err() {
-      flow.mark_failed();
+    if let Err(e) = conn.write_all(&rewritten).await {
       finish_http_event(
         &inspector,
         event_id,
@@ -1724,15 +1743,14 @@ where
         Some(101),
         req_bytes,
         resp_bytes,
-        Some("visitor write failed on 101".into()),
+        (!is_peer_disconnect(&e)).then(|| "visitor write failed on 101".into()),
       );
       return false;
     }
     resp_bytes += rewritten.len() as u64;
     let flow_leftover = rbuf.take_remaining();
     if !flow_leftover.is_empty() {
-      if conn.write_all(&flow_leftover).await.is_err() {
-        flow.mark_failed();
+      if let Err(e) = conn.write_all(&flow_leftover).await {
         finish_http_event(
           &inspector,
           event_id,
@@ -1741,7 +1759,7 @@ where
           Some(101),
           req_bytes,
           resp_bytes,
-          Some("visitor write failed after 101".into()),
+          (!is_peer_disconnect(&e)).then(|| "visitor write failed after 101".into()),
         );
         return false;
       }
@@ -1800,7 +1818,6 @@ where
     inspector.set_response(id, status, resp_headers);
   }
   if let Err(e) = conn.write_all(&rewritten).await {
-    flow.mark_failed();
     finish_http_event(
       &inspector,
       event_id,
@@ -1809,7 +1826,7 @@ where
       Some(status),
       req_bytes,
       resp_bytes,
-      Some(format!("visitor write failed: {e}")),
+      (!is_peer_disconnect(&e)).then(|| format!("visitor write failed: {e}")),
     );
     return false;
   }
@@ -1833,19 +1850,35 @@ where
         .await
     }
   };
-  if let Err(e) = body_res {
-    flow.mark_failed();
-    finish_http_event(
-      &inspector,
-      event_id,
-      &tunnel,
-      started,
-      Some(status),
-      req_bytes,
-      resp_bytes,
-      Some(format!("response body failed: {e}")),
-    );
-    return false;
+  match body_res {
+    Ok(()) => {}
+    Err(ResponseBodyError::Visitor(e)) => {
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        Some(status),
+        req_bytes,
+        resp_bytes,
+        (!is_peer_disconnect_io(&e))
+          .then(|| format!("response body failed: visitor write failed: {e}")),
+      );
+      return false;
+    }
+    Err(ResponseBodyError::Upstream(e)) => {
+      finish_http_event(
+        &inspector,
+        event_id,
+        &tunnel,
+        started,
+        Some(status),
+        req_bytes,
+        resp_bytes,
+        Some(format!("response body failed: {e}")),
+      );
+      return false;
+    }
   }
   finish_http_event(
     &inspector,

@@ -8,16 +8,17 @@ pub const BUF_SIZE: usize = 64 * 1024;
 
 /// 对端在响应完成前关闭连接属于 TCP 转发的正常终止，不应升级为服务故障。
 pub fn is_peer_disconnect(error: &IoError) -> bool {
+  matches!(error, IoError::Io(io) if is_peer_disconnect_io(io))
+}
+
+/// 对 `std::io::Error` 使用与 [`is_peer_disconnect`] 相同的窄分类。
+pub fn is_peer_disconnect_io(error: &std::io::Error) -> bool {
   matches!(
-    error,
-    IoError::Io(io)
-      if matches!(
-        io.kind(),
-        std::io::ErrorKind::BrokenPipe
-          | std::io::ErrorKind::ConnectionReset
-          | std::io::ErrorKind::ConnectionAborted
-          | std::io::ErrorKind::NotConnected
-      )
+    error.kind(),
+    std::io::ErrorKind::BrokenPipe
+      | std::io::ErrorKind::ConnectionReset
+      | std::io::ErrorKind::ConnectionAborted
+      | std::io::ErrorKind::NotConnected
   )
 }
 
@@ -255,7 +256,9 @@ mod tests {
       std::io::ErrorKind::ConnectionAborted,
       std::io::ErrorKind::NotConnected,
     ] {
-      assert!(is_peer_disconnect(&IoError::Io(std::io::Error::from(kind))));
+      let io = std::io::Error::from(kind);
+      assert!(is_peer_disconnect_io(&io));
+      assert!(is_peer_disconnect(&IoError::Io(io)));
     }
     assert!(!is_peer_disconnect(&IoError::Io(std::io::Error::from(
       std::io::ErrorKind::TimedOut
