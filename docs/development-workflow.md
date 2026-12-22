@@ -230,7 +230,9 @@ systemd-analyze verify packaging/intrax-server.service packaging/intrax-client.s
 - `dist-workspace.toml` 的 `github-build-setup = "dist/build-setup.yml"` 指向
   `.github/workflows/dist/build-setup.yml`（该文件必须位于 `dist/` 子目录，不能放在
   workflows 根目录，否则 GitHub 会把它识别成独立 workflow）。
-- `aarch64-apple-darwin` 在 `[dist.github-custom-runners]` 中使用 `macos-latest`。
+- `aarch64-apple-darwin` 在 `[dist.github-custom-runners]` 中使用 `macos-15`（Arm64）；
+  不要使用会随 GitHub 迁移而漂移到新系统的 `macos-latest`，macOS 26 Arm64 公共 runner
+  曾长期排队导致发布卡住。CI 的 macOS 作业同步固定为 `macos-15`。
 - 非发布本地演练可用 `cargo dist build --tag=vX.Y.Z --artifacts=global --allow-dirty`
   （仅验证配置与全局产物，不执行上传）；不要用 `dist host` 的 upload/release 步骤
   做无授权的本地检查。
