@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use intrax_core::config::InspectorConfig;
@@ -530,7 +530,7 @@ pub fn event_matches_query(q: &InspectorQuery, ev: &RequestEvent) -> bool {
 }
 
 pub struct Inspector {
-  cfg: InspectorConfig,
+  cfg: RwLock<InspectorConfig>,
   state: Mutex<InspectorState>,
   broadcast: tokio::sync::broadcast::Sender<RequestEvent>,
   sse_active: Arc<AtomicUsize>,
@@ -541,7 +541,7 @@ impl Inspector {
   pub fn new(cfg: InspectorConfig) -> Self {
     let (broadcast, _) = tokio::sync::broadcast::channel(SSE_BROADCAST_CAPACITY);
     Self {
-      cfg,
+      cfg: RwLock::new(cfg),
       state: Mutex::new(InspectorState {
         events: VecDeque::new(),
         completed: BTreeSet::new(),
@@ -558,7 +558,7 @@ impl Inspector {
   pub fn subscribe_sse(
     &self,
   ) -> Option<(tokio::sync::broadcast::Receiver<RequestEvent>, SsePermit)> {
-    if !self.cfg.enabled {
+    if !self.enabled() {
       return None;
     }
     loop {
@@ -609,36 +609,67 @@ impl Inspector {
   }
 
   pub fn enabled(&self) -> bool {
-    self.cfg.enabled
+    self.cfg.read().unwrap_or_else(|e| e.into_inner()).enabled
   }
 
-  pub fn config(&self) -> &InspectorConfig {
-    &self.cfg
+  pub fn config(&self) -> InspectorConfig {
+    self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+  }
+
+  /// v0.20：运行时更新 Inspector 配置（不重启）。
+  pub fn update_config(&self, next: InspectorConfig) -> Result<(), String> {
+    next.validate().map_err(|e| e.to_string())?;
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+    if !next.enabled {
+      st.events.clear();
+      st.completed.clear();
+    } else {
+      if st.events.len() > next.max_events {
+        let excess = st.events.len() - next.max_events;
+        for _ in 0..excess {
+          if let Some(old) = st.events.pop_front() {
+            st.completed.remove(&old.id);
+            st.evicted = st.evicted.saturating_add(1);
+          }
+        }
+      }
+      if !next.capture_headers {
+        for ev in &mut st.events {
+          ev.request_headers = None;
+          ev.response_headers = None;
+        }
+      }
+    }
+    *cfg = next;
+    Ok(())
   }
 
   fn push_event(&self, mut event: RequestEvent, completed: bool) -> Option<u64> {
-    if !self.cfg.enabled {
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (enabled, max_events) = {
+      let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+      (cfg.enabled, cfg.max_events)
+    };
+    if !enabled {
       return None;
     }
-    let (id, published) = {
-      let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-      let id = st.next_id;
-      st.next_id = st.next_id.saturating_add(1);
-      event.id = id;
-      event.ts = now_unix_f64();
-      if st.events.len() >= self.cfg.max_events {
-        if let Some(old) = st.events.pop_front() {
-          st.completed.remove(&old.id);
-        }
-        st.evicted = st.evicted.saturating_add(1);
+    let id = st.next_id;
+    st.next_id = st.next_id.saturating_add(1);
+    event.id = id;
+    event.ts = now_unix_f64();
+    if st.events.len() >= max_events {
+      if let Some(old) = st.events.pop_front() {
+        st.completed.remove(&old.id);
       }
-      if completed {
-        st.completed.insert(id);
-      }
-      let published = completed.then(|| event.clone());
-      st.events.push_back(event);
-      (id, published)
-    };
+      st.evicted = st.evicted.saturating_add(1);
+    }
+    if completed {
+      st.completed.insert(id);
+    }
+    let published = completed.then(|| event.clone());
+    st.events.push_back(event);
+    drop(st);
     if let Some(ev) = published {
       let _ = self.broadcast.send(ev);
     }
@@ -659,7 +690,7 @@ impl Inspector {
     response_bytes: u64,
     error: Option<String>,
   ) -> Option<u64> {
-    if !self.cfg.enabled {
+    if !self.enabled() {
       return None;
     }
     let user_agent = request_headers
@@ -702,7 +733,7 @@ impl Inspector {
     request_id: String,
     request_headers: Option<BTreeMap<String, String>>,
   ) -> Option<u64> {
-    if !self.cfg.enabled {
+    if !self.enabled() {
       return None;
     }
     let user_agent = request_headers
@@ -801,9 +832,10 @@ impl Inspector {
 
   pub fn status_snapshot(&self) -> InspectorStatusSnapshot {
     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = self.config();
     InspectorStatusSnapshot {
-      enabled: self.cfg.enabled,
-      max_events: self.cfg.max_events,
+      enabled: cfg.enabled,
+      max_events: cfg.max_events,
       stored_events: st.events.len(),
       evicted_total: st.evicted,
     }
@@ -816,13 +848,14 @@ impl Inspector {
   /// 与 `query` 相同但允许自定义最大返回条数（服务端导出使用，调用方自行校验上限）。
   pub fn query_limited(&self, q: &InspectorQuery, max_limit: usize) -> InspectorEventsView {
     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = self.config();
     let limit = if q.limit == 0 {
       100
     } else {
       q.limit.min(max_limit.max(1))
     };
     let mut events = Vec::new();
-    if self.cfg.enabled {
+    if cfg.enabled {
       for ev in st.events.iter().rev() {
         if events.len() >= limit {
           break;
@@ -834,8 +867,8 @@ impl Inspector {
       }
     }
     InspectorEventsView {
-      enabled: self.cfg.enabled,
-      max_events: self.cfg.max_events,
+      enabled: cfg.enabled,
+      max_events: cfg.max_events,
       stored_events: st.events.len(),
       evicted_total: st.evicted,
       events,
@@ -1174,6 +1207,111 @@ mod tests {
     let view = insp.query(&InspectorQuery::default());
     assert!(!view.enabled);
     assert!(view.events.is_empty());
+  }
+
+  #[test]
+  fn runtime_config_disable_clears_and_reenable_captures_again() {
+    let mut initial = cfg();
+    initial.max_events = 10;
+    let insp = Inspector::new(initial.clone());
+    let id = insp
+      .record_completed(
+        meta("/before"),
+        "r1".into(),
+        "allow",
+        Some(200),
+        None,
+        None,
+        Some(1),
+        1,
+        1,
+        None,
+      )
+      .unwrap();
+    assert_eq!(id, 1);
+    insp
+      .update_config(InspectorConfig {
+        enabled: false,
+        ..initial.clone()
+      })
+      .unwrap();
+    assert!(!insp.enabled());
+    assert_eq!(insp.status_snapshot().stored_events, 0);
+    assert!(
+      insp
+        .record_completed(
+          meta("/disabled"),
+          "r2".into(),
+          "allow",
+          Some(200),
+          None,
+          None,
+          None,
+          0,
+          0,
+          None,
+        )
+        .is_none()
+    );
+    insp.update_config(initial).unwrap();
+    assert!(insp.enabled());
+    assert!(
+      insp
+        .record_completed(
+          meta("/after"),
+          "r3".into(),
+          "allow",
+          Some(200),
+          None,
+          None,
+          None,
+          0,
+          0,
+          None,
+        )
+        .is_some()
+    );
+    let view = insp.query(&InspectorQuery::default());
+    assert_eq!(view.events.len(), 1);
+    assert_eq!(view.events[0].path, "/after");
+  }
+
+  #[test]
+  fn runtime_config_trims_events_and_clears_headers() {
+    let mut initial = cfg();
+    initial.max_events = 20;
+    initial.capture_headers = true;
+    let insp = Inspector::new(initial);
+    for i in 0..12 {
+      let mut headers = BTreeMap::new();
+      headers.insert("x-test".into(), format!("v{i}"));
+      insp
+        .record_completed(
+          meta(&format!("/{i}")),
+          format!("r{i}"),
+          "allow",
+          Some(200),
+          Some(headers.clone()),
+          Some(headers),
+          Some(1),
+          1,
+          1,
+          None,
+        )
+        .unwrap();
+    }
+    let mut next = insp.config();
+    next.max_events = 10;
+    next.capture_headers = false;
+    insp.update_config(next).unwrap();
+    let snap = insp.status_snapshot();
+    assert_eq!(snap.max_events, 10);
+    assert_eq!(snap.stored_events, 10);
+    assert_eq!(snap.evicted_total, 2);
+    let view = insp.query(&InspectorQuery::default());
+    assert_eq!(view.events.len(), 10);
+    assert!(view.events.iter().all(|ev| ev.request_headers.is_none()));
+    assert!(view.events.iter().all(|ev| ev.response_headers.is_none()));
   }
 
   #[test]

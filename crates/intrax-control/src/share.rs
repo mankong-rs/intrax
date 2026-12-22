@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -499,7 +499,7 @@ struct FailureState {
 
 #[derive(Clone)]
 pub struct ShareService {
-  cfg: ShareConfig,
+  cfg: Arc<RwLock<ShareConfig>>,
   path: PathBuf,
   state: std::sync::Arc<Mutex<ShareState>>,
   failures: std::sync::Arc<Mutex<HashMap<std::net::IpAddr, FailureState>>>,
@@ -518,7 +518,7 @@ impl ShareService {
       .ok()
       .and_then(|m| m.modified().ok());
     Ok(Self {
-      cfg,
+      cfg: Arc::new(RwLock::new(cfg)),
       path,
       state: std::sync::Arc::new(Mutex::new(ShareState {
         file,
@@ -537,7 +537,7 @@ impl ShareService {
   pub fn disabled(cfg: ShareConfig) -> Self {
     let path = PathBuf::from(&cfg.registry_file);
     Self {
-      cfg,
+      cfg: Arc::new(RwLock::new(cfg)),
       path,
       state: std::sync::Arc::new(Mutex::new(ShareState {
         file: SharesFile::default(),
@@ -562,8 +562,8 @@ impl ShareService {
     self
   }
 
-  pub fn config(&self) -> &ShareConfig {
-    &self.cfg
+  pub fn config(&self) -> ShareConfig {
+    self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
   }
 
   pub fn path(&self) -> &Path {
@@ -571,7 +571,42 @@ impl ShareService {
   }
 
   pub fn enabled(&self) -> bool {
-    self.cfg.enabled
+    self.cfg.read().unwrap_or_else(|e| e.into_inner()).enabled
+  }
+
+  /// v0.20：校验可热更新的分享配置；registry_file 路径变更仍需重启。
+  pub fn validate_update(&self, next: &ShareConfig) -> Result<(), String> {
+    self.validate_update_fields(next)?;
+    if next.enabled && !self.enabled() {
+      read_shares_file(&self.path)?;
+    }
+    Ok(())
+  }
+
+  fn validate_update_fields(&self, next: &ShareConfig) -> Result<(), String> {
+    next.validate().map_err(|e| e.to_string())?;
+    if Path::new(&next.registry_file) != self.path.as_path() {
+      return Err("share.registry_file changes require restart".into());
+    }
+    Ok(())
+  }
+
+  /// v0.20：应用运行时分享配置。关闭时清空内存会话，保留磁盘记录。
+  pub fn update_config(&self, next: ShareConfig) -> Result<(), String> {
+    self.validate_update_fields(&next)?;
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+    if cfg.enabled && !next.enabled {
+      st.sessions.clear();
+    } else if !cfg.enabled && next.enabled {
+      let file = read_shares_file(&self.path)?;
+      st.mtime = std::fs::metadata(&self.path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+      st.file = file;
+    }
+    *cfg = next;
+    Ok(())
   }
 
   fn reload_locked(&self, st: &mut ShareState) {
@@ -614,15 +649,16 @@ impl ShareService {
   }
 
   pub fn create(&self, input: CreateShareInput, now: u64) -> Result<CreatedShare, String> {
-    if !self.cfg.enabled {
+    let cfg = self.config();
+    if !cfg.enabled {
       return Err("share not enabled".into());
     }
     let (scheme, route) = parse_share_tunnel(&input.tunnel)?;
     let normalized_tunnel = format!("{scheme}:{}", route.route_domain());
-    if input.ttl_secs == 0 || input.ttl_secs > self.cfg.max_ttl_secs {
+    if input.ttl_secs == 0 || input.ttl_secs > cfg.max_ttl_secs {
       return Err(format!(
         "ttl_secs must be 1..={} (share.max_ttl_secs)",
-        self.cfg.max_ttl_secs
+        cfg.max_ttl_secs
       ));
     }
     if let Some(max) = input.max_uses
@@ -660,9 +696,9 @@ impl ShareService {
       }
     };
     let public_port = if scheme == "https" {
-      self.cfg.public_https_port
+      cfg.public_https_port
     } else {
-      self.cfg.public_http_port
+      cfg.public_http_port
     };
     let default_port = if scheme == "https" { 443 } else { 80 };
     let port_suffix = match public_port {
@@ -725,7 +761,7 @@ impl ShareService {
   }
 
   pub fn list(&self, now: u64) -> Result<Vec<ShareView>, String> {
-    if !self.cfg.enabled {
+    if !self.enabled() {
       return Err("share not enabled".into());
     }
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -740,7 +776,7 @@ impl ShareService {
   }
 
   pub fn snapshot_records(&self, now: u64) -> Vec<ShareView> {
-    if !self.cfg.enabled {
+    if !self.enabled() {
       return Vec::new();
     }
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -755,7 +791,7 @@ impl ShareService {
   }
 
   pub fn revoke(&self, id: &str, actor: &str, now: u64) -> Result<ShareView, String> {
-    if !self.cfg.enabled {
+    if !self.enabled() {
       return Err("share not enabled".into());
     }
     let view = {
@@ -795,7 +831,8 @@ impl ShareService {
     requested_next: Option<&str>,
     now: u64,
   ) -> Result<RedeemOutcome, RedeemError> {
-    if !self.cfg.enabled {
+    let cfg = self.config();
+    if !cfg.enabled {
       return Err(RedeemError::Disabled);
     }
     if token.is_empty() || token.len() > 256 || token.contains('/') {
@@ -850,7 +887,7 @@ impl ShareService {
         .unwrap_or_else(|| "/".into()),
     };
     Self::purge_expired_sessions(&mut st, now);
-    if st.sessions.len() >= self.cfg.max_sessions {
+    if st.sessions.len() >= cfg.max_sessions {
       self.record_failure();
       return Err(RedeemError::Capacity);
     }
@@ -865,8 +902,7 @@ impl ShareService {
     st.mtime = std::fs::metadata(&self.path)
       .ok()
       .and_then(|m| m.modified().ok());
-    let max_age_secs = self
-      .cfg
+    let max_age_secs = cfg
       .session_ttl_secs
       .min(rec.expires_at.saturating_sub(now))
       .max(1);
@@ -899,7 +935,7 @@ impl ShareService {
   }
 
   pub fn validate_session(&self, session_id: &str, tunnel: &str, path: &str, now: u64) -> bool {
-    if !self.cfg.enabled || session_id.is_empty() {
+    if !self.enabled() || session_id.is_empty() {
       return false;
     }
     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -996,7 +1032,7 @@ impl ShareService {
 
   pub fn status_snapshot(&self, now: u64) -> ShareStatusSnapshot {
     ShareStatusSnapshot {
-      enabled: self.cfg.enabled,
+      enabled: self.enabled(),
       redemptions_success_total: self.redemptions_ok.load(Ordering::Relaxed),
       redemptions_failure_total: self.redemptions_failure.load(Ordering::Relaxed),
       sessions_active: self.session_count(now) as u64,
@@ -1006,11 +1042,12 @@ impl ShareService {
   pub fn render_prometheus(&self) -> String {
     let now = now_system_unix();
     let sessions = self.session_count(now);
+    let enabled = self.enabled();
     let mut out = String::new();
     out.push_str("# TYPE intrax_share_enabled gauge\n");
     out.push_str(&format!(
       "intrax_share_enabled {}\n",
-      if self.cfg.enabled { 1 } else { 0 }
+      if enabled { 1 } else { 0 }
     ));
     out.push_str("# TYPE intrax_share_redemptions_total counter\n");
     out.push_str(&format!(
@@ -1157,6 +1194,62 @@ mod tests {
       RedeemError::Gone
     );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+  }
+
+  #[test]
+  fn runtime_config_toggle_preserves_registry_and_clears_sessions() {
+    let path = tmp_path("toggle").join("shares.json");
+    let svc = ShareService::open(cfg(&path)).unwrap();
+    let created = svc.create(input("https:app.example.com"), 1_000).unwrap();
+    let token = created.url.rsplit('/').next().unwrap().to_string();
+    let redeemed = svc
+      .redeem(&token, "https:app.example.com", None, 1_000)
+      .unwrap();
+    assert!(svc.validate_session(&redeemed.session_id, "https:app.example.com", "/", 1_000));
+
+    let mut next = svc.config();
+    next.enabled = false;
+    svc.update_config(next.clone()).unwrap();
+    assert!(!svc.enabled());
+    assert_eq!(svc.session_count(1_000), 0);
+    assert!(svc.create(input("https:app.example.com"), 1_001).is_err());
+    assert!(!svc.validate_session(&redeemed.session_id, "https:app.example.com", "/", 1_001));
+
+    next.enabled = true;
+    next.max_ttl_secs = 120;
+    next.max_sessions = 200;
+    svc.update_config(next).unwrap();
+    assert!(svc.enabled());
+    assert_eq!(svc.config().max_ttl_secs, 120);
+    assert_eq!(svc.config().max_sessions, 200);
+    assert_eq!(svc.list(1_002).unwrap().len(), 1);
+    let mut too_long = input("https:app.example.com");
+    too_long.ttl_secs = 600;
+    assert!(svc.create(too_long, 1_002).is_err());
+    assert!(
+      svc
+        .redeem(&token, "https:app.example.com", None, 1_002)
+        .is_ok()
+    );
+  }
+
+  #[test]
+  fn runtime_config_rejects_path_change_and_corrupt_registry_on_enable() {
+    let path = tmp_path("disabled").join("shares.json");
+    let mut initial = cfg(&path);
+    initial.enabled = false;
+    let svc = ShareService::disabled(initial.clone());
+    let mut changed_path = initial.clone();
+    changed_path.registry_file = tmp_path("other").to_string_lossy().into_owned();
+    assert!(svc.update_config(changed_path).is_err());
+
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ not valid json").unwrap();
+    let mut enable = initial;
+    enable.enabled = true;
+    assert!(svc.validate_update(&enable).is_err());
+    assert!(svc.update_config(enable).is_err());
+    assert!(!svc.enabled());
   }
 
   #[test]

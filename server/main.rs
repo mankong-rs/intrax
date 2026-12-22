@@ -1474,7 +1474,9 @@ async fn run(config_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_control_reload(control_reload.clone())
     .with_certificates(certificates.clone())
-    .with_alerts_opt(alerts.clone()),
+    .with_alerts_opt(alerts.clone())
+    .with_share_service(share_service.clone())
+    .with_inspector(inspector.clone()),
   );
   if ledger.is_some() {
     runtime.set_ledger_flush(ledger_flush_tx);

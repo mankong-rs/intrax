@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use intrax_control::alerts::{Alert, AlertDispatcher, dispatch_certificate_alerts};
 use intrax_control::audit::{AuditEvent, AuditLog};
 use intrax_control::config_file::parse_server_toml;
+use intrax_control::inspector::Inspector;
 use intrax_control::server::{ControlReload, ReloadableTerminator, ServerCore};
+use intrax_control::share::ShareService;
 use intrax_core::ServerConfig;
-use intrax_core::config::DashboardRole;
+use intrax_core::config::{DashboardRole, InspectorConfig, ShareConfig};
 use intrax_dashboard_web::{AuthRole, AuthState, TokenSpec};
 use intrax_io::cert::{CertificateInfo, inspect_certificates, log_certificate_warnings};
 use intrax_io::limiter::Limiter;
@@ -85,6 +87,8 @@ pub struct RuntimeConfig {
   alerts: Option<AlertDispatcher>,
   server_core: Arc<RwLock<Option<ServerCore>>>,
   ledger_flush: Arc<RwLock<Option<tokio::sync::watch::Sender<u64>>>>,
+  shares: Option<Arc<ShareService>>,
+  inspector: Option<Arc<Inspector>>,
   tokio_handle: Option<tokio::runtime::Handle>,
 }
 
@@ -111,6 +115,8 @@ impl RuntimeConfig {
       alerts: None,
       server_core: Arc::new(RwLock::new(None)),
       ledger_flush: Arc::new(RwLock::new(None)),
+      shares: None,
+      inspector: None,
       tokio_handle: tokio::runtime::Handle::try_current().ok(),
     }
   }
@@ -156,6 +162,16 @@ impl RuntimeConfig {
     self
   }
 
+  pub fn with_share_service(mut self, shares: Arc<ShareService>) -> Self {
+    self.shares = Some(shares);
+    self
+  }
+
+  pub fn with_inspector(mut self, inspector: Arc<Inspector>) -> Self {
+    self.inspector = Some(inspector);
+    self
+  }
+
   fn server_cert_specs(cfg: &ServerConfig) -> Vec<(&'static str, PathBuf)> {
     let mut specs: Vec<(&'static str, PathBuf)> = vec![
       ("tls", PathBuf::from(&cfg.tls_cert_path)),
@@ -187,6 +203,51 @@ impl RuntimeConfig {
   /// 面板写回并热应用 limits 后同步内部快照，避免后续 reload 误报变更。
   pub fn note_limits_applied(&self, limits: &intrax_core::config::LimitsConfig) {
     self.config.lock().unwrap_or_else(|e| e.into_inner()).limits = limits.clone();
+  }
+
+  /// v0.20：原子写回并热应用 `[share]` 与 `[inspector]`。
+  /// 调用方需持有 dashboard 的 config_write 锁，避免与 limits 写回并发。
+  pub fn update_runtime_features(
+    &self,
+    next_share: ShareConfig,
+    next_inspector: InspectorConfig,
+  ) -> Result<ReloadReport, String> {
+    let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
+    if next_share.registry_file != stored.share.registry_file
+      || next_share.cookie_secure != stored.share.cookie_secure
+      || next_share.public_http_port != stored.share.public_http_port
+      || next_share.public_https_port != stored.share.public_https_port
+    {
+      return Err("non-editable share fields changed".into());
+    }
+    let shares = self
+      .shares
+      .as_ref()
+      .ok_or_else(|| "share service unavailable".to_string())?;
+    let inspector = self
+      .inspector
+      .as_ref()
+      .ok_or_else(|| "inspector service unavailable".to_string())?;
+    shares.validate_update(&next_share)?;
+    next_inspector.validate().map_err(|e| e.to_string())?;
+    intrax_control::config_file::write_server_runtime_features(
+      &self.path,
+      &stored,
+      &next_share,
+      &next_inspector,
+    )?;
+    shares.update_config(next_share.clone())?;
+    inspector.update_config(next_inspector.clone())?;
+    let mut report = ReloadReport::default();
+    if stored.share != next_share {
+      stored.share = next_share;
+      report.changed.push("share".into());
+    }
+    if stored.inspector != next_inspector {
+      stored.inspector = next_inspector;
+      report.changed.push("inspector".into());
+    }
+    Ok(report)
   }
 
   /// 读取配置文件并原子应用可热更新字段；失败保持运行态不变。
@@ -335,6 +396,23 @@ impl RuntimeConfig {
     let new_certs = Self::inspect_server_certificates(&new);
     if tls_handles.is_some() && new_certs.iter().any(|c| !c.is_healthy()) {
       return Err("certificate expired or unreadable".into());
+    }
+    let share_editable_changed = new.share.enabled != stored.share.enabled
+      || new.share.max_ttl_secs != stored.share.max_ttl_secs
+      || new.share.session_ttl_secs != stored.share.session_ttl_secs
+      || new.share.max_sessions != stored.share.max_sessions;
+    let next_share = share_editable_changed.then(|| ShareConfig {
+      enabled: new.share.enabled,
+      max_ttl_secs: new.share.max_ttl_secs,
+      session_ttl_secs: new.share.session_ttl_secs,
+      max_sessions: new.share.max_sessions,
+      ..stored.share.clone()
+    });
+    if let (Some(shares), Some(next_share)) = (&self.shares, &next_share) {
+      shares.validate_update(next_share)?;
+    }
+    if new.inspector != stored.inspector && self.inspector.is_some() {
+      new.inspector.validate().map_err(|e| e.to_string())?;
     }
 
     let core = self
@@ -549,12 +627,36 @@ impl RuntimeConfig {
       "telemetry",
       &mut report.warnings,
     );
-    warn(new.share != stored.share, "share", &mut report.warnings);
-    warn(
-      new.inspector != stored.inspector,
-      "inspector",
-      &mut report.warnings,
-    );
+    if new.inspector != stored.inspector {
+      if let Some(inspector) = &self.inspector {
+        inspector.update_config(new.inspector.clone())?;
+        stored.inspector = new.inspector.clone();
+        report.changed.push("inspector".into());
+      } else {
+        report.warnings.push("inspector".into());
+      }
+    }
+    if let Some(next_share) = next_share {
+      if let Some(shares) = &self.shares {
+        shares.update_config(next_share.clone())?;
+        stored.share = next_share;
+        report.changed.push("share".into());
+      } else {
+        report.warnings.push("share".into());
+      }
+    }
+    if new.share.registry_file != stored.share.registry_file {
+      report.warnings.push("share.registry_file".into());
+    }
+    if new.share.cookie_secure != stored.share.cookie_secure {
+      report.warnings.push("share.cookie_secure".into());
+    }
+    if new.share.public_http_port != stored.share.public_http_port {
+      report.warnings.push("share.public_http_port".into());
+    }
+    if new.share.public_https_port != stored.share.public_https_port {
+      report.warnings.push("share.public_https_port".into());
+    }
     warn(new.http3 != stored.http3, "http3", &mut report.warnings);
     warn(
       new.service_publication != stored.service_publication,
@@ -1114,5 +1216,134 @@ mod tests {
       .unwrap()
       .is_ok()
     );
+  }
+
+  fn runtime_features_toml(
+    shares_path: &Path,
+    share_enabled: bool,
+    inspector_enabled: bool,
+    inspector_max_events: usize,
+  ) -> String {
+    let shares_path = intrax_control::config_file::toml_path_value(shares_path);
+    format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"secret\"\ndashboard_token = \"tok\"\n[share]\nenabled = {share_enabled}\nregistry_file = \"{shares_path}\"\nmax_ttl_secs = 3600\nsession_ttl_secs = 300\nmax_sessions = 100\n[inspector]\nenabled = {inspector_enabled}\nmax_events = {inspector_max_events}\ncapture_headers = false\nstrip_query = true\n"
+    )
+  }
+
+  fn runtime_with_features(
+    tag: &str,
+  ) -> (
+    TempDir,
+    PathBuf,
+    PathBuf,
+    RuntimeConfig,
+    Arc<ShareService>,
+    Arc<Inspector>,
+  ) {
+    let tmp = TempDir::new(tag);
+    let path = tmp.0.join("server.toml");
+    let shares_path = tmp.0.join("shares.json");
+    std::fs::write(
+      &path,
+      runtime_features_toml(&shares_path, false, false, 500),
+    )
+    .unwrap();
+    let (initial, _) = parse_server_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let shares = Arc::new(ShareService::open(initial.share.clone()).unwrap());
+    let inspector = Arc::new(Inspector::new(initial.inspector.clone()));
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = auth_state_from_config(&initial);
+    let metrics = Arc::new(RuntimeMetrics::new());
+    let runtime = RuntimeConfig::new(&path, initial, limiter, auth, None, metrics)
+      .with_share_service(shares.clone())
+      .with_inspector(inspector.clone());
+    (tmp, path, shares_path, runtime, shares, inspector)
+  }
+
+  #[test]
+  fn reload_applies_share_and_inspector_without_warning() {
+    let (_tmp, path, shares_path, runtime, shares, inspector) =
+      runtime_with_features("features-reload");
+    std::fs::write(&path, runtime_features_toml(&shares_path, true, true, 120)).unwrap();
+    let report = runtime.reload("admin").unwrap();
+    assert!(
+      report.changed.contains(&"share".to_string()),
+      "{:?}",
+      report
+    );
+    assert!(
+      report.changed.contains(&"inspector".to_string()),
+      "{:?}",
+      report
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(shares.enabled());
+    assert!(inspector.enabled());
+    assert_eq!(inspector.config().max_events, 120);
+
+    let second = runtime.reload("admin").unwrap();
+    assert!(second.changed.is_empty(), "{:?}", second.changed);
+    assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+  }
+
+  #[test]
+  fn reload_keeps_restart_only_share_fields_and_reports_them() {
+    let (_tmp, path, shares_path, runtime, shares, _inspector) =
+      runtime_with_features("features-reload-restart");
+    let text = runtime_features_toml(&shares_path, true, true, 80).replace(
+      "max_sessions = 100\n[inspector]",
+      "max_sessions = 100\ncookie_secure = \"always\"\npublic_http_port = 8080\n[inspector]",
+    );
+    std::fs::write(&path, text).unwrap();
+    let report = runtime.reload("admin").unwrap();
+    assert_eq!(report.changed, vec!["inspector", "share"]);
+    assert_eq!(
+      report.warnings,
+      vec!["share.cookie_secure", "share.public_http_port"]
+    );
+    let applied = shares.config();
+    assert!(applied.enabled);
+    assert_eq!(
+      applied.cookie_secure,
+      intrax_core::config::CookieSecureMode::Auto
+    );
+    assert_eq!(applied.public_http_port, None);
+  }
+
+  #[test]
+  fn update_runtime_features_writes_file_and_rejects_disk_conflict() {
+    let (tmp, path, shares_path, runtime, shares, inspector) =
+      runtime_with_features("features-put");
+    let mut next_share = shares.config();
+    next_share.enabled = true;
+    next_share.max_sessions = 200;
+    let next_inspector = InspectorConfig {
+      enabled: true,
+      max_events: 50,
+      capture_headers: true,
+      strip_query: false,
+    };
+    let report = runtime
+      .update_runtime_features(next_share.clone(), next_inspector.clone())
+      .unwrap();
+    assert_eq!(report.changed, vec!["share", "inspector"]);
+    assert!(shares.enabled());
+    assert_eq!(shares.config().max_sessions, 200);
+    assert!(inspector.enabled());
+    assert_eq!(inspector.config().max_events, 50);
+    let (disk, _) = parse_server_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(disk.share, next_share);
+    assert_eq!(disk.inspector, next_inspector);
+
+    std::fs::write(&path, runtime_features_toml(&shares_path, false, true, 50)).unwrap();
+    let mut retry_inspector = next_inspector.clone();
+    retry_inspector.max_events = 80;
+    let err = runtime
+      .update_runtime_features(next_share.clone(), retry_inspector)
+      .unwrap_err();
+    assert!(err.contains("changed on disk"), "{err}");
+    assert!(shares.enabled());
+    assert_eq!(inspector.config().max_events, 50);
+    let _ = tmp;
   }
 }

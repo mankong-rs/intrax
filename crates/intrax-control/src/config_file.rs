@@ -1524,6 +1524,71 @@ pub fn write_server_limits(path: &std::path::Path, limits: &LimitsConfig) -> Res
   write_atomic(path, &doc.to_string())
 }
 
+/// v0.20：仅更新 `[share]` 与 `[inspector]` 的可热更新字段。
+/// 保留其它配置段、未暴露字段及注释；磁盘上的可热更新字段必须与运行时快照一致。
+pub fn write_server_runtime_features(
+  path: &std::path::Path,
+  current: &ServerConfig,
+  next_share: &ShareConfig,
+  next_inspector: &InspectorConfig,
+) -> Result<(), String> {
+  next_share.validate().map_err(|e| e.to_string())?;
+  next_inspector.validate().map_err(|e| e.to_string())?;
+  if next_share.registry_file != current.share.registry_file
+    || next_share.cookie_secure != current.share.cookie_secure
+    || next_share.public_http_port != current.share.public_http_port
+    || next_share.public_https_port != current.share.public_https_port
+  {
+    return Err("non-editable share fields changed".into());
+  }
+  let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+  let (disk, _) = parse_server_toml(&text)?;
+  if !runtime_feature_share_matches(&disk.share, &current.share)
+    || disk.inspector != current.inspector
+  {
+    return Err("share or inspector configuration changed on disk; reload first".into());
+  }
+  let mut doc = text
+    .parse::<toml_edit::DocumentMut>()
+    .map_err(|e| e.to_string())?;
+
+  let share_tbl = doc
+    .entry("share")
+    .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+    .as_table_mut()
+    .ok_or("share must be a table")?;
+  share_tbl["enabled"] = toml_edit::value(next_share.enabled);
+  share_tbl["max_ttl_secs"] = toml_edit::value(next_share.max_ttl_secs as i64);
+  share_tbl["session_ttl_secs"] = toml_edit::value(next_share.session_ttl_secs as i64);
+  share_tbl["max_sessions"] = toml_edit::value(next_share.max_sessions as i64);
+
+  let inspector_tbl = doc
+    .entry("inspector")
+    .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+    .as_table_mut()
+    .ok_or("inspector must be a table")?;
+  inspector_tbl["enabled"] = toml_edit::value(next_inspector.enabled);
+  inspector_tbl["max_events"] = toml_edit::value(next_inspector.max_events as i64);
+  inspector_tbl["capture_headers"] = toml_edit::value(next_inspector.capture_headers);
+  inspector_tbl["strip_query"] = toml_edit::value(next_inspector.strip_query);
+
+  let output = doc.to_string();
+  let (parsed, _) = parse_server_toml(&output)?;
+  if !runtime_feature_share_matches(&parsed.share, next_share)
+    || parsed.inspector != *next_inspector
+  {
+    return Err("runtime feature writeback verification failed".into());
+  }
+  write_atomic(path, &output)
+}
+
+fn runtime_feature_share_matches(left: &ShareConfig, right: &ShareConfig) -> bool {
+  left.enabled == right.enabled
+    && left.max_ttl_secs == right.max_ttl_secs
+    && left.session_ttl_secs == right.session_ttl_secs
+    && left.max_sessions == right.max_sessions
+}
+
 fn limit_inline(spec: &LimitSpec) -> toml_edit::InlineTable {
   let mut t = toml_edit::InlineTable::new();
   t.insert(
@@ -1989,6 +2054,72 @@ burst_bytes = 1000
     assert!(text.contains("# keep me"));
     assert!(text.contains("daily_egress_bytes = 1234"));
     assert!(text.contains("egress_bps = 999"));
+  }
+
+  #[test]
+  fn write_server_runtime_features_preserves_comments_and_detects_conflict() {
+    let dir = std::env::temp_dir().join(format!("intrax-features-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("server.toml");
+    let original = "# top comment\nbind = \"0.0.0.0\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"x\"\ndashboard_token = \"d\"\n# share comment\n[share]\nenabled = false\nregistry_file = \"/var/lib/intrax/shares.json\"\nmax_ttl_secs = 3600\n# session comment\nsession_ttl_secs = 300\nmax_sessions = 100\n[inspector]\nenabled = false\nmax_events = 500\ncapture_headers = false\nstrip_query = true\n";
+    std::fs::write(&path, original).unwrap();
+    let (current, _) = parse_server_toml(original).unwrap();
+    let mut next_share = current.share.clone();
+    next_share.enabled = true;
+    next_share.max_ttl_secs = 7200;
+    next_share.session_ttl_secs = 600;
+    next_share.max_sessions = 200;
+    let next_inspector = InspectorConfig {
+      enabled: true,
+      max_events: 120,
+      capture_headers: true,
+      strip_query: false,
+    };
+    write_server_runtime_features(&path, &current, &next_share, &next_inspector).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# top comment"));
+    assert!(text.contains("# share comment"));
+    assert!(text.contains("# session comment"));
+    let (parsed, _) = parse_server_toml(&text).unwrap();
+    assert_eq!(parsed.share, next_share);
+    assert_eq!(parsed.inspector, next_inspector);
+
+    // 启动期字段变化不应被运行时开关写回覆盖，也不应阻断可热更新字段的写回。
+    let disk_restart_change = text.replace(
+      "enabled = true\nregistry_file",
+      "enabled = true\ncookie_secure = \"always\"\nregistry_file",
+    );
+    std::fs::write(&path, disk_restart_change).unwrap();
+    let (disk_current, _) = parse_server_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut next_again = next_share.clone();
+    next_again.max_sessions = 300;
+    let mut current_after_reload = current.clone();
+    current_after_reload.share = next_share.clone();
+    current_after_reload.inspector = next_inspector.clone();
+    write_server_runtime_features(&path, &current_after_reload, &next_again, &next_inspector)
+      .unwrap();
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(persisted.contains("cookie_secure = \"always\""));
+    let (persisted_config, _) = parse_server_toml(&persisted).unwrap();
+    assert_eq!(persisted_config.share.max_sessions, 300);
+    assert_eq!(
+      persisted_config.share.cookie_secure,
+      disk_current.share.cookie_secure
+    );
+
+    // 可热更新字段与运行态不一致时仍必须拒绝覆盖。
+    let mut stale_runtime = persisted_config.clone();
+    stale_runtime.share.max_sessions = 200;
+    let mut stale = persisted_config.share.clone();
+    stale.enabled = false;
+    assert!(write_server_runtime_features(&path, &stale_runtime, &stale, &next_inspector).is_err());
+
+    let mut invalid = next_inspector.clone();
+    invalid.max_events = 9;
+    assert!(
+      write_server_runtime_features(&path, &persisted_config, &next_again, &invalid).is_err()
+    );
   }
 
   #[test]
