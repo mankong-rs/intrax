@@ -382,6 +382,10 @@ fn dashboard_router(state: AppState, auth: AuthState) -> Router {
         "/api/v1/limits/config",
         get(get_limits_config).put(put_limits_config),
       )
+      .route(
+        "/api/v1/runtime-features",
+        get(get_runtime_features).put(put_runtime_features),
+      )
       .route("/api/v1/meta", get(meta_handler))
       .route("/api/v1/auth", get(auth_handler))
       .route("/api/v1/auth/me", get(auth_handler))
@@ -2065,6 +2069,174 @@ async fn put_limits_config(
       .collect(),
   })
   .into_response()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ShareFeatureDto {
+  enabled: bool,
+  max_ttl_secs: u64,
+  session_ttl_secs: u64,
+  max_sessions: usize,
+}
+
+impl ShareFeatureDto {
+  fn from_config(cfg: &intrax_core::config::ShareConfig) -> Self {
+    Self {
+      enabled: cfg.enabled,
+      max_ttl_secs: cfg.max_ttl_secs,
+      session_ttl_secs: cfg.session_ttl_secs,
+      max_sessions: cfg.max_sessions,
+    }
+  }
+
+  fn apply_to(&self, base: &intrax_core::config::ShareConfig) -> intrax_core::config::ShareConfig {
+    intrax_core::config::ShareConfig {
+      enabled: self.enabled,
+      max_ttl_secs: self.max_ttl_secs,
+      session_ttl_secs: self.session_ttl_secs,
+      max_sessions: self.max_sessions,
+      ..base.clone()
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct InspectorFeatureDto {
+  enabled: bool,
+  max_events: usize,
+  capture_headers: bool,
+  strip_query: bool,
+}
+
+impl InspectorFeatureDto {
+  fn from_config(cfg: &intrax_core::config::InspectorConfig) -> Self {
+    Self {
+      enabled: cfg.enabled,
+      max_events: cfg.max_events,
+      capture_headers: cfg.capture_headers,
+      strip_query: cfg.strip_query,
+    }
+  }
+
+  fn to_config(&self) -> intrax_core::config::InspectorConfig {
+    intrax_core::config::InspectorConfig {
+      enabled: self.enabled,
+      max_events: self.max_events,
+      capture_headers: self.capture_headers,
+      strip_query: self.strip_query,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RuntimeFeaturesDto {
+  share: ShareFeatureDto,
+  inspector: InspectorFeatureDto,
+}
+
+#[derive(Debug, Serialize)]
+struct RuntimeFeaturesUpdateResponse {
+  share: ShareFeatureDto,
+  inspector: InspectorFeatureDto,
+  changed: Vec<String>,
+  warnings: Vec<String>,
+}
+
+fn runtime_features_from_state(state: &AppState) -> RuntimeFeaturesDto {
+  let share = state
+    .shares
+    .as_ref()
+    .map(|s| s.config())
+    .unwrap_or_else(|| state.config.share.clone());
+  let inspector = state
+    .inspector
+    .as_ref()
+    .map(|i| i.config())
+    .unwrap_or_else(|| state.config.inspector.clone());
+  RuntimeFeaturesDto {
+    share: ShareFeatureDto::from_config(&share),
+    inspector: InspectorFeatureDto::from_config(&inspector),
+  }
+}
+
+async fn get_runtime_features(State(state): State<AppState>) -> Response {
+  Json(runtime_features_from_state(&state)).into_response()
+}
+
+async fn put_runtime_features(
+  State(state): State<AppState>,
+  Extension(principal): Extension<Principal>,
+  Json(body): Json<RuntimeFeaturesDto>,
+) -> Response {
+  let Some(runtime) = state.runtime.clone() else {
+    return (StatusCode::NOT_IMPLEMENTED, "runtime config not enabled").into_response();
+  };
+  if state.config_path.is_none() || state.shares.is_none() || state.inspector.is_none() {
+    return (
+      StatusCode::NOT_IMPLEMENTED,
+      "runtime services not available",
+    )
+      .into_response();
+  }
+  let current_share = state
+    .shares
+    .as_ref()
+    .map(|s| s.config())
+    .unwrap_or_else(|| state.config.share.clone());
+  let next_share = body.share.apply_to(&current_share);
+  let next_inspector = body.inspector.to_config();
+  if let Err(e) = next_share.validate() {
+    return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+  }
+  if let Err(e) = next_inspector.validate() {
+    return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+  }
+  let write = state.config_write.clone().lock_owned().await;
+  let runtime_for_write = runtime.clone();
+  let next_share_for_write = next_share.clone();
+  let next_inspector_for_write = next_inspector.clone();
+  let result = tokio::task::spawn_blocking(move || {
+    let _write = write;
+    runtime_for_write.update_runtime_features(next_share_for_write, next_inspector_for_write)
+  })
+  .await;
+  match result {
+    Ok(Ok(report)) => {
+      if let Some(audit) = &state.audit {
+        let _ = audit.record(
+          AuditEvent::new(
+            "config.runtime_features_update",
+            &principal.name,
+            "config",
+            "ok",
+          )
+          .with_detail(serde_json::json!({
+            "changed": report.changed,
+            "share_enabled": next_share.enabled,
+            "inspector_enabled": next_inspector.enabled,
+          })),
+        );
+      }
+      Json(RuntimeFeaturesUpdateResponse {
+        share: ShareFeatureDto::from_config(&next_share),
+        inspector: InspectorFeatureDto::from_config(&next_inspector),
+        changed: report.changed,
+        warnings: report.warnings,
+      })
+      .into_response()
+    }
+    Ok(Err(e)) => {
+      let status = if e.contains("changed on disk") {
+        StatusCode::CONFLICT
+      } else if e.contains("unavailable") {
+        StatusCode::NOT_IMPLEMENTED
+      } else {
+        StatusCode::BAD_REQUEST
+      };
+      (status, e).into_response()
+    }
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -4082,6 +4254,272 @@ daily_egress_bytes = 1
     )
     .await;
     assert_eq!(disabled.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn runtime_features_get_put_hot_reloads_audits_and_detects_conflict() {
+    let tmp = TempDir::new("runtime-features");
+    let path = tmp.0.join("server.toml");
+    let shares_path = tmp.0.join("shares.json");
+    let shares_value = intrax_control::config_file::toml_path_value(&shares_path);
+    let text = format!(
+      "bind = \"127.0.0.1\"\ncontrol_port = 7000\ntls_cert_path = \"c\"\ntls_key_path = \"k\"\nca_cert_path = \"ca\"\ntoken = \"secret\"\ndashboard_token = \"tok\"\n[share]\nenabled = false\nregistry_file = \"{shares_value}\"\nmax_ttl_secs = 3600\nsession_ttl_secs = 300\nmax_sessions = 100\n[inspector]\nenabled = false\nmax_events = 500\ncapture_headers = false\nstrip_query = true\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let (initial, _) = intrax_control::config_file::parse_server_toml(&text).unwrap();
+    let limiter = Arc::new(Limiter::from_limits(initial.limits.clone()));
+    let auth = AuthState::new(initial.dashboard_token.clone());
+    let audit = AuditLog::open(tmp.0.join("audit.jsonl"), None).unwrap();
+    let shares = Arc::new(ShareService::open(initial.share.clone()).unwrap());
+    let inspector = Arc::new(Inspector::new(initial.inspector.clone()));
+    let runtime = Arc::new(
+      RuntimeConfig::new(
+        &path,
+        initial.clone(),
+        limiter.clone(),
+        auth,
+        Some(audit.clone()),
+        Arc::new(RuntimeMetrics::new()),
+      )
+      .with_share_service(shares.clone())
+      .with_inspector(inspector.clone()),
+    );
+    let mut s = state(Some(limiter), Some(path.clone()));
+    s.config = initial;
+    s.runtime = Some(runtime);
+    s.shares = Some(shares.clone());
+    s.inspector = Some(inspector.clone());
+    s.audit = Some(audit.clone());
+
+    let resp = get_runtime_features(State(s.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let current: RuntimeFeaturesDto = serde_json::from_slice(&bytes).unwrap();
+    assert!(!current.share.enabled);
+    assert!(!current.inspector.enabled);
+
+    let body = RuntimeFeaturesDto {
+      share: ShareFeatureDto {
+        enabled: true,
+        max_ttl_secs: 7200,
+        session_ttl_secs: 600,
+        max_sessions: 200,
+      },
+      inspector: InspectorFeatureDto {
+        enabled: true,
+        max_events: 120,
+        capture_headers: true,
+        strip_query: false,
+      },
+    };
+    let resp = put_runtime_features(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(body),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+      .await
+      .unwrap();
+    let updated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(updated["share"]["enabled"], true);
+    assert_eq!(updated["share"]["max_sessions"], 200);
+    assert_eq!(updated["inspector"]["enabled"], true);
+    assert_eq!(updated["inspector"]["max_events"], 120);
+    assert_eq!(updated["changed"].as_array().unwrap().len(), 2);
+    assert!(shares.enabled());
+    assert!(inspector.enabled());
+    let (disk, _) =
+      intrax_control::config_file::parse_server_toml(&std::fs::read_to_string(&path).unwrap())
+        .unwrap();
+    assert_eq!(disk.share.max_ttl_secs, 7200);
+    assert_eq!(disk.inspector.max_events, 120);
+    assert!(
+      !audit
+        .query(Some("config.runtime_features_update"), None, 10)
+        .is_empty()
+    );
+
+    inspector
+      .record_completed(
+        intrax_control::inspector::RequestMeta {
+          tunnel: "https:app.example.com".into(),
+          scheme: "https".into(),
+          method: "GET".into(),
+          host: "app.example.com".into(),
+          path: "/".into(),
+          query_stripped: true,
+          client_ip: "203.0.113.7".into(),
+          protocol: None,
+          trace_id: None,
+          upgrade: None,
+        },
+        "rid".into(),
+        "allow",
+        Some(200),
+        None,
+        None,
+        Some(1),
+        1,
+        1,
+        None,
+      )
+      .unwrap();
+    assert_eq!(inspector.status_snapshot().stored_events, 1);
+    let disable_inspector = RuntimeFeaturesDto {
+      share: ShareFeatureDto {
+        enabled: true,
+        max_ttl_secs: 7200,
+        session_ttl_secs: 600,
+        max_sessions: 200,
+      },
+      inspector: InspectorFeatureDto {
+        enabled: false,
+        max_events: 50,
+        capture_headers: false,
+        strip_query: true,
+      },
+    };
+    let resp = put_runtime_features(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(disable_inspector),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!inspector.enabled());
+    assert_eq!(inspector.status_snapshot().stored_events, 0);
+
+    let invalid = RuntimeFeaturesDto {
+      share: ShareFeatureDto {
+        enabled: true,
+        max_ttl_secs: 7200,
+        session_ttl_secs: 600,
+        max_sessions: 200,
+      },
+      inspector: InspectorFeatureDto {
+        enabled: true,
+        max_events: 9,
+        capture_headers: false,
+        strip_query: true,
+      },
+    };
+    let resp = put_runtime_features(
+      State(s.clone()),
+      Extension(Principal::anonymous_admin()),
+      Json(invalid),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 模拟外部修改磁盘上的 share 段；之后的 PUT 必须返回冲突且不改变运行态。
+    std::fs::write(&path, &text).unwrap();
+    let conflict = RuntimeFeaturesDto {
+      share: ShareFeatureDto {
+        enabled: true,
+        max_ttl_secs: 3600,
+        session_ttl_secs: 300,
+        max_sessions: 100,
+      },
+      inspector: InspectorFeatureDto {
+        enabled: false,
+        max_events: 50,
+        capture_headers: false,
+        strip_query: true,
+      },
+    };
+    let resp = put_runtime_features(
+      State(s),
+      Extension(Principal::anonymous_admin()),
+      Json(conflict),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(shares.enabled());
+
+    let unavailable = put_runtime_features(
+      State(state(None, None)),
+      Extension(Principal::anonymous_admin()),
+      Json(RuntimeFeaturesDto {
+        share: ShareFeatureDto {
+          enabled: false,
+          max_ttl_secs: 3600,
+          session_ttl_secs: 300,
+          max_sessions: 100,
+        },
+        inspector: InspectorFeatureDto {
+          enabled: false,
+          max_events: 500,
+          capture_headers: false,
+          strip_query: true,
+        },
+      }),
+    )
+    .await;
+    assert_eq!(unavailable.status(), StatusCode::NOT_IMPLEMENTED);
+  }
+
+  #[tokio::test]
+  async fn runtime_features_route_rejects_viewer_writes() {
+    use tower::ServiceExt;
+
+    let auth = AuthState::with_tokens(vec![
+      TokenSpec {
+        scope: None,
+        expires_at: None,
+        name: "admin".into(),
+        role: AuthRole::Admin,
+        token: "admin".into(),
+      },
+      TokenSpec {
+        scope: None,
+        expires_at: None,
+        name: "viewer".into(),
+        role: AuthRole::Viewer,
+        token: "viewer".into(),
+      },
+    ]);
+    let app = dashboard_router(state(None, None), auth);
+    let body = serde_json::to_vec(&RuntimeFeaturesDto {
+      share: ShareFeatureDto {
+        enabled: false,
+        max_ttl_secs: 3600,
+        session_ttl_secs: 300,
+        max_sessions: 100,
+      },
+      inspector: InspectorFeatureDto {
+        enabled: false,
+        max_events: 500,
+        capture_headers: false,
+        strip_query: true,
+      },
+    })
+    .unwrap();
+    let request = |token: &str| {
+      axum::http::Request::builder()
+        .method("PUT")
+        .uri("/api/v1/runtime-features")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.clone()))
+        .unwrap()
+    };
+    assert_eq!(
+      app
+        .clone()
+        .oneshot(request("viewer"))
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+      app.oneshot(request("admin")).await.unwrap().status(),
+      StatusCode::NOT_IMPLEMENTED
+    );
   }
 
   #[tokio::test]

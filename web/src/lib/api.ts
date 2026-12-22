@@ -906,6 +906,48 @@ export async function reloadConfig(): Promise<ReloadReport> {
   return (await res.json()) as ReloadReport;
 }
 
+export interface RuntimeShareFeatures {
+  enabled: boolean;
+  max_ttl_secs: number;
+  session_ttl_secs: number;
+  max_sessions: number;
+}
+
+export interface RuntimeInspectorFeatures {
+  enabled: boolean;
+  max_events: number;
+  capture_headers: boolean;
+  strip_query: boolean;
+}
+
+export interface RuntimeFeatures {
+  share: RuntimeShareFeatures;
+  inspector: RuntimeInspectorFeatures;
+}
+
+export interface RuntimeFeaturesUpdateResponse extends RuntimeFeatures {
+  changed: string[];
+  warnings: string[];
+}
+
+export function fetchRuntimeFeatures(): Promise<RuntimeFeatures> {
+  return getJson("/api/v1/runtime-features");
+}
+
+export async function saveRuntimeFeatures(
+  features: RuntimeFeatures,
+): Promise<RuntimeFeaturesUpdateResponse> {
+  const res = await fetch("/api/v1/runtime-features", {
+    method: "PUT",
+    headers: { "content-type": "application/json", ...authHeaders() },
+    body: JSON.stringify(features),
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (res.status === 409) throw new Error("conflict");
+  if (!res.ok) throw new Error(`save runtime features -> ${res.status}`);
+  return (await res.json()) as RuntimeFeaturesUpdateResponse;
+}
+
 export interface AuditEvent {
   ts: number;
   action: string;

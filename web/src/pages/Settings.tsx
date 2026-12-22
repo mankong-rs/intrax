@@ -1,5 +1,6 @@
 import { ManagementBindings } from "@/components/management-bindings";
 import { ManagementTokens } from "@/components/management-tokens";
+import { RuntimeFeatures } from "@/components/runtime-features";
 import { authHeaders } from "@/lib/api";
 import { useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -138,6 +139,8 @@ export function Settings() {
           </div>
         </CardContent>
       </Card>
+
+      {role === "server" ? <RuntimeFeatures canWrite={canWrite} /> : null}
 
       {role === "server" ? (
         <Card>
