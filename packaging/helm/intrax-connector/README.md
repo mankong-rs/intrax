@@ -9,8 +9,8 @@
 2. 已有服务端证书（`ca.crt`）、客户端证书/私钥（`client.crt`/`client.key`）与客户端 token；
 3. 镜像由仓库 `packaging/docker/Dockerfile.client` 构建并推送到镜像仓库：
    ```bash
-   docker build -f packaging/docker/Dockerfile.client -t <registry>/intrax-client:0.20.0 .
-   docker push <registry>/intrax-client:0.20.0
+   docker build -f packaging/docker/Dockerfile.client -t <registry>/intrax-client:0.20.1 .
+   docker push <registry>/intrax-client:0.20.1
    ```
    多架构可用 `docker buildx build --platform linux/amd64,linux/arm64 ...`。
    若使用 registry 凭据，设置 `imagePullSecrets`。

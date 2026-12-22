@@ -2,6 +2,15 @@
 
 本项目主要版本变更记录；详细设计/验证见 `docs/superpowers/specs/` 与 `docs/experiments/`。
 
+## v0.20.1（2026-12-23）
+
+v0.20.0 HTTP 访问方中断计数修复补丁。线协议、配置结构和默认值不变。
+
+- **访客中断不再计为隧道故障**：HTTP/1.1 响应发送遇到 `Broken pipe`、`Connection reset`、`Connection aborted` 或 `Not connected` 时，按访问方主动取消处理。隧道流按成功结束，不计入 `errors`，也不触发成员健康失败。
+- **连接池边界**：访问方中断后仍会丢弃无法确认已完整消费的上游连接，避免把半读连接放回复用池；HTTP/2 与 HTTP/3 访客到 HTTP/1.1 上游路径同步避免访客写失败触发上游失败计数。
+- **回归测试**：新增 16 MiB 响应访问方 RST 中断的 HTTP 终结代理 e2e，验证隧道 `errors=0` 且 Inspector 记录正常状态；完整工作区测试为 652 passed / 0 failed / 4 ignored。
+- **验证**：见 [v0.20.1 验证记录](docs/experiments/2026-12-23-v0.20.1-http-disconnect-validation.md)。
+
 ## v0.20.0（2026-12-22）
 
 运行时功能热开关版本。线协议保持 v1.4，配置结构与默认值保持兼容。
