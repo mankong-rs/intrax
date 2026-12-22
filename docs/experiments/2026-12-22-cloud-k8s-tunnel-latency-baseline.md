@@ -94,9 +94,11 @@ data_mux_streams = 512
   mux 持久连接 4 条、回退 0、服务端 mux 鉴权失败 0。K8s API 经 mux 正常列出
   9 个节点，API、Trove、Portal、LiveKit 公网请求均为 200。
 
-测试后保留 mux 开启。配置备份在云主机 `/root/intrax-backup/pre-data-mux-20261222/`
-和仓库外 `/tmp/intrax-mux-ab-20261222/`。回滚时将两端 `data_mux` 改回 `off`，
-重启服务端并重连 Connector。
+A/B 后曾临时保留 mux 开启，但后续大文件压力验证发现 RustFS S3 Range 请求触发
+`data stream timeout`，公网返回 502，TTFB 约 10 秒。为恢复视频服务，已将服务端与
+Connector 的 `data_mux` 全部回退到默认 `off`，并重启生效。详细证据见
+`2026-12-22-rustfs-video-throughput-diagnosis.md`。配置备份在云主机
+`/root/intrax-backup/pre-data-mux-20261222/` 和仓库外 `/tmp/intrax-mux-ab-20261222/`。
 
 ## 结论
 
@@ -109,10 +111,13 @@ data_mux_streams = 512
   复用持久 mTLS 数据连接后，这部分开销显著降低。
 - LiveKit 信令的 HTTP TTFB 同样随 mux 从约 `56ms` 降到约 `28ms`。RTC 媒体本来就使用
   持久 UDP 会话，不按 HTTP 请求建连；真实浏览器 RTP 媒体往返尚未在本报告中验证。
+- mux 的小请求延迟收益已确认，但在当前实现下无法安全承载 RustFS 大文件并发流。生产
+  最终状态为 mux 关闭，S3 Range 恢复 206，等待 mux 大响应背压/流打开超时问题修复后
+  再重新评估。
 
 ## 后续建议
 
-1. 保持 `data_mux="auto"`，后续观察 mux 连接数、流数、回退计数和内存变化。
+1. 当前保持 `data_mux="off"`。修复 mux 大响应背压导致新流超时后再做同样 A/B 和大文件回归。
 2. 保留 HTTPS keep-alive 和 HTTP/2 以减少公网 TLS 建连次数。
 3. 如对数据库或 K8s API 的短连接延迟有更高要求，再针对数据库做 mux 前后对比。
 4. 如 LiveKit 有音视频质量目标，再使用真实浏览器完成 ICE/DTLS/RTP 端到端采样。
